@@ -195,6 +195,19 @@ form.modal-body .modal-foot { padding: 8px 0 4px; }
 .token-secret code { font-size: 12px; overflow-wrap: anywhere; user-select: all; }
 .token-list-title { margin: 18px 0 8px; font-size: 14px; }
 
+/* Personal center */
+button.nav-item { width: 100%; border: 0; background: transparent; text-align: left; }
+.user-identity { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; padding: 2px; border: 0; border-radius: var(--radius); background: transparent; text-align: left; }
+.user-identity:hover { background: var(--hover); }
+.user-identity:hover .user-meta strong { color: var(--primary); }
+.avatar.large { width: 48px; height: 48px; font-size: 20px; }
+.profile-card { display: flex; align-items: center; gap: 14px; padding: 14px; margin-bottom: 20px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); }
+.profile-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.profile-meta strong { font-size: 16px; }
+.profile-title { margin: 0 0 12px; font-size: 14px; }
+.profile-note { margin: 0 0 16px; line-height: 1.6; }
+.profile-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
 /* Markdown import / export */
 .import-pick { display: flex; gap: 8px; margin: 12px 0; }
 .import-preview { list-style: none; margin: 0 0 12px; padding: 8px 10px; max-height: 220px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); font-size: 13px; line-height: 1.8; }

@@ -1,5 +1,6 @@
 package com.zhixu.kb.auth;
 
+import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -42,6 +43,21 @@ public class AuthController {
     Map<String, Object> logout(HttpServletRequest request, HttpServletResponse response) {
         auth.logout(AuthInterceptor.token(request));
         response.addHeader("Set-Cookie", cookie("", 0, request));
+        return Map.of("ok", true);
+    }
+
+    /**
+     * Self-service password change from the personal center. Only a browser session may call
+     * this: a bearer token must not be able to rotate the account's credentials.
+     */
+    @PutMapping("/password")
+    Map<String, Object> changePassword(@RequestBody Map<String, Object> body, HttpServletRequest request, User user) {
+        AuthInterceptor.requireSession(request);
+        String current = Input.text(body, "currentPassword", 1000);
+        String next = Input.text(body, "newPassword", 1000);
+        if (current.isEmpty()) throw ApiException.badRequest("请输入当前密码");
+        if (next.length() < 8) throw ApiException.badRequest("新密码至少 8 位");
+        auth.changePassword(user.id(), current, next, AuthInterceptor.token(request));
         return Map.of("ok", true);
     }
 
