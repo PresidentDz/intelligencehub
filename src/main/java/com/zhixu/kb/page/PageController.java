@@ -79,8 +79,12 @@ public class PageController {
         return nodes;
     }
 
+    /**
+     * Page detail. {@code sync=true} is used by the local sync client: it skips the
+     * "recently visited" write so pulling hundreds of pages does not flood the home page.
+     */
     @GetMapping("/pages/{id}")
-    Map<String, Object> detail(@PathVariable int id, User user) {
+    Map<String, Object> detail(@PathVariable int id, @RequestParam(name = "sync", defaultValue = "false") boolean sync, User user) {
         PageRef ref = pages.ref(id);
         Role role = access.require(ref.spaceId(), user, Role.reader);
         Map<String, Object> page = jdbc.queryForMap(
@@ -92,17 +96,35 @@ public class PageController {
         page.put("favorite", ((Number) page.get("favorite")).intValue() == 1);
         page.put("ancestors", pages.ancestors(id));
         page.put("myRole", role.name());
-        jdbc.update("INSERT INTO page_visits(user_id,page_id,visited_at) VALUES(?,?,CURRENT_TIMESTAMP)" +
-                " ON DUPLICATE KEY UPDATE visited_at=CURRENT_TIMESTAMP", user.id(), id);
+        if (!sync) {
+            jdbc.update("INSERT INTO page_visits(user_id,page_id,visited_at) VALUES(?,?,CURRENT_TIMESTAMP)" +
+                    " ON DUPLICATE KEY UPDATE visited_at=CURRENT_TIMESTAMP", user.id(), id);
+        }
         return Map.of("page", page);
+    }
+
+    /** Metadata for the local sync client; deliberately excludes page bodies. */
+    @GetMapping("/spaces/{spaceId}/manifest")
+    Map<String, Object> manifest(@PathVariable int spaceId, User user) {
+        access.require(spaceId, user, Role.reader);
+        List<Map<String, Object>> pages = jdbc.queryForList(
+                "SELECT id,parent_id parentId,title,icon,position,revision,updated_at updatedAt" +
+                        " FROM pages WHERE space_id=? ORDER BY position,id", spaceId);
+        return Map.of("spaceId", spaceId, "pages", pages);
     }
 
     @PutMapping("/pages/{id}")
     Map<String, Object> save(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
         Integer revision = Input.integerOrNull(body, "revision");
         if (revision == null) throw ApiException.badRequest("缺少 revision");
-        return pages.save(id, Input.text(body, "title", 240).trim(), Input.text(body, "icon", 16).trim(),
+        Map<String, Object> result = pages.save(id, Input.text(body, "title", 240).trim(), Input.text(body, "icon", 16).trim(),
                 Input.text(body, "content", MAX_CONTENT), revision, user);
+        // Sync clients ask for the sanitized body so they can re-serialize their local Markdown
+        // and avoid a diff on every pull. Ordinary editor autosaves do not need it.
+        Object echo = body.get("echoContent");
+        boolean echoContent = echo instanceof Boolean value ? value : "true".equalsIgnoreCase(String.valueOf(echo));
+        if (!echoContent) result.remove("content");
+        return result;
     }
 
     @PostMapping("/pages/{id}/move")

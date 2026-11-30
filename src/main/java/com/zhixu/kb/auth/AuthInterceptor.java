@@ -15,10 +15,18 @@ import org.springframework.web.servlet.HandlerInterceptor;
 /**
  * Requires a valid session for every /api route except the public auth endpoints,
  * requires the system admin role under /api/admin, and injects {@link User} into handlers.
+ *
+ * <p>Browser clients authenticate with the session cookie. Non-browser clients (the local
+ * Markdown sync tool) may instead send {@code Authorization: Bearer <personal access token>};
+ * token management endpoints deliberately accept sessions only.
  */
 @Component
 public class AuthInterceptor implements HandlerInterceptor, HandlerMethodArgumentResolver {
     private static final String ATTR = AuthInterceptor.class.getName() + ".user";
+    private static final String METHOD_ATTR = AuthInterceptor.class.getName() + ".authMethod";
+    public static final String SESSION = "session";
+    public static final String TOKEN = "token";
+
     private final AuthService auth;
 
     public AuthInterceptor(AuthService auth) {
@@ -32,14 +40,38 @@ public class AuthInterceptor implements HandlerInterceptor, HandlerMethodArgumen
         return null;
     }
 
+    public static String bearerToken(HttpServletRequest request) {
+        String value = request.getHeader("Authorization");
+        if (value == null || !value.regionMatches(true, 0, "Bearer ", 0, 7)) return null;
+        return value.substring(7).trim();
+    }
+
+    /** "session", "token", or null when the request was not authenticated. */
+    public static String authMethod(HttpServletRequest request) {
+        Object value = request.getAttribute(METHOD_ATTR);
+        return value == null ? null : String.valueOf(value);
+    }
+
+    /** Token management must only be reachable from the web session, never from a token itself. */
+    public static void requireSession(HttpServletRequest request) {
+        if (!SESSION.equals(authMethod(request)))
+            throw ApiException.forbidden("请先在网页中登录后再管理访问令牌");
+    }
+
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
         if ("OPTIONS".equals(request.getMethod())) return true;
+        String method = SESSION;
         User user = auth.resolve(token(request));
+        if (user == null) {
+            user = auth.resolveApiToken(bearerToken(request));
+            method = TOKEN;
+        }
         if (user == null) throw ApiException.unauthorized("请先登录");
         if (request.getRequestURI().startsWith("/api/admin/") && !user.isAdmin())
             throw ApiException.forbidden("需要系统管理员权限");
         request.setAttribute(ATTR, user);
+        request.setAttribute(METHOD_ATTR, method);
         return true;
     }
 

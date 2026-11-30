@@ -4,7 +4,10 @@ import com.zhixu.kb.common.ApiException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
@@ -12,6 +15,8 @@ import java.util.Map;
 public class AuthService {
     public static final String COOKIE = "kb_session";
     public static final int SESSION_SECONDS = 1_209_600;
+    /** Session tokens and personal access tokens share the same 32-byte hex format. */
+    private static final String TOKEN_PATTERN = "[a-f0-9]{64}";
 
     private final JdbcTemplate jdbc;
 
@@ -20,11 +25,71 @@ public class AuthService {
     }
 
     public User resolve(String token) {
-        if (token == null || !token.matches("[a-f0-9]{64}")) return null;
+        if (token == null || !token.matches(TOKEN_PATTERN)) return null;
         List<User> rows = jdbc.query("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>? AND u.active=1",
                 (rs, n) -> User.from(rs), token, Instant.now().getEpochSecond());
         return rows.isEmpty() ? null : rows.get(0);
     }
+
+    /**
+     * Resolves a personal access token sent as {@code Authorization: Bearer ...}. Tokens are
+     * independent of browser sessions and stay valid until revoked or their expiry passes.
+     */
+    public User resolveApiToken(String token) {
+        if (token == null || !token.matches(TOKEN_PATTERN)) return null;
+        List<TokenUser> rows = jdbc.query(
+                "SELECT t.id token_id,u.* FROM api_tokens t JOIN users u ON u.id=t.user_id" +
+                        " WHERE t.token_hash=? AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>?) AND u.active=1",
+                (rs, n) -> new TokenUser(rs.getInt("token_id"), User.from(rs)),
+                hashToken(token), Instant.now().getEpochSecond());
+        if (rows.isEmpty()) return null;
+        // last_used_at is informational only; throttle the write so a polling client does not
+        // cost one UPDATE per request.
+        jdbc.update("UPDATE api_tokens SET last_used_at=CURRENT_TIMESTAMP" +
+                " WHERE id=? AND (last_used_at IS NULL OR last_used_at<CURRENT_TIMESTAMP - INTERVAL 5 MINUTE)", rows.get(0).tokenId());
+        return rows.get(0).user();
+    }
+
+    /**
+     * Creates a personal access token. {@code expiresInDays} null means it never expires.
+     * Returns the raw token, which is not stored and cannot be recovered later.
+     */
+    public String createApiToken(int userId, String name, Integer expiresInDays) {
+        String token = PasswordHasher.randomHex(32);
+        if (expiresInDays == null) {
+            jdbc.update("INSERT INTO api_tokens(user_id,name,token_hash) VALUES(?,?,?)",
+                    userId, name, hashToken(token));
+        } else {
+            jdbc.update("INSERT INTO api_tokens(user_id,name,token_hash,expires_at) VALUES(?,?,?,CURRENT_TIMESTAMP + INTERVAL ? DAY)",
+                    userId, name, hashToken(token), expiresInDays);
+        }
+        return token;
+    }
+
+    /** Active tokens only; the hash is intentionally never returned. */
+    public List<Map<String, Object>> apiTokens(int userId) {
+        return jdbc.queryForList(
+                "SELECT id,name,created_at createdAt,last_used_at lastUsedAt,expires_at expiresAt FROM api_tokens" +
+                        " WHERE user_id=? AND revoked_at IS NULL ORDER BY id DESC", userId);
+    }
+
+    public void revokeApiToken(int userId, int tokenId) {
+        int changed = jdbc.update(
+                "UPDATE api_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND revoked_at IS NULL",
+                tokenId, userId);
+        if (changed == 0) throw ApiException.notFound("访问令牌不存在");
+    }
+
+    private static String hashToken(String token) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.US_ASCII));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Token hashing is unavailable", ex);
+        }
+    }
+
+    private record TokenUser(int tokenId, User user) {}
 
     /** Returns the new session token. */
     public String login(String username, String password) {
@@ -53,5 +118,7 @@ public class AuthService {
         String salt = PasswordHasher.randomHex(16);
         jdbc.update("UPDATE users SET password_salt=?,password_hash=? WHERE id=?", salt, PasswordHasher.hash(password, salt), userId);
         jdbc.update("DELETE FROM sessions WHERE user_id=?", userId);
+        // A password reset is a good moment to revoke tokens issued to old clients.
+        jdbc.update("UPDATE api_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL", userId);
     }
 }

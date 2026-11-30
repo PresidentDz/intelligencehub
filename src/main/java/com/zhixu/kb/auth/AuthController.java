@@ -21,11 +21,13 @@ public class AuthController {
         this.jdbc = jdbc;
     }
 
-    /** Public endpoint: returns {"user": null} when not signed in. */
+    /** Public endpoint: returns {"user": null} when not signed in. Also accepts a Bearer token. */
     @GetMapping("/me")
     Map<String, Object> me(HttpServletRequest request) {
+        User user = auth.resolve(AuthInterceptor.token(request));
+        if (user == null) user = auth.resolveApiToken(AuthInterceptor.bearerToken(request));
         Map<String, Object> result = new HashMap<>();
-        result.put("user", auth.resolve(AuthInterceptor.token(request)));
+        result.put("user", user);
         return result;
     }
 

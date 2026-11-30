@@ -107,4 +107,13 @@ export interface Member extends DirectoryUser {
   role: SpaceRole
 }
 
+/** Personal access token shown in the token manager; the secret itself is never listed. */
+export interface ApiToken {
+  id: number
+  name: string
+  createdAt: string
+  lastUsedAt: string | null
+  expiresAt: string | null
+}
+
 export const SPACE_ROLE_LABEL: Record<SpaceRole, string> = { admin: '管理员', editor: '可编辑', reader: '可阅读' }
