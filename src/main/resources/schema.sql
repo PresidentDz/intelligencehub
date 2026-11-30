@@ -138,3 +138,18 @@ CREATE TABLE IF NOT EXISTS files(
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT files_uploader FOREIGN KEY (uploader_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Personal access tokens for non-browser clients (the local Markdown sync client).
+-- Only the SHA-256 hash is stored; the raw token is shown once when it is created.
+CREATE TABLE IF NOT EXISTS api_tokens(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  name VARCHAR(80) NOT NULL,
+  token_hash CHAR(64) NOT NULL UNIQUE,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_used_at DATETIME NULL,
+  expires_at DATETIME NULL,
+  revoked_at DATETIME NULL,
+  KEY tokens_user (user_id),
+  CONSTRAINT tokens_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
