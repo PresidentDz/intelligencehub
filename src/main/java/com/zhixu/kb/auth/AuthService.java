@@ -3,6 +3,7 @@ package com.zhixu.kb.auth;
 import com.zhixu.kb.common.ApiException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -119,6 +120,33 @@ public class AuthService {
         jdbc.update("UPDATE users SET password_salt=?,password_hash=? WHERE id=?", salt, PasswordHasher.hash(password, salt), userId);
         jdbc.update("DELETE FROM sessions WHERE user_id=?", userId);
         // A password reset is a good moment to revoke tokens issued to old clients.
+        jdbc.update("UPDATE api_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL", userId);
+    }
+
+    /**
+     * Changes the user's own password after verifying the current one. The browser session
+     * that made the request stays signed in; other sessions and all API tokens are revoked
+     * because they were authorized with the old password.
+     */
+    @Transactional
+    public void changePassword(int userId, String currentPassword, String newPassword, String currentSessionToken) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT password_salt,password_hash FROM users WHERE id=? AND active=1", userId);
+        if (rows.isEmpty()) throw ApiException.notFound("用户不存在");
+        String salt = (String) rows.get(0).get("password_salt");
+        String hash = (String) rows.get(0).get("password_hash");
+        if (!PasswordHasher.verify(currentPassword, salt, hash))
+            throw ApiException.badRequest("当前密码不正确");
+        if (PasswordHasher.verify(newPassword, salt, hash))
+            throw ApiException.badRequest("新密码不能与当前密码相同");
+
+        String nextSalt = PasswordHasher.randomHex(16);
+        jdbc.update("UPDATE users SET password_salt=?,password_hash=? WHERE id=?",
+                nextSalt, PasswordHasher.hash(newPassword, nextSalt), userId);
+        if (currentSessionToken == null || currentSessionToken.isBlank())
+            jdbc.update("DELETE FROM sessions WHERE user_id=?", userId);
+        else
+            jdbc.update("DELETE FROM sessions WHERE user_id=? AND token<>?", userId, currentSessionToken);
         jdbc.update("UPDATE api_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL", userId);
     }
 }
