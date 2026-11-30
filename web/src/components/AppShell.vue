@@ -11,6 +11,7 @@ import SearchDialog from './SearchDialog.vue'
 import SpaceDialog from './SpaceDialog.vue'
 import Modal from './Modal.vue'
 import TokenDialog from './TokenDialog.vue'
+import ProfileDialog from './ProfileDialog.vue'
 
 const auth = useAuth()
 const spaces = useSpaces()
@@ -19,6 +20,7 @@ const router = useRouter()
 const searchOpen = ref(false)
 const createOpen = ref(false)
 const tokensOpen = ref(false)
+const profileOpen = ref(false)
 const expandedSpaceId = ref<number | null>(null)
 const spaceDropOverId = ref<number | null>(null)
 const pendingMove = ref<{ pageId: number; sourceSpaceId: number; targetSpaceId: number } | null>(null)
@@ -121,6 +123,7 @@ function onSpaceCreated(id: number) {
         </button>
         <RouterLink to="/" class="nav-item" exact-active-class="active">🏠 首页</RouterLink>
         <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">⚙️ 成员管理</RouterLink>
+        <button class="nav-item" @click="profileOpen = true">👤 个人中心</button>
       </div>
 
       <div class="sidebar-section">
@@ -142,11 +145,13 @@ function onSpaceCreated(id: number) {
       </div>
 
       <div class="sidebar-user">
-        <span class="avatar">{{ auth.user?.name.slice(0, 1) }}</span>
-        <div class="user-meta">
-          <strong>{{ auth.user?.name }}</strong>
-          <span class="muted tiny">{{ auth.user?.department || auth.user?.username }}</span>
-        </div>
+        <button class="user-identity" title="个人中心" @click="profileOpen = true">
+          <span class="avatar">{{ auth.user?.name.slice(0, 1) }}</span>
+          <div class="user-meta">
+            <strong>{{ auth.user?.name }}</strong>
+            <span class="muted tiny">{{ auth.user?.department || auth.user?.username }}</span>
+          </div>
+        </button>
         <button class="icon-btn" title="访问令牌（本地同步）" @click="tokensOpen = true">🔑</button>
         <button class="btn ghost small" @click="logout">退出</button>
       </div>
@@ -159,6 +164,7 @@ function onSpaceCreated(id: number) {
     <SearchDialog v-if="searchOpen" @close="searchOpen = false" />
     <SpaceDialog v-if="createOpen" @close="createOpen = false" @saved="onSpaceCreated" />
     <TokenDialog v-if="tokensOpen" @close="tokensOpen = false" />
+    <ProfileDialog v-if="profileOpen" @close="profileOpen = false" />
     <Modal v-if="pendingMove" title="确认跨空间移动" @close="pendingMove = null">
       <div class="modal-body">
         <p>确定将「{{ spaces.pages.find((page) => page.id === pendingMove?.pageId)?.title || '无标题' }}」及其所有子页面移动到「{{ spaces.list.find((space) => space.id === pendingMove?.targetSpaceId)?.name }}」吗？</p>
