@@ -12,6 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -83,11 +84,11 @@ public class PageService {
     public List<Map<String, Object>> exportTree(int spaceId, Integer rootId, User user) {
         access.require(spaceId, user, Role.reader);
         if (rootId == null)
-            return jdbc.queryForList("SELECT id,parent_id parentId,title,icon,content,position FROM pages WHERE space_id=? ORDER BY position,id", spaceId);
+            return jdbc.queryForList("SELECT id,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt FROM pages WHERE space_id=? ORDER BY position,id", spaceId);
         if (ref(rootId).spaceId() != spaceId) throw ApiException.notFound("页面不存在");
         return jdbc.queryForList(
                 "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id)" +
-                        " SELECT p.id,p.parent_id parentId,p.title,p.icon,p.content,p.position FROM pages p JOIN t ON t.id=p.id ORDER BY p.position,p.id",
+                        " SELECT p.id,p.parent_id parentId,p.title,p.icon,p.content,p.position,p.revision,p.updated_at updatedAt FROM pages p JOIN t ON t.id=p.id ORDER BY p.position,p.id",
                 rootId);
     }
 
@@ -103,7 +104,11 @@ public class PageService {
                 title, icon, html, HtmlSanitizer.plainText(html), user.id(), pageId, baseRevision);
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再编辑");
         recordVersion(pageId, title, html, user.id());
-        return jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId);
+        // Echo the sanitized HTML so sync clients can rewrite their local Markdown to exactly
+        // what was stored. The controller strips it for ordinary editor autosaves.
+        Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
+        result.put("content", html);
+        return result;
     }
 
     @Transactional

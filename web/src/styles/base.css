@@ -187,6 +187,14 @@ mark { background: #fff3b0; color: inherit; border-radius: 2px; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 16px; }
 form.modal-body .modal-foot { padding: 8px 0 4px; }
 
+/* Personal access tokens */
+.token-create { display: grid; grid-template-columns: minmax(0, 1fr) 140px auto; gap: 10px; align-items: end; margin: 12px 0 16px; }
+.token-create .field { margin-bottom: 0; }
+.token-secret { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; margin: 8px 0 14px; border: 1px solid var(--primary); border-radius: var(--radius); background: var(--primary-soft); }
+.token-secret > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.token-secret code { font-size: 12px; overflow-wrap: anywhere; user-select: all; }
+.token-list-title { margin: 18px 0 8px; font-size: 14px; }
+
 /* Markdown import / export */
 .import-pick { display: flex; gap: 8px; margin: 12px 0; }
 .import-preview { list-style: none; margin: 0 0 12px; padding: 8px 10px; max-height: 220px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); font-size: 13px; line-height: 1.8; }

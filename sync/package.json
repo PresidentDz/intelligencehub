@@ -1,0 +1,25 @@
+{
+  "name": "zhixu-sync",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Markdown sync client for Zhixu knowledge base",
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "start": "tsx src/cli.ts",
+    "login": "tsx src/cli.ts login",
+    "sync": "tsx src/cli.ts sync",
+    "typecheck": "tsc --noEmit",
+    "smoke": "tsx scripts/markdown-smoke.ts"
+  },
+  "dependencies": {
+    "chokidar": "^4.0.3",
+    "jsdom": "^26.1.0",
+    "tsx": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^21.1.7",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}
