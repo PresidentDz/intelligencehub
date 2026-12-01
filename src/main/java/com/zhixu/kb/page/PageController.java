@@ -109,7 +109,7 @@ public class PageController {
         access.require(spaceId, user, Role.reader);
         List<Map<String, Object>> pages = jdbc.queryForList(
                 "SELECT id,parent_id parentId,title,icon,position,revision,updated_at updatedAt" +
-                        " FROM pages WHERE space_id=? ORDER BY position,id", spaceId);
+                        " FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
         return Map.of("spaceId", spaceId, "pages", pages);
     }
 
@@ -138,6 +138,24 @@ public class PageController {
     @DeleteMapping("/pages/{id}")
     Map<String, Object> delete(@PathVariable int id, User user) {
         pages.delete(id, user);
+        return Map.of("ok", true);
+    }
+
+    /** Trash (recycle bin): pages soft-deleted by the caller across spaces they can see. */
+    @GetMapping("/trash")
+    Map<String, Object> trash(User user) {
+        return Map.of("pages", pages.trash(user));
+    }
+
+    @PostMapping("/pages/{id}/restore")
+    Map<String, Object> restore(@PathVariable int id, User user) {
+        pages.restore(id, user);
+        return Map.of("ok", true);
+    }
+
+    @DeleteMapping("/pages/{id}/purge")
+    Map<String, Object> purge(@PathVariable int id, User user) {
+        pages.purge(id, user);
         return Map.of("ok", true);
     }
 

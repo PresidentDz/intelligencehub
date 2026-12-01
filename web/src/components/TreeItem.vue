@@ -57,14 +57,14 @@ function onDrop(e: DragEvent) {
 
 async function remove() {
   const hasChildren = props.node.children.length > 0
-  if (!confirm(`删除「${props.node.title || '无标题'}」${hasChildren ? '及其所有子页面' : ''}？删除后无法恢复。`)) return
+  if (!confirm(`删除「${props.node.title || '无标题'}」${hasChildren ? '及其所有子页面' : ''}？删除后可在回收站恢复。`)) return
   try {
     await api.del(`/pages/${props.node.id}`)
     const currentId = Number(route.params.pageId)
     const affected = currentId && spaces.isAncestor(props.node.id, currentId)
     await spaces.loadTree(props.spaceId)
     if (affected) router.replace({ name: 'space', params: { spaceId: props.spaceId } })
-    toast('已删除')
+    toast('已移入回收站')
   } catch (e) {
     toast(errorMessage(e), 'error')
   }
