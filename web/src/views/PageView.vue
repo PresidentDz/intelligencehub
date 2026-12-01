@@ -25,6 +25,12 @@ const title = ref('')
 const icon = ref('')
 const content = ref('')
 const headings = ref<TocHeading[]>([])
+const activeHeading = ref(-1)
+const scrollRef = ref<HTMLElement | null>(null)
+const flashRect = ref<{ top: number; left: number; width: number; height: number } | null>(null)
+const flashTick = ref(0)
+let scrollFrame = 0
+let flashTimer: ReturnType<typeof setTimeout> | undefined
 const commentAnchors = ref<CommentAnchor[]>([])
 const comments = ref<Comment[]>([])
 const selectionAnchor = ref<TextAnchor | null>(null)
@@ -144,6 +150,9 @@ async function load() {
     }
     status.value = 'saved'
     document.title = `${data.page.title || '无标题'} · 知序`
+    activeHeading.value = -1
+    await nextTick()
+    updateScrollState()
   } catch (e) {
     loadError.value = errorMessage(e)
   }
@@ -223,13 +232,71 @@ function refreshHeadings() {
   headings.value = els
     .map((el, i) => ({ level: Number(el.tagName[1]), text: (el.textContent || '').trim(), index: i }))
     .filter((h) => h.text)
+  if (activeHeading.value >= headings.value.length) activeHeading.value = -1
 }
 
-function jumpToHeading(index: number) {
-  const container = document.querySelector('.page-scroll .doc-body')
+/** Tracks the chapter under the reading line and how far the article has been scrolled. */
+function updateScrollState() {
+  const scroll = scrollRef.value
+  if (!scroll) return
+  const container = scroll.querySelector('.doc-body')
+  if (!container) {
+    activeHeading.value = -1
+    return
+  }
+  const line = scroll.getBoundingClientRect().top + 96
+  let current = -1
+  container.querySelectorAll('h1, h2, h3').forEach((el, i) => {
+    if (!(el as HTMLElement).clientHeight) return // folded away
+    if (el.getBoundingClientRect().top <= line) current = i
+  })
+  activeHeading.value = current
+}
+
+function onPageScroll() {
+  updateSelectionTop()
+  if (scrollFrame) return
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    updateScrollState()
+  })
+}
+
+async function jumpToHeading(index: number) {
+  activeHeading.value = index
+  editorRef.value?.revealHeading(index)
+  await nextTick()
+  const container = scrollRef.value?.querySelector('.doc-body')
   if (!container) return
   const els = container.querySelectorAll('h1, h2, h3')
-  els[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  const target = els[index] as HTMLElement | undefined
+  if (!target) return
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  flashHeading(target)
+}
+
+/**
+ * Briefly tints the target heading so the eye lands on the right one after a jump.
+ * Tiptap re-renders heading nodes, so the highlight is drawn as an overlay on top of the
+ * scrolling article instead of by mutating the editor DOM.
+ */
+function flashHeading(target: HTMLElement) {
+  const scroll = scrollRef.value
+  if (!scroll) return
+  const rect = target.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const box = scroll.getBoundingClientRect()
+  flashRect.value = {
+    top: rect.top - box.top + scroll.scrollTop - 2,
+    left: rect.left - box.left + scroll.scrollLeft - 6,
+    width: rect.width + 12,
+    height: rect.height + 4,
+  }
+  flashTick.value++
+  clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => {
+    flashRect.value = null
+  }, 2000)
 }
 
 async function toggleFavorite() {
@@ -270,6 +337,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
   clearTimeout(timer)
+  clearTimeout(flashTimer)
+  if (scrollFrame) cancelAnimationFrame(scrollFrame)
   document.title = '知序 · 团队知识库'
 })
 onBeforeRouteLeave(async () => {
@@ -317,8 +386,10 @@ onBeforeRouteLeave(async () => {
       </div>
 
       <div class="page-body">
-        <TocPanel :headings="headings" @jump="jumpToHeading" />
-        <div class="page-scroll" @scroll="updateSelectionTop">
+        <TocPanel :headings="headings" :active-index="activeHeading" @jump="jumpToHeading" />
+        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll">
+        <div v-if="flashRect" :key="flashTick" class="toc-flash-overlay"
+             :style="{ top: flashRect.top + 'px', left: flashRect.left + 'px', width: flashRect.width + 'px', height: flashRect.height + 'px' }" />
         <article class="doc">
           <div class="doc-icon-row">
             <button class="doc-icon" :class="{ empty: !icon }" :disabled="!canEdit" @click="iconPicker = !iconPicker">
