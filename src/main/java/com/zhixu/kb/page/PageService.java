@@ -90,7 +90,7 @@ public class PageService {
      * that page and its descendants. Unlike the page detail endpoint, this records no visits.
      */
     public List<Map<String, Object>> exportTree(int spaceId, Integer rootId, User user) {
-        access.require(spaceId, user, Role.reader);
+        access.require(spaceId, user, Role.editor);
         if (rootId == null)
             return jdbc.queryForList("SELECT id,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
         if (ref(rootId).spaceId() != spaceId) throw ApiException.notFound("页面不存在");

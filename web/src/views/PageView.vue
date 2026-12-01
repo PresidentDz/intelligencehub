@@ -368,11 +368,11 @@ onBeforeRouteLeave(async () => {
           <button class="icon-btn" :class="{ on: panel === 'comments' }" title="评论" @click="toggleComments">💬</button>
           <button class="icon-btn" :class="{ on: panel === 'history' }" title="历史版本" @click="panel = panel === 'history' ? null : 'history'">🕘</button>
           <div class="menu-anchor">
-            <button class="icon-btn" :class="{ on: transferMenu }" title="导入 / 导出" :disabled="exporting"
+            <button v-if="page.myRole !== 'reader'" class="icon-btn" :class="{ on: transferMenu }" title="导入 / 导出" :disabled="exporting"
                     @click="transferMenu = !transferMenu">{{ exporting ? '⏳' : '⇅' }}</button>
             <div v-if="transferMenu" class="menu-popover" @mouseleave="transferMenu = false">
-              <button @click="exportPage(false)">导出为 Markdown（.md）</button>
-              <button v-if="hasChildren" @click="exportPage(true)">导出本页及子页面（.zip）</button>
+              <button v-if="page.myRole !== 'reader'" @click="exportPage(false)">导出为 Markdown（.md）</button>
+              <button v-if="hasChildren && page.myRole !== 'reader'" @click="exportPage(true)">导出本页及子页面（.zip）</button>
               <button v-if="page.myRole !== 'reader'" @click="transferMenu = false; importOpen = true">导入 Markdown 为子页面</button>
             </div>
           </div>
