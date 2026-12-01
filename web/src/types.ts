@@ -74,6 +74,12 @@ export interface TrashItem {
   updatedBy: string
 }
 
+export interface TocHeading {
+  level: number
+  text: string
+  index: number
+}
+
 export interface Version {
   id: number
   title: string
