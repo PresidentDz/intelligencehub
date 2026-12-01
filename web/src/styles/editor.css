@@ -67,6 +67,16 @@
 .doc-body hr { border: 0; border-top: 1px solid var(--line); margin: 1.4em 0; }
 .doc-body img { max-width: 100%; height: auto; border-radius: 6px; display: block; margin: 0.6em 0; }
 .doc-body img.ProseMirror-selectednode { outline: 2px solid var(--primary); }
+/* 图片缩放手柄（Tiptap 默认手柄无样式、不可见，这里补齐） */
+.doc-body [data-resize-handle] { background: var(--primary); z-index: 10; }
+.doc-body [data-resize-handle='top'], .doc-body [data-resize-handle='bottom'] { height: 6px; cursor: ns-resize; }
+.doc-body [data-resize-handle='left'], .doc-body [data-resize-handle='right'] { width: 6px; cursor: ew-resize; }
+.doc-body [data-resize-handle='top-left'], .doc-body [data-resize-handle='top-right'],
+.doc-body [data-resize-handle='bottom-left'], .doc-body [data-resize-handle='bottom-right'] {
+  width: 12px; height: 12px; border-radius: 50%; border: 2px solid #fff;
+}
+.doc-body [data-resize-handle='top-left'], .doc-body [data-resize-handle='bottom-right'] { cursor: nwse-resize; }
+.doc-body [data-resize-handle='top-right'], .doc-body [data-resize-handle='bottom-left'] { cursor: nesw-resize; }
 .doc-body .comment-anchor { background: rgba(255, 214, 10, 0.28); box-shadow: inset 0 -2px 0 rgba(224, 151, 0, 0.7); border-radius: 2px; }
 
 /* Mermaid diagrams: the fence is drawn as a picture, the source stays part of the document. */
