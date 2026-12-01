@@ -65,7 +65,7 @@
 .doc-body ul, .doc-body ol { padding-left: 1.6em; margin: 0.3em 0; }
 .doc-body li > p { margin: 0.1em 0; }
 .doc-body hr { border: 0; border-top: 1px solid var(--line); margin: 1.4em 0; }
-.doc-body img { max-width: 100%; height: auto; border-radius: 6px; display: block; margin: 0.6em 0; }
+.doc-body img { max-width: 100%; height: auto; border-radius: 6px; vertical-align: middle; }
 .doc-body img.ProseMirror-selectednode { outline: 2px solid var(--primary); }
 /* 图片缩放手柄（Tiptap 默认手柄无样式、不可见，这里补齐） */
 .doc-body [data-resize-handle] { background: var(--primary); z-index: 10; opacity: 0; pointer-events: none; transition: opacity 0.15s; }

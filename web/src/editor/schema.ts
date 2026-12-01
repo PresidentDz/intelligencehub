@@ -45,7 +45,7 @@ export const schemaExtensions = [
     codeBlock: false,
   }),
   MermaidCodeBlock,
-  Image.configure({ inline: false, resize: { enabled: true, alwaysPreserveAspectRatio: true } }),
+  Image.configure({ inline: true, resize: { enabled: true, alwaysPreserveAspectRatio: true } }),
   TaskList,
   TaskItem.configure({ nested: true }),
   TableKit.configure({ table: { resizable: true }, tableCell: false, tableHeader: false }),
