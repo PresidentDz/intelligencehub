@@ -108,6 +108,14 @@
 .table-tools { position: sticky; top: 0; z-index: 5; display: flex; gap: 4px; padding: 6px 0; background: #fff; }
 .table-tools button { height: 26px; padding: 0 10px; border: 1px solid var(--line); background: #fff; border-radius: 5px; font-size: 12px; }
 .table-tools button:hover { background: #f2f3f5; }
+.table-tools .bg-dot { width: 18px; height: 18px; padding: 0; border: 1px solid var(--line); border-radius: 4px; }
+.table-tools .bg-dot[title='背景·黄'] { background: #fff2cc; }
+.table-tools .bg-dot[title='背景·绿'] { background: #d9ead3; }
+.table-tools .bg-dot[title='背景·蓝'] { background: #cfe2f3; }
+.doc-body td[data-text-align='center'], .doc-body th[data-text-align='center'] { text-align: center; }
+.doc-body td[data-text-align='right'], .doc-body th[data-text-align='right'] { text-align: right; }
+.doc-body td[data-text-align='left'], .doc-body th[data-text-align='left'] { text-align: left; }
+.doc-body .column-resize-handle { position: absolute; top: 0; right: -2px; bottom: 0; width: 4px; background: var(--primary); cursor: col-resize; }
 
 /* Slash command menu */
 .slash-menu { width: 260px; max-height: 340px; overflow-y: auto; padding: 6px; background: #fff; border-radius: 8px; box-shadow: var(--shadow); z-index: 200; }

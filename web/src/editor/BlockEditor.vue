@@ -283,6 +283,14 @@ function focusEnd() {
   editor.value?.commands.focus('end')
 }
 
+function setCellBg(color: string | null) {
+  editor.value?.chain().focus().setCellAttribute('backgroundColor', color).run()
+}
+
+function setCellAlign(align: string) {
+  editor.value?.chain().focus().setCellAttribute('textAlign', align).run()
+}
+
 function commentSelection() {
   if (!editor.value) return
   const { from, to, empty } = editor.value.state.selection
@@ -356,6 +364,19 @@ defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading })
       <button @click="editor.chain().focus().addColumnAfter().run()">＋列</button>
       <button @click="editor.chain().focus().deleteRow().run()">－行</button>
       <button @click="editor.chain().focus().deleteColumn().run()">－列</button>
+      <span class="sep"></span>
+      <button title="合并选中单元格" @click="editor.chain().focus().mergeCells().run()">合并</button>
+      <button title="拆分单元格" @click="editor.chain().focus().splitCell().run()">拆分</button>
+      <span class="sep"></span>
+      <button class="bg-dot" title="背景·黄" @click="setCellBg('#fff2cc')"></button>
+      <button class="bg-dot" title="背景·绿" @click="setCellBg('#d9ead3')"></button>
+      <button class="bg-dot" title="背景·蓝" @click="setCellBg('#cfe2f3')"></button>
+      <button title="清除背景" @click="setCellBg(null)">⬜</button>
+      <span class="sep"></span>
+      <button title="左对齐" @click="setCellAlign('left')">⬅</button>
+      <button title="居中" @click="setCellAlign('center')">⏺</button>
+      <button title="右对齐" @click="setCellAlign('right')">➡</button>
+      <span class="sep"></span>
       <button @click="editor.chain().focus().deleteTable().run()">删除表格</button>
     </div>
 
