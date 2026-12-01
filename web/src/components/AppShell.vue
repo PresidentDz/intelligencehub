@@ -12,6 +12,7 @@ import SpaceDialog from './SpaceDialog.vue'
 import Modal from './Modal.vue'
 import TokenDialog from './TokenDialog.vue'
 import ProfileDialog from './ProfileDialog.vue'
+import TrashDialog from './TrashDialog.vue'
 
 const auth = useAuth()
 const spaces = useSpaces()
@@ -21,6 +22,7 @@ const searchOpen = ref(false)
 const createOpen = ref(false)
 const tokensOpen = ref(false)
 const profileOpen = ref(false)
+const trashOpen = ref(false)
 const expandedSpaceId = ref<number | null>(null)
 const spaceDropOverId = ref<number | null>(null)
 const pendingMove = ref<{ pageId: number; sourceSpaceId: number; targetSpaceId: number } | null>(null)
@@ -124,6 +126,7 @@ function onSpaceCreated(id: number) {
         <RouterLink to="/" class="nav-item" exact-active-class="active">🏠 首页</RouterLink>
         <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">⚙️ 成员管理</RouterLink>
         <button class="nav-item" @click="profileOpen = true">👤 个人中心</button>
+        <button class="nav-item" @click="trashOpen = true">🗑 回收站</button>
       </div>
 
       <div class="sidebar-section">
@@ -165,6 +168,7 @@ function onSpaceCreated(id: number) {
     <SpaceDialog v-if="createOpen" @close="createOpen = false" @saved="onSpaceCreated" />
     <TokenDialog v-if="tokensOpen" @close="tokensOpen = false" />
     <ProfileDialog v-if="profileOpen" @close="profileOpen = false" />
+    <TrashDialog v-if="trashOpen" @close="trashOpen = false" />
     <Modal v-if="pendingMove" title="确认跨空间移动" @close="pendingMove = null">
       <div class="modal-body">
         <p>确定将「{{ spaces.pages.find((page) => page.id === pendingMove?.pageId)?.title || '无标题' }}」及其所有子页面移动到「{{ spaces.list.find((space) => space.id === pendingMove?.targetSpaceId)?.name }}」吗？</p>

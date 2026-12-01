@@ -63,6 +63,17 @@ export interface PageSummary {
   favoritedAt?: string
 }
 
+export interface TrashItem {
+  id: number
+  title: string
+  spaceId: number
+  spaceName: string
+  spaceIcon: string
+  deletedAt: string
+  updatedAt: string
+  updatedBy: string
+}
+
 export interface Version {
   id: number
   title: string
