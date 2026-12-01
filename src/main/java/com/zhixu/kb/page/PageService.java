@@ -33,6 +33,14 @@ public class PageService {
     public record PageRef(int id, int spaceId, Integer parentId) {}
 
     public PageRef ref(int pageId) {
+        List<PageRef> rows = jdbc.query("SELECT id,space_id,parent_id FROM pages WHERE id=? AND deleted_at IS NULL",
+                (rs, n) -> new PageRef(rs.getInt("id"), rs.getInt("space_id"), rs.getObject("parent_id", Integer.class)), pageId);
+        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        return rows.get(0);
+    }
+
+    /** Like {@link #ref} but also matches soft-deleted pages, for restore/purge. */
+    public PageRef refTrashed(int pageId) {
         List<PageRef> rows = jdbc.query("SELECT id,space_id,parent_id FROM pages WHERE id=?",
                 (rs, n) -> new PageRef(rs.getInt("id"), rs.getInt("space_id"), rs.getObject("parent_id", Integer.class)), pageId);
         if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
@@ -51,7 +59,7 @@ public class PageService {
         access.require(spaceId, user, Role.editor);
         if (parentId != null && ref(parentId).spaceId() != spaceId) throw ApiException.badRequest("父页面不在该空间中");
         String html = HtmlSanitizer.clean(content);
-        Integer position = jdbc.queryForObject("SELECT COALESCE(MAX(position),-1)+1 FROM pages WHERE space_id=? AND parent_id <=> ?",
+        Integer position = jdbc.queryForObject("SELECT COALESCE(MAX(position),-1)+1 FROM pages WHERE space_id=? AND parent_id <=> ? AND deleted_at IS NULL",
                 Integer.class, spaceId, parentId);
         int id = Db.insert(jdbc, "INSERT INTO pages(space_id,parent_id,title,content,plain_text,position,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?)",
                 spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position, user.id(), user.id());
@@ -84,10 +92,10 @@ public class PageService {
     public List<Map<String, Object>> exportTree(int spaceId, Integer rootId, User user) {
         access.require(spaceId, user, Role.reader);
         if (rootId == null)
-            return jdbc.queryForList("SELECT id,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt FROM pages WHERE space_id=? ORDER BY position,id", spaceId);
+            return jdbc.queryForList("SELECT id,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
         if (ref(rootId).spaceId() != spaceId) throw ApiException.notFound("页面不存在");
         return jdbc.queryForList(
-                "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id)" +
+                "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? AND deleted_at IS NULL UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id AND p.deleted_at IS NULL)" +
                         " SELECT p.id,p.parent_id parentId,p.title,p.icon,p.content,p.position,p.revision,p.updated_at updatedAt FROM pages p JOIN t ON t.id=p.id ORDER BY p.position,p.id",
                 rootId);
     }
@@ -145,7 +153,7 @@ public class PageService {
                 if (cursor == pageId) throw ApiException.badRequest("不能把页面移动到它自己的子页面下");
         }
         List<Integer> siblings = new ArrayList<>(jdbc.queryForList(
-                "SELECT id FROM pages WHERE space_id=? AND parent_id <=> ? AND id<>? ORDER BY position,id",
+                "SELECT id FROM pages WHERE space_id=? AND parent_id <=> ? AND id<>? AND deleted_at IS NULL ORDER BY position,id",
                 Integer.class, page.spaceId(), parentId, pageId));
         siblings.add(Math.max(0, Math.min(index, siblings.size())), pageId);
         jdbc.update("UPDATE pages SET parent_id=? WHERE id=?", parentId, pageId);
@@ -155,9 +163,9 @@ public class PageService {
 
     private void moveAcrossSpaces(PageRef page, int targetSpaceId, User user) {
         int position = jdbc.queryForObject("SELECT position FROM pages WHERE id=?", Integer.class, page.id());
-        int targetPosition = jdbc.queryForObject("SELECT COALESCE(MAX(position),-1)+1 FROM pages WHERE space_id=? AND parent_id IS NULL",
+        int targetPosition = jdbc.queryForObject("SELECT COALESCE(MAX(position),-1)+1 FROM pages WHERE space_id=? AND parent_id IS NULL AND deleted_at IS NULL",
                 Integer.class, targetSpaceId);
-        jdbc.update("UPDATE pages SET position=position-1 WHERE space_id=? AND parent_id <=> ? AND position>?",
+        jdbc.update("UPDATE pages SET position=position-1 WHERE space_id=? AND parent_id <=> ? AND position>? AND deleted_at IS NULL",
                 page.spaceId(), page.parentId(), position);
         jdbc.update("WITH RECURSIVE subtree(id) AS (" +
                         "SELECT id FROM pages WHERE id=? UNION ALL " +
@@ -169,13 +177,49 @@ public class PageService {
     }
 
     /**
-     * Deletes the page and all of its descendants. pages.parent_id has no cascade (MySQL caps
-     * cascades at 15 levels), so the subtree is detached and then deleted in one statement;
-     * versions, comments, favorites and visits still cascade from each page.
+     * Moves the page and its descendants to the trash (soft delete). The subtree stays
+     * intact so it can be restored. Use {@link #purge} to delete permanently.
      */
     @Transactional
     public void delete(int pageId, User user) {
         require(pageId, user, Role.editor);
+        List<Integer> ids = jdbc.queryForList(
+                "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? AND deleted_at IS NULL" +
+                        " UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id AND p.deleted_at IS NULL) SELECT id FROM t",
+                Integer.class, pageId);
+        if (ids.isEmpty()) return;
+        String in = String.join(",", Collections.nCopies(ids.size(), "?"));
+        jdbc.update("UPDATE pages SET deleted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id IN (" + in + ")", ids.toArray());
+    }
+
+    /** Lists the caller's trashed pages across spaces they can see, newest first. */
+    public List<Map<String, Object>> trash(User user) {
+        return jdbc.queryForList(
+                "SELECT p.id,p.title,p.space_id spaceId,s.name spaceName,s.icon spaceIcon,p.deleted_at deletedAt,p.updated_at updatedAt,u.name updatedBy" +
+                        " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users u ON u.id=p.updated_by" +
+                        " WHERE p.deleted_at IS NOT NULL AND " + SpaceAccess.VISIBLE +
+                        " ORDER BY p.deleted_at DESC LIMIT 200",
+                SpaceAccess.params(user));
+    }
+
+    /** Restores a trashed page to its original parent, or the space root if that parent is gone. */
+    @Transactional
+    public void restore(int pageId, User user) {
+        PageRef page = refTrashed(pageId);
+        access.require(page.spaceId(), user, Role.editor);
+        Integer parentId = page.parentId();
+        if (parentId != null) {
+            List<Integer> alive = jdbc.queryForList("SELECT id FROM pages WHERE id=? AND deleted_at IS NULL", Integer.class, parentId);
+            if (alive.isEmpty()) parentId = null;
+        }
+        jdbc.update("UPDATE pages SET deleted_at=NULL,parent_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", parentId, pageId);
+    }
+
+    /** Permanently deletes the page and its descendants. This cannot be undone. */
+    @Transactional
+    public void purge(int pageId, User user) {
+        PageRef page = refTrashed(pageId);
+        access.require(page.spaceId(), user, Role.editor);
         List<Integer> ids = jdbc.queryForList(
                 "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id) SELECT id FROM t",
                 Integer.class, pageId);
@@ -186,8 +230,8 @@ public class PageService {
 
     public List<Map<String, Object>> ancestors(int pageId) {
         return jdbc.queryForList(
-                "WITH RECURSIVE a(id,parent_id,title,depth) AS (SELECT id,parent_id,title,0 FROM pages WHERE id=?" +
-                        " UNION ALL SELECT p.id,p.parent_id,p.title,a.depth+1 FROM pages p JOIN a ON p.id=a.parent_id)" +
+                "WITH RECURSIVE a(id,parent_id,title,depth) AS (SELECT id,parent_id,title,0 FROM pages WHERE id=? AND deleted_at IS NULL" +
+                        " UNION ALL SELECT p.id,p.parent_id,p.title,a.depth+1 FROM pages p JOIN a ON p.id=a.parent_id AND p.deleted_at IS NULL)" +
                         " SELECT id,title FROM a WHERE depth>0 ORDER BY depth DESC", pageId);
     }
 

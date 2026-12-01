@@ -31,7 +31,7 @@ public class SpaceController {
         List<Map<String, Object>> spaces = jdbc.queryForList(
                 "SELECT s.id,s.name,s.description,s.icon,s.visibility,s.created_at createdAt," +
                         " (SELECT role FROM space_members m WHERE m.space_id=s.id AND m.user_id=?) memberRole," +
-                        " (SELECT COUNT(*) FROM pages p WHERE p.space_id=s.id) pageCount" +
+                        " (SELECT COUNT(*) FROM pages p WHERE p.space_id=s.id AND p.deleted_at IS NULL) pageCount" +
                         " FROM spaces s WHERE " + SpaceAccess.VISIBLE + " ORDER BY s.name",
                 concat(new Object[]{user.id()}, SpaceAccess.params(user)));
         for (Map<String, Object> s : spaces) s.put("myRole", effectiveRole(user, (String) s.remove("memberRole")));
@@ -111,7 +111,7 @@ public class SpaceController {
     Map<String, Object> pages(@PathVariable int id, User user) {
         access.require(id, user, Role.reader);
         return Map.of("pages", jdbc.queryForList(
-                "SELECT id,parent_id parentId,title,icon,position FROM pages WHERE space_id=? ORDER BY position,id", id));
+                "SELECT id,parent_id parentId,title,icon,position FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", id));
     }
 
     private void ensureAdminRemains(int spaceId) {

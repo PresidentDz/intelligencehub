@@ -31,7 +31,7 @@ public class HomeController {
     Map<String, Object> recent(User user) {
         return Map.of("pages", jdbc.queryForList(
                 "SELECT " + PAGE_FIELDS + ",v.visited_at visitedAt" + PAGE_JOIN + " JOIN page_visits v ON v.page_id=p.id AND v.user_id=?" +
-                        " WHERE " + SpaceAccess.VISIBLE + " ORDER BY v.visited_at DESC LIMIT 20",
+                        " WHERE p.deleted_at IS NULL AND " + SpaceAccess.VISIBLE + " ORDER BY v.visited_at DESC LIMIT 20",
                 user.id(), SpaceAccess.params(user)[0], user.id()));
     }
 
@@ -39,7 +39,7 @@ public class HomeController {
     Map<String, Object> favorites(User user) {
         return Map.of("pages", jdbc.queryForList(
                 "SELECT " + PAGE_FIELDS + ",f.created_at favoritedAt" + PAGE_JOIN + " JOIN favorites f ON f.page_id=p.id AND f.user_id=?" +
-                        " WHERE " + SpaceAccess.VISIBLE + " ORDER BY f.created_at DESC LIMIT 100",
+                        " WHERE p.deleted_at IS NULL AND " + SpaceAccess.VISIBLE + " ORDER BY f.created_at DESC LIMIT 100",
                 user.id(), SpaceAccess.params(user)[0], user.id()));
     }
 
@@ -51,7 +51,7 @@ public class HomeController {
         String like = Input.like(query);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT " + PAGE_FIELDS + ",p.plain_text plainText" + PAGE_JOIN +
-                        " WHERE (p.title LIKE ?" + Input.ESCAPE + " OR p.plain_text LIKE ?" + Input.ESCAPE + ") AND " + SpaceAccess.VISIBLE +
+                        " WHERE p.deleted_at IS NULL AND (p.title LIKE ?" + Input.ESCAPE + " OR p.plain_text LIKE ?" + Input.ESCAPE + ") AND " + SpaceAccess.VISIBLE +
                         " ORDER BY (p.title LIKE ?" + Input.ESCAPE + ") DESC, p.updated_at DESC LIMIT 50",
                 like, like, SpaceAccess.params(user)[0], user.id(), like);
         for (Map<String, Object> row : rows) row.put("excerpt", excerpt((String) row.remove("plainText"), query));
