@@ -65,7 +65,7 @@ function jump(index: number) {
 </template>
 
 <style scoped>
-.toc-panel { width: 220px; flex: none; display: flex; flex-direction: column; border-left: 1px solid var(--line-soft); background: #fff; }
+.toc-panel { width: 220px; flex: none; display: flex; flex-direction: column; border-right: 1px solid var(--line-soft); background: #fff; }
 .toc-panel.closed { width: auto; }
 .toc-head { display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--line-soft); }
 .toc-head h3 { margin: 0; font-size: 15px; }
