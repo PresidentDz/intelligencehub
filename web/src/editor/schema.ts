@@ -2,6 +2,7 @@ import StarterKit from '@tiptap/starter-kit'
 import Image from '@tiptap/extension-image'
 import { TaskItem, TaskList } from '@tiptap/extension-list'
 import { TableKit, TableCell as BaseTableCell, TableHeader as BaseTableHeader } from '@tiptap/extension-table'
+import { Markdown } from '@tiptap/markdown'
 import { MermaidCodeBlock } from './mermaid'
 
 /** 表格单元格额外属性：背景色 + 文字对齐（继承原 colspan/rowspan/colwidth）。 */
@@ -50,4 +51,5 @@ export const schemaExtensions = [
   TableKit.configure({ table: { resizable: true }, tableCell: false, tableHeader: false }),
   TableCell,
   TableHeader,
+  Markdown,
 ]
