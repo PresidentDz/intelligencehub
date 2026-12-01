@@ -316,7 +316,9 @@ onBeforeRouteLeave(async () => {
         <button class="btn small" @click="load">加载最新内容</button>
       </div>
 
-      <div class="page-scroll" @scroll="updateSelectionTop">
+      <div class="page-body">
+        <TocPanel :headings="headings" @jump="jumpToHeading" />
+        <div class="page-scroll" @scroll="updateSelectionTop">
         <article class="doc">
           <div class="doc-icon-row">
             <button class="doc-icon" :class="{ empty: !icon }" :disabled="!canEdit" @click="iconPicker = !iconPicker">
@@ -335,10 +337,9 @@ onBeforeRouteLeave(async () => {
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />
         </article>
+        </div>
       </div>
     </div>
-
-    <TocPanel :headings="headings" @jump="jumpToHeading" />
     <CommentPanel v-if="panel === 'comments' && (hasAnchoredComments || selectionAnchor)" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop" :comments="comments"
                   @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="selectionAnchor = null"
                   @select-anchor="selectCommentAnchor" />
