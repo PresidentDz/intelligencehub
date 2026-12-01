@@ -3,12 +3,13 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { api, ApiError, errorMessage } from '../api'
 import { useSpaces } from '../stores/spaces'
-import type { Comment, CommentAnchor, PageDetail, TextAnchor } from '../types'
+import type { Comment, CommentAnchor, PageDetail, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
 import CommentPanel from '../components/CommentPanel.vue'
 import HistoryPanel from '../components/HistoryPanel.vue'
+import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
 import { exportPageMarkdown, exportZip } from '../transfer/exporter'
@@ -23,6 +24,7 @@ const loadError = ref('')
 const title = ref('')
 const icon = ref('')
 const content = ref('')
+const headings = ref<TocHeading[]>([])
 const commentAnchors = ref<CommentAnchor[]>([])
 const comments = ref<Comment[]>([])
 const selectionAnchor = ref<TextAnchor | null>(null)
@@ -132,6 +134,7 @@ async function load() {
     title.value = data.page.title
     icon.value = data.page.icon
     content.value = data.page.content
+    refreshHeadings()
     commentAnchors.value = []
     try {
       const commentsData = await api.get<{ comments: Comment[] }>(`/pages/${props.pageId}/comments`)
@@ -210,7 +213,23 @@ function chooseIcon(value: string) {
 
 function onContent(html: string) {
   content.value = html
+  refreshHeadings()
   schedule()
+}
+
+function refreshHeadings() {
+  const doc = new DOMParser().parseFromString(content.value, 'text/html')
+  const els = Array.from(doc.querySelectorAll('h1, h2, h3'))
+  headings.value = els
+    .map((el, i) => ({ level: Number(el.tagName[1]), text: (el.textContent || '').trim(), index: i }))
+    .filter((h) => h.text)
+}
+
+function jumpToHeading(index: number) {
+  const container = document.querySelector('.page-scroll .doc-body')
+  if (!container) return
+  const els = container.querySelectorAll('h1, h2, h3')
+  els[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 async function toggleFavorite() {
@@ -319,6 +338,7 @@ onBeforeRouteLeave(async () => {
       </div>
     </div>
 
+    <TocPanel :headings="headings" @jump="jumpToHeading" />
     <CommentPanel v-if="panel === 'comments' && (hasAnchoredComments || selectionAnchor)" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop" :comments="comments"
                   @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="selectionAnchor = null"
                   @select-anchor="selectCommentAnchor" />
