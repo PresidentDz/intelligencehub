@@ -2,6 +2,7 @@
 import { onBeforeUnmount, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import type { Node as PMNode } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { EditorContent, useEditor, type Editor } from '@tiptap/vue-3'
 import { BubbleMenu } from '@tiptap/vue-3/menus'
@@ -66,6 +67,133 @@ const CommentAnchors = Extension.create({
   },
 })
 
+const headingFoldKey = new PluginKey<{ collapsed: Set<number> }>('headingFold')
+type FoldMeta = { toggle: number } | { open: number[] } | { reset: true }
+
+interface HeadingInfo {
+  pos: number
+  level: number
+  node: PMNode
+}
+
+/** Top-level headings, in document order. The TOC uses the same order. */
+function collectHeadings(doc: PMNode): HeadingInfo[] {
+  const headings: HeadingInfo[] = []
+  doc.forEach((node, offset) => {
+    if (node.type.name === 'heading') headings.push({ pos: offset, level: Number(node.attrs.level), node })
+  })
+  return headings
+}
+
+/** Position of the next heading at the same or a higher level, or the end of the document. */
+function sectionEnd(doc: PMNode, headings: HeadingInfo[], index: number): number {
+  const level = headings[index].level
+  for (let i = index + 1; i < headings.length; i++) {
+    if (headings[i].level <= level) return headings[i].pos
+  }
+  return doc.content.size
+}
+
+/**
+ * Folds the blocks that belong to a heading. Fold state is decoration-only, so it is never
+ * written into the saved HTML, and Tiptap redraws cannot drop it.
+ */
+const HeadingFold = Extension.create({
+  name: 'headingFold',
+  addProseMirrorPlugins() {
+    return [new Plugin<{ collapsed: Set<number> }>({
+      key: headingFoldKey,
+      state: {
+        init: () => ({ collapsed: new Set<number>() }),
+        apply(transaction, value) {
+          const collapsed = new Set<number>()
+          for (const pos of value.collapsed) {
+            const mapped = transaction.mapping.mapResult(pos)
+            if (!mapped.deleted) collapsed.add(mapped.pos)
+          }
+          const meta = transaction.getMeta(headingFoldKey) as FoldMeta | undefined
+          if (meta) {
+            if ('reset' in meta) collapsed.clear()
+            else if ('open' in meta) meta.open.forEach((pos) => collapsed.delete(pos))
+            else if (collapsed.has(meta.toggle)) collapsed.delete(meta.toggle)
+            else collapsed.add(meta.toggle)
+          }
+          return { collapsed }
+        },
+      },
+      props: {
+        decorations(state) {
+          const foldState = headingFoldKey.getState(state)
+          if (!foldState) return DecorationSet.empty
+          const headings = collectHeadings(state.doc)
+          const blocks: { pos: number; size: number }[] = []
+          state.doc.forEach((node, offset) => blocks.push({ pos: offset, size: node.nodeSize }))
+          const hidden = new Set<number>()
+          const decorations: Decoration[] = []
+
+          headings.forEach((heading, index) => {
+            const end = sectionEnd(state.doc, headings, index)
+            const headingEnd = heading.pos + heading.node.nodeSize
+            const isCollapsed = foldState.collapsed.has(heading.pos)
+
+            if (end > headingEnd) {
+              decorations.push(Decoration.widget(heading.pos + 1, (view, getPos) => {
+                const toggle = document.createElement('span')
+                toggle.className = 'fold-toggle'
+                toggle.contentEditable = 'false'
+                toggle.setAttribute('role', 'button')
+                toggle.setAttribute('aria-label', '折叠或展开内容')
+                toggle.title = '折叠 / 展开'
+                toggle.innerHTML = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.5 2 9.5 6 3.5 10z"/></svg>'
+                toggle.addEventListener('mousedown', (event) => {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const current = headingFoldKey.getState(view.state)
+                  if (!current) return
+                  const widgetPos = getPos()
+                  if (widgetPos == null) return
+                  const headingPos = widgetPos - 1
+                  let tr = view.state.tr.setMeta(headingFoldKey, { toggle: headingPos }).setMeta('addToHistory', false)
+                  if (!current.collapsed.has(headingPos)) {
+                    const siblings = collectHeadings(view.state.doc)
+                    const at = siblings.findIndex((item) => item.pos === headingPos)
+                    if (at >= 0) {
+                      const end = sectionEnd(view.state.doc, siblings, at)
+                      const selection = view.state.selection
+                      if (selection.to > headingPos + siblings[at].node.nodeSize && selection.from < end) {
+                        tr = tr.setSelection(TextSelection.create(view.state.doc, headingPos + siblings[at].node.nodeSize - 1))
+                      }
+                    }
+                  }
+                  view.dispatch(tr)
+                })
+                return toggle
+              }, {
+                side: -1,
+                key: `fold-${heading.pos}`,
+                ignoreSelection: true,
+                stopEvent: (event) => event.target instanceof Element && !!event.target.closest('.fold-toggle'),
+              }))
+            }
+
+            if (isCollapsed) {
+              decorations.push(Decoration.node(heading.pos, headingEnd, { class: 'heading-folded' }))
+              for (const block of blocks) {
+                if (block.pos >= headingEnd && block.pos < end) hidden.add(block.pos)
+              }
+            }
+          })
+
+          for (const block of blocks) {
+            if (hidden.has(block.pos)) decorations.push(Decoration.node(block.pos, block.pos + block.size, { class: 'fold-hidden' }))
+          }
+          return DecorationSet.create(state.doc, decorations)
+        },
+      },
+    })]
+  },
+})
+
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
 
 async function insertFiles(editor: Editor, files: File[], pos?: number) {
@@ -91,6 +219,7 @@ const editor = useEditor({
   extensions: [
     ...schemaExtensions,
     CommentAnchors,
+    HeadingFold,
     Placeholder.configure({
       placeholder: ({ node }) => (node.type.name === 'heading' ? '标题' : '输入 / 插入内容块'),
     }),
@@ -133,7 +262,10 @@ watch(() => props.commentAnchors, (anchors) => {
 
 // Content is replaced from outside only when another version is loaded (restore, reload).
 watch(() => props.content, (html) => {
-  if (editor.value && html !== editor.value.getHTML()) editor.value.commands.setContent(html, { emitUpdate: false })
+  if (editor.value && html !== editor.value.getHTML()) {
+    editor.value.commands.setContent(html, { emitUpdate: false })
+    editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
+  }
 })
 
 onBeforeUnmount(() => editor.value?.destroy())
@@ -175,7 +307,27 @@ function anchorTop(anchor: TextAnchor): number | null {
   return editor.value.view.coordsAtPos(range.start).top
 }
 
-defineExpose({ focusEnd, focusAnchor, anchorTop })
+/** Expands folded ancestors so a heading picked from the TOC becomes visible. */
+function revealHeading(index: number) {
+  const current = editor.value
+  if (!current) return
+  const headings = collectHeadings(current.state.doc)
+  const target = headings[index]
+  if (!target) return
+  const foldState = headingFoldKey.getState(current.state)
+  if (!foldState || !foldState.collapsed.size) return
+  const open: number[] = []
+  headings.forEach((heading, at) => {
+    if (at >= index || heading.level >= target.level) return
+    const end = sectionEnd(current.state.doc, headings, at)
+    if (target.pos > heading.pos && target.pos < end && foldState.collapsed.has(heading.pos)) open.push(heading.pos)
+  })
+  if (open.length) {
+    current.view.dispatch(current.state.tr.setMeta(headingFoldKey, { open }).setMeta('addToHistory', false))
+  }
+}
+
+defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading })
 </script>
 
 <template>

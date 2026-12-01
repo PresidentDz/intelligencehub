@@ -5,6 +5,58 @@
 .doc-body h1 { font-size: 28px; margin: 1.2em 0 0.4em; line-height: 1.35; }
 .doc-body h2 { font-size: 22px; margin: 1.1em 0 0.4em; line-height: 1.4; }
 .doc-body h3 { font-size: 18px; margin: 1em 0 0.3em; }
+/* Leave breathing room when jumping here from the table of contents. */
+.doc-body h1, .doc-body h2, .doc-body h3 { scroll-margin-top: 20px; position: relative; }
+
+/* Collapsible sections: the toggle sits in the heading's left gutter. */
+.fold-toggle {
+  position: absolute;
+  left: -24px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--primary);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease;
+  user-select: none;
+}
+.doc-body h1:hover > .fold-toggle,
+.doc-body h2:hover > .fold-toggle,
+.doc-body h3:hover > .fold-toggle,
+.doc-body .heading-folded > .fold-toggle { opacity: 1; }
+.fold-toggle:hover { color: var(--primary); }
+.fold-toggle svg {
+  width: 11px;
+  height: 11px;
+  fill: currentColor;
+  transform: rotate(90deg);
+  transition: transform 0.2s ease;
+}
+.doc-body .heading-folded > .fold-toggle svg { transform: rotate(0deg); }
+.fold-hidden { display: none; }
+/* Brief highlight overlay after a table-of-contents jump. */
+.toc-flash-overlay {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+  border-radius: 6px;
+  background-color: rgba(51, 112, 255, 0.2);
+  animation: toc-flash 2s ease-out forwards;
+}
+@keyframes toc-flash {
+  0% { background-color: rgba(51, 112, 255, 0.2); }
+  85% { background-color: rgba(51, 112, 255, 0.2); }
+  100% { background-color: transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .toc-flash-overlay { animation: none; }
+}
 .doc-body a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
 .doc-body code { background: #f2f3f5; border-radius: 4px; padding: 1px 5px; font: 0.88em ui-monospace, 'Cascadia Code', Consolas, monospace; color: #d83931; }
 .doc-body pre { background: #f5f6f7; border-radius: 8px; padding: 14px 18px; overflow-x: auto; }
