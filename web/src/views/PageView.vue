@@ -299,6 +299,26 @@ function flashHeading(target: HTMLElement) {
   }, 2000)
 }
 
+async function savePendingVersion(): Promise<number> {
+  await save()
+  if (status.value === 'conflict') throw new Error('页面已被他人修改，请先加载最新内容')
+  if (status.value === 'error') throw new Error('当前修改未能保存，请稍后重试')
+  return page.value?.revision ?? 0
+}
+
+async function toggleHistory() {
+  if (panel.value === 'history') {
+    panel.value = null
+    return
+  }
+  await save()
+  panel.value = 'history'
+}
+
+function onVersionConflict() {
+  status.value = 'conflict'
+}
+
 async function toggleFavorite() {
   if (!page.value) return
   try {
@@ -366,7 +386,7 @@ onBeforeRouteLeave(async () => {
           <button class="icon-btn" :title="page.favorite ? '取消收藏' : '收藏'" @click="toggleFavorite">{{ page.favorite ? '⭐' : '☆' }}</button>
           <button class="icon-btn" title="复制链接" @click="copyLink">🔗</button>
           <button class="icon-btn" :class="{ on: panel === 'comments' }" title="评论" @click="toggleComments">💬</button>
-          <button class="icon-btn" :class="{ on: panel === 'history' }" title="历史版本" @click="panel = panel === 'history' ? null : 'history'">🕘</button>
+          <button v-if="page.myRole !== 'reader'" class="icon-btn" :class="{ on: panel === 'history' }" title="历史版本" @click="toggleHistory">🕘</button>
           <div class="menu-anchor">
             <button v-if="page.myRole !== 'reader'" class="icon-btn" :class="{ on: transferMenu }" title="导入 / 导出" :disabled="exporting"
                     @click="transferMenu = !transferMenu">{{ exporting ? '⏳' : '⇅' }}</button>
@@ -414,7 +434,8 @@ onBeforeRouteLeave(async () => {
     <CommentPanel v-if="panel === 'comments' && (hasAnchoredComments || selectionAnchor)" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop" :comments="comments"
                   @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="selectionAnchor = null"
                   @select-anchor="selectCommentAnchor" />
-    <HistoryPanel v-if="panel === 'history'" :page-id="page.id" :can-restore="canEdit" @close="panel = null" @restored="onRestored" />
+    <HistoryPanel v-if="panel === 'history'" :page-id="page.id" :can-restore="canEdit" :save-pending="savePendingVersion"
+                  @close="panel = null" @restored="onRestored" @conflict="onVersionConflict" />
     <ImportDialog v-if="importOpen" :space-id="page.spaceId" :parent="{ id: page.id, title }" @close="importOpen = false" />
   </div>
 </template>

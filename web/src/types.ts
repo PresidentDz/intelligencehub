@@ -83,6 +83,9 @@ export interface TocHeading {
 export interface Version {
   id: number
   title: string
+  kind: 'auto' | 'named' | 'restore' | 'create' | string
+  name: string
+  sourceVersionId: number | null
   createdAt: string
   updatedAt: string
   editor: string

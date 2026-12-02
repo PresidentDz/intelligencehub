@@ -75,11 +75,15 @@ CREATE TABLE IF NOT EXISTS page_versions(
   title VARCHAR(240) NOT NULL,
   content MEDIUMTEXT NOT NULL,
   editor_id INT NOT NULL,
+  kind VARCHAR(16) NOT NULL DEFAULT 'auto',
+  name VARCHAR(120) NOT NULL DEFAULT '',
+  source_version_id INT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY versions_page (page_id, id),
   CONSTRAINT versions_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
-  CONSTRAINT versions_editor FOREIGN KEY (editor_id) REFERENCES users(id)
+  CONSTRAINT versions_editor FOREIGN KEY (editor_id) REFERENCES users(id),
+  CONSTRAINT versions_source FOREIGN KEY (source_version_id) REFERENCES page_versions(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS comments(

@@ -10,6 +10,7 @@ const router = createRouter({
       component: () => import('./components/AppShell.vue'),
       children: [
         { path: '', name: 'home', component: () => import('./views/HomeView.vue') },
+        { path: 'profile', name: 'profile', component: () => import('./views/ProfileView.vue') },
         { path: 'spaces/:spaceId(\\d+)', name: 'space', component: () => import('./views/SpaceHome.vue'), props: true },
         { path: 'spaces/:spaceId(\\d+)/pages/:pageId(\\d+)', name: 'page', component: () => import('./views/PageView.vue'), props: true },
         { path: 'spaces/:spaceId(\\d+)/settings', name: 'space-settings', component: () => import('./views/SpaceSettings.vue'), props: true },
