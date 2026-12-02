@@ -14,7 +14,13 @@ import { SlashCommands } from './slashCommands'
 import { schemaExtensions } from './schema'
 import type { CommentAnchor, TextAnchor } from '../types'
 
-const props = defineProps<{ content: string; editable: boolean; commentAnchors?: CommentAnchor[] }>()
+const props = withDefaults(defineProps<{
+  content: string
+  editable: boolean
+  commentAnchors?: CommentAnchor[]
+  /** Read-only previews (version history) should not offer the comment action. */
+  commentable?: boolean
+}>(), { commentable: true })
 const emit = defineEmits<{ update: [html: string]; commentSelection: [anchor: TextAnchor]; commentClick: [commentId: number] }>()
 
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
@@ -354,7 +360,7 @@ defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading })
       <button :class="{ on: editor.isActive('link') }" title="链接" @click="setLink">🔗</button>
       <button title="评论选中内容" @mousedown.prevent="commentSelection">💬 评论</button>
     </BubbleMenu>
-    <BubbleMenu v-if="editor && !editable" :editor="editor" class="bubble-menu"
+    <BubbleMenu v-if="editor && !editable && commentable" :editor="editor" class="bubble-menu"
                 :should-show="({ editor: ed, state }) => !state.selection.empty && !ed.isActive('image') && !ed.isActive('codeBlock')">
       <button title="评论选中内容" @mousedown.prevent="commentSelection">💬 评论</button>
     </BubbleMenu>

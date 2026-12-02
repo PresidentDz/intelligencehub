@@ -11,7 +11,6 @@ import SearchDialog from './SearchDialog.vue'
 import SpaceDialog from './SpaceDialog.vue'
 import Modal from './Modal.vue'
 import TokenDialog from './TokenDialog.vue'
-import ProfileDialog from './ProfileDialog.vue'
 import TrashDialog from './TrashDialog.vue'
 
 const auth = useAuth()
@@ -21,7 +20,6 @@ const router = useRouter()
 const searchOpen = ref(false)
 const createOpen = ref(false)
 const tokensOpen = ref(false)
-const profileOpen = ref(false)
 const trashOpen = ref(false)
 const expandedSpaceId = ref<number | null>(null)
 const spaceDropOverId = ref<number | null>(null)
@@ -125,7 +123,7 @@ function onSpaceCreated(id: number) {
         </button>
         <RouterLink to="/" class="nav-item" exact-active-class="active">🏠 首页</RouterLink>
         <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">⚙️ 成员管理</RouterLink>
-        <button class="nav-item" @click="profileOpen = true">👤 个人中心</button>
+        <RouterLink to="/profile" class="nav-item" active-class="active">👤 个人中心</RouterLink>
         <button class="nav-item" @click="trashOpen = true">🗑 回收站</button>
       </div>
 
@@ -148,13 +146,13 @@ function onSpaceCreated(id: number) {
       </div>
 
       <div class="sidebar-user">
-        <button class="user-identity" title="个人中心" @click="profileOpen = true">
+        <RouterLink to="/profile" class="user-identity" title="个人中心">
           <span class="avatar">{{ auth.user?.name.slice(0, 1) }}</span>
           <div class="user-meta">
             <strong>{{ auth.user?.name }}</strong>
             <span class="muted tiny">{{ auth.user?.department || auth.user?.username }}</span>
           </div>
-        </button>
+        </RouterLink>
         <button class="icon-btn" title="访问令牌（本地同步）" @click="tokensOpen = true">🔑</button>
         <button class="btn ghost small" @click="logout">退出</button>
       </div>
@@ -167,7 +165,6 @@ function onSpaceCreated(id: number) {
     <SearchDialog v-if="searchOpen" @close="searchOpen = false" />
     <SpaceDialog v-if="createOpen" @close="createOpen = false" @saved="onSpaceCreated" />
     <TokenDialog v-if="tokensOpen" @close="tokensOpen = false" />
-    <ProfileDialog v-if="profileOpen" @close="profileOpen = false" />
     <TrashDialog v-if="trashOpen" @close="trashOpen = false" />
     <Modal v-if="pendingMove" title="确认跨空间移动" @close="pendingMove = null">
       <div class="modal-body">
