@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onBeforeUnmount, watch } from 'vue'
+import { computed, onBeforeUnmount, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { CellSelection } from '@tiptap/pm/tables'
 import type { Node as PMNode } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { EditorContent, useEditor, type Editor } from '@tiptap/vue-3'
@@ -11,12 +12,15 @@ import { uploadImage, errorMessage } from '../api'
 import { toast } from '../utils'
 import { pickImage } from './commands'
 import { SlashCommands } from './slashCommands'
+import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import type { CommentAnchor, TextAnchor } from '../types'
 
 const props = withDefaults(defineProps<{
   content: string
   editable: boolean
+  /** Lets the @ picker offer only people who can open this space. */
+  spaceId?: number
   commentAnchors?: CommentAnchor[]
   /** Read-only previews (version history) should not offer the comment action. */
   commentable?: boolean
@@ -219,6 +223,73 @@ async function chooseImage(editor: Editor) {
   if (file) await insertFiles(editor, [file])
 }
 
+interface CellClick {
+  /** Outer position of the cell that was pressed. */
+  targetCell: number
+  /** Text position nearest to the press point, inside that cell. */
+  pos: number
+  x: number
+  y: number
+  moved: boolean
+}
+let cellClick: CellClick | null = null
+
+/** Outer position of the table cell containing `pos`, if any. */
+function cellPosAround(doc: PMNode, pos: number): number | null {
+  if (pos < 0 || pos > doc.content.size) return null
+  const $pos = doc.resolve(pos)
+  for (let depth = $pos.depth; depth > 0; depth--) {
+    const role = ($pos.node(depth).type.spec as { tableRole?: string }).tableRole
+    if (role === 'cell' || role === 'header_cell') return $pos.before(depth)
+  }
+  return null
+}
+
+/**
+ * Chrome puts the caret in the next cell when a click lands in the padding below a cell's
+ * last line. Remember where the press happened and, for a simple click, move the caret back
+ * into that cell at the nearest text position.
+ */
+const cellClickHandlers = {
+  mousedown: (view: Editor['view'], event: Event) => {
+    cellClick = null
+    if (!view.editable) return false
+    const e = event as MouseEvent
+    if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false
+    const target = e.target instanceof Element ? e.target : null
+    if (!target || target.closest('.column-resize-handle')) return false
+    const cell = target.closest('td, th')
+    if (!(cell instanceof HTMLElement) || !view.dom.contains(cell)) return false
+    const rect = cell.getBoundingClientRect()
+    const pac = view.posAtCoords({
+      left: Math.min(Math.max(e.clientX, rect.left + 1), rect.right - 1),
+      top: Math.min(Math.max(e.clientY, rect.top + 1), rect.bottom - 2),
+    })
+    const targetCell = pac ? cellPosAround(view.state.doc, pac.pos) : null
+    if (!pac || targetCell == null) return false
+    cellClick = { targetCell, pos: pac.pos, x: e.clientX, y: e.clientY, moved: false }
+    return false
+  },
+  mousemove: (_view: Editor['view'], event: Event) => {
+    if (!cellClick || cellClick.moved) return false
+    const e = event as MouseEvent
+    if (Math.abs(e.clientX - cellClick.x) > 4 || Math.abs(e.clientY - cellClick.y) > 4) cellClick.moved = true
+    return false
+  },
+  mouseup: (view: Editor['view'], event: Event) => {
+    const pending = cellClick
+    cellClick = null
+    if (!pending || pending.moved || (event as MouseEvent).detail > 1) return false
+    if (cellPosAround(view.state.doc, view.state.selection.head) === pending.targetCell) return false
+    const $pos = view.state.doc.resolve(pending.pos)
+    let selection = TextSelection.near($pos, -1)
+    if (cellPosAround(view.state.doc, selection.from) !== pending.targetCell) selection = TextSelection.near($pos, 1)
+    if (cellPosAround(view.state.doc, selection.from) !== pending.targetCell) return false
+    view.dispatch(view.state.tr.setSelection(selection))
+    return false
+  },
+}
+
 const editor = useEditor({
   content: props.content,
   editable: props.editable,
@@ -230,9 +301,11 @@ const editor = useEditor({
       placeholder: ({ node }) => (node.type.name === 'heading' ? '标题' : '输入 / 插入内容块'),
     }),
     SlashCommands.configure({ insertImage: chooseImage }),
+    MentionCommands.configure({ spaceId: props.spaceId }),
   ],
   editorProps: {
     attributes: { class: 'doc-body', spellcheck: 'false' },
+    handleDOMEvents: cellClickHandlers,
     handleClick: (_view, _pos, event) => {
       const eventTarget = event.target
       const target = eventTarget instanceof Element ? eventTarget : eventTarget instanceof Node ? eventTarget.parentElement : null
@@ -260,6 +333,12 @@ const editor = useEditor({
   onUpdate: ({ editor }) => emit('update', editor.getHTML()),
   onCreate: ({ editor }) => editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? [])),
 })
+
+const tableMenuOptions = computed(() => ({
+  placement: 'top' as const,
+  offset: 8,
+  scrollTarget: editor.value?.view.dom.closest<HTMLElement>('.page-scroll') ?? window,
+}))
 
 watch(() => props.editable, (value) => editor.value?.setEditable(value))
 watch(() => props.commentAnchors, (anchors) => {
@@ -321,6 +400,24 @@ function anchorTop(anchor: TextAnchor): number | null {
   return editor.value.view.coordsAtPos(range.start).top
 }
 
+/** Expands folded sections that contain {@code pos}, so a jump target becomes visible. */
+function openFoldsContaining(pos: number) {
+  const current = editor.value
+  if (!current) return
+  const foldState = headingFoldKey.getState(current.state)
+  if (!foldState || !foldState.collapsed.size) return
+  const headings = collectHeadings(current.state.doc)
+  const open: number[] = []
+  headings.forEach((heading, at) => {
+    if (foldState.collapsed.has(heading.pos) && pos > heading.pos && pos < sectionEnd(current.state.doc, headings, at)) {
+      open.push(heading.pos)
+    }
+  })
+  if (open.length) {
+    current.view.dispatch(current.state.tr.setMeta(headingFoldKey, { open }).setMeta('addToHistory', false))
+  }
+}
+
 /** Expands folded ancestors so a heading picked from the TOC becomes visible. */
 function revealHeading(index: number) {
   const current = editor.value
@@ -328,26 +425,41 @@ function revealHeading(index: number) {
   const headings = collectHeadings(current.state.doc)
   const target = headings[index]
   if (!target) return
-  const foldState = headingFoldKey.getState(current.state)
-  if (!foldState || !foldState.collapsed.size) return
-  const open: number[] = []
-  headings.forEach((heading, at) => {
-    if (at >= index || heading.level >= target.level) return
-    const end = sectionEnd(current.state.doc, headings, at)
-    if (target.pos > heading.pos && target.pos < end && foldState.collapsed.has(heading.pos)) open.push(heading.pos)
-  })
-  if (open.length) {
-    current.view.dispatch(current.state.tr.setMeta(headingFoldKey, { open }).setMeta('addToHistory', false))
-  }
+  openFoldsContaining(target.pos)
 }
 
-defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading })
+/**
+ * Scrolls to the recipient's Nth mention and flashes it. Used when a mention notification
+ * is clicked; falls back to the last mention when the passage was edited or removed.
+ */
+function revealMention(userId: number, occurrence: number): boolean {
+  const current = editor.value
+  if (!current) return false
+  const nodes = Array.from(current.view.dom.querySelectorAll<HTMLElement>(`span[data-mention-id="${userId}"]`))
+  if (!nodes.length) return false
+  const target = nodes[Math.max(0, Math.min(occurrence, nodes.length - 1))]
+  try {
+    openFoldsContaining(current.view.posAtDOM(target, 0))
+  } catch {
+    // The DOM node may not be known to the view during a transient render; scrolling still works.
+  }
+  requestAnimationFrame(() => {
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    target.classList.remove('mention-flash')
+    void target.offsetWidth
+    target.classList.add('mention-flash')
+    window.setTimeout(() => target.classList.remove('mention-flash'), 2400)
+  })
+  return true
+}
+
+defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading, revealMention })
 </script>
 
 <template>
   <div class="block-editor">
     <BubbleMenu v-if="editor && editable" :editor="editor" class="bubble-menu"
-                :should-show="({ editor: ed, state }) => !state.selection.empty && !ed.isActive('image') && !ed.isActive('codeBlock')">
+                :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
       <button :class="{ on: editor.isActive('heading', { level: 1 }) }" title="一级标题" @click="editor.chain().focus().toggleHeading({ level: 1 }).run()">H1</button>
       <button :class="{ on: editor.isActive('heading', { level: 2 }) }" title="二级标题" @click="editor.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
       <button :class="{ on: editor.isActive('heading', { level: 3 }) }" title="三级标题" @click="editor.chain().focus().toggleHeading({ level: 3 }).run()">H3</button>
@@ -361,11 +473,12 @@ defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading })
       <button title="评论选中内容" @mousedown.prevent="commentSelection">💬 评论</button>
     </BubbleMenu>
     <BubbleMenu v-if="editor && !editable && commentable" :editor="editor" class="bubble-menu"
-                :should-show="({ editor: ed, state }) => !state.selection.empty && !ed.isActive('image') && !ed.isActive('codeBlock')">
+                :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
       <button title="评论选中内容" @mousedown.prevent="commentSelection">💬 评论</button>
     </BubbleMenu>
 
-    <div v-if="editor && editable && editor.isActive('table')" class="table-tools">
+    <BubbleMenu v-if="editor && editable" :editor="editor" class="table-tools" plugin-key="tableTools"
+                :should-show="({ editor: ed, state }) => ed.isActive('table') && (state.selection.empty || state.selection instanceof CellSelection)" :options="tableMenuOptions">
       <button @click="editor.chain().focus().addRowAfter().run()">＋行</button>
       <button @click="editor.chain().focus().addColumnAfter().run()">＋列</button>
       <button @click="editor.chain().focus().deleteRow().run()">－行</button>
@@ -384,7 +497,7 @@ defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading })
       <button title="右对齐" @click="setCellAlign('right')">➡</button>
       <span class="sep"></span>
       <button @click="editor.chain().focus().deleteTable().run()">删除表格</button>
-    </div>
+    </BubbleMenu>
 
     <EditorContent :editor="editor" />
   </div>

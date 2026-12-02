@@ -63,6 +63,23 @@ export interface PageSummary {
   favoritedAt?: string
 }
 
+export interface NotificationItem {
+  id: number
+  type: 'mention' | string
+  occurrence: number
+  excerpt: string
+  read: boolean
+  createdAt: string
+  actorId: number
+  actorName: string
+  actorDepartment: string
+  pageId: number
+  pageTitle: string
+  spaceId: number
+  spaceName: string
+  spaceIcon: string
+}
+
 export interface TrashItem {
   id: number
   title: string

@@ -1,0 +1,139 @@
+package com.zhixu.kb.notification;
+
+import com.zhixu.kb.auth.User;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Inbox notifications. At the moment the only kind is "someone mentioned you in a page
+ * body". Notifications store the page and the occurrence index of the mention so the client
+ * can jump back to the passage even after the document has been edited.
+ */
+@Service
+public class NotificationService {
+    private static final int MAX_EXCERPT = 180;
+    private static final int EXCERPT_CONTEXT = 70;
+    private static final Set<String> BLOCK_TAGS = Set.of(
+            "p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "td", "th", "div");
+
+    private final JdbcTemplate jdbc;
+
+    public NotificationService(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    /** One "@name" span in a document; {@code occurrence} is the 0-based index for that user. */
+    public record Mention(int userId, String label, int occurrence, String excerpt) {}
+
+    /** Mentions in document order. Unknown or malformed ids are ignored. */
+    public static List<Mention> extract(String html) {
+        if (html == null || html.isEmpty() || !html.contains("data-mention-id")) return List.of();
+        Document doc = Jsoup.parseBodyFragment(html);
+        Map<Integer, Integer> seen = new HashMap<>();
+        List<Mention> mentions = new ArrayList<>();
+        for (Element el : doc.select("span[data-mention-id]")) {
+            int userId;
+            try {
+                userId = Integer.parseInt(el.attr("data-mention-id").trim());
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (userId <= 0) continue;
+            String label = el.attr("data-mention-name").trim();
+            if (label.isEmpty()) label = el.text().replaceFirst("^@", "").trim();
+            int occurrence = seen.merge(userId, 1, Integer::sum) - 1;
+            mentions.add(new Mention(userId, label, occurrence, excerpt(doc, el)));
+        }
+        return mentions;
+    }
+
+    /**
+     * Creates notifications for mentions added to the body by this save. A recipient who was
+     * already mentioned keeps their existing occurrences; only occurrences beyond the old count
+     * are new, so adding a second "@" for the same person still notifies them. Editors do not
+     * get notified about their own mentions, and only readers of the page's space are notified,
+     * so every notification link is guaranteed to open.
+     */
+    public void notifyMentions(int pageId, int spaceId, String oldHtml, String newHtml, User actor) {
+        if (newHtml == null || !newHtml.contains("data-mention-id")) return;
+        Map<Integer, Integer> before = new HashMap<>();
+        for (Mention mention : extract(oldHtml)) before.merge(mention.userId(), 1, Integer::sum);
+        Set<Integer> inserted = new HashSet<>();
+        for (Mention mention : extract(newHtml)) {
+            if (mention.userId() == actor.id()) continue;
+            if (mention.occurrence() < before.getOrDefault(mention.userId(), 0)) continue;
+            if (!inserted.add(mention.userId())) continue;
+            if (!canRead(spaceId, mention.userId())) continue;
+            jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,occurrence,excerpt) VALUES(?,'mention',?,?,?,?)",
+                    mention.userId(), actor.id(), pageId, mention.occurrence(), mention.excerpt());
+        }
+    }
+
+    /** The page's space must be visible to the recipient (member, public space, or admin). */
+    private boolean canRead(int spaceId, int userId) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM users u JOIN spaces s ON s.id=?" +
+                        " WHERE u.id=? AND u.active=1 AND (u.role='admin' OR s.visibility='public'" +
+                        " OR EXISTS(SELECT 1 FROM space_members m WHERE m.space_id=s.id AND m.user_id=u.id))",
+                Integer.class, spaceId, userId);
+        return count != null && count > 0;
+    }
+
+    /** Newest first. Notifications for trashed pages stay hidden until the page is restored. */
+    public Map<String, Object> list(int userId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT n.id,n.type,n.occurrence,n.excerpt,n.read_at readAt,n.created_at createdAt," +
+                        " a.id actorId,a.name actorName,a.department actorDepartment," +
+                        " p.id pageId,p.title pageTitle,p.space_id spaceId,s.name spaceName,s.icon spaceIcon" +
+                        " FROM notifications n JOIN users a ON a.id=n.actor_id JOIN pages p ON p.id=n.page_id" +
+                        " JOIN spaces s ON s.id=p.space_id" +
+                        " WHERE n.user_id=? AND p.deleted_at IS NULL ORDER BY n.id DESC LIMIT 50",
+                userId);
+        List<Map<String, Object>> items = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            Map<String, Object> item = new LinkedHashMap<>(row);
+            item.put("read", row.get("readAt") != null);
+            items.add(item);
+        }
+        Integer unread = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM notifications n JOIN pages p ON p.id=n.page_id" +
+                        " WHERE n.user_id=? AND n.read_at IS NULL AND p.deleted_at IS NULL",
+                Integer.class, userId);
+        return Map.of("notifications", items, "unread", unread == null ? 0 : unread);
+    }
+
+    public void markRead(int userId, int id) {
+        jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND read_at IS NULL", id, userId);
+    }
+
+    public void markAllRead(int userId) {
+        jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE user_id=? AND read_at IS NULL", userId);
+    }
+
+    /** Text of the block containing the mention, trimmed around the mention itself. */
+    private static String excerpt(Document doc, Element mention) {
+        Element block = mention.parent();
+        while (block != null && block != doc.body() && !BLOCK_TAGS.contains(block.tagName().toLowerCase())) {
+            block = block.parent();
+        }
+        String text = (block == null ? mention.parent().text() : block.text()).replaceAll("\\s+", " ").trim();
+        if (text.length() <= MAX_EXCERPT) return text;
+        String needle = "@" + mention.attr("data-mention-name");
+        int at = needle.length() > 1 ? text.indexOf(needle) : -1;
+        int start = at < 0 ? 0 : Math.max(0, at - EXCERPT_CONTEXT);
+        int end = Math.min(text.length(), start + MAX_EXCERPT);
+        if (end - start < MAX_EXCERPT && at >= 0) start = Math.max(0, end - MAX_EXCERPT);
+        return (start > 0 ? "…" : "") + text.substring(start, end) + (end < text.length() ? "…" : "");
+    }
+}
