@@ -19,8 +19,10 @@ import java.util.Objects;
 
 @Service
 public class PageService {
-    /** Autosaves by the same editor within this window are folded into one history entry. */
-    private static final int VERSION_WINDOW_MINUTES = 10;
+    /** Autosaves by the same editor are folded into one version while the session stays active. */
+    private static final int VERSION_IDLE_MINUTES = 10;
+    /** A long editing session is checkpointed at least this often. */
+    private static final int VERSION_SESSION_MINUTES = 30;
 
     private final JdbcTemplate jdbc;
     private final SpaceAccess access;
@@ -63,7 +65,7 @@ public class PageService {
                 Integer.class, spaceId, parentId);
         int id = Db.insert(jdbc, "INSERT INTO pages(space_id,parent_id,title,content,plain_text,position,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?)",
                 spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position, user.id(), user.id());
-        jdbc.update("INSERT INTO page_versions(page_id,title,content,editor_id) VALUES(?,?,?,?)", id, title, html, user.id());
+        insertVersion(id, title, html, user.id(), "create", "", null);
         return id;
     }
 
@@ -119,16 +121,57 @@ public class PageService {
         return result;
     }
 
+    /**
+     * Restores a snapshot. Restoring is itself recorded as a new version, so the content that
+     * was live before the restore can still be recovered.
+     */
     @Transactional
-    public void restore(int pageId, int versionId, User user) {
+    public void restore(int pageId, int versionId, int baseRevision, User user) {
         require(pageId, user, Role.editor);
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT title,content FROM page_versions WHERE id=? AND page_id=?", versionId, pageId);
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT title,content,kind,name FROM page_versions WHERE id=? AND page_id=?", versionId, pageId);
         if (rows.isEmpty()) throw ApiException.notFound("版本不存在");
-        String title = (String) rows.get(0).get("title");
-        String content = (String) rows.get(0).get("content");
-        jdbc.update("UPDATE pages SET title=?,content=?,plain_text=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                title, content, HtmlSanitizer.plainText(content), user.id(), pageId);
-        jdbc.update("INSERT INTO page_versions(page_id,title,content,editor_id) VALUES(?,?,?,?)", pageId, title, content, user.id());
+        Map<String, Object> version = rows.get(0);
+        String title = (String) version.get("title");
+        String content = (String) version.get("content");
+        int changed = jdbc.update("UPDATE pages SET title=?,content=?,plain_text=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP" +
+                        " WHERE id=? AND revision=?",
+                title, content, HtmlSanitizer.plainText(content), user.id(), pageId, baseRevision);
+        if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再恢复");
+        String kind = String.valueOf(version.get("kind"));
+        String name = version.get("name") == null ? "" : String.valueOf(version.get("name"));
+        String label = "named".equals(kind) && !name.isBlank() ? "恢复自「" + name + "」"
+                : "restore".equals(kind) && !name.isBlank() ? name
+                : "恢复自历史版本";
+        insertVersion(pageId, title, content, user.id(), "restore", limit(label, 120), versionId);
+    }
+
+    /** Snapshots the current page as a named version that autosave folding will never touch. */
+    @Transactional
+    public Map<String, Object> saveNamedVersion(int pageId, String name, Integer baseRevision, User user) {
+        require(pageId, user, Role.editor);
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT title,content,revision FROM pages WHERE id=? FOR UPDATE", pageId);
+        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        Map<String, Object> page = rows.get(0);
+        if (baseRevision != null && ((Number) page.get("revision")).intValue() != baseRevision)
+            throw ApiException.conflict("页面已被其他人修改，请刷新后再保存版本");
+        String label = name == null || name.isBlank() ? "手动保存的版本" : name.trim();
+        if (label.length() > 120) throw ApiException.badRequest("版本名称不能超过 120 字");
+        int id = insertVersion(pageId, (String) page.get("title"), (String) page.get("content"),
+                user.id(), "named", label, null);
+        return Map.of("id", id, "name", label);
+    }
+
+    @Transactional
+    public void renameVersion(int pageId, int versionId, String name, User user) {
+        require(pageId, user, Role.editor);
+        String label = name == null ? "" : name.trim();
+        if (label.isEmpty()) throw ApiException.badRequest("请输入版本名称");
+        if (label.length() > 120) throw ApiException.badRequest("版本名称不能超过 120 字");
+        int changed = jdbc.update("UPDATE page_versions SET name=? WHERE id=? AND page_id=? AND kind='named'",
+                label, versionId, pageId);
+        if (changed == 0) throw ApiException.notFound("命名版本不存在");
     }
 
     /** Moves a page under {@code parentId} (null = space root) at sibling {@code index}. */
@@ -235,15 +278,46 @@ public class PageService {
                         " SELECT id,title FROM a WHERE depth>0 ORDER BY depth DESC", pageId);
     }
 
+    /**
+     * Stores an autosave snapshot. Consecutive saves by one editor are folded into a single
+     * version: while the editor keeps typing (saves less than {@link #VERSION_IDLE_MINUTES}
+     * apart) the latest snapshot is refreshed, and a session is checkpointed after
+     * {@link #VERSION_SESSION_MINUTES}. Saves that do not change the title or body are ignored,
+     * so icon-only edits and retries do not pollute the history.
+     */
     private void recordVersion(int pageId, String title, String content, int editorId) {
         List<Map<String, Object>> latest = jdbc.queryForList(
-                "SELECT id,editor_id,created_at>CURRENT_TIMESTAMP - INTERVAL ? MINUTE recent FROM page_versions WHERE page_id=? ORDER BY id DESC LIMIT 1",
-                VERSION_WINDOW_MINUTES, pageId);
-        if (!latest.isEmpty() && Objects.equals(((Number) latest.get(0).get("editor_id")).intValue(), editorId)
-                && ((Number) latest.get(0).get("recent")).intValue() == 1) {
-            jdbc.update("UPDATE page_versions SET title=?,content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", title, content, latest.get(0).get("id"));
-        } else {
-            jdbc.update("INSERT INTO page_versions(page_id,title,content,editor_id) VALUES(?,?,?,?)", pageId, title, content, editorId);
+                "SELECT id,editor_id,title,content,kind," +
+                        " updated_at>CURRENT_TIMESTAMP - INTERVAL ? MINUTE within_idle," +
+                        " created_at>CURRENT_TIMESTAMP - INTERVAL ? MINUTE within_session" +
+                        " FROM page_versions WHERE page_id=? ORDER BY id DESC LIMIT 1",
+                VERSION_IDLE_MINUTES, VERSION_SESSION_MINUTES, pageId);
+        if (latest.isEmpty()) {
+            insertVersion(pageId, title, content, editorId, "auto", "", null);
+            return;
         }
+        Map<String, Object> row = latest.get(0);
+        if (Objects.equals(row.get("title"), title) && Objects.equals(row.get("content"), content)) return;
+        boolean sameEditor = ((Number) row.get("editor_id")).intValue() == editorId;
+        boolean auto = "auto".equals(row.get("kind"));
+        boolean active = ((Number) row.get("within_idle")).intValue() == 1;
+        boolean inSession = ((Number) row.get("within_session")).intValue() == 1;
+        if (sameEditor && auto && active && inSession) {
+            jdbc.update("UPDATE page_versions SET title=?,content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    title, content, row.get("id"));
+        } else {
+            insertVersion(pageId, title, content, editorId, "auto", "", null);
+        }
+    }
+
+    private int insertVersion(int pageId, String title, String content, int editorId,
+                              String kind, String name, Integer sourceVersionId) {
+        return Db.insert(jdbc,
+                "INSERT INTO page_versions(page_id,title,content,editor_id,kind,name,source_version_id) VALUES(?,?,?,?,?,?,?)",
+                pageId, title, content, editorId, kind, name, sourceVersionId);
+    }
+
+    private static String limit(String value, int max) {
+        return value.length() > max ? value.substring(0, max) : value;
     }
 }

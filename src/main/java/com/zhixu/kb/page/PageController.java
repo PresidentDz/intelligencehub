@@ -159,27 +159,63 @@ public class PageController {
         return Map.of("ok", true);
     }
 
+    /**
+     * Version history, newest first. Only editors can see it (matching Feishu Docs).
+     * Cursor pagination: pass the id of the last loaded version as {@code beforeId}.
+     */
     @GetMapping("/pages/{id}/versions")
-    Map<String, Object> versions(@PathVariable int id, User user) {
-        pages.require(id, user, Role.reader);
-        return Map.of("versions", jdbc.queryForList(
-                "SELECT v.id,v.title,v.created_at createdAt,v.updated_at updatedAt,u.name editor FROM page_versions v JOIN users u ON u.id=v.editor_id" +
-                        " WHERE v.page_id=? ORDER BY v.id DESC LIMIT 200", id));
+    Map<String, Object> versions(@PathVariable int id,
+                                 @RequestParam(required = false) Integer beforeId,
+                                 @RequestParam(defaultValue = "50") int limit,
+                                 User user) {
+        pages.require(id, user, Role.editor);
+        int size = Math.max(1, Math.min(limit, 100));
+        String sql = "SELECT v.id,v.title,v.kind,v.name,v.source_version_id sourceVersionId," +
+                " v.created_at createdAt,v.updated_at updatedAt,u.name editor" +
+                " FROM page_versions v JOIN users u ON u.id=v.editor_id WHERE v.page_id=?" +
+                (beforeId == null ? "" : " AND v.id<?") +
+                " ORDER BY v.id DESC LIMIT ?";
+        List<Map<String, Object>> rows = beforeId == null
+                ? jdbc.queryForList(sql, id, size + 1)
+                : jdbc.queryForList(sql, id, beforeId, size + 1);
+        boolean hasMore = rows.size() > size;
+        if (hasMore) rows = new ArrayList<>(rows.subList(0, size));
+        return Map.of("versions", rows, "hasMore", hasMore);
     }
 
     @GetMapping("/pages/{id}/versions/{versionId}")
     Map<String, Object> version(@PathVariable int id, @PathVariable int versionId, User user) {
-        pages.require(id, user, Role.reader);
+        pages.require(id, user, Role.editor);
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT v.id,v.title,v.content,v.updated_at updatedAt,u.name editor FROM page_versions v JOIN users u ON u.id=v.editor_id WHERE v.id=? AND v.page_id=?",
+                "SELECT v.id,v.title,v.content,v.kind,v.name,v.source_version_id sourceVersionId," +
+                        " v.updated_at updatedAt,u.name editor FROM page_versions v JOIN users u ON u.id=v.editor_id" +
+                        " WHERE v.id=? AND v.page_id=?",
                 versionId, id);
         if (rows.isEmpty()) throw ApiException.notFound("版本不存在");
         return Map.of("version", rows.get(0));
     }
 
+    /** Snapshots the current document as a named version, e.g. before a big rewrite. */
+    @PostMapping("/pages/{id}/versions")
+    @ResponseStatus(HttpStatus.CREATED)
+    Map<String, Object> saveVersion(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+        Integer revision = Input.integerOrNull(body, "revision");
+        return pages.saveNamedVersion(id, Input.text(body, "name", 120), revision, user);
+    }
+
+    @PutMapping("/pages/{id}/versions/{versionId}")
+    Map<String, Object> renameVersion(@PathVariable int id, @PathVariable int versionId,
+                                      @RequestBody Map<String, Object> body, User user) {
+        pages.renameVersion(id, versionId, Input.text(body, "name", 120), user);
+        return Map.of("ok", true);
+    }
+
     @PostMapping("/pages/{id}/versions/{versionId}/restore")
-    Map<String, Object> restore(@PathVariable int id, @PathVariable int versionId, User user) {
-        pages.restore(id, versionId, user);
+    Map<String, Object> restore(@PathVariable int id, @PathVariable int versionId,
+                                @RequestBody Map<String, Object> body, User user) {
+        Integer revision = Input.integerOrNull(body, "revision");
+        if (revision == null) throw ApiException.badRequest("缺少 revision");
+        pages.restore(id, versionId, revision, user);
         return Map.of("ok", true);
     }
 
