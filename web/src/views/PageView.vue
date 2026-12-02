@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, ApiError, errorMessage } from '../api'
 import { useSpaces } from '../stores/spaces'
+import { useAuth } from '../stores/auth'
 import type { Comment, CommentAnchor, PageDetail, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
@@ -17,6 +18,8 @@ import { exportPageMarkdown, exportZip } from '../transfer/exporter'
 const props = defineProps<{ spaceId: string; pageId: string }>()
 const spaces = useSpaces()
 const router = useRouter()
+const route = useRoute()
+const auth = useAuth()
 const SAVE_DELAY = 800
 
 const page = ref<PageDetail | null>(null)
@@ -153,10 +156,41 @@ async function load() {
     activeHeading.value = -1
     await nextTick()
     updateScrollState()
+    void revealMentionFromRoute()
   } catch (e) {
     loadError.value = errorMessage(e)
   }
 }
+
+/** Drops the one-shot ?mention= marker without reloading the page. */
+function clearMentionQuery() {
+  if (!('mention' in route.query)) return
+  const query = { ...route.query }
+  delete query.mention
+  void router.replace({ name: 'page', params: { spaceId: props.spaceId, pageId: props.pageId }, query })
+}
+
+/**
+ * A notification link lands here with ?mention=<occurrence>. Wait for the editor to mount
+ * (it is created in the child after the page data arrives), then scroll to the Nth mention
+ * of the signed-in user and pulse it. If the passage was removed meanwhile, keep the page.
+ */
+async function revealMentionFromRoute() {
+  const raw = route.query.mention
+  if (typeof raw !== 'string') return
+  const occurrence = Number(raw)
+  clearMentionQuery()
+  if (!Number.isInteger(occurrence) || occurrence < 0 || !auth.user) return
+  for (let attempt = 0; attempt < 25; attempt++) {
+    if (editorRef.value?.revealMention(auth.user.id, occurrence)) return
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  toast('原文中的 @ 位置已不存在，可能内容已被修改')
+}
+
+watch(() => route.query.mention, () => {
+  if (page.value) void revealMentionFromRoute()
+})
 
 function schedule() {
   if (!canEdit.value) return
@@ -423,7 +457,7 @@ onBeforeRouteLeave(async () => {
           <textarea class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
           <p class="doc-meta muted tiny">{{ page.createdBy }} 创建于 {{ fullTime(page.createdAt) }} · {{ page.updatedBy }} 最后编辑</p>
-          <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :comment-anchors="commentAnchors"
+          <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :comment-anchors="commentAnchors"
                        @update="onContent" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />

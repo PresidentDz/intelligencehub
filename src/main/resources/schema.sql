@@ -116,6 +116,25 @@ CREATE TABLE IF NOT EXISTS comment_mentions(
   CONSTRAINT comment_mentions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Inbox notifications. "occurrence" is the 0-based index of this recipient's mention among
+-- the mentions in the page body, so the client can scroll to the right passage.
+CREATE TABLE IF NOT EXISTS notifications(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  type VARCHAR(16) NOT NULL DEFAULT 'mention',
+  actor_id INT NOT NULL,
+  page_id INT NOT NULL,
+  occurrence INT NOT NULL DEFAULT 0,
+  excerpt VARCHAR(300) NOT NULL DEFAULT '',
+  read_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY notifications_user (user_id, read_at, id),
+  KEY notifications_page (page_id),
+  CONSTRAINT notifications_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT notifications_actor FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT notifications_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS favorites(
   user_id INT NOT NULL,
   page_id INT NOT NULL,

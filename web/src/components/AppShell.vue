@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuth } from '../stores/auth'
 import { useSpaces } from '../stores/spaces'
+import { useNotifications } from '../stores/notifications'
 import { api, errorMessage } from '../api'
 import { toast } from '../utils'
 import { drag } from './treeActions'
@@ -12,28 +13,39 @@ import SpaceDialog from './SpaceDialog.vue'
 import Modal from './Modal.vue'
 import TokenDialog from './TokenDialog.vue'
 import TrashDialog from './TrashDialog.vue'
+import NotificationDialog from './NotificationDialog.vue'
 
 const auth = useAuth()
 const spaces = useSpaces()
+const notifications = useNotifications()
 const route = useRoute()
 const router = useRouter()
 const searchOpen = ref(false)
 const createOpen = ref(false)
 const tokensOpen = ref(false)
 const trashOpen = ref(false)
+const notificationsOpen = ref(false)
 const expandedSpaceId = ref<number | null>(null)
 const spaceDropOverId = ref<number | null>(null)
 const pendingMove = ref<{ pageId: number; sourceSpaceId: number; targetSpaceId: number } | null>(null)
 const moving = ref(false)
+let notificationTimer: ReturnType<typeof setInterval> | undefined
 
 const spaceId = computed(() => (route.params.spaceId ? Number(route.params.spaceId) : null))
 const currentSpace = computed(() => spaces.list.find((s) => s.id === spaceId.value) ?? null)
 
 onMounted(() => {
   spaces.loadList().catch((e) => toast(errorMessage(e), 'error'))
+  notifications.load().catch(() => {})
+  notificationTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') notifications.load().catch(() => {})
+  }, 60_000)
   window.addEventListener('keydown', onKey)
 })
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  clearInterval(notificationTimer)
+})
 
 watch(spaceId, (id) => {
   expandedSpaceId.value = id
@@ -103,6 +115,7 @@ function onKey(e: KeyboardEvent) {
 
 async function logout() {
   await auth.logout()
+  notifications.reset()
   router.replace({ name: 'login' })
 }
 
@@ -122,6 +135,10 @@ function onSpaceCreated(id: number) {
           <span>🔍 搜索</span><kbd>Ctrl K</kbd>
         </button>
         <RouterLink to="/" class="nav-item" exact-active-class="active">🏠 首页</RouterLink>
+        <button class="nav-item notif-nav" @click="notificationsOpen = true">
+          <span>🔔 通知</span>
+          <span v-if="notifications.unread" class="nav-badge">{{ notifications.unread > 99 ? '99+' : notifications.unread }}</span>
+        </button>
         <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">⚙️ 成员管理</RouterLink>
         <RouterLink to="/profile" class="nav-item" active-class="active">👤 个人中心</RouterLink>
         <button class="nav-item" @click="trashOpen = true">🗑 回收站</button>
@@ -166,6 +183,7 @@ function onSpaceCreated(id: number) {
     <SpaceDialog v-if="createOpen" @close="createOpen = false" @saved="onSpaceCreated" />
     <TokenDialog v-if="tokensOpen" @close="tokensOpen = false" />
     <TrashDialog v-if="trashOpen" @close="trashOpen = false" />
+    <NotificationDialog v-if="notificationsOpen" @close="notificationsOpen = false" />
     <Modal v-if="pendingMove" title="确认跨空间移动" @close="pendingMove = null">
       <div class="modal-body">
         <p>确定将「{{ spaces.pages.find((page) => page.id === pendingMove?.pageId)?.title || '无标题' }}」及其所有子页面移动到「{{ spaces.list.find((space) => space.id === pendingMove?.targetSpaceId)?.name }}」吗？</p>
