@@ -4,6 +4,7 @@ import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Db;
 import com.zhixu.kb.common.HtmlSanitizer;
+import com.zhixu.kb.notification.NotificationService;
 import com.zhixu.kb.space.SpaceAccess;
 import com.zhixu.kb.space.SpaceAccess.Role;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,10 +27,12 @@ public class PageService {
 
     private final JdbcTemplate jdbc;
     private final SpaceAccess access;
+    private final NotificationService notifications;
 
-    public PageService(JdbcTemplate jdbc, SpaceAccess access) {
+    public PageService(JdbcTemplate jdbc, SpaceAccess access, NotificationService notifications) {
         this.jdbc = jdbc;
         this.access = access;
+        this.notifications = notifications;
     }
 
     public record PageRef(int id, int spaceId, Integer parentId) {}
@@ -66,6 +69,7 @@ public class PageService {
         int id = Db.insert(jdbc, "INSERT INTO pages(space_id,parent_id,title,content,plain_text,position,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?)",
                 spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position, user.id(), user.id());
         insertVersion(id, title, html, user.id(), "create", "", null);
+        notifications.notifyMentions(id, spaceId, "", html, user);
         return id;
     }
 
@@ -108,12 +112,17 @@ public class PageService {
      */
     @Transactional
     public Map<String, Object> save(int pageId, String title, String icon, String content, int baseRevision, User user) {
-        require(pageId, user, Role.editor);
+        PageRef page = require(pageId, user, Role.editor);
         String html = HtmlSanitizer.clean(content);
+        // Only read the previous body when this save could actually add a mention.
+        String previous = html.contains("data-mention-id")
+                ? jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId)
+                : "";
         int changed = jdbc.update("UPDATE pages SET title=?,icon=?,content=?,plain_text=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND revision=?",
                 title, icon, html, HtmlSanitizer.plainText(html), user.id(), pageId, baseRevision);
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再编辑");
         recordVersion(pageId, title, html, user.id());
+        notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
         // Echo the sanitized HTML so sync clients can rewrite their local Markdown to exactly
         // what was stored. The controller strips it for ordinary editor autosaves.
         Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
@@ -127,17 +136,21 @@ public class PageService {
      */
     @Transactional
     public void restore(int pageId, int versionId, int baseRevision, User user) {
-        require(pageId, user, Role.editor);
+        PageRef page = require(pageId, user, Role.editor);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT title,content,kind,name FROM page_versions WHERE id=? AND page_id=?", versionId, pageId);
         if (rows.isEmpty()) throw ApiException.notFound("版本不存在");
         Map<String, Object> version = rows.get(0);
         String title = (String) version.get("title");
         String content = (String) version.get("content");
+        String previous = content.contains("data-mention-id")
+                ? jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId)
+                : "";
         int changed = jdbc.update("UPDATE pages SET title=?,content=?,plain_text=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP" +
                         " WHERE id=? AND revision=?",
                 title, content, HtmlSanitizer.plainText(content), user.id(), pageId, baseRevision);
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再恢复");
+        notifications.notifyMentions(pageId, page.spaceId(), previous, content, user);
         String kind = String.valueOf(version.get("kind"));
         String name = version.get("name") == null ? "" : String.valueOf(version.get("name"));
         String label = "named".equals(kind) && !name.isBlank() ? "恢复自「" + name + "」"

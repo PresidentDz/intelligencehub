@@ -61,14 +61,28 @@ public class AuthController {
         return Map.of("ok", true);
     }
 
-    /** Lightweight user directory used by the member picker. */
+    /**
+     * Lightweight user directory used by the @member picker. When a space is given, it only
+     * returns people who can open that space, so every mention notification has a working link.
+     */
     @GetMapping("/users")
-    Map<String, Object> directory(@RequestParam(defaultValue = "") String q) {
+    Map<String, Object> directory(@RequestParam(defaultValue = "") String q,
+                                  @RequestParam(required = false) Integer spaceId) {
         String like = Input.like(q.trim());
-        List<Map<String, Object>> users = jdbc.queryForList(
-                "SELECT id,username,name,department FROM users WHERE active=1 AND (username LIKE ?" + Input.ESCAPE +
-                        " OR name LIKE ?" + Input.ESCAPE + ") ORDER BY name LIMIT 20",
-                like, like);
+        String match = " AND (u.username LIKE ?" + Input.ESCAPE + " OR u.name LIKE ?" + Input.ESCAPE + ")";
+        List<Map<String, Object>> users;
+        if (spaceId == null) {
+            users = jdbc.queryForList(
+                    "SELECT u.id,u.username,u.name,u.department FROM users u WHERE u.active=1" + match + " ORDER BY u.name LIMIT 20",
+                    like, like);
+        } else {
+            users = jdbc.queryForList(
+                    "SELECT DISTINCT u.id,u.username,u.name,u.department FROM users u JOIN spaces s ON s.id=?" +
+                            " LEFT JOIN space_members m ON m.space_id=s.id AND m.user_id=u.id WHERE u.active=1" +
+                            " AND (u.role='admin' OR s.visibility='public' OR m.user_id IS NOT NULL)" + match +
+                            " ORDER BY u.name LIMIT 20",
+                    spaceId, like, like);
+        }
         return Map.of("users", users);
     }
 
