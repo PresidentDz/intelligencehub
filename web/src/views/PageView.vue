@@ -70,9 +70,19 @@ const readerNames = computed(() => readers.value.map((reader) => reader.name).jo
 const readersOpen = ref(false)
 const readerMenu = ref<HTMLElement | null>(null)
 
+/** Editors can view the article in a clean read-only mode; the choice sticks across pages. */
+const READ_MODE_KEY = 'kb.page-mode'
+const readMode = ref(localStorage.getItem(READ_MODE_KEY) === 'read')
+const modeMenuOpen = ref(false)
+const modeMenu = ref<HTMLElement | null>(null)
+
 function onDocumentPointerDown(event: PointerEvent) {
-  if (readersOpen.value && readerMenu.value && !readerMenu.value.contains(event.target as Node)) {
+  const target = event.target as Node
+  if (readersOpen.value && readerMenu.value && !readerMenu.value.contains(target)) {
     readersOpen.value = false
+  }
+  if (modeMenuOpen.value && modeMenu.value && !modeMenu.value.contains(target)) {
+    modeMenuOpen.value = false
   }
 }
 let presenceTimer: ReturnType<typeof setInterval> | undefined
@@ -219,7 +229,10 @@ async function exportPage(withChildren: boolean) {
   }
 }
 
-const canEdit = computed(() => !!page.value && page.value.myRole !== 'reader' && status.value !== 'conflict')
+/** Whether the user may edit at all (permission and no unresolved conflict). */
+const canModify = computed(() => !!page.value && page.value.myRole !== 'reader' && status.value !== 'conflict')
+/** Whether the editor is actually in edit mode for this tab (read mode disables autosave). */
+const canEdit = computed(() => canModify.value && !readMode.value)
 const statusText = computed(() => ({
   saved: page.value ? `已保存 · ${relativeTime(page.value.updatedAt)}` : '',
   dirty: '编辑中…',
@@ -512,6 +525,14 @@ function onVersionConflict() {
   status.value = 'conflict'
 }
 
+/** Switches this tab between edit and read-only view; pending edits are flushed first. */
+async function setMode(mode: 'edit' | 'read') {
+  modeMenuOpen.value = false
+  if (mode === 'read' && !readMode.value) await save()
+  readMode.value = mode === 'read'
+  localStorage.setItem(READ_MODE_KEY, mode)
+}
+
 async function toggleFavorite() {
   if (!page.value) return
   try {
@@ -613,6 +634,16 @@ onBeforeRouteLeave(async () => {
               <button v-if="page.myRole !== 'reader'" @click="exportPage(false)">导出为 Markdown（.md）</button>
               <button v-if="hasChildren && page.myRole !== 'reader'" @click="exportPage(true)">导出本页及子页面（.zip）</button>
               <button v-if="page.myRole !== 'reader'" @click="transferMenu = false; importOpen = true">导入 Markdown 为子页面</button>
+            </div>
+          </div>
+          <div v-if="canModify" ref="modeMenu" class="menu-anchor mode-anchor">
+            <button type="button" class="btn small mode-button" :class="{ reading: readMode }"
+                    :aria-expanded="modeMenuOpen" @click="modeMenuOpen = !modeMenuOpen">
+              <span>{{ readMode ? '📖 阅读' : '✏️ 编辑' }}</span><span class="mode-caret">▾</span>
+            </button>
+            <div v-if="modeMenuOpen" class="menu-popover mode-popover">
+              <button type="button" :class="{ on: !readMode }" @click="setMode('edit')">✏️ 编辑</button>
+              <button type="button" :class="{ on: readMode }" @click="setMode('read')">📖 阅读</button>
             </div>
           </div>
           <button v-if="page.myRole !== 'reader'" class="btn small" @click="createPage(router, page.spaceId, page.id)">＋ 子页面</button>
