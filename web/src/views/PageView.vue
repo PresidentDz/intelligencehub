@@ -74,6 +74,77 @@ const readerNames = computed(() => readers.value.map((reader) => reader.name).jo
 const readersOpen = ref(false)
 const readerMenu = ref<HTMLElement | null>(null)
 
+/** The small profile card opened by clicking an @mention in the article. */
+interface MentionProfile {
+  id: number
+  username: string
+  name: string
+  department: string | null
+}
+interface MentionCard {
+  id: number
+  /** Name from the document, shown while the profile loads. */
+  name: string
+  /** Position in the article's scrolling coordinate space. */
+  top: number
+  left: number
+}
+const MENTION_CARD_WIDTH = 264
+/** Roughly the rendered height; used to decide whether the card fits below the mention. */
+const MENTION_CARD_HEIGHT = 150
+const mentionCard = ref<MentionCard | null>(null)
+const mentionProfile = ref<MentionProfile | null>(null)
+const mentionLoading = ref(false)
+
+function closeMentionCard() {
+  mentionCard.value = null
+  mentionProfile.value = null
+  mentionLoading.value = false
+}
+
+function avatarText(name: string): string {
+  return (name || '?').trim().slice(0, 1)
+}
+
+/** Clicking an @mention opens the person's card right under the mention, never off-screen. */
+function onMentionClick(mention: { id: number; name: string; rect: { top: number; bottom: number; left: number; right: number } }) {
+  const scroll = scrollRef.value
+  if (!scroll) return
+  const box = scroll.getBoundingClientRect()
+  const left = Math.min(
+    Math.max(8, mention.rect.left - box.left + scroll.scrollLeft),
+    Math.max(8, box.width - MENTION_CARD_WIDTH - 8),
+  )
+  const top = mention.rect.bottom - box.top + scroll.scrollTop + 6
+  // Flip above the mention when there is no room below in the viewport, since scrolling
+  // would dismiss the card.
+  const placeAbove = window.innerHeight - mention.rect.bottom < MENTION_CARD_HEIGHT + 12 &&
+    mention.rect.top > MENTION_CARD_HEIGHT + 12
+  mentionCard.value = {
+    id: mention.id,
+    name: mention.name,
+    top: placeAbove ? mention.rect.top - box.top + scroll.scrollTop - 6 - MENTION_CARD_HEIGHT : top,
+    left,
+  }
+  mentionProfile.value = null
+  mentionLoading.value = true
+  void loadMentionProfile(mention.id)
+}
+
+async function loadMentionProfile(id: number) {
+  try {
+    const data = await api.get<{ user: MentionProfile }>(`/auth/users/${id}`)
+    if (mentionCard.value?.id === id) mentionProfile.value = data.user
+  } catch (e) {
+    if (mentionCard.value?.id === id) {
+      closeMentionCard()
+      toast(errorMessage(e), 'error')
+    }
+  } finally {
+    if (mentionCard.value?.id === id) mentionLoading.value = false
+  }
+}
+
 /** Editors can view the article in a clean read-only mode; the choice sticks across pages. */
 const READ_MODE_KEY = 'kb.page-mode'
 const readMode = ref(localStorage.getItem(READ_MODE_KEY) === 'read')
@@ -87,6 +158,10 @@ function onDocumentPointerDown(event: PointerEvent) {
   }
   if (modeMenuOpen.value && modeMenu.value && !modeMenu.value.contains(target)) {
     modeMenuOpen.value = false
+  }
+  // A click on another @mention replaces the card; anywhere else dismisses it.
+  if (mentionCard.value && !(target instanceof Element && (target.closest('[data-mention-id]') || target.closest('.mention-card')))) {
+    closeMentionCard()
   }
 }
 let presenceTimer: ReturnType<typeof setInterval> | undefined
@@ -342,6 +417,7 @@ async function syncFromServer() {
       // Someone else edited the article: swap the body without moving this reader. Tiptap
       // replaces the document (and may scroll a focused selection into view), so the block
       // that was under the reading line is put back at the same viewport offset.
+      closeMentionCard()
       const anchor = captureScrollAnchor()
       content.value = remoteContent
       refreshHeadings()
@@ -660,6 +736,7 @@ function updateScrollState() {
 }
 
 function onPageScroll() {
+  closeMentionCard()
   updateSelectionTop()
   scheduleCursorMarks()
   if (scrollFrame) return
@@ -891,6 +968,21 @@ onBeforeRouteLeave(async () => {
              :style="{ top: mark.top + 'px', left: mark.left + 'px', height: mark.height + 'px', background: mark.color }">
           <span class="remote-cursor-name" :style="{ background: mark.color }">{{ mark.name }}</span>
         </div>
+        <div v-if="mentionCard" class="mention-card" role="dialog" aria-label="成员信息"
+             :style="{ top: mentionCard.top + 'px', left: mentionCard.left + 'px' }">
+          <div class="mention-card-head">
+            <span class="mention-card-avatar" aria-hidden="true">{{ avatarText(mentionProfile?.name || mentionCard.name) }}</span>
+            <div class="mention-card-title">
+              <strong class="ellipsis">{{ mentionProfile?.name || mentionCard.name }}</strong>
+              <span class="muted ellipsis">{{ mentionProfile?.department || '未设置部门' }}</span>
+            </div>
+          </div>
+          <div v-if="mentionProfile" class="mention-card-fields">
+            <div class="mention-card-field"><span>账号</span><b class="ellipsis">{{ mentionProfile.username }}</b></div>
+            <div class="mention-card-field"><span>部门</span><b class="ellipsis">{{ mentionProfile.department || '未设置' }}</b></div>
+          </div>
+          <p v-else class="mention-card-loading muted">{{ mentionLoading ? '加载中…' : '' }}</p>
+        </div>
         <article class="doc">
           <div class="doc-icon-row">
             <button class="doc-icon" :class="{ empty: !icon }" :disabled="!canEdit" @click="iconPicker = !iconPicker">
@@ -905,7 +997,7 @@ onBeforeRouteLeave(async () => {
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
           <p class="doc-meta muted tiny">{{ page.createdBy }} 创建于 {{ fullTime(page.createdAt) }} · {{ page.updatedBy }} 最后编辑</p>
           <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
-                       @update="onContent" @cursor="onCursor" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
+                       @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />
         </article>

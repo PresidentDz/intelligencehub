@@ -33,6 +33,12 @@ const emit = defineEmits<{
   commentClick: [commentId: number]
   /** Where this person is editing, so other readers can draw their caret. */
   cursor: [cursor: { blockIndex: number; offset: number } | null]
+  /** A click on an @mention, so the article can show that person's profile card. */
+  mentionClick: [mention: {
+    id: number
+    name: string
+    rect: { top: number; bottom: number; left: number; right: number }
+  }]
 }>()
 
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
@@ -352,6 +358,19 @@ const editor = useEditor({
       const eventTarget = event.target
       const target = eventTarget instanceof Element ? eventTarget : eventTarget instanceof Node ? eventTarget.parentElement : null
       if (!target) return false
+      const mention = target.closest<HTMLElement>('[data-mention-id]')
+      if (mention) {
+        const id = Number(mention.getAttribute('data-mention-id'))
+        if (Number.isInteger(id) && id > 0) {
+          const rect = mention.getBoundingClientRect()
+          emit('mentionClick', {
+            id,
+            name: mention.getAttribute('data-mention-name') || (mention.textContent ?? '').replace(/^@/, ''),
+            rect: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
+          })
+        }
+        return false
+      }
       const marker = target.closest<HTMLElement>('[data-comment-id]')
       if (!marker) return false
       const commentId = Number(marker.dataset.commentId)
