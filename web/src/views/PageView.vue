@@ -8,6 +8,7 @@ import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHea
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
+import { mergeArticle, mergeTitle } from '../editor/mergeContent'
 import CommentPanel from '../components/CommentPanel.vue'
 import HistoryPanel from '../components/HistoryPanel.vue'
 import TocPanel from '../components/TocPanel.vue'
@@ -21,6 +22,12 @@ const router = useRouter()
 const route = useRoute()
 const auth = useAuth()
 const SAVE_DELAY = 800
+/** While the user types without pausing, still persist at least this often. */
+const MAX_SAVE_DELAY = 3000
+/** How many times a conflicted save is rebased onto the latest version before giving up. */
+const MERGE_ATTEMPTS = 3
+/** How often an open page checks whether someone else saved it. */
+const LIVE_SYNC_MS = 2000
 
 const page = ref<PageDetail | null>(null)
 const loadError = ref('')
@@ -59,7 +66,15 @@ const hasChildren = computed(() => spaces.pages.some((p) => p.parentId === Numbe
 
 /** Everyone whose open tab is currently heartbeating this page (including this user). */
 const readers = ref<PageReader[]>([])
-const otherReaders = computed(() => readers.value.filter((reader) => reader.id !== auth.user?.id))
+const readerNames = computed(() => readers.value.map((reader) => reader.name).join('、'))
+const readersOpen = ref(false)
+const readerMenu = ref<HTMLElement | null>(null)
+
+function onDocumentPointerDown(event: PointerEvent) {
+  if (readersOpen.value && readerMenu.value && !readerMenu.value.contains(event.target as Node)) {
+    readersOpen.value = false
+  }
+}
 let presenceTimer: ReturnType<typeof setInterval> | undefined
 
 /**
@@ -77,13 +92,68 @@ async function heartbeat() {
 }
 
 function onVisibilityChange() {
-  if (document.visibilityState === 'visible') void heartbeat()
+  if (document.visibilityState === 'visible') {
+    void heartbeat()
+    void syncFromServer()
+  } else if (status.value === 'dirty' || status.value === 'error') void save()
 }
 
 function stopPresence() {
   clearInterval(presenceTimer)
   presenceTimer = undefined
   void api.del<{ ok: boolean }>(`/pages/${props.pageId}/presence`).catch(() => {})
+}
+
+interface PageState {
+  changed: boolean
+  revision: number
+  title?: string
+  icon?: string
+  content?: string
+  updatedAt?: string
+  updatedBy?: string
+}
+
+let syncTimer: ReturnType<typeof setInterval> | undefined
+let syncing = false
+
+/**
+ * Pulls edits another person just saved. A clean tab takes the new body immediately; a tab
+ * with unsaved edits keeps them — its next autosave conflicts and is rebased onto the new
+ * version, so the other person's change appears there too.
+ */
+async function syncFromServer() {
+  if (syncing || !page.value || document.visibilityState !== 'visible') return
+  syncing = true
+  try {
+    const state = await api.get<PageState>(`/pages/${props.pageId}/state?revision=${page.value.revision}`)
+    if (!state.changed || !page.value || state.revision <= page.value.revision) return
+    if (status.value !== 'saved') return
+    const remoteContent = state.content ?? ''
+    const remoteTitle = state.title ?? ''
+    page.value.revision = state.revision
+    page.value.updatedAt = state.updatedAt ?? page.value.updatedAt
+    page.value.updatedBy = state.updatedBy ?? page.value.updatedBy
+    baseContent = remoteContent
+    baseTitle = remoteTitle
+    if (remoteContent !== content.value) {
+      content.value = remoteContent
+      refreshHeadings()
+    }
+    if (remoteTitle !== title.value) {
+      title.value = remoteTitle
+      spaces.patchPage(Number(props.pageId), { title: remoteTitle })
+      document.title = `${remoteTitle || '无标题'} · 知序`
+    }
+    if ((state.icon ?? '') !== icon.value) {
+      icon.value = state.icon ?? ''
+      spaces.patchPage(Number(props.pageId), { icon: icon.value })
+    }
+  } catch {
+    // Best-effort: the next poll retries.
+  } finally {
+    syncing = false
+  }
 }
 
 function onCommentSelection(anchor: TextAnchor) {
@@ -160,6 +230,10 @@ const statusText = computed(() => ({
 
 let timer: ReturnType<typeof setTimeout> | undefined
 let inFlight: Promise<void> | null = null
+/** Content and title as last acknowledged by the server; the base for a three-way merge. */
+let baseContent = ''
+let baseTitle = ''
+let dirtySince: number | null = null
 
 async function load() {
   try {
@@ -172,6 +246,8 @@ async function load() {
     title.value = data.page.title
     icon.value = data.page.icon
     content.value = data.page.content
+    baseContent = data.page.content
+    baseTitle = data.page.title
     refreshHeadings()
     commentAnchors.value = []
     try {
@@ -224,8 +300,12 @@ watch(() => route.query.mention, () => {
 function schedule() {
   if (!canEdit.value) return
   status.value = 'dirty'
+  dirtySince ??= Date.now()
   clearTimeout(timer)
-  timer = setTimeout(save, SAVE_DELAY)
+  // Save shortly after typing stops, but never let a continuous stream of edits postpone
+  // persistence past MAX_SAVE_DELAY.
+  const untilMax = dirtySince + MAX_SAVE_DELAY - Date.now()
+  timer = setTimeout(save, Math.max(0, Math.min(SAVE_DELAY, untilMax)))
 }
 
 /** Saves the latest local state. Calls made while a save is running chain after it. */
@@ -237,30 +317,80 @@ async function save(): Promise<void> {
     return
   }
   if (!page.value || (status.value !== 'dirty' && status.value !== 'error')) return
-  const body = { title: title.value.trim(), icon: icon.value, content: content.value, revision: page.value.revision }
+  dirtySince = null
   status.value = 'saving'
-  inFlight = (async () => {
-    try {
-      const res = await api.put<{ revision: number; updatedAt: string }>(`/pages/${props.pageId}`, body)
-      page.value!.revision = res.revision
-      page.value!.updatedAt = res.updatedAt
-      // Edits typed while saving keep the page dirty and trigger another save.
-      const changed = body.title !== title.value.trim() || body.icon !== icon.value || body.content !== content.value
-      status.value = changed ? 'dirty' : 'saved'
-      if (changed) timer = setTimeout(save, SAVE_DELAY)
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        status.value = 'conflict'
-      } else {
-        status.value = 'error'
-        toast(errorMessage(e), 'error')
-        timer = setTimeout(save, 5000)
-      }
-    } finally {
-      inFlight = null
-    }
-  })()
+  inFlight = performSave()
   await inFlight
+}
+
+/**
+ * Saves until the server accepts the content. A 409 means someone else saved meanwhile, so
+ * the local edits are rebased onto their version and saved again instead of being dropped.
+ */
+async function performSave(): Promise<void> {
+  try {
+    for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
+      const body = {
+        title: title.value.trim(),
+        icon: icon.value,
+        content: content.value,
+        revision: page.value!.revision,
+      }
+      try {
+        const res = await api.put<{ revision: number; updatedAt: string }>(`/pages/${props.pageId}`, body)
+        page.value!.revision = res.revision
+        page.value!.updatedAt = res.updatedAt
+        baseTitle = body.title
+        baseContent = body.content
+        // Edits typed while saving keep the page dirty and trigger another save.
+        const changed = body.title !== title.value.trim() || body.icon !== icon.value || body.content !== content.value
+        if (changed) schedule()
+        else status.value = 'saved'
+        return
+      } catch (e) {
+        if (!(e instanceof ApiError && e.status === 409)) throw e
+        if (attempt === MERGE_ATTEMPTS - 1 || !(await rebaseOntoLatest())) {
+          status.value = 'conflict'
+          return
+        }
+      }
+    }
+  } catch (e) {
+    status.value = 'error'
+    toast(errorMessage(e), 'error')
+    timer = setTimeout(save, 5000)
+  } finally {
+    inFlight = null
+  }
+}
+
+/**
+ * Fetches the version that won the race and merges this tab's edits into it. Different blocks
+ * are all kept; only a block changed by both sides resolves in favour of this tab (the other
+ * version is already stored in history). Returns false when the fetch fails.
+ */
+async function rebaseOntoLatest(): Promise<boolean> {
+  try {
+    const data = await api.get<{ page: PageDetail }>(`/pages/${props.pageId}`)
+    const localContent = content.value
+    const localTitle = title.value.trim()
+    const merged = mergeArticle(baseContent, localContent, data.page.content)
+    const mergedTitle = mergeTitle(baseTitle, localTitle, data.page.title)
+    page.value!.revision = data.page.revision
+    page.value!.updatedAt = data.page.updatedAt
+    if (merged.content !== content.value) content.value = merged.content
+    if (mergedTitle !== title.value) {
+      title.value = mergedTitle
+      spaces.patchPage(Number(props.pageId), { title: mergedTitle })
+    }
+    // The next attempt assumes the fetched revision and its body as the merge base.
+    baseContent = data.page.content
+    baseTitle = data.page.title
+    if (merged.conflicts) toast('已合并其他人的修改；同一段落的冲突保留了你的版本')
+    return true
+  } catch {
+    return false
+  }
 }
 
 function onTitle(e: Event) {
@@ -417,13 +547,17 @@ onMounted(() => {
   load()
   window.addEventListener('beforeunload', beforeUnload)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  document.addEventListener('pointerdown', onDocumentPointerDown)
   void heartbeat()
   presenceTimer = setInterval(() => void heartbeat(), 10_000)
+  syncTimer = setInterval(() => void syncFromServer(), LIVE_SYNC_MS)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  document.removeEventListener('pointerdown', onDocumentPointerDown)
   stopPresence()
+  clearInterval(syncTimer)
   clearTimeout(timer)
   clearTimeout(flashTimer)
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
@@ -449,6 +583,23 @@ onBeforeRouteLeave(async () => {
           <span class="crumb-sep">&gt;</span><span>{{ title || '无标题' }}</span>
         </nav>
         <div class="header-actions">
+          <div v-if="readers.length > 1" ref="readerMenu" class="reader-menu">
+            <button type="button" class="reader-stack" :title="`${readerNames} 正在阅读这篇文章`"
+                    :aria-expanded="readersOpen" @click="readersOpen = !readersOpen">
+              <span v-for="reader in readers" :key="reader.id" class="avatar small reader-avatar"
+                    :title="reader.department ? `${reader.name} · ${reader.department}` : reader.name">{{ reader.name.slice(0, 1) }}</span>
+            </button>
+            <div v-if="readersOpen" class="reader-popover">
+              <p class="reader-popover-head">{{ readers.length }} 人正在阅读</p>
+              <div v-for="reader in readers" :key="reader.id" class="reader-popover-item">
+                <span class="avatar small">{{ reader.name.slice(0, 1) }}</span>
+                <span class="reader-popover-info">
+                  <strong>{{ reader.name }}<em v-if="reader.id === auth.user?.id">（你）</em></strong>
+                  <small v-if="reader.department">{{ reader.department }}</small>
+                </span>
+              </div>
+            </div>
+          </div>
           <span class="save-status" :class="status" :title="fullTime(page.updatedAt)">{{ statusText }}</span>
           <span v-if="page.myRole === 'reader'" class="badge">{{ SPACE_ROLE_LABEL.reader }}</span>
           <button class="icon-btn" :title="page.favorite ? '取消收藏' : '收藏'" @click="toggleFavorite">{{ page.favorite ? '⭐' : '☆' }}</button>
@@ -491,14 +642,6 @@ onBeforeRouteLeave(async () => {
           <textarea class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
           <p class="doc-meta muted tiny">{{ page.createdBy }} 创建于 {{ fullTime(page.createdAt) }} · {{ page.updatedBy }} 最后编辑</p>
-          <p v-if="otherReaders.length" class="doc-presence">
-            <span class="presence-dot" aria-hidden="true"></span>
-            <span>{{ otherReaders.length }} 人正在阅读</span>
-            <span v-for="reader in otherReaders" :key="reader.id" class="presence-reader"
-                  :title="reader.department ? `${reader.name} · ${reader.department}` : reader.name">
-              <span class="avatar tiny" aria-hidden="true">{{ reader.name.slice(0, 1) }}</span>{{ reader.name }}
-            </span>
-          </p>
           <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
                        @update="onContent" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
