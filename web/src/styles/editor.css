@@ -49,6 +49,13 @@
   background-color: rgba(51, 112, 255, 0.2);
   animation: toc-flash 2s ease-out forwards;
 }
+/* Another person's caret while they edit; positioned in the scrolling article's coordinates. */
+.remote-cursor { position: absolute; z-index: 3; width: 2px; border-radius: 1px; pointer-events: none; }
+.remote-cursor-name {
+  position: absolute; bottom: 100%; left: -2px; padding: 0 5px; border-radius: 4px 4px 4px 0;
+  color: #fff; font-size: 11px; font-weight: 500; line-height: 16px; white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+}
 @keyframes toc-flash {
   0% { background-color: rgba(51, 112, 255, 0.2); }
   85% { background-color: rgba(51, 112, 255, 0.2); }
