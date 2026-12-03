@@ -86,6 +86,15 @@ public class AuthController {
         return Map.of("users", users);
     }
 
+    /** Profile data for the card shown when an @mention in an article is clicked. */
+    @GetMapping("/users/{id}")
+    Map<String, Object> directoryUser(@PathVariable int id) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT u.id,u.username,u.name,u.department FROM users u WHERE u.id=? AND u.active=1", id);
+        if (rows.isEmpty()) throw ApiException.notFound("用户不存在或已停用");
+        return Map.of("user", rows.get(0));
+    }
+
     private static String cookie(String value, int maxAge, HttpServletRequest request) {
         boolean secure = request.isSecure() || "https".equalsIgnoreCase(request.getHeader("X-Forwarded-Proto"));
         return AuthService.COOKIE + "=" + value + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" + maxAge + (secure ? "; Secure" : "");
