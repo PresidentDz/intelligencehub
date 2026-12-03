@@ -67,6 +67,9 @@ export interface PageReader {
   id: number
   name: string
   department: string
+  /** Caret block/offset while this reader is editing; null in read mode. */
+  cursorBlock?: number | null
+  cursorOffset?: number | null
 }
 
 export interface NotificationItem {

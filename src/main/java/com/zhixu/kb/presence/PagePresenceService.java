@@ -25,22 +25,47 @@ public class PagePresenceService {
         this.jdbc = jdbc;
     }
 
+    /** Caret position inside the article: top-level block index and character offset in it. */
+    public record Cursor(int blockIndex, int offset) {}
+
     /** Records that {@code userId} is viewing the page and returns everyone still viewing it. */
     public Map<String, Object> touch(int pageId, int userId) {
         jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen) VALUES(?,?,CURRENT_TIMESTAMP)" +
                 " ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP", pageId, userId);
         jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
-        List<Map<String, Object>> readers = readers(pageId);
-        return Map.of("readers", readers, "count", readers.size());
+        return result(readers(pageId));
+    }
+
+    /** Heartbeat plus the caret position, so readers can draw this person's cursor. */
+    public Map<String, Object> touchCursor(int pageId, int userId, Cursor cursor) {
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,cursor_block,cursor_offset)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,?,?)" +
+                        " ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
+                        " cursor_block=VALUES(cursor_block),cursor_offset=VALUES(cursor_offset)",
+                pageId, userId, cursor.blockIndex(), cursor.offset());
+        jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
+        return result(readers(pageId));
+    }
+
+    /** Removes the caret while keeping the person in the reader list (read mode, blur, leave). */
+    public Map<String, Object> clearCursor(int pageId, int userId) {
+        jdbc.update("UPDATE page_presence SET cursor_block=NULL,cursor_offset=NULL WHERE page_id=? AND user_id=?",
+                pageId, userId);
+        return result(readers(pageId));
     }
 
     /** Everyone still viewing the page. Read-only; does not refresh the caller's last_seen. */
     public List<Map<String, Object>> readers(int pageId) {
         return jdbc.queryForList(
-                "SELECT u.id,u.name,u.department FROM page_presence p JOIN users u ON u.id=p.user_id" +
+                "SELECT u.id,u.name,u.department,p.cursor_block cursorBlock,p.cursor_offset cursorOffset" +
+                        " FROM page_presence p JOIN users u ON u.id=p.user_id" +
                         " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
                         " ORDER BY p.last_seen DESC, u.name",
                 pageId);
+    }
+
+    private static Map<String, Object> result(List<Map<String, Object>> readers) {
+        return Map.of("readers", readers, "count", readers.size());
     }
 
     /** Best-effort removal when a client closes or navigates away from the page. */

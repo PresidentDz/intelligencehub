@@ -27,7 +27,13 @@ const props = withDefaults(defineProps<{
   /** Read-only previews (version history) should not offer the comment action. */
   commentable?: boolean
 }>(), { commentable: true })
-const emit = defineEmits<{ update: [html: string]; commentSelection: [anchor: TextAnchor]; commentClick: [commentId: number] }>()
+const emit = defineEmits<{
+  update: [html: string]
+  commentSelection: [anchor: TextAnchor]
+  commentClick: [commentId: number]
+  /** Where this person is editing, so other readers can draw their caret. */
+  cursor: [cursor: { blockIndex: number; offset: number } | null]
+}>()
 
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
 
@@ -292,6 +298,40 @@ const cellClickHandlers = {
   },
 }
 
+/**
+ * Shares the caret as a top-level block index plus a character offset, which stays stable
+ * across the small serialisation differences between clients. Only an editable, focused
+ * editor broadcasts a cursor; read mode and blur clear it.
+ */
+let suppressCursor = false
+
+function emitCursor() {
+  if (suppressCursor) return
+  const current = editor.value
+  if (!current || !props.editable || !current.view.hasFocus()) {
+    emit('cursor', null)
+    return
+  }
+  const { doc, selection } = current.state
+  const from = selection.from
+  let blockIndex = -1
+  let blockStart = 0
+  doc.forEach((node, offset, index) => {
+    if (blockIndex < 0 && from >= offset && from < offset + node.nodeSize) {
+      blockIndex = index
+      blockStart = offset
+    }
+  })
+  if (blockIndex < 0) {
+    emit('cursor', null)
+    return
+  }
+  // Empty separators keep this equal to the number of characters before the caret in the
+  // block's rendered text nodes, which is what the reader side walks.
+  const offset = doc.textBetween(blockStart + 1, from, '', '').length
+  emit('cursor', { blockIndex, offset })
+}
+
 const editor = useEditor({
   content: props.content,
   editable: props.editable,
@@ -335,7 +375,11 @@ const editor = useEditor({
   onUpdate: ({ editor }) => {
     emit('update', editor.getHTML())
     markMyMentions()
+    emitCursor()
   },
+  onSelectionUpdate: () => emitCursor(),
+  onFocus: () => emitCursor(),
+  onBlur: () => emit('cursor', null),
   onCreate: ({ editor }) => {
     editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? []))
     markMyMentions()
@@ -411,17 +455,27 @@ function tableVirtualElement() {
   }
 }
 
-watch(() => props.editable, (value) => editor.value?.setEditable(value))
+watch(() => props.editable, (value) => {
+  editor.value?.setEditable(value)
+  if (!value) emit('cursor', null)
+  else emitCursor()
+})
 watch(() => props.commentAnchors, (anchors) => {
   if (editor.value) editor.value.view.dispatch(editor.value.state.tr.setMeta(commentAnchorsKey, anchors ?? []))
 }, { deep: true })
 
-// Content is replaced from outside only when another version is loaded (restore, reload).
+// Content is replaced from outside only when another version is loaded (restore, reload, live sync).
 watch(() => props.content, (html) => {
   if (editor.value && html !== editor.value.getHTML()) {
-    editor.value.commands.setContent(html, { emitUpdate: false })
-    editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
-    markMyMentions()
+    // The replacement resets the selection; do not broadcast that as a caret move.
+    suppressCursor = true
+    try {
+      editor.value.commands.setContent(html, { emitUpdate: false })
+      editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
+      markMyMentions()
+    } finally {
+      queueMicrotask(() => { suppressCursor = false })
+    }
   }
 })
 

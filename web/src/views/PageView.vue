@@ -66,6 +66,10 @@ const hasChildren = computed(() => spaces.pages.some((p) => p.parentId === Numbe
 
 /** Everyone whose open tab is currently heartbeating this page (including this user). */
 const readers = ref<PageReader[]>([])
+/** At most this many avatars are drawn; the rest collapse into a count bubble. */
+const READER_AVATAR_LIMIT = 5
+const visibleReaders = computed(() => readers.value.slice(0, READER_AVATAR_LIMIT))
+const hiddenReaderCount = computed(() => Math.max(0, readers.value.length - READER_AVATAR_LIMIT))
 const readerNames = computed(() => readers.value.map((reader) => reader.name).join('、'))
 const readersOpen = ref(false)
 const readerMenu = ref<HTMLElement | null>(null)
@@ -87,6 +91,16 @@ function onDocumentPointerDown(event: PointerEvent) {
 }
 let presenceTimer: ReturnType<typeof setInterval> | undefined
 
+type CursorPosition = { blockIndex: number; offset: number }
+/** Caret this tab last announced; null in read mode / after blur. */
+let currentCursor: CursorPosition | null = null
+let pendingCursor: CursorPosition | null = null
+let cursorTimer: ReturnType<typeof setTimeout> | undefined
+let lastCursorKey = ''
+let lastCursorAt = 0
+/** Selection changes can be very frequent; share at most this often. */
+const CURSOR_THROTTLE_MS = 350
+
 /**
  * Presence is best-effort: a failed beat must never interrupt reading or editing. Refreshing
  * on every beat also picks up people who just opened or closed the page.
@@ -94,10 +108,44 @@ let presenceTimer: ReturnType<typeof setInterval> | undefined
 async function heartbeat() {
   if (document.visibilityState !== 'visible') return
   try {
-    const data = await api.post<{ readers: PageReader[] }>(`/pages/${props.pageId}/presence`)
+    const data = await api.post<{ readers: PageReader[] }>(`/pages/${props.pageId}/presence`, { cursor: currentCursor })
     readers.value = data.readers
   } catch {
     // Ignore: the next beat retries.
+  }
+}
+
+/** A throttled caret update; readers draw it next to the editor's name. */
+function onCursor(cursor: CursorPosition | null) {
+  currentCursor = cursor
+  pendingCursor = cursor
+  const key = cursor ? `${cursor.blockIndex}:${cursor.offset}` : 'none'
+  if (key === lastCursorKey) return
+  if (!cursor) {
+    clearTimeout(cursorTimer)
+    cursorTimer = undefined
+    void sendCursor(null)
+    return
+  }
+  const delay = Math.max(0, CURSOR_THROTTLE_MS - (Date.now() - lastCursorAt))
+  if (!cursorTimer) {
+    cursorTimer = setTimeout(() => {
+      cursorTimer = undefined
+      void sendCursor(pendingCursor)
+    }, delay)
+  }
+}
+
+async function sendCursor(cursor: CursorPosition | null) {
+  const key = cursor ? `${cursor.blockIndex}:${cursor.offset}` : 'none'
+  if (key === lastCursorKey) return
+  lastCursorKey = key
+  lastCursorAt = Date.now()
+  try {
+    const data = await api.post<{ readers: PageReader[] }>(`/pages/${props.pageId}/presence`, { cursor })
+    if (data.readers) readers.value = data.readers
+  } catch {
+    lastCursorKey = '' // retry with the next selection change or heartbeat
   }
 }
 
@@ -129,6 +177,147 @@ interface PageState {
 let syncTimer: ReturnType<typeof setInterval> | undefined
 let syncing = false
 
+interface ScrollAnchor {
+  /** Scroll offset at capture time, used when the anchor block itself was rewritten. */
+  scrollTop: number
+  /** Position of the topmost visible block relative to the scroll viewport. */
+  top?: number
+  index?: number
+  text?: string
+}
+
+/** Remembers the block the reader is looking at, so a remote update does not move it. */
+function captureScrollAnchor(): ScrollAnchor {
+  const scroll = scrollRef.value
+  const doc = scroll?.querySelector('.doc-body')
+  const scrollTop = scroll?.scrollTop ?? 0
+  if (!scroll || !doc) return { scrollTop }
+  const boxTop = scroll.getBoundingClientRect().top
+  const children = Array.from(doc.children)
+  for (let index = 0; index < children.length; index++) {
+    const rect = children[index].getBoundingClientRect()
+    if (rect.bottom > boxTop) {
+      return {
+        scrollTop,
+        top: rect.top - boxTop,
+        index,
+        text: (children[index].textContent || '').trim().slice(0, 80),
+      }
+    }
+  }
+  return { scrollTop }
+}
+
+/** Puts the captured block back at the same viewport offset after the body was replaced. */
+function restoreScrollAnchor(saved: ScrollAnchor) {
+  const scroll = scrollRef.value
+  if (!scroll) return
+  const doc = scroll.querySelector('.doc-body')
+  const children = doc ? Array.from(doc.children) : []
+  let target: Element | undefined
+  if (saved.text != null && saved.index != null) {
+    // Prefer the same passage; if it was edited, fall back to the same position in the document.
+    let bestDistance = Number.POSITIVE_INFINITY
+    children.forEach((element, index) => {
+      if ((element.textContent || '').trim().slice(0, 80) !== saved.text) return
+      const distance = Math.abs(index - saved.index!)
+      if (distance < bestDistance) {
+        bestDistance = distance
+        target = element
+      }
+    })
+    if (!target) target = children[saved.index]
+  }
+  if (target && saved.top != null) {
+    const boxTop = scroll.getBoundingClientRect().top
+    scroll.scrollTop += target.getBoundingClientRect().top - boxTop - saved.top
+  } else {
+    scroll.scrollTop = saved.scrollTop
+  }
+}
+
+const CURSOR_COLORS = ['#3370ff', '#f54a45', '#2ea121', '#de7802', '#7f3bf5', '#0e9fa9']
+
+interface CursorMark {
+  id: number
+  name: string
+  color: string
+  top: number
+  left: number
+  height: number
+}
+
+/** Other editors' carets, positioned in the article's scrolling coordinate space. */
+const cursorMarks = ref<CursorMark[]>([])
+let cursorFrame = 0
+
+function cursorColor(id: number): string {
+  return CURSOR_COLORS[Math.abs(id) % CURSOR_COLORS.length]
+}
+
+/** A collapsed range at the Nth character of a top-level block, matching the editor's offset. */
+function cursorRangeAt(block: Element, offset: number): Range | null {
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT)
+  let remaining = Math.max(0, offset)
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node as Text
+    if (remaining <= text.data.length) {
+      const range = document.createRange()
+      range.setStart(text, remaining)
+      range.collapse(true)
+      return range
+    }
+    remaining -= text.data.length
+  }
+  const range = document.createRange()
+  range.selectNodeContents(block)
+  range.collapse(false)
+  return range
+}
+
+function scheduleCursorMarks() {
+  if (cursorFrame) return
+  cursorFrame = requestAnimationFrame(() => {
+    cursorFrame = 0
+    updateCursorMarks()
+  })
+}
+
+function updateCursorMarks() {
+  const scroll = scrollRef.value
+  const doc = scroll?.querySelector('.doc-body')
+  if (!scroll || !doc) {
+    if (cursorMarks.value.length) cursorMarks.value = []
+    return
+  }
+  const box = scroll.getBoundingClientRect()
+  const marks: CursorMark[] = []
+  for (const reader of readers.value) {
+    if (reader.id === auth.user?.id) continue
+    if (reader.cursorBlock == null || reader.cursorOffset == null) continue
+    const block = doc.children[reader.cursorBlock]
+    if (!block) continue
+    const caret = cursorRangeAt(block, reader.cursorOffset)?.getBoundingClientRect()
+    const blockRect = block.getBoundingClientRect()
+    // A folded heading hides its section; do not draw that caret at the top-left corner.
+    if (!blockRect.width && !blockRect.height) continue
+    const rect = caret && (caret.width > 0 || caret.height > 0) ? caret : blockRect
+    marks.push({
+      id: reader.id,
+      name: reader.name,
+      color: cursorColor(reader.id),
+      top: rect.top - box.top + scroll.scrollTop,
+      left: rect.left - box.left + scroll.scrollLeft,
+      height: Math.max(caret?.height ?? 0, 16),
+    })
+  }
+  cursorMarks.value = marks
+}
+
+watch(readers, scheduleCursorMarks, { deep: true })
+// Opening a side panel narrows the article; caret overlays must follow.
+watch(panel, () => nextTick().then(scheduleCursorMarks))
+
 /**
  * Pulls edits another person just saved. A clean tab takes the new body immediately; a tab
  * with unsaved edits keeps them — its next autosave conflicts and is rebased onto the new
@@ -150,8 +339,15 @@ async function syncFromServer() {
     baseContent = remoteContent
     baseTitle = remoteTitle
     if (remoteContent !== content.value) {
+      // Someone else edited the article: swap the body without moving this reader. Tiptap
+      // replaces the document (and may scroll a focused selection into view), so the block
+      // that was under the reading line is put back at the same viewport offset.
+      const anchor = captureScrollAnchor()
       content.value = remoteContent
       refreshHeadings()
+      await nextTick()
+      restoreScrollAnchor(anchor)
+      scheduleCursorMarks()
     }
     if (remoteTitle !== title.value) {
       title.value = remoteTitle
@@ -277,6 +473,7 @@ async function load() {
     activeHeading.value = -1
     await nextTick()
     updateScrollState()
+    scheduleCursorMarks()
     void revealMentionFromRoute()
   } catch (e) {
     loadError.value = errorMessage(e)
@@ -464,6 +661,7 @@ function updateScrollState() {
 
 function onPageScroll() {
   updateSelectionTop()
+  scheduleCursorMarks()
   if (scrollFrame) return
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = 0
@@ -588,6 +786,7 @@ onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   window.addEventListener('pagehide', onPageHide)
   window.addEventListener('pageshow', onPageShow)
+  window.addEventListener('resize', scheduleCursorMarks)
   document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   void heartbeat()
@@ -598,13 +797,16 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
   window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('pageshow', onPageShow)
+  window.removeEventListener('resize', scheduleCursorMarks)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   stopPresence()
   clearInterval(syncTimer)
   clearTimeout(timer)
   clearTimeout(flashTimer)
+  clearTimeout(cursorTimer)
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
+  if (cursorFrame) cancelAnimationFrame(cursorFrame)
   document.title = '知序 · 团队知识库'
 })
 onBeforeRouteLeave(async () => {
@@ -630,8 +832,10 @@ onBeforeRouteLeave(async () => {
           <div v-if="readers.length > 1" ref="readerMenu" class="reader-menu">
             <button type="button" class="reader-stack" :title="`${readerNames} 正在阅读这篇文章`"
                     :aria-expanded="readersOpen" @click="readersOpen = !readersOpen">
-              <span v-for="reader in readers" :key="reader.id" class="avatar small reader-avatar"
+              <span v-for="reader in visibleReaders" :key="reader.id" class="avatar small reader-avatar"
                     :title="reader.department ? `${reader.name} · ${reader.department}` : reader.name">{{ reader.name.slice(0, 1) }}</span>
+              <span v-if="hiddenReaderCount" class="avatar small reader-avatar reader-more"
+                    :title="`还有 ${hiddenReaderCount} 人正在阅读，点击查看全部`">+{{ hiddenReaderCount }}</span>
             </button>
             <div v-if="readersOpen" class="reader-popover">
               <p class="reader-popover-head">{{ readers.length }} 人正在阅读</p>
@@ -683,6 +887,10 @@ onBeforeRouteLeave(async () => {
         <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll">
         <div v-if="flashRect" :key="flashTick" class="toc-flash-overlay"
              :style="{ top: flashRect.top + 'px', left: flashRect.left + 'px', width: flashRect.width + 'px', height: flashRect.height + 'px' }" />
+        <div v-for="mark in cursorMarks" :key="mark.id" class="remote-cursor" aria-hidden="true"
+             :style="{ top: mark.top + 'px', left: mark.left + 'px', height: mark.height + 'px', background: mark.color }">
+          <span class="remote-cursor-name" :style="{ background: mark.color }">{{ mark.name }}</span>
+        </div>
         <article class="doc">
           <div class="doc-icon-row">
             <button class="doc-icon" :class="{ empty: !icon }" :disabled="!canEdit" @click="iconPicker = !iconPicker">
@@ -697,7 +905,7 @@ onBeforeRouteLeave(async () => {
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
           <p class="doc-meta muted tiny">{{ page.createdBy }} 创建于 {{ fullTime(page.createdAt) }} · {{ page.updatedBy }} 最后编辑</p>
           <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
-                       @update="onContent" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
+                       @update="onContent" @cursor="onCursor" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />
         </article>
