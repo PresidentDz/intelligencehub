@@ -137,8 +137,9 @@
 .doc-body td[data-text-align='left'], .doc-body th[data-text-align='left'] { text-align: left; }
 .doc-body .column-resize-handle { position: absolute; top: 0; right: -2px; bottom: 0; width: 4px; background: var(--primary); cursor: col-resize; }
 
-/* Inline @mention in the article: highlighted text only, no background pill. */
-.doc-body span[data-mention-id] { color: #1746d1; font-weight: 500; white-space: nowrap; }
+/* Inline @mention in the article: coloured text only. The mentioned person's own
+   mentions are the only ones set in bold, so that emphasis stays unmistakable. */
+.doc-body span[data-mention-id] { color: #1746d1; white-space: nowrap; }
 .doc-body span[data-mention-id].mention-me { font-weight: 700; color: #0f39b0; }
 /* Mention opened from a notification keeps a warm font colour until the reader leaves the page. */
 .doc-body span[data-mention-id].mention-pinned { color: #b35c00; font-weight: 600; }

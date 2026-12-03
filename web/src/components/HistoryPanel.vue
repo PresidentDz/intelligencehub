@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, ref } from 'vue'
 import { api, ApiError, errorMessage } from '../api'
 import type { Version } from '../types'
 import { fullTime, parseTime, toast } from '../utils'
+import { useAuth } from '../stores/auth'
 import BlockEditor from '../editor/BlockEditor.vue'
 import Modal from './Modal.vue'
 
@@ -13,6 +14,8 @@ const props = defineProps<{
   savePending: () => Promise<number>
 }>()
 const emit = defineEmits<{ close: []; restored: []; conflict: [] }>()
+
+const auth = useAuth()
 
 const COLLAPSED_AUTOS = 4
 
@@ -322,7 +325,7 @@ function closePreview() {
           <span class="version-banner-time">{{ fullTime(preview.updatedAt) }}</span>
         </div>
         <h1 class="preview-title">{{ preview.title || '无标题' }}</h1>
-        <BlockEditor :content="preview.content || ''" :editable="false" :commentable="false" />
+        <BlockEditor :content="preview.content || ''" :editable="false" :commentable="false" :current-user-id="auth.user?.id" />
       </div>
       <footer class="modal-foot version-preview-foot">
         <template v-if="confirmingRestore">
