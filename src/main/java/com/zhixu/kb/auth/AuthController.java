@@ -26,7 +26,10 @@ public class AuthController {
     @GetMapping("/me")
     Map<String, Object> me(HttpServletRequest request) {
         User user = auth.resolve(AuthInterceptor.token(request));
-        if (user == null) user = auth.resolveApiToken(AuthInterceptor.bearerToken(request));
+        if (user == null) {
+            AuthService.TokenAuth token = auth.resolveApiToken(AuthInterceptor.bearerToken(request));
+            if (token != null) user = token.user();
+        }
         Map<String, Object> result = new HashMap<>();
         result.put("user", user);
         return result;

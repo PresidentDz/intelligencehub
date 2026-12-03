@@ -14,6 +14,7 @@ export interface SyncResult {
   pulled: number
   pushed: number
   restored: number
+  moved: number
   trashed: number
   conflicts: string[]
   warnings: string[]
@@ -122,7 +123,7 @@ async function doSync(vault: string, options: { full?: boolean }): Promise<SyncR
   const config = await loadConfig(vault)
   const api = new ApiClient(config.server, config.token)
   const manifest = await loadManifest(vault, config)
-  const result: SyncResult = { pulled: 0, pushed: 0, restored: 0, trashed: 0, conflicts: [], warnings: [] }
+  const result: SyncResult = { pulled: 0, pushed: 0, restored: 0, moved: 0, trashed: 0, conflicts: [], warnings: [] }
 
   const manifestEmpty = Object.keys(manifest.pages).length === 0
   if (manifestEmpty) {
@@ -149,6 +150,28 @@ async function doSync(vault: string, options: { full?: boolean }): Promise<SyncR
     return page
   }
 
+  // A tracked file renamed by the user would otherwise look deleted, restoring a duplicate at
+  // the old path. Match untracked files back to their page by the front matter id instead.
+  let untrackedIds: Map<number, string> | null = null
+  const findRenamedLocal = async (pageId: number): Promise<string | null> => {
+    if (!untrackedIds) {
+      untrackedIds = new Map()
+      const trackedPaths = new Set(Object.values(manifest.pages).map((entry) => entry.path))
+      for (const relative of await listMarkdown(vault)) {
+        if (trackedPaths.has(relative)) continue
+        const raw = await fs.readFile(vaultPath(vault, relative), 'utf8').catch(() => null)
+        if (raw == null) continue
+        const { meta } = splitFrontMatter(raw.replace(/^﻿/, '').replace(/\r\n?/g, '\n'))
+        if (meta.id != null && manifest.pages[String(meta.id)] && !untrackedIds.has(meta.id)) {
+          untrackedIds.set(meta.id, relative)
+        }
+      }
+    }
+    const found = untrackedIds.get(pageId) ?? null
+    if (found) untrackedIds.delete(pageId)
+    return found
+  }
+
   for (const page of remote.pages) {
     const relative = paths.get(page.id)
     if (!relative) {
@@ -172,7 +195,18 @@ async function doSync(vault: string, options: { full?: boolean }): Promise<SyncR
       continue
     }
 
-    const local = await readLocalPage(vault, entry.path)
+    let local = await readLocalPage(vault, entry.path)
+    if (!local) {
+      const renamed = await findRenamedLocal(page.id)
+      if (renamed) {
+        local = await readLocalPage(vault, renamed)
+        if (local) {
+          result.warnings.push(`本地文件已重命名：${entry.path} → ${renamed}`)
+          entry.path = renamed
+          await saveManifest(vault, manifest)
+        }
+      }
+    }
     if (!local) {
       // Conservative deletion policy: a missing local file is restored from the server.
       const full = await fullPage(page.id)
@@ -203,27 +237,47 @@ async function doSync(vault: string, options: { full?: boolean }): Promise<SyncR
       continue
     }
 
-    if (remoteChanged) {
-      const full = await fullPage(page.id)
-      if (relative !== entry.path) {
+    // Moving/reordering a page in the web UI does not bump its revision, so a path change
+    // must be detected on its own or the local vault keeps the old folder layout.
+    const moved = relative !== entry.path
+    if (remoteChanged || moved) {
+      if (moved) {
         const existing = await readLocalPage(vault, relative)
         if (existing && existing.meta.id !== page.id) {
+          const full = await fullPage(page.id)
           const conflictPath = await writeConflict(vault, full)
           result.conflicts.push(`${entry.path} 的标题/位置已变化，但 ${relative} 已存在；服务器版本写入 ${conflictPath}`)
           continue
         }
       }
-      const conflict = await writeRemotePage(vault, manifest, full, relative)
-      if (conflict) {
-        result.conflicts.push(`${entry.path} 更新失败：${conflict}`)
-        continue
+      if (remoteChanged) {
+        const full = await fullPage(page.id)
+        const previousPath = entry.path
+        const conflict = await writeRemotePage(vault, manifest, full, relative)
+        if (conflict) {
+          result.conflicts.push(`${previousPath} 更新失败：${conflict}`)
+          continue
+        }
+        // The local copy is unchanged in this branch, so the old path is safe to remove.
+        if (moved) await fs.unlink(vaultPath(vault, previousPath)).catch(() => {})
+        result.pulled++
+        await saveManifest(vault, manifest)
+        if (!localChanged) continue
+      } else {
+        const previousPath = entry.path
+        const target = vaultPath(vault, relative)
+        await ensureDir(path.dirname(target))
+        try {
+          await fs.rename(vaultPath(vault, previousPath), target)
+        } catch {
+          await fs.copyFile(vaultPath(vault, previousPath), target)
+          await fs.unlink(vaultPath(vault, previousPath))
+        }
+        entry.path = relative
+        result.moved++
+        await saveManifest(vault, manifest)
+        if (!localChanged) continue
       }
-      if (relative !== entry.path && local.hash === entry.hash) {
-        await fs.unlink(vaultPath(vault, entry.path)).catch(() => {})
-      }
-      result.pulled++
-      await saveManifest(vault, manifest)
-      continue
     }
 
     if (localChanged) {
@@ -302,12 +356,13 @@ async function doSync(vault: string, options: { full?: boolean }): Promise<SyncR
 }
 
 export function formatResult(result: SyncResult, quietIfEmpty = false): string | null {
-  const changed = result.pulled + result.pushed + result.restored + result.trashed
+  const changed = result.pulled + result.pushed + result.restored + result.moved + result.trashed
   if (quietIfEmpty && !changed && !result.conflicts.length && !result.warnings.length) return null
   const parts: string[] = []
   if (result.pulled) parts.push(`拉取 ${result.pulled}`)
   if (result.pushed) parts.push(`推送 ${result.pushed}`)
   if (result.restored) parts.push(`恢复 ${result.restored}`)
+  if (result.moved) parts.push(`移动 ${result.moved}`)
   if (result.trashed) parts.push(`移入回收站 ${result.trashed}`)
   if (result.conflicts.length) parts.push(`冲突 ${result.conflicts.length}`)
   const lines = [`[sync] ${parts.length ? parts.join('，') : '已是最新'}`]
@@ -371,9 +426,11 @@ export async function status(vault: string): Promise<string> {
   const manifest = await loadManifest(vault, config)
   const [me, remote] = await Promise.all([api.me(), api.manifest(config.spaceId)])
   const remoteById = new Map(remote.pages.map((page) => [page.id, page]))
+  const paths = computePaths(remote.pages)
 
   let localChanges = 0
   let remoteChanges = 0
+  let remoteMoves = 0
   let conflicts = 0
   let missing = 0
   for (const [key, entry] of Object.entries(manifest.pages)) {
@@ -396,6 +453,7 @@ export async function status(vault: string): Promise<string> {
     if (localChanged && remoteChanged) conflicts++
     else if (localChanged) localChanges++
     else if (remoteChanged) remoteChanges++
+    else if (paths.get(Number(key)) !== entry.path) remoteMoves++
   }
 
   const tracked = new Set(Object.values(manifest.pages).map((entry) => entry.path))
@@ -408,6 +466,7 @@ export async function status(vault: string): Promise<string> {
     `已跟踪页面：${Object.keys(manifest.pages).length}`,
     `本地有改动：${localChanges}`,
     `远端有更新：${remoteChanges}`,
+    `远端路径变化：${remoteMoves}`,
     `未解决冲突：${conflicts}`,
     `本地缺失（下次同步会恢复）：${missing}`,
     `未跟踪的新文件：${newFiles.length}`,
