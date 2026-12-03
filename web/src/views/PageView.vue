@@ -251,7 +251,9 @@ async function sendCursor(cursor: CursorPosition | null) {
 function onVisibilityChange() {
   if (document.visibilityState === 'visible') {
     void heartbeat()
-    void syncFromServer()
+    // Background tabs may not have received every SSE event; catch up once on return even
+    // while the live channel reports itself open.
+    void syncFromServer(true)
     return
   }
   if (status.value === 'dirty' || status.value === 'error') void save()
@@ -567,9 +569,17 @@ function connectLive() {
   liveSource = source
   source.onopen = () => {
     liveConnected = true
-    // Catch up on anything saved while a broken connection was reconnecting.
-    void syncFromServer(true)
-    if (collabMode.value) void syncCollab()
+    // Catch up on anything saved or stepped while the connection was down. The polling
+    // fallback may still be in flight; retry briefly so its `syncing` guard cannot swallow
+    // this one-off catch-up after polling has been switched off.
+    const catchUp = () => {
+      if (syncing) {
+        window.setTimeout(catchUp, 50)
+        return
+      }
+      void syncFromServer(true)
+    }
+    catchUp()
   }
   source.onerror = () => {
     liveConnected = false
@@ -702,6 +712,10 @@ async function sendDraft() {
  */
 async function syncFromServer(force = false) {
   if (syncing || !page.value || document.visibilityState !== 'visible') return
+  // SSE delivers drafts, saved revisions and collab steps, so polling is only the fallback.
+  // This check must come before the collab branch: otherwise collaborative tabs would fetch
+  // the step log every LIVE_SYNC_MS even while the live channel is healthy.
+  if (liveConnected && !force) return
   // Collaborative tabs follow ProseMirror steps; catch up from the step log instead of
   // replacing the body.
   if (collabMode.value) {
@@ -713,8 +727,6 @@ async function syncFromServer(force = false) {
     }
     return
   }
-  // SSE is delivering drafts and saved revisions; polling is only the fallback.
-  if (liveConnected && !force) return
   syncing = true
   try {
     const state = await api.get<PageState>(`/pages/${props.pageId}/state?revision=${page.value.revision}`)
@@ -1372,7 +1384,7 @@ function onPageHide() {
 /** Coming back from the back-forward cache: timers were frozen, announce presence again. */
 function onPageShow() {
   void heartbeat()
-  void syncFromServer()
+  void syncFromServer(true)
 }
 
 onMounted(() => {
