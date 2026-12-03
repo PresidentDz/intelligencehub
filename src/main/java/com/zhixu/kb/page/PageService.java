@@ -24,6 +24,12 @@ public class PageService {
     private static final int VERSION_IDLE_MINUTES = 10;
     /** A long editing session is checkpointed at least this often. */
     private static final int VERSION_SESSION_MINUTES = 30;
+    /**
+     * A plain save (sync client, API token, restore) replaces the body outside Operational
+     * Transformation. Adding this to the collab version makes every open editor's base version
+     * stale, so they reload the new body instead of layering steps on top of it.
+     */
+    public static final long EXTERNAL_WRITE_GAP = 1_000_000L;
 
     private final JdbcTemplate jdbc;
     private final SpaceAccess access;
@@ -118,8 +124,9 @@ public class PageService {
         String previous = html.contains("data-mention-id")
                 ? jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId)
                 : "";
-        int changed = jdbc.update("UPDATE pages SET title=?,icon=?,content=?,plain_text=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND revision=?",
-                title, icon, html, HtmlSanitizer.plainText(html), user.id(), pageId, baseRevision);
+        int changed = jdbc.update("UPDATE pages SET title=?,icon=?,content=?,plain_text=?,revision=revision+1," +
+                        "collab_version=collab_version+?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND revision=?",
+                title, icon, html, HtmlSanitizer.plainText(html), EXTERNAL_WRITE_GAP, user.id(), pageId, baseRevision);
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再编辑");
         recordVersion(pageId, title, html, user.id());
         notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
@@ -128,6 +135,45 @@ public class PageService {
         Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
         result.put("content", html);
         return result;
+    }
+
+    /**
+     * Persists the document produced by the collaborative step stream. The caller already
+     * sequenced the steps; {@code expectedVersion} is the version that was last written to
+     * the database. A plain save in between bumps {@code collab_version}, so the guarded
+     * update fails instead of overwriting that newer body.
+     */
+    @Transactional
+    public Map<String, Object> saveCollabSnapshot(int pageId, String title, String icon, String content,
+                                                  long collabVersion, long expectedVersion, User user) {
+        PageRef page = require(pageId, user, Role.editor);
+        String html = HtmlSanitizer.clean(content);
+        String previous = html.contains("data-mention-id")
+                ? jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId)
+                : "";
+        int changed = jdbc.update("UPDATE pages SET title=?,icon=?,content=?,plain_text=?,revision=revision+1," +
+                        "collab_version=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND collab_version=?",
+                title, icon, html, HtmlSanitizer.plainText(html), collabVersion, user.id(), pageId, expectedVersion);
+        if (changed == 0) throw ApiException.conflict("协作版本已变化，请重试");
+        recordVersion(pageId, title, html, user.id());
+        notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
+        Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
+        result.put("content", html);
+        return result;
+    }
+
+    /**
+     * Saves title/icon for an open collaborative editor. The document stream is untouched;
+     * this only bumps the revision and records the metadata change in the version history.
+     */
+    @Transactional
+    public Map<String, Object> saveCollabMeta(int pageId, String title, String icon, User user) {
+        require(pageId, user, Role.editor);
+        jdbc.update("UPDATE pages SET title=?,icon=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                title, icon, user.id(), pageId);
+        String content = jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId);
+        recordVersion(pageId, title, content, user.id());
+        return new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
     }
 
     /**
@@ -146,9 +192,10 @@ public class PageService {
         String previous = content.contains("data-mention-id")
                 ? jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId)
                 : "";
-        int changed = jdbc.update("UPDATE pages SET title=?,content=?,plain_text=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP" +
+        int changed = jdbc.update("UPDATE pages SET title=?,content=?,plain_text=?,revision=revision+1," +
+                        "collab_version=collab_version+?,updated_by=?,updated_at=CURRENT_TIMESTAMP" +
                         " WHERE id=? AND revision=?",
-                title, content, HtmlSanitizer.plainText(content), user.id(), pageId, baseRevision);
+                title, content, HtmlSanitizer.plainText(content), EXTERNAL_WRITE_GAP, user.id(), pageId, baseRevision);
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再恢复");
         notifications.notifyMentions(pageId, page.spaceId(), previous, content, user);
         String kind = String.valueOf(version.get("kind"));

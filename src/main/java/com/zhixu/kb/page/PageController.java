@@ -36,15 +36,17 @@ public class PageController {
     private final SpaceAccess access;
     private final PagePresenceService presence;
     private final PageLiveService liveEvents;
+    private final PageCollabService collab;
     private final NotificationService notifications;
 
     public PageController(JdbcTemplate jdbc, PageService pages, SpaceAccess access, PagePresenceService presence,
-                          PageLiveService liveEvents, NotificationService notifications) {
+                          PageLiveService liveEvents, PageCollabService collab, NotificationService notifications) {
         this.jdbc = jdbc;
         this.pages = pages;
         this.access = access;
         this.presence = presence;
         this.liveEvents = liveEvents;
+        this.collab = collab;
         this.notifications = notifications;
     }
 
@@ -99,7 +101,8 @@ public class PageController {
         PageRef ref = pages.ref(id);
         Role role = access.require(ref.spaceId(), user, Role.reader);
         Map<String, Object> page = jdbc.queryForMap(
-                "SELECT p.id,p.space_id spaceId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.created_at createdAt,p.updated_at updatedAt," +
+                "SELECT p.id,p.space_id spaceId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
+                        "p.created_at createdAt,p.updated_at updatedAt," +
                         " c.name createdBy,u.name updatedBy,s.name spaceName,s.icon spaceIcon," +
                         " EXISTS(SELECT 1 FROM favorites f WHERE f.page_id=p.id AND f.user_id=?) favorite" +
                         " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users c ON c.id=p.created_by JOIN users u ON u.id=p.updated_by WHERE p.id=?",
@@ -158,6 +161,8 @@ public class PageController {
         String icon = Input.text(body, "icon", 16).trim();
         String content = Input.text(body, "content", MAX_CONTENT);
         Map<String, Object> result = pages.save(id, title, icon, content, revision, user);
+        // A non-collaborative write makes every open editor's step base invalid.
+        collab.invalidate(id);
         // Open tabs receive the committed, sanitized body right away; the polling endpoint
         // below remains as a fallback for clients without EventSource.
         liveEvents.publishSaved(id, ((Number) result.get("revision")).intValue(), (String) result.get("content"),
@@ -195,6 +200,81 @@ public class PageController {
         liveEvents.publishDraft(id, Input.text(body, "clientId", 120), Input.text(body, "content", MAX_CONTENT),
                 Input.text(body, "title", 240).trim(), Input.text(body, "icon", 16).trim(), user.name());
         return Map.of("ok", true);
+    }
+
+    /** Steps a client produced since {@code version}; a reset tells it to reload the body. */
+    @GetMapping("/pages/{id}/collab/state")
+    Map<String, Object> collabState(@PathVariable int id, @RequestParam(defaultValue = "0") long version, User user) {
+        PageCollabService.State state = collab.state(id, version, user);
+        return collabStateBody(state);
+    }
+
+    /**
+     * Appends one client's steps. A stale base version is rejected with the missed steps, so
+     * the client can rebase its own unconfirmed steps and retry.
+     */
+    @PostMapping("/pages/{id}/collab/steps")
+    Map<String, Object> collabSteps(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+        String clientId = Input.text(body, "clientId", 120);
+        long version = longValue(body, "version");
+        List<Object> steps = stepList(body);
+        PageCollabService.State state = collab.accept(id, clientId, version, steps, user);
+        return collabStateBody(state);
+    }
+
+    /**
+     * Persists the collaboration document. The client sends this after the server has
+     * confirmed all of its steps, so {@code content} is exactly the body at {@code version}.
+     */
+    @PostMapping("/pages/{id}/collab/snapshot")
+    Map<String, Object> collabSnapshot(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+        String clientId = Input.text(body, "clientId", 120);
+        long version = longValue(body, "version");
+        String title = Input.text(body, "title", 240).trim();
+        String icon = Input.text(body, "icon", 16).trim();
+        String content = Input.text(body, "content", MAX_CONTENT);
+        Map<String, Object> saved = collab.snapshot(id, version, content, title, icon, clientId, user);
+        saved.remove("content");
+        return saved;
+    }
+
+    /** Title/icon edits do not touch the document, so they stay outside the step stream. */
+    @PostMapping("/pages/{id}/collab/meta")
+    Map<String, Object> collabMeta(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+        String title = Input.text(body, "title", 240).trim();
+        String icon = Input.text(body, "icon", 16).trim();
+        Map<String, Object> saved = pages.saveCollabMeta(id, title, icon, user);
+        liveEvents.publishCollabMeta(id, ((Number) saved.get("revision")).intValue(), title, icon,
+                Input.text(body, "clientId", 120), saved.get("updatedAt"), user.name());
+        return saved;
+    }
+
+    private static Map<String, Object> collabStateBody(PageCollabService.State state) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("version", state.version());
+        body.put("snapshotVersion", state.snapshotVersion());
+        body.put("steps", state.steps());
+        body.put("clientIds", state.clientIds());
+        body.put("reset", state.reset());
+        return body;
+    }
+
+    private static long longValue(Map<String, Object> body, String key) {
+        Object value = body.get(key);
+        if (value instanceof Number number) return number.longValue();
+        try {
+            return Long.parseLong(String.valueOf(value));
+        } catch (NumberFormatException ex) {
+            throw ApiException.badRequest("参数 " + key + " 无效");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object> stepList(Map<String, Object> body) {
+        Object raw = body.get("steps");
+        if (!(raw instanceof List<?> list) || list.isEmpty()) throw ApiException.badRequest("缺少编辑步骤");
+        if (list.size() > 500) throw ApiException.badRequest("一次提交的编辑步骤过多");
+        return new ArrayList<>((List<Object>) list);
     }
 
     @PostMapping("/pages/{id}/move")
@@ -286,6 +366,7 @@ public class PageController {
         Integer revision = Input.integerOrNull(body, "revision");
         if (revision == null) throw ApiException.badRequest("缺少 revision");
         pages.restore(id, versionId, revision, user);
+        collab.invalidate(id);
         Map<String, Object> row = jdbc.queryForMap(
                 "SELECT p.revision,p.title,p.icon,p.content,p.updated_at updatedAt,u.name updatedBy" +
                         " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", id);

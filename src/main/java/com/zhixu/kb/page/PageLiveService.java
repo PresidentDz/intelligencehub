@@ -19,9 +19,9 @@ import java.util.concurrent.TimeUnit;
  * has that page open. Drafts are ephemeral: they live only in memory and never touch the
  * database, so typing still costs one autosave instead of one write per keystroke.
  *
- * <p>This is a push transport, not OT/CRDT: the editor sends its whole (sanitized on save)
- * body, viewers replace the article. That is enough for the common one-editor / many-readers
- * case and keeps the stored document format unchanged.
+ * <p>Saved revisions are also fanned out. Collaborative documents additionally broadcast the
+ * accepted ProseMirror step batches (see {@link PageCollabService}); readers apply those in
+ * order instead of replacing the article.
  */
 @Service
 public class PageLiveService {
@@ -94,9 +94,53 @@ public class PageLiveService {
         broadcast(pageId, null, message);
     }
 
+    /** One accepted Operational Transformation batch, fanned out in the server's order. */
+    public void publishCollabSteps(int pageId, long version, List<?> steps, List<String> clientIds, String by) {
+        if (steps == null || steps.isEmpty()) return;
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "collab-steps");
+        message.put("version", version);
+        message.put("steps", steps);
+        message.put("clientIds", clientIds);
+        message.put("by", by == null ? "" : by);
+        broadcast(pageId, null, message);
+    }
+
+    /**
+     * A debounced snapshot hit the database. Editors already have this state through the step
+     * stream, so they only refresh metadata; readers without the step history use the body.
+     */
+    public void publishCollabSnapshot(int pageId, int revision, String content, String title, String icon,
+                                      String clientId, Object updatedAt, String updatedBy) {
+        drafts.remove(pageId);
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "collab-snapshot");
+        message.put("revision", revision);
+        message.put("content", content == null ? "" : content);
+        message.put("title", title == null ? "" : title);
+        message.put("icon", icon == null ? "" : icon);
+        message.put("clientId", clientId == null ? "" : clientId);
+        message.put("updatedAt", updatedAt);
+        message.put("updatedBy", updatedBy);
+        broadcast(pageId, null, message);
+    }
+
+    /** Title/icon are outside the document steps and are last-writer-wins. */
+    public void publishCollabMeta(int pageId, int revision, String title, String icon, String clientId,
+                                  Object updatedAt, String updatedBy) {
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "collab-meta");
+        message.put("revision", revision);
+        message.put("title", title == null ? "" : title);
+        message.put("icon", icon == null ? "" : icon);
+        message.put("clientId", clientId == null ? "" : clientId);
+        message.put("updatedAt", updatedAt);
+        message.put("updatedBy", updatedBy);
+        broadcast(pageId, null, message);
+    }
+
     /** Reader list and caret positions, so presence no longer needs its own polling. */
-    public void publishReaders(int pageId, List<?> readers) {
-        if (readers == null || subscribers.get(pageId) == null) return;
+    public void publishReaders(int pageId, List<?> readers) {        if (readers == null || subscribers.get(pageId) == null) return;
         Map<String, Object> message = new LinkedHashMap<>();
         message.put("type", "readers");
         message.put("readers", readers);
