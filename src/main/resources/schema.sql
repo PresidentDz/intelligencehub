@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS page_versions(
   kind VARCHAR(16) NOT NULL DEFAULT 'auto',
   name VARCHAR(120) NOT NULL DEFAULT '',
   source_version_id INT NULL,
+  collab_version BIGINT NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY versions_page (page_id, id),
