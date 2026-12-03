@@ -2,13 +2,15 @@
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { Step } from '@tiptap/pm/transform'
 import { CellSelection } from '@tiptap/pm/tables'
 import type { Node as PMNode } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
+import { collab, getVersion, receiveTransaction, sendableSteps } from 'prosemirror-collab'
 import { EditorContent, useEditor, type Editor } from '@tiptap/vue-3'
 import { BubbleMenu } from '@tiptap/vue-3/menus'
 import { Placeholder } from '@tiptap/extensions'
-import { uploadImage, errorMessage } from '../api'
+import { ApiError, api, uploadImage, errorMessage } from '../api'
 import { toast } from '../utils'
 import { pickImage } from './commands'
 import { SlashCommands } from './slashCommands'
@@ -26,6 +28,15 @@ const props = withDefaults(defineProps<{
   commentAnchors?: CommentAnchor[]
   /** Read-only previews (version history) should not offer the comment action. */
   commentable?: boolean
+  /** Collaborative mode: the page whose step stream this editor follows. */
+  pageId?: number
+  /** One id per tab, so the server can confirm this editor's own steps. */
+  clientId?: string
+  /** Version of the stored body this editor starts from. */
+  collabVersion?: number
+  /** Sent with snapshots; title/icon stay outside the document step stream. */
+  title?: string
+  icon?: string
 }>(), { commentable: true })
 const emit = defineEmits<{
   update: [html: string]
@@ -39,7 +50,214 @@ const emit = defineEmits<{
     name: string
     rect: { top: number; bottom: number; left: number; right: number }
   }]
+  /** A debounced collaborative snapshot reached the database. */
+  collabSaved: [saved: { revision: number; updatedAt?: string }]
+  /** The local step history is too far behind; the page must reload the stored body. */
+  collabReset: []
 }>()
+
+interface CollabPayload {
+  version: number
+  snapshotVersion?: number
+  steps?: unknown[]
+  clientIds?: string[]
+  reset?: boolean
+}
+
+/**
+ * Operational Transformation over ProseMirror steps. Each tab applies its own edits
+ * immediately, sends the resulting steps, and rebases any unconfirmed steps when the server
+ * broadcasts someone else's accepted batch. The server is only a sequencer: it accepts one
+ * batch at a time in a strict version order, so no transformation has to happen there.
+ */
+const collabClientId = props.clientId || `tab-${Math.random().toString(36).slice(2, 10)}`
+const COLLAB_SEND_DELAY = 90
+const COLLAB_SNAPSHOT_DELAY = 500
+let collabSendTimer: ReturnType<typeof setTimeout> | undefined
+let collabSnapshotTimer: ReturnType<typeof setTimeout> | undefined
+let collabSending = false
+let collabResend = false
+let collabSnapshotting = false
+let collabReset = false
+
+function collabOn(): boolean {
+  return props.pageId != null
+}
+
+function scheduleCollabSend() {
+  if (!collabOn() || !props.editable || collabReset || collabSendTimer) return
+  collabSendTimer = setTimeout(() => {
+    collabSendTimer = undefined
+    void sendCollabSteps()
+  }, COLLAB_SEND_DELAY)
+}
+
+async function sendCollabSteps(): Promise<void> {
+  const current = editor.value
+  if (!current || !collabOn() || !props.editable || collabReset) return
+  const payload = sendableSteps(current.state)
+  if (!payload) return
+  if (collabSending) {
+    collabResend = true
+    return
+  }
+  collabSending = true
+  try {
+    const result = await api.post<CollabPayload>(`/pages/${props.pageId}/collab/steps`, {
+      clientId: collabClientId,
+      version: payload.version,
+      steps: payload.steps.map((step) => step.toJSON()),
+    })
+    applyCollabPayload(result)
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) {
+      const data = e.data as CollabPayload | undefined
+      if (data && typeof data.version === 'number') applyCollabPayload(data)
+    } else {
+      // The server may be restarting; keep the steps and retry shortly.
+      setTimeout(() => {
+        collabResend = true
+        scheduleCollabSend()
+      }, 1500)
+    }
+  } finally {
+    collabSending = false
+    if (collabResend) {
+      collabResend = false
+      scheduleCollabSend()
+    } else if (editor.value && sendableSteps(editor.value.state)) {
+      scheduleCollabSend()
+    }
+  }
+}
+
+/**
+ * Applies a server batch in order. A hole (a batch that starts after this tab's version)
+ * cannot be gap-filled from the payload alone, so the page reloads its stored body.
+ */
+function applyCollabPayload(data: CollabPayload): boolean {
+  const current = editor.value
+  if (!current) return false
+  const currentVersion = getVersion(current.state)
+  if (data.reset) {
+    // The 409's base can be older than this tab's applied version (its own request was in
+    // flight while it already received the batch that trimmed the log). If the stored
+    // snapshot is exactly what this editor has, there is nothing to reload. A lower version
+    // means the server lost steps this tab already applied (restart), and a higher one means
+    // this tab is behind; both need the stored body.
+    if (typeof data.version === 'number' && data.version === currentVersion) return true
+    requestCollabReset()
+    return false
+  }
+  if (data.version <= currentVersion) return true
+  const steps = data.steps ?? []
+  const clientIds = data.clientIds ?? []
+  if (data.version - currentVersion !== steps.length || clientIds.length !== steps.length) {
+    requestCollabReset()
+    return false
+  }
+  try {
+    const parsed = steps.map((json) => Step.fromJSON(current.state.schema, json))
+    const tr = receiveTransaction(current.state, parsed, clientIds)
+    suppressCursor = true
+    current.view.dispatch(tr)
+    return true
+  } catch {
+    requestCollabReset()
+    return false
+  } finally {
+    queueMicrotask(() => { suppressCursor = false })
+    // A tab that merely follows someone else's batch has nothing new to persist.
+    const ownBatch = clientIds.some((id) => id === collabClientId)
+    if (ownBatch && editor.value && !sendableSteps(editor.value.state)) scheduleCollabSnapshot()
+  }
+}
+
+function requestCollabReset() {
+  if (collabReset) return
+  collabReset = true
+  clearTimeout(collabSendTimer)
+  clearTimeout(collabSnapshotTimer)
+  emit('collabReset')
+}
+
+/**
+ * Persists the body once every local step is confirmed. Only then does the editor document
+ * equal the server document at this version, so a new reader can bootstrap from the snapshot.
+ */
+function scheduleCollabSnapshot(delay = COLLAB_SNAPSHOT_DELAY) {
+  if (!collabOn() || !props.editable || collabReset) return
+  clearTimeout(collabSnapshotTimer)
+  collabSnapshotTimer = setTimeout(() => {
+    collabSnapshotTimer = undefined
+    void saveCollabSnapshot()
+  }, delay)
+}
+
+async function saveCollabSnapshot(): Promise<boolean> {
+  const current = editor.value
+  if (!current || !collabOn() || !props.editable || collabReset || collabSnapshotting) return false
+  if (sendableSteps(current.state)) {
+    scheduleCollabSend()
+    return false
+  }
+  collabSnapshotting = true
+  try {
+    const saved = await api.post<{ revision: number; updatedAt?: string }>(`/pages/${props.pageId}/collab/snapshot`, {
+      clientId: collabClientId,
+      version: getVersion(current.state),
+      content: current.getHTML(),
+      title: props.title ?? '',
+      icon: props.icon ?? '',
+    })
+    emit('collabSaved', saved)
+    return true
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) {
+      const data = e.data as CollabPayload | undefined
+      if (data && typeof data.version === 'number') applyCollabPayload(data)
+    }
+    return false
+  } finally {
+    collabSnapshotting = false
+  }
+}
+
+/** Sends anything pending and then snapshots; used before exports, history and reloads. */
+async function flushCollab(): Promise<void> {
+  if (!collabOn() || !props.editable || collabReset) return
+  clearTimeout(collabSendTimer)
+  collabSendTimer = undefined
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (collabSending) {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      continue
+    }
+    if (!editor.value || !sendableSteps(editor.value.state)) break
+    await sendCollabSteps()
+  }
+  clearTimeout(collabSnapshotTimer)
+  collabSnapshotTimer = undefined
+  await saveCollabSnapshot()
+}
+
+function collabVersionNow(): number {
+  return editor.value ? getVersion(editor.value.state) : props.collabVersion ?? 0
+}
+
+function collabHasPending(): boolean {
+  return !!editor.value && !!sendableSteps(editor.value.state)
+}
+
+const CollabBridge = Extension.create({
+  name: 'zhixuCollab',
+  addProseMirrorPlugins() {
+    return [collab({ version: Math.max(0, props.collabVersion ?? 0), clientID: collabClientId })]
+  },
+  onTransaction({ transaction }) {
+    if (transaction.docChanged) scheduleCollabSend()
+  },
+})
 
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
 
@@ -347,6 +565,7 @@ const editor = useEditor({
   editable: props.editable,
   extensions: [
     ...schemaExtensions,
+    ...(collabOn() ? [CollabBridge] : []),
     CommentAnchors,
     HeadingFold,
     Placeholder.configure({
@@ -527,6 +746,8 @@ watch(() => props.content, (html) => {
 })
 
 onBeforeUnmount(() => {
+  clearTimeout(collabSendTimer)
+  clearTimeout(collabSnapshotTimer)
   mentionObserver?.disconnect()
   if (mentionFrame) cancelAnimationFrame(mentionFrame)
   editor.value?.destroy()
@@ -634,7 +855,17 @@ function revealMention(userId: number, occurrence: number): boolean {
   return true
 }
 
-defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading, revealMention })
+defineExpose({
+  focusEnd,
+  focusAnchor,
+  anchorTop,
+  revealHeading,
+  revealMention,
+  applyCollabPayload,
+  collabVersionNow,
+  collabHasPending,
+  flushCollab,
+})
 </script>
 
 <template>

@@ -7,9 +7,12 @@ const BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? '').repla
 
 export class ApiError extends Error {
   readonly status: number
-  constructor(status: number, message: string) {
+  /** Parsed error body; collaboration 409s carry the steps needed to catch up. */
+  readonly data: unknown
+  constructor(status: number, message: string, data?: unknown) {
     super(message)
     this.status = status
+    this.data = data
   }
 }
 
@@ -35,7 +38,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith('/auth/')) onUnauthorized()
-    throw new ApiError(res.status, (data as { error?: string }).error || `请求失败（${res.status}）`)
+    throw new ApiError(res.status, (data as { error?: string }).error || `请求失败（${res.status}）`, data)
   }
   return data as T
 }

@@ -38,6 +38,8 @@ export interface PageDetail {
   icon: string
   content: string
   revision: number
+  /** Version of the collaboration step stream this stored body corresponds to. */
+  collabVersion: number
   createdAt: string
   updatedAt: string
   createdBy: string
