@@ -8,6 +8,7 @@ import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHea
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
+import { flatPointAt } from '../editor/cursorPosition'
 import { mergeArticle, mergeTitle } from '../editor/mergeContent'
 import CommentPanel from '../components/CommentPanel.vue'
 import HistoryPanel from '../components/HistoryPanel.vue'
@@ -369,42 +370,75 @@ function cursorColor(id: number): string {
   return CURSOR_COLORS[Math.abs(id) % CURSOR_COLORS.length]
 }
 
-/** A text node position matching the editor's character offset inside a top-level block. */
-function textPointAt(block: Element, offset: number): { node: Text; offset: number } | null {
-  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT)
-  let remaining = Math.max(0, offset)
-  let last: Text | null = null
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const text = node as Text
-    last = text
-    if (remaining <= text.data.length) return { node: text, offset: remaining }
-    remaining -= text.data.length
-  }
-  return last ? { node: last, offset: last.data.length } : null
+function firstTextIn(node: Node): Text | null {
+  if (node.nodeType === Node.TEXT_NODE) return node as Text
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+  return walker.nextNode() as Text | null
 }
 
-/** A collapsed range at the Nth character of a top-level block, matching the editor's offset. */
-function cursorRangeAt(block: Element, offset: number): Range {
-  const range = document.createRange()
-  const point = textPointAt(block, offset)
-  if (point) {
-    range.setStart(point.node, point.offset)
-    range.collapse(true)
-  } else {
-    // Empty block (no text nodes): pin the caret to the line box itself.
-    range.selectNodeContents(block)
-    range.collapse(false)
-  }
-  return range
+function lastTextIn(node: Node): Text | null {
+  if (node.nodeType === Node.TEXT_NODE) return node as Text
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
+  let last: Text | null = null
+  for (let current = walker.nextNode(); current; current = walker.nextNode()) last = current as Text
+  return last
 }
 
 /**
- * The selected range across one or more blocks. Blocks without text (empty paragraphs) are
- * anchored to their element boundary so a selection can still start or end there.
+ * Flattened offsets can point at an element boundary (empty table cells, empty paragraphs).
+ * A collapsed DOM range there has no box in Chrome, so walk to the nearest text position and
+ * fall back to the surrounding line box; otherwise the caret would land on the top-left corner
+ * of the whole table.
  */
+function caretPointAt(root: Element, offset: number): { node: Node; offset: number } | null {
+  const point = flatPointAt(root, offset)
+  if (!point) return null
+  let node = point.node
+  let position = point.offset
+  while (node.nodeType === Node.ELEMENT_NODE) {
+    const element = node as Element
+    const next = element.childNodes[position]
+    const previous = position > 0 ? element.childNodes[position - 1] : null
+    const nextText = next ? firstTextIn(next) : null
+    if (nextText) return { node: nextText, offset: 0 }
+    const previousText = previous ? lastTextIn(previous) : null
+    if (previousText) return { node: previousText, offset: previousText.data.length }
+    if (next && next.nodeType === Node.ELEMENT_NODE) {
+      node = next
+      position = 0
+      continue
+    }
+    if (previous && previous.nodeType === Node.ELEMENT_NODE) {
+      node = previous
+      position = previous.childNodes.length
+      continue
+    }
+    break
+  }
+  return { node, offset: position }
+}
+
+function caretRectAt(root: Element, offset: number): DOMRect | null {
+  const point = caretPointAt(root, offset)
+  if (!point) return null
+  const range = document.createRange()
+  range.setStart(point.node, point.offset)
+  range.collapse(true)
+  const rect = range.getBoundingClientRect()
+  if (rect.width > 0 || rect.height > 0) return rect
+  let element = point.node.nodeType === Node.ELEMENT_NODE ? point.node as Element : point.node.parentElement
+  while (element) {
+    const box = element.getBoundingClientRect()
+    if (box.width > 0 || box.height > 0) return box
+    element = element.parentElement
+  }
+  return rect
+}
+
+/** The selected range across one or more blocks, including empty table cells. */
 function selectionRangeAt(startBlock: Element, startOffset: number, endBlock: Element, endOffset: number): Range | null {
-  const start = textPointAt(startBlock, startOffset)
-  const end = textPointAt(endBlock, endOffset)
+  const start = flatPointAt(startBlock, startOffset)
+  const end = flatPointAt(endBlock, endOffset)
   const range = document.createRange()
   try {
     if (start) range.setStart(start.node, start.offset)
@@ -439,11 +473,11 @@ function updateCursorMarks() {
     if (reader.cursorBlock == null || reader.cursorOffset == null) continue
     const block = doc.children[reader.cursorBlock]
     if (!block) continue
-    const caret = cursorRangeAt(block, reader.cursorOffset).getBoundingClientRect()
+    const caret = caretRectAt(block, reader.cursorOffset)
     const blockRect = block.getBoundingClientRect()
     // A folded heading hides its section; do not draw that caret at the top-left corner.
     if (!blockRect.width && !blockRect.height) continue
-    const rect = caret && (caret.width > 0 || caret.height > 0) ? caret : blockRect
+    const rect = caret ?? blockRect
     const selections: SelectionRect[] = []
     if (reader.cursorEndBlock != null && reader.cursorEndOffset != null) {
       const endBlock = doc.children[reader.cursorEndBlock]
