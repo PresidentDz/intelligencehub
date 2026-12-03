@@ -36,33 +36,36 @@ public class AuthService {
      * Resolves a personal access token sent as {@code Authorization: Bearer ...}. Tokens are
      * independent of browser sessions and stay valid until revoked or their expiry passes.
      */
-    public User resolveApiToken(String token) {
+    public TokenAuth resolveApiToken(String token) {
         if (token == null || !token.matches(TOKEN_PATTERN)) return null;
         List<TokenUser> rows = jdbc.query(
-                "SELECT t.id token_id,u.* FROM api_tokens t JOIN users u ON u.id=t.user_id" +
+                "SELECT t.id token_id,t.scope token_scope,u.* FROM api_tokens t JOIN users u ON u.id=t.user_id" +
                         " WHERE t.token_hash=? AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>?) AND u.active=1",
-                (rs, n) -> new TokenUser(rs.getInt("token_id"), User.from(rs)),
+                (rs, n) -> new TokenUser(rs.getInt("token_id"), rs.getString("token_scope"), User.from(rs)),
                 hashToken(token), Instant.now().getEpochSecond());
         if (rows.isEmpty()) return null;
         // last_used_at is informational only; throttle the write so a polling client does not
         // cost one UPDATE per request.
         jdbc.update("UPDATE api_tokens SET last_used_at=CURRENT_TIMESTAMP" +
                 " WHERE id=? AND (last_used_at IS NULL OR last_used_at<CURRENT_TIMESTAMP - INTERVAL 5 MINUTE)", rows.get(0).tokenId());
-        return rows.get(0).user();
+        TokenUser row = rows.get(0);
+        return new TokenAuth(row.user(), "read".equals(row.scope()));
     }
 
     /**
      * Creates a personal access token. {@code expiresInDays} null means it never expires.
-     * Returns the raw token, which is not stored and cannot be recovered later.
+     * {@code readOnly} tokens may only issue GET requests. Returns the raw token, which is
+     * not stored and cannot be recovered later.
      */
-    public String createApiToken(int userId, String name, Integer expiresInDays) {
+    public String createApiToken(int userId, String name, Integer expiresInDays, boolean readOnly) {
         String token = PasswordHasher.randomHex(32);
+        String scope = readOnly ? "read" : "write";
         if (expiresInDays == null) {
-            jdbc.update("INSERT INTO api_tokens(user_id,name,token_hash) VALUES(?,?,?)",
-                    userId, name, hashToken(token));
+            jdbc.update("INSERT INTO api_tokens(user_id,name,token_hash,scope) VALUES(?,?,?,?)",
+                    userId, name, hashToken(token), scope);
         } else {
-            jdbc.update("INSERT INTO api_tokens(user_id,name,token_hash,expires_at) VALUES(?,?,?,CURRENT_TIMESTAMP + INTERVAL ? DAY)",
-                    userId, name, hashToken(token), expiresInDays);
+            jdbc.update("INSERT INTO api_tokens(user_id,name,token_hash,scope,expires_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP + INTERVAL ? DAY)",
+                    userId, name, hashToken(token), scope, expiresInDays);
         }
         return token;
     }
@@ -70,7 +73,7 @@ public class AuthService {
     /** Active tokens only; the hash is intentionally never returned. */
     public List<Map<String, Object>> apiTokens(int userId) {
         return jdbc.queryForList(
-                "SELECT id,name,created_at createdAt,last_used_at lastUsedAt,expires_at expiresAt FROM api_tokens" +
+                "SELECT id,name,scope,created_at createdAt,last_used_at lastUsedAt,expires_at expiresAt FROM api_tokens" +
                         " WHERE user_id=? AND revoked_at IS NULL ORDER BY id DESC", userId);
     }
 
@@ -90,7 +93,10 @@ public class AuthService {
         }
     }
 
-    private record TokenUser(int tokenId, User user) {}
+    private record TokenUser(int tokenId, String scope, User user) {}
+
+    /** Authenticated token plus its capabilities, so the interceptor can enforce read-only. */
+    public record TokenAuth(User user, boolean readOnly) {}
 
     /** Returns the new session token. */
     public String login(String username, String password) {

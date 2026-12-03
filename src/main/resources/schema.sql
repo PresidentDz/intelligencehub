@@ -186,6 +186,7 @@ CREATE TABLE IF NOT EXISTS api_tokens(
   user_id INT NOT NULL,
   name VARCHAR(80) NOT NULL,
   token_hash CHAR(64) NOT NULL UNIQUE,
+  scope VARCHAR(16) NOT NULL DEFAULT 'write',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_used_at DATETIME NULL,
   expires_at DATETIME NULL,

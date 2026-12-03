@@ -159,6 +159,8 @@ export interface Member extends DirectoryUser {
 export interface ApiToken {
   id: number
   name: string
+  /** 'write' tokens may save pages; 'read' tokens are limited to GET requests. */
+  scope: 'read' | 'write' | string
   createdAt: string
   lastUsedAt: string | null
   expiresAt: string | null
