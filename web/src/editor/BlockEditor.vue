@@ -42,8 +42,13 @@ const emit = defineEmits<{
   update: [html: string]
   commentSelection: [anchor: TextAnchor]
   commentClick: [commentId: number]
-  /** Where this person is editing, so other readers can draw their caret. */
-  cursor: [cursor: { blockIndex: number; offset: number } | null]
+  /** Where this person is editing, so other readers can draw their caret or selection. */
+  cursor: [cursor: {
+    blockIndex: number
+    offset: number
+    endBlockIndex?: number
+    endOffset?: number
+  } | null]
   /** A click on an @mention, so the article can show that person's profile card. */
   mentionClick: [mention: {
     id: number
@@ -529,6 +534,30 @@ const cellClickHandlers = {
  */
 let suppressCursor = false
 
+/**
+ * Converts a ProseMirror document position to a top-level block index and a character offset
+ * inside it. For a selection end we prefer the block that ends at the boundary, so selecting
+ * whole paragraphs highlights the paragraphs rather than starting the next one.
+ */
+function cursorPositionAt(doc: PMNode, pos: number, end: boolean): { blockIndex: number; offset: number } | null {
+  let blockIndex = -1
+  let blockStart = 0
+  let blockEnd = 0
+  doc.forEach((node, offset, index) => {
+    if (blockIndex < 0 && pos >= offset && (end ? pos <= offset + node.nodeSize : pos < offset + node.nodeSize)) {
+      blockIndex = index
+      blockStart = offset
+      blockEnd = offset + node.nodeSize
+    }
+  })
+  if (blockIndex < 0) return null
+  const limit = end ? Math.min(pos, blockEnd - 1) : pos
+  const offset = doc.textBetween(blockStart + 1, limit, '',
+    (leaf: PMNode) => leaf.type.name === 'mention' ? `@${leaf.attrs.label ?? ''}` : '',
+  ).length
+  return { blockIndex, offset }
+}
+
 function emitCursor() {
   if (suppressCursor) return
   const current = editor.value
@@ -537,27 +566,23 @@ function emitCursor() {
     return
   }
   const { doc, selection } = current.state
-  const from = selection.from
-  let blockIndex = -1
-  let blockStart = 0
-  doc.forEach((node, offset, index) => {
-    if (blockIndex < 0 && from >= offset && from < offset + node.nodeSize) {
-      blockIndex = index
-      blockStart = offset
-    }
-  })
-  if (blockIndex < 0) {
+  const start = cursorPositionAt(doc, selection.from, false) ?? cursorPositionAt(doc, selection.from, true)
+  if (!start) {
     emit('cursor', null)
     return
   }
-  // Empty separators keep this equal to the number of characters before the caret in the
-  // block's rendered text nodes, which is what the reader side walks. Atom leaves such as
-  // @mentions render as text in the DOM, so count their label the same way; otherwise every
-  // mention before the caret would shift the remote caret to the right.
-  const offset = doc.textBetween(blockStart + 1, from, '',
-    (leaf: PMNode) => leaf.type.name === 'mention' ? `@${leaf.attrs.label ?? ''}` : '',
-  ).length
-  emit('cursor', { blockIndex, offset })
+  const cursor: { blockIndex: number; offset: number; endBlockIndex?: number; endOffset?: number } = {
+    blockIndex: start.blockIndex,
+    offset: start.offset,
+  }
+  if (!selection.empty) {
+    const end = cursorPositionAt(doc, selection.to, true)
+    if (end && (end.blockIndex !== start.blockIndex || end.offset !== start.offset)) {
+      cursor.endBlockIndex = end.blockIndex
+      cursor.endOffset = end.offset
+    }
+  }
+  emit('cursor', cursor)
 }
 
 const editor = useEditor({
