@@ -135,6 +135,18 @@ CREATE TABLE IF NOT EXISTS notifications(
   CONSTRAINT notifications_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Ephemeral "who has this page open" presence. Clients heartbeat while the page is visible;
+-- rows that stop heartbeating are ignored by readers and pruned periodically.
+CREATE TABLE IF NOT EXISTS page_presence(
+  page_id INT NOT NULL,
+  user_id INT NOT NULL,
+  last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (page_id, user_id),
+  KEY page_presence_seen (last_seen),
+  CONSTRAINT page_presence_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT page_presence_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS favorites(
   user_id INT NOT NULL,
   page_id INT NOT NULL,

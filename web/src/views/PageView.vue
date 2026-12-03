@@ -4,7 +4,7 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, ApiError, errorMessage } from '../api'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
-import type { Comment, CommentAnchor, PageDetail, TextAnchor, TocHeading } from '../types'
+import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
@@ -56,6 +56,35 @@ const transferMenu = ref(false)
 const importOpen = ref(false)
 const exporting = ref(false)
 const hasChildren = computed(() => spaces.pages.some((p) => p.parentId === Number(props.pageId)))
+
+/** Everyone whose open tab is currently heartbeating this page (including this user). */
+const readers = ref<PageReader[]>([])
+const otherReaders = computed(() => readers.value.filter((reader) => reader.id !== auth.user?.id))
+let presenceTimer: ReturnType<typeof setInterval> | undefined
+
+/**
+ * Presence is best-effort: a failed beat must never interrupt reading or editing. Refreshing
+ * on every beat also picks up people who just opened or closed the page.
+ */
+async function heartbeat() {
+  if (document.visibilityState !== 'visible') return
+  try {
+    const data = await api.post<{ readers: PageReader[] }>(`/pages/${props.pageId}/presence`)
+    readers.value = data.readers
+  } catch {
+    // Ignore: the next beat retries.
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') void heartbeat()
+}
+
+function stopPresence() {
+  clearInterval(presenceTimer)
+  presenceTimer = undefined
+  void api.del<{ ok: boolean }>(`/pages/${props.pageId}/presence`).catch(() => {})
+}
 
 function onCommentSelection(anchor: TextAnchor) {
   selectionAnchor.value = anchor
@@ -387,9 +416,14 @@ function beforeUnload(e: BeforeUnloadEvent) {
 onMounted(() => {
   load()
   window.addEventListener('beforeunload', beforeUnload)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  void heartbeat()
+  presenceTimer = setInterval(() => void heartbeat(), 10_000)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopPresence()
   clearTimeout(timer)
   clearTimeout(flashTimer)
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
@@ -457,6 +491,14 @@ onBeforeRouteLeave(async () => {
           <textarea class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
           <p class="doc-meta muted tiny">{{ page.createdBy }} 创建于 {{ fullTime(page.createdAt) }} · {{ page.updatedBy }} 最后编辑</p>
+          <p v-if="otherReaders.length" class="doc-presence">
+            <span class="presence-dot" aria-hidden="true"></span>
+            <span>{{ otherReaders.length }} 人正在阅读</span>
+            <span v-for="reader in otherReaders" :key="reader.id" class="presence-reader"
+                  :title="reader.department ? `${reader.name} · ${reader.department}` : reader.name">
+              <span class="avatar tiny" aria-hidden="true">{{ reader.name.slice(0, 1) }}</span>{{ reader.name }}
+            </span>
+          </p>
           <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :comment-anchors="commentAnchors"
                        @update="onContent" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
