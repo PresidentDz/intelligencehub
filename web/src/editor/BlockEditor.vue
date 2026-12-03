@@ -333,8 +333,12 @@ function emitCursor() {
     return
   }
   // Empty separators keep this equal to the number of characters before the caret in the
-  // block's rendered text nodes, which is what the reader side walks.
-  const offset = doc.textBetween(blockStart + 1, from, '', '').length
+  // block's rendered text nodes, which is what the reader side walks. Atom leaves such as
+  // @mentions render as text in the DOM, so count their label the same way; otherwise every
+  // mention before the caret would shift the remote caret to the right.
+  const offset = doc.textBetween(blockStart + 1, from, '',
+    (leaf: PMNode) => leaf.type.name === 'mention' ? `@${leaf.attrs.label ?? ''}` : '',
+  ).length
   emit('cursor', { blockIndex, offset })
 }
 
