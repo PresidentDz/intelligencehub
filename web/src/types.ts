@@ -74,8 +74,10 @@ export interface PageReader {
 
 export interface NotificationItem {
   id: number
-  type: 'mention' | string
+  /** 'mention' for an article-body mention, 'comment' for a comment/reply mention. */
+  type: 'mention' | 'comment' | string
   occurrence: number
+  commentId?: number | null
   excerpt: string
   read: boolean
   createdAt: string

@@ -8,9 +8,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -90,15 +92,44 @@ public class NotificationService {
         return count != null && count > 0;
     }
 
+    /**
+     * Notifies the people newly @mentioned in a comment or reply. The actor is skipped, only
+     * readers of the page's space are notified, and a user who was already notified for this
+     * comment (e.g. the comment was edited) is not notified twice.
+     */
+    public void notifyComment(int pageId, int spaceId, int commentId, String body, User actor, Collection<Integer> userIds) {
+        if (userIds == null || userIds.isEmpty()) return;
+        Set<Integer> targets = new LinkedHashSet<>(userIds);
+        targets.remove(actor.id());
+        if (targets.isEmpty()) return;
+        String excerpt = excerptOfComment(body);
+        for (Integer userId : targets) {
+            if (userId == null || userId < 1) continue;
+            if (!canRead(spaceId, userId)) continue;
+            Integer existing = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM notifications WHERE user_id=? AND type='comment' AND comment_id=?",
+                    Integer.class, userId, commentId);
+            if (existing != null && existing > 0) continue;
+            jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,comment_id,excerpt) VALUES(?,'comment',?,?,?,?)",
+                    userId, actor.id(), pageId, commentId, excerpt);
+        }
+    }
+
+    private static String excerptOfComment(String body) {
+        String text = body == null ? "" : body.replaceAll("\\s+", " ").trim();
+        return text.length() <= MAX_EXCERPT ? text : text.substring(0, MAX_EXCERPT) + "…";
+    }
+
     /** Newest first. Notifications for trashed pages stay hidden until the page is restored. */
     public Map<String, Object> list(int userId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT n.id,n.type,n.occurrence,n.excerpt,n.read_at readAt,n.created_at createdAt," +
+                "SELECT n.id,n.type,n.occurrence,n.comment_id commentId,n.excerpt,n.read_at readAt,n.created_at createdAt," +
                         " a.id actorId,a.name actorName,a.department actorDepartment," +
                         " p.id pageId,p.title pageTitle,p.space_id spaceId,s.name spaceName,s.icon spaceIcon" +
                         " FROM notifications n JOIN users a ON a.id=n.actor_id JOIN pages p ON p.id=n.page_id" +
-                        " JOIN spaces s ON s.id=p.space_id" +
-                        " WHERE n.user_id=? AND p.deleted_at IS NULL ORDER BY n.id DESC LIMIT 50",
+                        " JOIN spaces s ON s.id=p.space_id LEFT JOIN comments c ON c.id=n.comment_id" +
+                        " WHERE n.user_id=? AND p.deleted_at IS NULL AND (n.comment_id IS NULL OR c.id IS NOT NULL)" +
+                        " ORDER BY n.id DESC LIMIT 50",
                 userId);
         List<Map<String, Object>> items = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
@@ -108,7 +139,9 @@ public class NotificationService {
         }
         Integer unread = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM notifications n JOIN pages p ON p.id=n.page_id" +
-                        " WHERE n.user_id=? AND n.read_at IS NULL AND p.deleted_at IS NULL",
+                        " LEFT JOIN comments c ON c.id=n.comment_id" +
+                        " WHERE n.user_id=? AND n.read_at IS NULL AND p.deleted_at IS NULL" +
+                        " AND (n.comment_id IS NULL OR c.id IS NOT NULL)",
                 Integer.class, userId);
         return Map.of("notifications", items, "unread", unread == null ? 0 : unread);
     }

@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS notifications(
   actor_id INT NOT NULL,
   page_id INT NOT NULL,
   occurrence INT NOT NULL DEFAULT 0,
+  comment_id INT NULL,
   excerpt VARCHAR(300) NOT NULL DEFAULT '',
   read_at DATETIME NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
