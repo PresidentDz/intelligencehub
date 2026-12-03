@@ -146,6 +146,8 @@ CREATE TABLE IF NOT EXISTS page_presence(
   last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   cursor_block INT NULL,
   cursor_offset INT NULL,
+  cursor_end_block INT NULL,
+  cursor_end_offset INT NULL,
   PRIMARY KEY (page_id, user_id),
   KEY page_presence_seen (last_seen),
   CONSTRAINT page_presence_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,

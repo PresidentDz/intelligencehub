@@ -25,8 +25,11 @@ public class PagePresenceService {
         this.jdbc = jdbc;
     }
 
-    /** Caret position inside the article: top-level block index and character offset in it. */
-    public record Cursor(int blockIndex, int offset) {}
+    /**
+     * Caret or selection inside the article. {@code endBlockIndex}/{@code endOffset} are null
+     * for a collapsed caret and present for a text selection.
+     */
+    public record Cursor(int blockIndex, int offset, Integer endBlockIndex, Integer endOffset) {}
 
     /** Records that {@code userId} is viewing the page and returns everyone still viewing it. */
     public Map<String, Object> touch(int pageId, int userId) {
@@ -36,24 +39,27 @@ public class PagePresenceService {
         return result(readers(pageId));
     }
 
-    /** Heartbeat plus the caret position, so readers can draw this person's cursor. */
+    /** Heartbeat plus the caret/selection, so readers can draw this person's cursor. */
     public Map<String, Object> touchCursor(int pageId, int userId, Cursor cursor) {
-        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,cursor_block,cursor_offset)" +
-                        " VALUES(?,?,CURRENT_TIMESTAMP,?,?)" +
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,cursor_block,cursor_offset,cursor_end_block,cursor_end_offset)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,?,?,?,?)" +
                         " ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
-                        " cursor_block=VALUES(cursor_block),cursor_offset=VALUES(cursor_offset)",
-                pageId, userId, cursor.blockIndex(), cursor.offset());
+                        " cursor_block=VALUES(cursor_block),cursor_offset=VALUES(cursor_offset)," +
+                        " cursor_end_block=VALUES(cursor_end_block),cursor_end_offset=VALUES(cursor_end_offset)",
+                pageId, userId, cursor.blockIndex(), cursor.offset(),
+                cursor.endBlockIndex(), cursor.endOffset());
         jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
         return result(readers(pageId));
     }
 
-    /** Removes the caret while keeping the person in the reader list (read mode, blur, leave). */
+    /** Removes the caret/selection while keeping the person in the reader list (read mode, blur, leave). */
     public Map<String, Object> clearCursor(int pageId, int userId) {
         // Upsert: a reader who has not focused the editor yet still needs a presence row,
         // otherwise read-mode tabs would never appear in the reader list.
-        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,cursor_block,cursor_offset)" +
-                        " VALUES(?,?,CURRENT_TIMESTAMP,NULL,NULL) ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
-                        " cursor_block=NULL,cursor_offset=NULL", pageId, userId);
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,cursor_block,cursor_offset,cursor_end_block,cursor_end_offset)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,NULL,NULL,NULL,NULL) ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
+                        " cursor_block=NULL,cursor_offset=NULL,cursor_end_block=NULL,cursor_end_offset=NULL",
+                pageId, userId);
         jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
         return result(readers(pageId));
     }
@@ -61,7 +67,8 @@ public class PagePresenceService {
     /** Everyone still viewing the page. Read-only; does not refresh the caller's last_seen. */
     public List<Map<String, Object>> readers(int pageId) {
         return jdbc.queryForList(
-                "SELECT u.id,u.name,u.department,p.cursor_block cursorBlock,p.cursor_offset cursorOffset" +
+                "SELECT u.id,u.name,u.department,p.cursor_block cursorBlock,p.cursor_offset cursorOffset," +
+                        " p.cursor_end_block cursorEndBlock,p.cursor_end_offset cursorEndOffset" +
                         " FROM page_presence p JOIN users u ON u.id=p.user_id" +
                         " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
                         " ORDER BY p.last_seen DESC, u.name",
