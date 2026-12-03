@@ -400,8 +400,17 @@ button.comment-quote { cursor: pointer; }
 .comment-reply-actions { display: flex; justify-content: flex-end; gap: 6px; }
 /* Version history */
 .version-toolbar { padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
-.version-save { width: 100%; justify-content: center; }
+.version-toolbar-actions { display: flex; gap: 8px; }
+.version-toolbar-actions .btn { flex: 1; justify-content: center; }
+.version-save { width: auto; }
+.version-compare-toggle.on { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
 .version-hint { margin: 8px 0 0; color: var(--text-3); font-size: 12px; line-height: 1.5; }
+.version-compare-bar {
+  display: flex; align-items: center; gap: 8px; padding: 8px 16px;
+  border-bottom: 1px solid var(--line-soft); background: #f7f8fa; font-size: 12px;
+}
+.version-compare-bar .btn { margin-left: 0; }
+.version-compare-bar .btn.primary { margin-left: auto; }
 .version-empty { padding: 36px 16px; text-align: center; font-size: 13px; }
 .version-list { padding: 4px 0 20px; }
 .version-day { padding-top: 4px; }
@@ -414,6 +423,13 @@ button.comment-quote { cursor: pointer; }
   border: 0; background: none; text-align: left;
 }
 .version-row:hover { background: #f5f6f7; }
+.version-row.selected { background: var(--primary-soft); }
+.version-check {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 18px; height: 18px; margin-top: 3px; border: 1px solid var(--line);
+  border-radius: 5px; background: #fff; color: #fff; font-size: 12px; font-weight: 700;
+}
+.version-check.on { border-color: var(--primary); background: var(--primary); }
 .version-avatar {
   display: inline-flex; align-items: center; justify-content: center; flex: none;
   width: 24px; height: 24px; margin-top: 1px; border-radius: 50%;
@@ -445,7 +461,53 @@ button.comment-quote { cursor: pointer; }
 }
 .version-banner-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .version-banner-version { color: var(--text-3); }
-.version-banner-time { margin-left: auto; color: var(--text-3); }
+.version-view-toggle {
+  display: flex; margin-left: auto; overflow: hidden; border: 1px solid var(--line); border-radius: 6px;
+}
+.version-view-toggle button {
+  border: 0; padding: 3px 10px; background: #fff; color: var(--text-2); font: inherit; font-size: 12px; cursor: pointer;
+}
+.version-view-toggle button.on { background: var(--primary); color: #fff; }
+.version-view-toggle button:disabled { color: var(--text-3); cursor: default; }
+.version-banner-time { margin-left: 0; color: var(--text-3); }
+.version-diff { display: flex; flex-direction: column; gap: 10px; }
+.version-diff-legend { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.diff-chip { padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+.diff-chip.removed { background: #fff1f0; color: #b42318; }
+.diff-chip.added { background: #e9f7ef; color: #18794e; }
+.diff-summary { margin-left: auto; color: var(--text-3); font-size: 12px; }
+.diff-title-change {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: #fff; font-size: 13px;
+}
+.diff-title-label { color: var(--text-3); font-size: 12px; }
+.diff-title-change del { padding: 1px 6px; border-radius: 4px; background: #fff1f0; color: #b42318; }
+.diff-title-change ins { padding: 1px 6px; border-radius: 4px; background: #e9f7ef; color: #18794e; text-decoration: none; }
+.diff-title-arrow { color: var(--text-3); }
+.version-diff-body {
+  min-height: 0; max-height: 52vh; overflow: auto;
+  border: 1px solid var(--line); border-radius: 8px; background: #fff;
+}
+.diff-block { position: relative; padding: 3px 14px 3px 40px; }
+.diff-block + .diff-block { border-top: 1px solid rgba(0, 0, 0, 0.035); }
+.diff-block::before {
+  content: attr(data-sign); position: absolute; left: 0; top: 0; bottom: 0; width: 30px;
+  padding-top: 5px; text-align: center; font: 600 13px/1.5 ui-monospace, 'Cascadia Code', Consolas, monospace;
+}
+.diff-removed { background: #fff4f2; }
+.diff-removed::before { color: #d92d20; }
+.diff-added { background: #eef9f1; }
+.diff-added::before { color: #12805c; }
+.diff-same::before { color: var(--text-3); }
+.diff-block-content { min-width: 0; }
+.diff-block-content > :first-child { margin-top: 3px; }
+.diff-block-content > :last-child { margin-bottom: 3px; }
+.diff-context-gap {
+  display: block; width: 100%; padding: 6px 12px; border: 0; border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft); background: #f7f8fa; color: var(--text-3);
+  font-size: 12px; text-align: center; cursor: pointer;
+}
+.diff-context-gap:hover { color: var(--primary); background: var(--primary-soft); }
 .version-preview-foot { align-items: center; }
 .version-confirm-text { flex: 1; min-width: 0; color: var(--text-2); font-size: 12px; }
 .version-name-input {
