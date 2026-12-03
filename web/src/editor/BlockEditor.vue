@@ -340,6 +340,41 @@ const tableMenuOptions = computed(() => ({
   scrollTarget: editor.value?.view.dom.closest<HTMLElement>('.page-scroll') ?? window,
 }))
 
+/** The `.tableWrapper` DOM node of the table containing the selection, if any. */
+function tableDom(): HTMLElement | null {
+  const current = editor.value
+  if (!current) return null
+  const { state, view } = current
+  const { $from } = state.selection
+  let tablePos: number | null = null
+  for (let depth = $from.depth; depth > 0; depth--) {
+    const role = ($from.node(depth).type.spec as { tableRole?: string }).tableRole
+    if (role === 'table') {
+      tablePos = $from.before(depth)
+      break
+    }
+  }
+  if (tablePos == null && ($from.nodeAfter?.type.spec as { tableRole?: string } | undefined)?.tableRole === 'table') {
+    tablePos = $from.pos
+  }
+  if (tablePos == null) return null
+  const dom = view.nodeDOM(tablePos)
+  return dom instanceof HTMLElement ? dom : null
+}
+
+/**
+ * Anchor the table toolbar to the whole table (its wrapper), not to the current cell or
+ * selection, so it stays put above the table while the caret moves between cells.
+ */
+function tableVirtualElement() {
+  const dom = tableDom()
+  if (!dom) return null
+  return {
+    getBoundingClientRect: () => dom.getBoundingClientRect(),
+    getClientRects: () => [dom.getBoundingClientRect()],
+  }
+}
+
 watch(() => props.editable, (value) => editor.value?.setEditable(value))
 watch(() => props.commentAnchors, (anchors) => {
   if (editor.value) editor.value.view.dispatch(editor.value.state.tr.setMeta(commentAnchorsKey, anchors ?? []))
@@ -478,7 +513,8 @@ defineExpose({ focusEnd, focusAnchor, anchorTop, revealHeading, revealMention })
     </BubbleMenu>
 
     <BubbleMenu v-if="editor && editable" :editor="editor" class="table-tools" plugin-key="tableTools"
-                :should-show="({ editor: ed, state }) => ed.isActive('table') && (state.selection.empty || state.selection instanceof CellSelection)" :options="tableMenuOptions">
+                :should-show="({ editor: ed, state }) => ed.isActive('table') && (state.selection.empty || state.selection instanceof CellSelection)" :options="tableMenuOptions"
+                :get-referenced-virtual-element="tableVirtualElement">
       <button @click="editor.chain().focus().addRowAfter().run()">＋行</button>
       <button @click="editor.chain().focus().addColumnAfter().run()">＋列</button>
       <button @click="editor.chain().focus().deleteRow().run()">－行</button>
