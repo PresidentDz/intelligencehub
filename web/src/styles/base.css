@@ -356,6 +356,15 @@ button.comment-quote { cursor: pointer; }
 .article-comment-empty { width: 100%; padding: 24px 0; text-align: center; }
 .comment-module-card.article-comment-card { position: relative; inset: auto; padding: 12px 14px; border: 1px solid transparent; background: transparent; box-shadow: none; transition: background .15s ease, box-shadow .15s ease; }
 .comment-module-card.article-comment-card:hover, .comment-module-card.article-comment-card:focus-within { border-color: var(--line-soft); background: #fff; box-shadow: 0 2px 8px rgba(31, 35, 41, 0.08); }
+/* One-shot highlight when arriving from a comment notification. */
+.comment-module-card.comment-flash { outline: 3px solid transparent; outline-offset: 2px; animation: comment-flash 2.4s ease-out forwards; }
+@keyframes comment-flash {
+  0%, 60% { outline-color: rgba(255, 196, 0, 0.9); }
+  100% { outline-color: transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .comment-module-card.comment-flash { animation: none; outline-color: rgba(255, 196, 0, 0.9); }
+}
 .article-comment-card .comment-actions { opacity: 0; pointer-events: none; transition: opacity .15s ease; }
 .article-comment-card:hover .comment-actions, .article-comment-card:focus-within .comment-actions { opacity: 1; pointer-events: auto; }
 .article-comment-form { align-items: stretch; margin-top: 12px; padding: 12px 0; }

@@ -680,6 +680,7 @@ async function load() {
     updateScrollState()
     scheduleCursorMarks()
     void revealMentionFromRoute()
+    void revealCommentFromRoute()
     connectLive()
   } catch (e) {
     loadError.value = errorMessage(e)
@@ -714,6 +715,58 @@ async function revealMentionFromRoute() {
 
 watch(() => route.query.mention, () => {
   if (page.value) void revealMentionFromRoute()
+})
+
+/** Drops the one-shot ?comment= marker without reloading the page. */
+function clearCommentQuery() {
+  if (!('comment' in route.query)) return
+  const query = { ...route.query }
+  delete query.comment
+  void router.replace({ name: 'page', params: { spaceId: props.spaceId, pageId: props.pageId }, query })
+}
+
+function findComment(items: Comment[], id: number): Comment | null {
+  for (const comment of items) {
+    if (comment.id === id) return comment
+    const reply = findComment(comment.replies ?? [], id)
+    if (reply) return reply
+  }
+  return null
+}
+
+/**
+ * A comment notification lands here with ?comment=<id>. Comments are loaded with the page,
+ * so wait for the target card to render (the anchored panel opens first when needed), then
+ * scroll it into view and flash it.
+ */
+async function revealCommentFromRoute() {
+  const raw = route.query.comment
+  if (typeof raw !== 'string') return
+  const commentId = Number(raw)
+  clearCommentQuery()
+  if (!Number.isInteger(commentId) || commentId < 1) return
+  const target = findComment(comments.value, commentId)
+  if (target && target.anchorStart != null && target.anchorEnd != null && target.quote) panel.value = 'comments'
+  for (let attempt = 0; attempt < 30; attempt++) {
+    await nextTick()
+    // The article itself also carries data-comment-id on its highlight decoration; prefer
+    // the rendered comment card/reply so the flash lands on the comment.
+    const card = document.querySelector<HTMLElement>(
+      `.comment-module-card[data-comment-id="${commentId}"], .comment-reply[data-comment-id="${commentId}"]`,
+    )
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      card.classList.add('comment-flash')
+      setTimeout(() => card.classList.remove('comment-flash'), 2400)
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  toast('通知对应的评论可能已被删除')
+}
+
+watch(() => route.query.comment, () => {
+  if (page.value) void revealCommentFromRoute()
 })
 
 function schedule() {
