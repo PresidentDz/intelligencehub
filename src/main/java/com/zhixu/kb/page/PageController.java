@@ -103,6 +103,23 @@ public class PageController {
         return Map.of("page", page);
     }
 
+    /**
+     * Cheap poll for other people's edits while a page is open. The body is only sent when
+     * the revision moved, so unchanged polls stay a few dozen bytes.
+     */
+    @GetMapping("/pages/{id}/state")
+    Map<String, Object> state(@PathVariable int id, @RequestParam(defaultValue = "0") int revision, User user) {
+        PageRef ref = pages.ref(id);
+        access.require(ref.spaceId(), user, Role.reader);
+        Map<String, Object> row = jdbc.queryForMap(
+                "SELECT p.revision,p.title,p.icon,p.content,p.updated_at updatedAt,u.name updatedBy" +
+                        " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", id);
+        int current = ((Number) row.get("revision")).intValue();
+        if (current == revision) return Map.of("changed", false, "revision", current);
+        return Map.of("changed", true, "revision", current, "title", row.get("title"), "icon", row.get("icon"),
+                "content", row.get("content"), "updatedAt", row.get("updatedAt"), "updatedBy", row.get("updatedBy"));
+    }
+
     /** Metadata for the local sync client; deliberately excludes page bodies. */
     @GetMapping("/spaces/{spaceId}/manifest")
     Map<String, Object> manifest(@PathVariable int spaceId, User user) {
