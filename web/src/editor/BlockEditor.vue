@@ -16,6 +16,7 @@ import { pickImage } from './commands'
 import { SlashCommands } from './slashCommands'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
+import { flatOffsetWithin, flatSize, type DomPoint } from './cursorPosition'
 import type { CommentAnchor, TextAnchor } from '../types'
 
 const props = withDefaults(defineProps<{
@@ -528,33 +529,47 @@ const cellClickHandlers = {
 }
 
 /**
- * Shares the caret as a top-level block index plus a character offset, which stays stable
- * across the small serialisation differences between clients. Only an editable, focused
+ * Shares the caret as a top-level block index plus a flattened character offset, which stays
+ * stable across the small serialisation differences between clients. Only an editable, focused
  * editor broadcasts a cursor; read mode and blur clear it.
  */
 let suppressCursor = false
 
 /**
- * Converts a ProseMirror document position to a top-level block index and a character offset
- * inside it. For a selection end we prefer the block that ends at the boundary, so selecting
- * whole paragraphs highlights the paragraphs rather than starting the next one.
+ * Converts a ProseMirror selection position to a top-level block index and an offset inside it.
+ * The offset is measured on this editor's rendered DOM (not on the ProseMirror text), so empty
+ * table cells and empty paragraphs get their own positions instead of sharing the previous
+ * cell's end offset; see cursorPosition.ts.
  */
-function cursorPositionAt(doc: PMNode, pos: number, end: boolean): { blockIndex: number; offset: number } | null {
-  let blockIndex = -1
-  let blockStart = 0
-  let blockEnd = 0
-  doc.forEach((node, offset, index) => {
-    if (blockIndex < 0 && pos >= offset && (end ? pos <= offset + node.nodeSize : pos < offset + node.nodeSize)) {
-      blockIndex = index
-      blockStart = offset
-      blockEnd = offset + node.nodeSize
+function cursorPositionAt(pos: number): { blockIndex: number; offset: number } | null {
+  const current = editor.value
+  if (!current) return null
+  const root = current.view.dom
+  let point: DomPoint
+  try {
+    point = current.view.domAtPos(pos)
+  } catch {
+    return null
+  }
+  let block: Node = point.node
+  // A position between top-level blocks can resolve to the editor element itself.
+  if (block === root) {
+    const index = Math.min(Math.max(point.offset, 0), root.childNodes.length)
+    if (index >= root.childNodes.length) {
+      const last = root.lastElementChild
+      if (!last) return null
+      return { blockIndex: root.childNodes.length - 1, offset: flatSize(last) }
     }
-  })
+    const target = root.childNodes[index]
+    if (target.nodeType !== Node.ELEMENT_NODE) return null
+    return { blockIndex: index, offset: 0 }
+  }
+  while (block.parentNode && block.parentNode !== root) block = block.parentNode
+  if (block.parentNode !== root || block.nodeType !== Node.ELEMENT_NODE) return null
+  const blockIndex = Array.prototype.indexOf.call(root.childNodes, block)
   if (blockIndex < 0) return null
-  const limit = end ? Math.min(pos, blockEnd - 1) : pos
-  const offset = doc.textBetween(blockStart + 1, limit, '',
-    (leaf: PMNode) => leaf.type.name === 'mention' ? `@${leaf.attrs.label ?? ''}` : '',
-  ).length
+  const offset = flatOffsetWithin(block as Element, point)
+  if (offset == null) return null
   return { blockIndex, offset }
 }
 
@@ -565,8 +580,8 @@ function emitCursor() {
     emit('cursor', null)
     return
   }
-  const { doc, selection } = current.state
-  const start = cursorPositionAt(doc, selection.from, false) ?? cursorPositionAt(doc, selection.from, true)
+  const { selection } = current.state
+  const start = cursorPositionAt(selection.from)
   if (!start) {
     emit('cursor', null)
     return
@@ -576,7 +591,7 @@ function emitCursor() {
     offset: start.offset,
   }
   if (!selection.empty) {
-    const end = cursorPositionAt(doc, selection.to, true)
+    const end = cursorPositionAt(selection.to)
     if (end && (end.blockIndex !== start.blockIndex || end.offset !== start.offset)) {
       cursor.endBlockIndex = end.blockIndex
       cursor.endOffset = end.offset
