@@ -61,10 +61,13 @@ const iconPicker = ref(false)
 const editorRef = ref<InstanceType<typeof BlockEditor>>()
 /** Bumped to remount the editor at a new collaborative version after a reset. */
 const editorKey = ref(0)
-const transferMenu = ref(false)
+/** Overflow menu: favourite, copy link, import/export. Keeps the header to a few icons. */
+const moreMenuOpen = ref(false)
+const moreMenu = ref<HTMLElement | null>(null)
 const importOpen = ref(false)
 const exporting = ref(false)
 const hasChildren = computed(() => spaces.pages.some((p) => p.parentId === Number(props.pageId)))
+const commentCount = computed(() => comments.value.length)
 
 /** Everyone whose open tab is currently heartbeating this page (including this user). */
 const readers = ref<PageReader[]>([])
@@ -160,6 +163,9 @@ function onDocumentPointerDown(event: PointerEvent) {
   }
   if (modeMenuOpen.value && modeMenu.value && !modeMenu.value.contains(target)) {
     modeMenuOpen.value = false
+  }
+  if (moreMenuOpen.value && moreMenu.value && !moreMenu.value.contains(target)) {
+    moreMenuOpen.value = false
   }
   // A click on another @mention replaces the card; anywhere else dismisses it.
   if (mentionCard.value && !(target instanceof Element && (target.closest('[data-mention-id]') || target.closest('.mention-card')))) {
@@ -777,9 +783,27 @@ function toggleComments() {
   else if (hasAnchoredComments.value) panel.value = 'comments'
 }
 
+function toggleMoreMenu() {
+  moreMenuOpen.value = !moreMenuOpen.value
+  if (moreMenuOpen.value) {
+    modeMenuOpen.value = false
+    readersOpen.value = false
+  }
+}
+
+function favoriteFromMenu() {
+  moreMenuOpen.value = false
+  void toggleFavorite()
+}
+
+function copyLinkFromMenu() {
+  moreMenuOpen.value = false
+  copyLink()
+}
+
 /** Exports this page in the requested format, or with its subpages as a .zip. Pending edits are saved first. */
 async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
-  transferMenu.value = false
+  moreMenuOpen.value = false
   if (!page.value || exporting.value) return
   exporting.value = true
   try {
@@ -1278,13 +1302,17 @@ onBeforeRouteLeave(async () => {
   <div v-else-if="page" class="page-layout">
     <div class="page-main">
       <header class="page-header">
-        <nav class="breadcrumb ellipsis">
-          <RouterLink :to="{ name: 'space', params: { spaceId: page.spaceId } }">{{ page.spaceIcon }} {{ page.spaceName }}</RouterLink>
+        <nav class="breadcrumb" aria-label="面包屑">
+          <RouterLink class="crumb" :to="{ name: 'space', params: { spaceId: page.spaceId } }">
+            <span class="crumb-space" aria-hidden="true">{{ page.spaceIcon }}</span>
+            <span class="ellipsis">{{ page.spaceName }}</span>
+          </RouterLink>
           <template v-for="a in page.ancestors" :key="a.id">
-            <span class="crumb-sep">&gt;</span>
-            <RouterLink :to="{ name: 'page', params: { spaceId: page.spaceId, pageId: a.id } }">{{ a.title || '无标题' }}</RouterLink>
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <RouterLink class="crumb ellipsis" :to="{ name: 'page', params: { spaceId: page.spaceId, pageId: a.id } }">{{ a.title || '无标题' }}</RouterLink>
           </template>
-          <span class="crumb-sep">&gt;</span><span>{{ title || '无标题' }}</span>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <span class="crumb-current ellipsis" :title="title || '无标题'">{{ title || '无标题' }}</span>
         </nav>
         <div class="header-actions">
           <div v-if="readers.length > 1" ref="readerMenu" class="reader-menu">
@@ -1307,34 +1335,83 @@ onBeforeRouteLeave(async () => {
             </div>
           </div>
           <span v-if="liveEditor" class="live-editor"><span class="live-dot" aria-hidden="true" />{{ liveEditor }} 正在输入…</span>
-          <span class="save-status" :class="status" :title="fullTime(page.updatedAt)">{{ statusText }}</span>
-          <span v-if="page.myRole === 'reader'" class="badge">{{ SPACE_ROLE_LABEL.reader }}</span>
-          <button class="icon-btn" :title="page.favorite ? '取消收藏' : '收藏'" @click="toggleFavorite">{{ page.favorite ? '⭐' : '☆' }}</button>
-          <button class="icon-btn" title="复制链接" @click="copyLink">🔗</button>
-          <button class="icon-btn" :class="{ on: panel === 'comments' }" title="评论" @click="toggleComments">💬</button>
-          <button v-if="page.myRole !== 'reader'" class="icon-btn" :class="{ on: panel === 'history' }" title="历史版本" @click="toggleHistory">🕘</button>
-          <div class="menu-anchor">
-            <button v-if="page.myRole !== 'reader'" class="icon-btn" :class="{ on: transferMenu }" title="导入 / 导出" :disabled="exporting"
-                    @click="transferMenu = !transferMenu">{{ exporting ? '⏳' : '⇅' }}</button>
-            <div v-if="transferMenu" class="menu-popover" @mouseleave="transferMenu = false">
-              <button v-if="page.myRole !== 'reader'" @click="exportPage('md')">导出为 Markdown（.md）</button>
-              <button v-if="page.myRole !== 'reader'" @click="exportPage('pdf')">导出为 PDF（.pdf）</button>
-              <button v-if="page.myRole !== 'reader'" @click="exportPage('docx')">导出为 Word（.docx）</button>
-              <button v-if="hasChildren && page.myRole !== 'reader'" @click="exportPage('zip')">导出本页及子页面（.zip）</button>
-              <button v-if="page.myRole !== 'reader'" @click="transferMenu = false; importOpen = true">导入 Markdown 为子页面</button>
+          <span class="save-status" :class="status" :title="`最后保存：${fullTime(page.updatedAt)}`">
+            <span class="save-dot" aria-hidden="true" />{{ statusText }}
+          </span>
+          <span v-if="page.myRole === 'reader'" class="badge role-badge">{{ SPACE_ROLE_LABEL.reader }}</span>
+
+          <span class="header-divider" aria-hidden="true"></span>
+
+          <button class="icon-btn header-icon" :class="{ on: panel === 'comments' }" title="评论" @click="toggleComments">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <rect x="3.5" y="4" width="13" height="9" rx="2" />
+              <path d="M8 13v3l3.6-3" />
+            </svg>
+            <span v-if="commentCount" class="icon-count">{{ commentCount }}</span>
+          </button>
+          <button v-if="page.myRole !== 'reader'" class="icon-btn header-icon" :class="{ on: panel === 'history' }" title="历史版本" @click="toggleHistory">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M4.6 10a5.4 5.4 0 1 1 1.6 3.8" />
+              <path d="M4 6.4v3.8h3.8" />
+              <path d="M10 7.2v3.1l2 1.2" />
+            </svg>
+          </button>
+          <div ref="moreMenu" class="menu-anchor">
+            <button type="button" class="icon-btn header-icon" :class="{ on: moreMenuOpen }" title="更多"
+                    aria-haspopup="menu" :aria-expanded="moreMenuOpen" @click="toggleMoreMenu">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <circle cx="4.5" cy="10" r="1.3" class="dot" />
+                <circle cx="10" cy="10" r="1.3" class="dot" />
+                <circle cx="15.5" cy="10" r="1.3" class="dot" />
+              </svg>
+            </button>
+            <div v-if="moreMenuOpen" class="menu-popover more-menu" role="menu">
+              <button type="button" role="menuitem" @click="favoriteFromMenu">
+                <svg class="menu-icon" :class="{ filled: page.favorite }" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="m10 3 2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 13.8 5.8 16l.8-4.7L3.2 8l4.7-.7z" />
+                </svg>
+                <span>{{ page.favorite ? '取消收藏' : '收藏' }}</span>
+              </button>
+              <button type="button" role="menuitem" @click="copyLinkFromMenu">
+                <svg class="menu-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M8.2 11.8a4 4 0 0 0 5.7 0l2.1-2.1a4 4 0 0 0-5.7-5.7L9 5.3" />
+                  <path d="M11.8 8.2a4 4 0 0 0-5.7 0l-2.1 2.1a4 4 0 0 0 5.7 5.7l1.3-1.3" />
+                </svg>
+                <span>复制链接</span>
+              </button>
+              <template v-if="page.myRole !== 'reader'">
+                <p class="menu-label">导出为</p>
+                <button type="button" role="menuitem" :disabled="exporting" @click="exportPage('md')">Markdown（.md）</button>
+                <button type="button" role="menuitem" :disabled="exporting" @click="exportPage('pdf')">PDF（.pdf）</button>
+                <button type="button" role="menuitem" :disabled="exporting" @click="exportPage('docx')">Word（.docx）</button>
+                <button v-if="hasChildren" type="button" role="menuitem" :disabled="exporting" @click="exportPage('zip')">本页及子页面（.zip）</button>
+                <p class="menu-label">导入</p>
+                <button type="button" role="menuitem" @click="moreMenuOpen = false; importOpen = true">Markdown 为子页面…</button>
+              </template>
             </div>
           </div>
           <div v-if="canModify" ref="modeMenu" class="menu-anchor mode-anchor">
-            <button type="button" class="btn small mode-button" :class="{ reading: readMode }"
-                    :aria-expanded="modeMenuOpen" @click="modeMenuOpen = !modeMenuOpen">
-              <span>{{ readMode ? '📖 阅读' : '✏️ 编辑' }}</span><span class="mode-caret">▾</span>
+            <button type="button" class="mode-button" :aria-expanded="modeMenuOpen" @click="modeMenuOpen = !modeMenuOpen">
+              <svg v-if="!readMode" class="mode-icon" viewBox="0 0 20 20" aria-hidden="true">
+                <path d="m4 14 .8-3.2L13.2 2.4a1.6 1.6 0 0 1 2.3 0l2.1 2.1a1.6 1.6 0 0 1 0 2.3L9.2 15.2 6 16z" />
+                <path d="m11.7 4 4.3 4.3" />
+              </svg>
+              <svg v-else class="mode-icon" viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M4 4.5h4.5A2 2 0 0 1 10.5 6.5v8.8a2 2 0 0 0-2-2H4z" />
+                <path d="M16 4.5h-3.5a2 2 0 0 0-2 2v8.8a2 2 0 0 1 2-2H16z" />
+              </svg>
+              <span>{{ readMode ? '阅读' : '编辑' }}</span>
+              <svg class="mode-caret" viewBox="0 0 20 20" aria-hidden="true"><path d="m7 8 3 3 3-3" /></svg>
             </button>
             <div v-if="modeMenuOpen" class="menu-popover mode-popover">
-              <button type="button" :class="{ on: !readMode }" @click="setMode('edit')">✏️ 编辑</button>
-              <button type="button" :class="{ on: readMode }" @click="setMode('read')">📖 阅读</button>
+              <button type="button" :class="{ on: !readMode }" @click="setMode('edit')">编辑</button>
+              <button type="button" :class="{ on: readMode }" @click="setMode('read')">阅读</button>
             </div>
           </div>
-          <button v-if="page.myRole !== 'reader'" class="btn small" @click="createPage(router, page.spaceId, page.id)">＋ 子页面</button>
+          <button v-if="page.myRole !== 'reader'" class="btn primary small new-page" @click="createPage(router, page.spaceId, page.id)">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11" /></svg>
+            子页面
+          </button>
         </div>
       </header>
 
@@ -1379,7 +1456,9 @@ onBeforeRouteLeave(async () => {
           </div>
           <textarea class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
-          <p class="doc-meta muted tiny">{{ page.createdBy }} 创建于 {{ fullTime(page.createdAt) }} · {{ page.updatedBy }} 最后编辑</p>
+          <p class="doc-meta tiny" :title="`${page.createdBy} 创建于 ${fullTime(page.createdAt)}`">
+            {{ page.updatedBy }} 修改于 {{ relativeTime(page.updatedAt) }}
+          </p>
           <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
                        :page-id="page.id" :client-id="liveClientId" :collab-version="page.collabVersion" :title="title" :icon="icon"
                        @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection" @comment-click="onCommentClick"
