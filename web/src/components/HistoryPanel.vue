@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { api, ApiError, errorMessage } from '../api'
-import type { Version } from '../types'
+import type { PageDetail, Version } from '../types'
 import { fullTime, parseTime, toast } from '../utils'
 import { useAuth } from '../stores/auth'
 import BlockEditor from '../editor/BlockEditor.vue'
 import Modal from './Modal.vue'
+import VersionDiff from './VersionDiff.vue'
 
 const props = defineProps<{
   pageId: number
@@ -27,8 +28,16 @@ const expandedDays = ref<Set<string>>(new Set())
 
 const preview = ref<Version | null>(null)
 const previewLoading = ref(false)
+const previewMode = ref<'content' | 'diff'>('content')
+const baseline = ref<{ html: string; label: string; title: string } | null>(null)
+const baselineLoading = ref(false)
 const confirmingRestore = ref(false)
 const restoring = ref(false)
+
+const compareMode = ref(false)
+const compareSelection = ref<number[]>([])
+const compareLoading = ref(false)
+const comparison = ref<{ old: Version; new: Version } | null>(null)
 
 const naming = ref(false)
 const versionName = ref('')
@@ -158,18 +167,136 @@ function avatarText(name: string): string {
   return (name || '?').trim().slice(0, 1)
 }
 
+let previewToken = 0
+
+function versionStamp(version: Version): string {
+  return `${versionLabel(version)} · ${fullTime(version.updatedAt)}`
+}
+
+async function fetchVersion(id: number): Promise<Version> {
+  return (await api.get<{ version: Version }>(`/pages/${props.pageId}/versions/${id}`)).version
+}
+
+async function loadBaseline(version: Version, token: number) {
+  baselineLoading.value = true
+  try {
+    let html = ''
+    let label = ''
+    let title = ''
+    if (version.id === currentVersionId.value) {
+      const index = versions.value.findIndex((item) => item.id === version.id)
+      const previous = versions.value[index + 1]
+      if (!previous) {
+        if (token === previewToken) {
+          baseline.value = null
+          previewMode.value = 'content'
+        }
+        return
+      }
+      html = (await fetchVersion(previous.id)).content ?? ''
+      label = `上一版本 · ${versionStamp(previous)}`
+      title = previous.title
+    } else {
+      const page = (await api.get<{ page: PageDetail }>(`/pages/${props.pageId}?sync=true`)).page
+      html = page.content
+      label = '当前版本'
+      title = page.title
+    }
+    if (token !== previewToken) return
+    baseline.value = { html, label, title }
+    previewMode.value = 'diff'
+  } catch {
+    if (token === previewToken) {
+      baseline.value = null
+      previewMode.value = 'content'
+    }
+  } finally {
+    if (token === previewToken) baselineLoading.value = false
+  }
+}
+
 async function open(version: Version) {
   if (previewLoading.value) return
+  const token = ++previewToken
   previewLoading.value = true
+  previewMode.value = 'content'
+  baseline.value = null
   try {
-    preview.value = (await api.get<{ version: Version }>(`/pages/${props.pageId}/versions/${version.id}`)).version
+    const detail = await fetchVersion(version.id)
+    if (token !== previewToken) return
+    preview.value = detail
     confirmingRestore.value = false
     renaming.value = false
     renameValue.value = ''
+    void loadBaseline(detail, token)
   } catch (e) {
     toast(errorMessage(e), 'error')
   } finally {
-    previewLoading.value = false
+    if (token === previewToken) previewLoading.value = false
+  }
+}
+
+const diffPair = computed(() => {
+  const version = preview.value
+  const base = baseline.value
+  if (!version || !base) return null
+  if (version.id === currentVersionId.value) {
+    return {
+      oldHtml: base.html,
+      newHtml: version.content ?? '',
+      oldLabel: base.label,
+      newLabel: `此版本 · ${versionStamp(version)}`,
+      oldTitle: base.title,
+      newTitle: version.title,
+    }
+  }
+  return {
+    oldHtml: version.content ?? '',
+    newHtml: base.html,
+    oldLabel: `此版本 · ${versionStamp(version)}`,
+    newLabel: base.label,
+    oldTitle: version.title,
+    newTitle: base.title,
+  }
+})
+
+function toggleCompareMode() {
+  compareMode.value = !compareMode.value
+  compareSelection.value = []
+}
+
+function isSelectedForCompare(id: number): boolean {
+  return compareSelection.value.includes(id)
+}
+
+function toggleCompareVersion(version: Version) {
+  const index = compareSelection.value.indexOf(version.id)
+  if (index >= 0) {
+    compareSelection.value.splice(index, 1)
+    return
+  }
+  if (compareSelection.value.length >= 2) {
+    toast('最多选择两个版本进行对比', 'error')
+    return
+  }
+  compareSelection.value.push(version.id)
+}
+
+async function openComparison() {
+  if (compareSelection.value.length !== 2) return
+  const ids = [...compareSelection.value].sort((a, b) => a - b)
+  const older = versions.value.find((version) => version.id === ids[0])
+  const newer = versions.value.find((version) => version.id === ids[1])
+  if (!older || !newer) return
+  compareLoading.value = true
+  try {
+    const [oldVersion, newVersion] = await Promise.all([fetchVersion(older.id), fetchVersion(newer.id)])
+    comparison.value = { old: oldVersion, new: newVersion }
+    compareSelection.value = []
+  } catch (e) {
+    toast(errorMessage(e), 'error')
+  } finally {
+    compareLoading.value = false
   }
 }
 
@@ -272,8 +399,22 @@ function closePreview() {
     <header class="panel-head"><h3>版本历史</h3><button class="icon-btn" aria-label="关闭" @click="emit('close')">✕</button></header>
     <div class="panel-body">
       <div class="version-toolbar">
-        <button class="btn small version-save" @click="openNaming">☆ 另存为版本</button>
-        <p class="version-hint">自动版本按编辑时段合并，并每跨过 1,000 个协作版本生成检查点；命名版本会长期保留。</p>
+        <div class="version-toolbar-actions">
+          <button class="btn small version-save" @click="openNaming">☆ 另存为版本</button>
+          <button class="btn small version-compare-toggle" :class="{ on: compareMode }" @click="toggleCompareMode">
+            ⇄ 版本对比
+          </button>
+        </div>
+        <p class="version-hint">
+          {{ compareMode ? '选择两个版本进行对比，旧版本删除的内容标红，新版本新增的内容标绿。' : '自动版本按编辑时段合并，并每跨过 1,000 个协作版本生成检查点；命名版本会长期保留。' }}
+        </p>
+      </div>
+      <div v-if="compareMode" class="version-compare-bar">
+        <span class="muted">已选 {{ compareSelection.length }}/2</span>
+        <button class="btn small" @click="toggleCompareMode">取消</button>
+        <button class="btn small primary" :disabled="compareSelection.length !== 2 || compareLoading" @click="openComparison">
+          {{ compareLoading ? '加载中…' : '对比所选版本' }}
+        </button>
       </div>
 
       <div v-if="loading" class="version-empty muted">加载中…</div>
@@ -281,7 +422,9 @@ function closePreview() {
       <div v-else class="version-list">
         <section v-for="group in groups" :key="group.key" class="version-day">
           <h4 class="version-day-label">{{ group.label }}</h4>
-          <button v-for="version in visibleItems(group)" :key="version.id" class="version-row" @click="open(version)">
+          <button v-for="version in visibleItems(group)" :key="version.id" class="version-row"
+                  :class="{ selected: compareMode && isSelectedForCompare(version.id) }"
+                  @click="compareMode ? toggleCompareVersion(version) : open(version)">
             <span class="version-avatar" aria-hidden="true">{{ avatarText(version.editor) }}</span>
             <span class="version-body">
               <span class="version-line">
@@ -291,6 +434,9 @@ function closePreview() {
                 <span v-if="version.id === currentVersionId" class="badge version-current">当前</span>
               </span>
               <span class="version-meta ellipsis">{{ versionMeta(version) }}</span>
+            </span>
+            <span v-if="compareMode" class="version-check" :class="{ on: isSelectedForCompare(version.id) }">
+              {{ isSelectedForCompare(version.id) ? '✓' : '' }}
             </span>
           </button>
           <button v-if="hiddenCount(group)" class="version-expand" @click="toggleDay(group)">
@@ -328,10 +474,25 @@ function closePreview() {
             协作版本 v{{ preview.collabVersion.toLocaleString() }}
           </span>
           <span v-if="preview.id === currentVersionId" class="badge">当前版本</span>
+          <div class="version-view-toggle">
+            <button :class="{ on: previewMode === 'content' }" @click="previewMode = 'content'">原文</button>
+            <button :class="{ on: previewMode === 'diff' }" :disabled="baselineLoading || !baseline" @click="previewMode = 'diff'">
+              差异
+            </button>
+          </div>
           <span class="version-banner-time">{{ fullTime(preview.updatedAt) }}</span>
         </div>
-        <h1 class="preview-title">{{ preview.title || '无标题' }}</h1>
-        <BlockEditor :content="preview.content || ''" :editable="false" :commentable="false" :current-user-id="auth.user?.id" />
+        <template v-if="previewMode === 'content'">
+          <h1 class="preview-title">{{ preview.title || '无标题' }}</h1>
+          <BlockEditor :content="preview.content || ''" :editable="false" :commentable="false" :current-user-id="auth.user?.id" />
+        </template>
+        <template v-else>
+          <div v-if="baselineLoading" class="version-empty muted">正在生成差异…</div>
+          <VersionDiff v-else-if="diffPair" :old-html="diffPair.oldHtml" :new-html="diffPair.newHtml"
+                       :old-label="diffPair.oldLabel" :new-label="diffPair.newLabel"
+                       :old-title="diffPair.oldTitle" :new-title="diffPair.newTitle" />
+          <div v-else class="version-empty muted">没有可对比的版本</div>
+        </template>
       </div>
       <footer class="modal-foot version-preview-foot">
         <template v-if="confirmingRestore">
@@ -350,6 +511,17 @@ function closePreview() {
           <button v-if="canRestore && preview.id !== currentVersionId" class="btn primary" @click="confirmingRestore = true">恢复此版本</button>
           <button class="btn" @click="closePreview">关闭</button>
         </template>
+      </footer>
+    </Modal>
+
+    <Modal v-if="comparison" wide title="版本对比" @close="comparison = null">
+      <div class="modal-body version-preview">
+        <VersionDiff :old-html="comparison.old.content || ''" :new-html="comparison.new.content || ''"
+                     :old-label="versionStamp(comparison.old)" :new-label="versionStamp(comparison.new)"
+                     :old-title="comparison.old.title" :new-title="comparison.new.title" />
+      </div>
+      <footer class="modal-foot">
+        <button class="btn" @click="comparison = null">关闭</button>
       </footer>
     </Modal>
   </aside>

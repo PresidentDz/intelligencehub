@@ -11,7 +11,7 @@ export interface MergedArticle {
   conflicts: number
 }
 
-interface Block {
+export interface Block {
   /** Canonical form used for comparison; ignores attribute order and serialiser quirks. */
   key: string
   /** HTML as produced by the side that owns the block. */
@@ -47,7 +47,7 @@ function canonicalNode(node: Node): string {
   return `${element.tagName.toLowerCase()}\u0003${attributes}\u0003${children}`
 }
 
-function parseBlocks(html: string): Block[] {
+export function parseBlocks(html: string): Block[] {
   const doc = new DOMParser().parseFromString(html, 'text/html')
   return Array.from(doc.body.children, (element) => ({
     key: canonicalNode(element),
