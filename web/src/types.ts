@@ -116,6 +116,7 @@ export interface Version {
   kind: 'auto' | 'named' | 'restore' | 'create' | string
   name: string
   sourceVersionId: number | null
+  collabVersion: number
   createdAt: string
   updatedAt: string
   editor: string
