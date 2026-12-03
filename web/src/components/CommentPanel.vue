@@ -304,7 +304,7 @@ async function saveEdit(c: Comment) {
     </header>
     <h2 v-else class="article-comment-title">全文评论（{{ visibleCommentCount }}）</h2>
     <div ref="panelBody" :class="mode === 'anchor' ? 'comment-module-body' : 'article-comment-list'">
-      <div v-for="position in commentPositions" :key="position.comment.id" class="comment-module-card" :class="{ 'article-comment-card': mode === 'section' }" :style="mode === 'anchor' ? { top: `${position.top}px` } : undefined">
+      <div v-for="position in commentPositions" :key="position.comment.id" class="comment-module-card" :data-comment-id="position.comment.id" :class="{ 'article-comment-card': mode === 'section' }" :style="mode === 'anchor' ? { top: `${position.top}px` } : undefined">
         <div class="comment-head">
           <span class="avatar small">{{ position.comment.author.slice(0, 1) }}</span>
           <strong>{{ position.comment.author }}</strong>
@@ -330,7 +330,7 @@ async function saveEdit(c: Comment) {
         <p v-else class="comment-body"><template v-for="(part, index) in commentParts(position.comment)" :key="index"><span :class="{ 'comment-mention': part.userId != null, 'comment-mention-self': part.userId === auth.user?.id }">{{ part.text }}</span></template></p>
         <div v-if="position.comment.mentions?.length" class="comment-mentions">提及 {{ position.comment.mentions.map((user) => `@${user.name}`).join('、') }}</div>
         <div v-if="position.comment.replies?.length" class="comment-replies">
-          <div v-for="item in flattenReplies(position.comment)" :key="item.comment.id" class="comment-reply" :style="{ marginLeft: `${Math.min(item.depth - 1, 4) * 12}px` }">
+          <div v-for="item in flattenReplies(position.comment)" :key="item.comment.id" class="comment-reply" :data-comment-id="item.comment.id" :style="{ marginLeft: `${Math.min(item.depth - 1, 4) * 12}px` }">
             <div class="comment-head">
               <strong>{{ item.comment.author }}</strong>
               <span class="muted tiny" :title="fullTime(item.comment.createdAt)">{{ relativeTime(item.comment.createdAt) }}</span>

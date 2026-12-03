@@ -3,6 +3,7 @@ package com.zhixu.kb.page;
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
+import com.zhixu.kb.notification.NotificationService;
 import com.zhixu.kb.page.PageService.ImportNode;
 import com.zhixu.kb.page.PageService.PageRef;
 import com.zhixu.kb.presence.PagePresenceService;
@@ -35,14 +36,16 @@ public class PageController {
     private final SpaceAccess access;
     private final PagePresenceService presence;
     private final PageLiveService liveEvents;
+    private final NotificationService notifications;
 
     public PageController(JdbcTemplate jdbc, PageService pages, SpaceAccess access, PagePresenceService presence,
-                          PageLiveService liveEvents) {
+                          PageLiveService liveEvents, NotificationService notifications) {
         this.jdbc = jdbc;
         this.pages = pages;
         this.access = access;
         this.presence = presence;
         this.liveEvents = liveEvents;
+        this.notifications = notifications;
     }
 
     @PostMapping("/spaces/{spaceId}/pages")
@@ -340,7 +343,7 @@ public class PageController {
     @ResponseStatus(HttpStatus.CREATED)
     @Transactional
     Map<String, Object> addComment(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
-        pages.require(id, user, Role.reader);
+        PageRef ref = pages.require(id, user, Role.reader);
         String text = Input.text(body, "body", 3000).trim();
         if (text.isEmpty()) throw ApiException.badRequest("评论不能为空且不超过 3000 字");
         Integer parentId = Input.integerOrNull(body, "parentId");
@@ -369,9 +372,9 @@ public class PageController {
             throw ApiException.badRequest("评论锚点无效");
         }
         Object mentionsValue = body.get("mentions");
+        Set<Integer> mentionIds = new LinkedHashSet<>();
         if (mentionsValue != null) {
             if (!(mentionsValue instanceof List<?> mentions)) throw ApiException.badRequest("@用户列表无效");
-            Set<Integer> mentionIds = new LinkedHashSet<>();
             for (Object value : mentions) {
                 if (!(value instanceof Number number) || number.intValue() < 1)
                     throw ApiException.badRequest("@用户列表无效");
@@ -387,6 +390,7 @@ public class PageController {
                     jdbc.update("INSERT INTO comment_mentions(comment_id,user_id) VALUES(?,?)", commentId, mentionId);
             }
         }
+        notifications.notifyComment(id, ref.spaceId(), commentId, text, user, mentionIds);
         return Map.of("ok", true);
     }
 
@@ -397,7 +401,7 @@ public class PageController {
         if (rows.isEmpty()) throw ApiException.notFound("璇勮涓嶅瓨鍦?");
         int pageId = ((Number) rows.get(0).get("page_id")).intValue();
         boolean own = ((Number) rows.get(0).get("user_id")).intValue() == user.id();
-        pages.require(pageId, user, own ? Role.reader : Role.admin);
+        PageRef ref = pages.require(pageId, user, own ? Role.reader : Role.admin);
         String text = Input.text(body, "body", 3000).trim();
         if (text.isEmpty()) throw ApiException.badRequest("璇勮涓嶈兘涓虹┖涓斾笉瓒呰繃 3000 瀛?");
         jdbc.update("UPDATE comments SET body=? WHERE id=?", text, commentId);
@@ -417,9 +421,14 @@ public class PageController {
                         Integer.class, mentionIds.toArray());
                 if (activeUsers.size() != mentionIds.size()) throw ApiException.badRequest("@鐢ㄦ埛宸蹭笉瀛樺湪鎴栧凡鍋滅敤");
             }
+            List<Integer> before = jdbc.queryForList(
+                    "SELECT user_id FROM comment_mentions WHERE comment_id=?", Integer.class, commentId);
             jdbc.update("DELETE FROM comment_mentions WHERE comment_id=?", commentId);
             for (Integer mentionId : mentionIds)
                 jdbc.update("INSERT INTO comment_mentions(comment_id,user_id) VALUES(?,?)", commentId, mentionId);
+            Set<Integer> added = new LinkedHashSet<>(mentionIds);
+            added.removeAll(before);
+            notifications.notifyComment(pageId, ref.spaceId(), commentId, text, user, added);
         }
         return Map.of("ok", true);
     }

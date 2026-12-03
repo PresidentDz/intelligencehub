@@ -30,14 +30,17 @@ async function readAll() {
   }
 }
 
-/** Opens the page and asks it to scroll to this mention. */
+/** Opens the page and asks it to scroll to this mention, or to the comment that mentions you. */
 async function open(item: NotificationItem) {
   void store.markRead(item.id)
   emit('close')
+  const query = item.type === 'comment' && item.commentId
+    ? { comment: String(item.commentId) }
+    : { mention: String(item.occurrence) }
   await router.push({
     name: 'page',
     params: { spaceId: item.spaceId, pageId: item.pageId },
-    query: { mention: String(item.occurrence) },
+    query,
   })
 }
 </script>
@@ -56,7 +59,7 @@ async function open(item: NotificationItem) {
         <button v-for="item in store.items" :key="item.id" class="inbox-row" :class="{ unread: !item.read }" @click="open(item)">
           <span class="inbox-avatar">{{ item.actorName.slice(0, 1) }}</span>
           <span class="inbox-main">
-            <span class="inbox-line"><strong>{{ item.actorName }}</strong> 在《{{ item.pageTitle || '无标题' }}》中 @ 了你</span>
+            <span class="inbox-line"><strong>{{ item.actorName }}</strong> 在《{{ item.pageTitle || '无标题' }}》<template v-if="item.type === 'comment'">的评论中</template> @ 了你</span>
             <span v-if="item.excerpt" class="inbox-excerpt">{{ item.excerpt }}</span>
             <span class="inbox-meta">{{ item.spaceIcon }} {{ item.spaceName }} · {{ relativeTime(item.createdAt) }}</span>
           </span>
