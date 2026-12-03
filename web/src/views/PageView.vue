@@ -1099,6 +1099,11 @@ function chooseIcon(value: string) {
 function onContent(html: string) {
   content.value = html
   refreshHeadings()
+  // Remote caret positions are expressed as block index + character offset, so they can
+  // be outdated while the text they point at is still arriving. Replacing the DOM is the
+  // signal to re-measure; otherwise a cursor that arrived just before the steps would
+  // stay clamped to the old end of the block until the next presence heartbeat.
+  scheduleCursorMarks()
   // In collaborative mode the step stream already persists this edit.
   if (collabMode.value) return
   schedule()
