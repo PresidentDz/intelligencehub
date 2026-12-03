@@ -50,7 +50,7 @@
   animation: toc-flash 2s ease-out forwards;
 }
 /* Another person's caret while they edit; positioned in the scrolling article's coordinates. */
-.remote-cursor { position: absolute; z-index: 3; width: 2px; border-radius: 1px; pointer-events: none; }
+.remote-cursor { position: absolute; z-index: 3; width: 2px; border-radius: 1px; pointer-events: none; will-change: top, left; transition: top .12s linear, left .12s linear; }
 .remote-cursor-name {
   position: absolute; bottom: 100%; left: -2px; padding: 0 5px; border-radius: 4px 4px 4px 0;
   color: #fff; font-size: 11px; font-weight: 500; line-height: 16px; white-space: nowrap;
@@ -63,6 +63,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .toc-flash-overlay { animation: none; }
+  .remote-cursor { transition: none; }
 }
 .doc-body a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
 .doc-body code { background: #f2f3f5; border-radius: 4px; padding: 1px 5px; font: 0.88em ui-monospace, 'Cascadia Code', Consolas, monospace; color: #d83931; }
@@ -140,7 +141,10 @@
 /* Inline @mention in the article: coloured text only. The mentioned person's own
    mention gets a blue pill with white text instead of bold. */
 .doc-body span[data-mention-id] { color: #1746d1; white-space: nowrap; cursor: pointer; }
-.doc-body span[data-mention-id].mention-me { padding: 1px 6px; border-radius: 4px; background: #3370ff; color: #fff; }
+/* Layout-neutral on purpose: horizontal padding would widen the inline box only for the
+   mentioned reader, shifting every following character and throwing off cursor/comment
+   offsets, which are counted in text characters. */
+.doc-body span[data-mention-id].mention-me { padding: 1px 0; border-radius: 3px; background: #3370ff; color: #fff; }
 /* The notification target keeps a soft ring until the reader leaves the page. */
 .doc-body span[data-mention-id].mention-pinned { box-shadow: 0 0 0 2px rgba(51, 112, 255, 0.35); }
 /* Brief pulse after jumping here from a notification. */

@@ -174,7 +174,7 @@ let cursorTimer: ReturnType<typeof setTimeout> | undefined
 let lastCursorKey = ''
 let lastCursorAt = 0
 /** Selection changes can be very frequent; share at most this often. */
-const CURSOR_THROTTLE_MS = 350
+const CURSOR_THROTTLE_MS = 150
 
 /**
  * Presence is best-effort: a failed beat must never interrupt reading or editing. Refreshing
@@ -228,7 +228,14 @@ function onVisibilityChange() {
   if (document.visibilityState === 'visible') {
     void heartbeat()
     void syncFromServer()
-  } else if (status.value === 'dirty' || status.value === 'error') void save()
+    return
+  }
+  if (status.value === 'dirty' || status.value === 'error') void save()
+  // Leaving the tab means the caret is no longer where the other readers think it is.
+  if (currentCursor) {
+    currentCursor = null
+    void sendCursor(null)
+  }
 }
 
 function stopPresence() {
