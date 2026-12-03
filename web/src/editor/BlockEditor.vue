@@ -343,15 +343,28 @@ const editor = useEditor({
 })
 
 /**
- * Emphasises the signed-in user's own @mentions. The class is applied to the live DOM only;
- * getHTML() serialises the stored attributes, so every reader still saves identical content.
+ * The mention the reader was brought to from a notification. It keeps its highlight for as
+ * long as this page stays open, so the passage can still be found after scrolling away.
+ */
+let pinnedMention: { userId: number; occurrence: number } | null = null
+
+/**
+ * Emphasises the signed-in user's own @mentions and keeps the notification target pinned.
+ * The classes are applied to the live DOM only; getHTML() serialises the stored attributes,
+ * so every reader still saves identical content.
  */
 function markMyMentions() {
   const current = editor.value
   if (!current) return
   const me = props.currentUserId
+  const seen = new Map<number, number>()
   current.view.dom.querySelectorAll<HTMLElement>('span[data-mention-id]').forEach((el) => {
-    el.classList.toggle('mention-me', me != null && Number(el.getAttribute('data-mention-id')) === me)
+    const id = Number(el.getAttribute('data-mention-id'))
+    const occurrence = seen.get(id) ?? 0
+    seen.set(id, occurrence + 1)
+    el.classList.toggle('mention-me', me != null && id === me)
+    el.classList.toggle('mention-pinned',
+      pinnedMention != null && pinnedMention.userId === id && pinnedMention.occurrence === occurrence)
   })
 }
 
@@ -496,7 +509,10 @@ function revealMention(userId: number, occurrence: number): boolean {
   if (!current) return false
   const nodes = Array.from(current.view.dom.querySelectorAll<HTMLElement>(`span[data-mention-id="${userId}"]`))
   if (!nodes.length) return false
-  const target = nodes[Math.max(0, Math.min(occurrence, nodes.length - 1))]
+  const at = Math.max(0, Math.min(occurrence, nodes.length - 1))
+  const target = nodes[at]
+  pinnedMention = { userId, occurrence: at }
+  markMyMentions()
   try {
     openFoldsContaining(current.view.posAtDOM(target, 0))
   } catch {
@@ -507,6 +523,7 @@ function revealMention(userId: number, occurrence: number): boolean {
     target.classList.remove('mention-flash')
     void target.offsetWidth
     target.classList.add('mention-flash')
+    // The pulse is brief; the mention-pinned class keeps the target highlighted afterwards.
     window.setTimeout(() => target.classList.remove('mention-flash'), 2400)
   })
   return true
