@@ -16,6 +16,7 @@ import org.springframework.web.multipart.support.MissingServletRequestPartExcept
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @RestControllerAdvice
@@ -23,8 +24,11 @@ public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     @ExceptionHandler(ApiException.class)
-    ResponseEntity<Map<String, String>> api(ApiException ex) {
-        return error(ex.status(), ex.getMessage());
+    ResponseEntity<Map<String, Object>> api(ApiException ex) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", ex.getMessage());
+        if (ex.details() != null) body.putAll(ex.details());
+        return ResponseEntity.status(ex.status()).body(body);
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)

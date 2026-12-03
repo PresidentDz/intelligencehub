@@ -59,6 +59,8 @@ const status = ref<'saved' | 'dirty' | 'saving' | 'error' | 'conflict'>('saved')
 const panel = ref<'comments' | 'history' | null>(null)
 const iconPicker = ref(false)
 const editorRef = ref<InstanceType<typeof BlockEditor>>()
+/** Bumped to remount the editor at a new collaborative version after a reset. */
+const editorKey = ref(0)
 const transferMenu = ref(false)
 const importOpen = ref(false)
 const exporting = ref(false)
@@ -417,7 +419,7 @@ let draftTimer: ReturnType<typeof setTimeout> | undefined
 let lastDraftAt = 0
 
 interface LiveMessage {
-  type: 'hello' | 'draft' | 'saved' | 'readers'
+  type: 'hello' | 'draft' | 'saved' | 'readers' | 'collab-steps' | 'collab-snapshot' | 'collab-meta'
   clientId?: string
   content?: string
   title?: string
@@ -428,6 +430,12 @@ interface LiveMessage {
   updatedBy?: string
   readers?: PageReader[]
   draft?: { content?: string; title?: string; icon?: string; by?: string }
+  /** Operational-transform sequence fields. */
+  version?: number
+  snapshotVersion?: number
+  steps?: unknown[]
+  clientIds?: string[]
+  reset?: boolean
 }
 
 function markLiveEditor(name: string) {
@@ -445,6 +453,7 @@ function connectLive() {
     liveConnected = true
     // Catch up on anything saved while a broken connection was reconnecting.
     void syncFromServer(true)
+    if (collabMode.value) void syncCollab()
   }
   source.onerror = () => {
     liveConnected = false
@@ -467,21 +476,54 @@ async function onLiveMessage(message: LiveMessage) {
   }
   if (!page.value) return
   if (message.type === 'hello') {
-    if (message.draft?.content) {
+    // The collaborative editor catches up on steps missed before the event stream opened.
+    if (collabMode.value) {
+      void syncCollab()
+    } else if (message.draft?.content) {
       markLiveEditor(message.draft.by ?? '')
       if (status.value === 'saved') {
         await applyRemoteBody(message.draft.content, message.draft.title ?? '', message.draft.icon ?? '')
       }
     }
-    void syncFromServer(true)
+    if (!collabMode.value) void syncFromServer(true)
+    return
+  }
+  if (message.type === 'collab-steps') {
+    if (message.version == null) return
+    markLiveEditor(message.by ?? '')
+    editorRef.value?.applyCollabPayload({
+      version: message.version,
+      steps: message.steps ?? [],
+      clientIds: message.clientIds ?? [],
+      reset: message.reset === true,
+    })
+    return
+  }
+  if (message.type === 'collab-snapshot' || message.type === 'collab-meta') {
+    if (message.revision != null) page.value.revision = message.revision
+    page.value.updatedAt = message.updatedAt ?? page.value.updatedAt
+    page.value.updatedBy = message.updatedBy ?? page.value.updatedBy
+    // Snapshots are a side effect of the step stream this editor already follows.
+    if (collabMode.value || message.type === 'collab-meta') {
+      applyRemoteMeta(message.title, message.icon, message.clientId)
+    } else {
+      await applyRemoteBody(message.content ?? '', message.title ?? '', message.icon ?? '')
+    }
     return
   }
   if (message.type === 'draft') {
     if (message.clientId === liveClientId) return
     markLiveEditor(message.by ?? '')
+    // Collaboration-aware tabs receive the document as steps, not as whole-body drafts.
+    if (collabMode.value) return
     // A tab with unsaved edits keeps them; its next save merges through the 409 path.
     if (status.value !== 'saved') return
     await applyRemoteBody(message.content ?? '', message.title ?? '', message.icon ?? '')
+    return
+  }
+  if (message.type === 'saved' && collabMode.value) {
+    // A non-collaborative writer (sync client, API token, restore) replaced the body.
+    void resetCollab()
     return
   }
   if (message.revision == null || message.revision <= page.value.revision) return
@@ -496,9 +538,25 @@ async function onLiveMessage(message: LiveMessage) {
   await applyRemoteBody(message.content ?? '', message.title ?? '', message.icon ?? '')
 }
 
+/** Applies someone else's title/icon while leaving this tab's focused title alone. */
+function applyRemoteMeta(remoteTitle?: string, remoteIcon?: string, fromClientId?: string) {
+  if (!page.value) return
+  const editingTitle = document.activeElement instanceof HTMLTextAreaElement &&
+    document.activeElement.classList.contains('doc-title-input')
+  if (remoteTitle != null && remoteTitle !== title.value && !editingTitle && fromClientId !== liveClientId) {
+    title.value = remoteTitle
+    spaces.patchPage(Number(props.pageId), { title: remoteTitle })
+    document.title = `${remoteTitle || '无标题'} · 知序`
+  }
+  if (remoteIcon != null && remoteIcon !== icon.value) {
+    icon.value = remoteIcon
+    spaces.patchPage(Number(props.pageId), { icon: remoteIcon })
+  }
+}
+
 /** Relays the current body to readers while typing; persistence stays with autosave. */
 function queueDraft() {
-  if (!canEdit.value || !page.value || draftTimer) return
+  if (collabMode.value || !canEdit.value || !page.value || draftTimer) return
   const delay = Math.max(0, DRAFT_THROTTLE_MS - (Date.now() - lastDraftAt))
   draftTimer = setTimeout(() => {
     draftTimer = undefined
@@ -528,6 +586,17 @@ async function sendDraft() {
  */
 async function syncFromServer(force = false) {
   if (syncing || !page.value || document.visibilityState !== 'visible') return
+  // Collaborative tabs follow ProseMirror steps; catch up from the step log instead of
+  // replacing the body.
+  if (collabMode.value) {
+    syncing = true
+    try {
+      await syncCollab()
+    } finally {
+      syncing = false
+    }
+    return
+  }
   // SSE is delivering drafts and saved revisions; polling is only the fallback.
   if (liveConnected && !force) return
   syncing = true
@@ -555,6 +624,8 @@ async function syncFromServer(force = false) {
  */
 async function applyRemoteBody(remoteContent: string, remoteTitle: string, remoteIcon: string) {
   if (!page.value) return
+  // Never replace a document that is being kept in sync step by step.
+  if (collabMode.value) return
   if (remoteContent !== content.value) {
     // Tiptap replaces the document (and may scroll a focused selection into view), so the
     // block under the reading line is put back at the same viewport offset.
@@ -575,6 +646,92 @@ async function applyRemoteBody(remoteContent: string, remoteTitle: string, remot
     icon.value = remoteIcon
     spaces.patchPage(Number(props.pageId), { icon: remoteIcon })
   }
+}
+
+let collabResetInFlight = false
+
+/**
+ * Fetches the steps this tab missed (after an SSE reconnect or a remount) and applies them
+ * in order. The editor queues its own unconfirmed steps and rebases them over these.
+ */
+async function syncCollab(attempt = 0): Promise<void> {
+  if (!page.value || !collabMode.value) return
+  const editor = editorRef.value
+  if (!editor) {
+    if (attempt < 25) window.setTimeout(() => void syncCollab(attempt + 1), 100)
+    return
+  }
+  try {
+    const state = await api.get<{
+      version: number
+      snapshotVersion: number
+      steps: unknown[]
+      clientIds: string[]
+      reset: boolean
+    }>(`/pages/${props.pageId}/collab/state?version=${editor.collabVersionNow()}`)
+    if (state.reset) {
+      await resetCollab()
+      return
+    }
+    editor.applyCollabPayload(state)
+  } catch {
+    // The live channel or the next call retries; local steps stay queued in the editor.
+  }
+}
+
+/**
+ * Reloads the stored body after a write outside the step stream (sync client, API token,
+ * restore) or when the missed steps are no longer in the server's log.
+ */
+async function resetCollab(): Promise<void> {
+  if (collabResetInFlight) return
+  collabResetInFlight = true
+  try {
+    // Load the new body first: remounting the editor before the new collab version arrives
+    // would create it at the stale version and force another reset.
+    await load()
+    editorKey.value++
+    await nextTick()
+    void syncCollab()
+  } finally {
+    // A reset caused by a 409 can arrive from several in-flight requests at once.
+    window.setTimeout(() => { collabResetInFlight = false }, 500)
+  }
+}
+
+let metaTimer: ReturnType<typeof setTimeout> | undefined
+
+/** Title/icon are outside the document steps; they persist separately (last writer wins). */
+function queueMetaSave() {
+  if (!canEdit.value) return
+  clearTimeout(metaTimer)
+  metaTimer = setTimeout(() => {
+    metaTimer = undefined
+    void saveMetaNow()
+  }, 500)
+}
+
+async function saveMetaNow(): Promise<void> {
+  if (!page.value || !canEdit.value) return
+  const value = title.value.trim()
+  try {
+    const saved = await api.post<{ revision: number; updatedAt?: string }>(`/pages/${props.pageId}/collab/meta`, {
+      clientId: liveClientId,
+      title: value,
+      icon: icon.value,
+    })
+    page.value.revision = saved.revision
+    page.value.updatedAt = saved.updatedAt ?? page.value.updatedAt
+    baseTitle = value
+  } catch {
+    // The next keystroke, snapshot or export retries.
+  }
+}
+
+function onCollabSaved(saved: { revision: number; updatedAt?: string }) {
+  if (!page.value) return
+  page.value.revision = saved.revision
+  page.value.updatedAt = saved.updatedAt ?? page.value.updatedAt
 }
 
 function onCommentSelection(anchor: TextAnchor) {
@@ -648,6 +805,8 @@ async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
 const canModify = computed(() => !!page.value && page.value.myRole !== 'reader' && status.value !== 'conflict')
 /** Whether the editor is actually in edit mode for this tab (read mode disables autosave). */
 const canEdit = computed(() => canModify.value && !readMode.value)
+/** Documents with a step version are edited through Operational Transformation, not autosave. */
+const collabMode = computed(() => !!page.value && page.value.collabVersion != null)
 const statusText = computed(() => ({
   saved: page.value ? `已保存 · ${relativeTime(page.value.updatedAt)}` : '',
   dirty: '编辑中…',
@@ -793,6 +952,13 @@ function schedule() {
 
 /** Saves the latest local state. Calls made while a save is running chain after it. */
 async function save(): Promise<void> {
+  if (collabMode.value) {
+    // Collaborative persistence: send remaining steps, wait for confirmation, snapshot.
+    clearTimeout(metaTimer)
+    await saveMetaNow()
+    await editorRef.value?.flushCollab()
+    return
+  }
   clearTimeout(timer)
   if (inFlight) {
     await inFlight
@@ -879,6 +1045,10 @@ async function rebaseOntoLatest(): Promise<boolean> {
 function onTitle(e: Event) {
   title.value = (e.target as HTMLTextAreaElement).value.replace(/\n/g, '')
   spaces.patchPage(Number(props.pageId), { title: title.value.trim() })
+  if (collabMode.value) {
+    queueMetaSave()
+    return
+  }
   schedule()
   queueDraft()
 }
@@ -894,6 +1064,10 @@ function chooseIcon(value: string) {
   icon.value = value
   iconPicker.value = false
   spaces.patchPage(Number(props.pageId), { icon: value })
+  if (collabMode.value) {
+    queueMetaSave()
+    return
+  }
   schedule()
   queueDraft()
 }
@@ -901,6 +1075,8 @@ function chooseIcon(value: string) {
 function onContent(html: string) {
   content.value = html
   refreshHeadings()
+  // In collaborative mode the step stream already persists this edit.
+  if (collabMode.value) return
   schedule()
   queueDraft()
 }
@@ -1024,6 +1200,10 @@ async function toggleFavorite() {
 async function onRestored() {
   panel.value = null
   await load()
+  // Restoring bumps the server-side collaboration version, so the editor must remount.
+  editorKey.value++
+  await nextTick()
+  void syncCollab()
   await spaces.loadTree(Number(props.spaceId))
   toast('已恢复到该版本')
 }
@@ -1041,7 +1221,8 @@ function beforeUnload(e: BeforeUnloadEvent) {
 
 /** Leaves the reader list as soon as the tab closes instead of waiting for the TTL. */
 function onPageHide() {
-  if (status.value === 'dirty' || status.value === 'error') void save()
+  if (collabMode.value) void editorRef.value?.flushCollab()
+  else if (status.value === 'dirty' || status.value === 'error') void save()
   fetch(apiPath(`/pages/${props.pageId}/presence`), {
     method: 'DELETE',
     credentials: 'include',
@@ -1199,8 +1380,10 @@ onBeforeRouteLeave(async () => {
           <textarea class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
           <p class="doc-meta muted tiny">{{ page.createdBy }} 创建于 {{ fullTime(page.createdAt) }} · {{ page.updatedBy }} 最后编辑</p>
-          <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
-                       @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
+          <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
+                       :page-id="page.id" :client-id="liveClientId" :collab-version="page.collabVersion" :title="title" :icon="icon"
+                       @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection" @comment-click="onCommentClick"
+                       @collab-saved="onCollabSaved" @collab-reset="resetCollab" />
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />
         </article>
