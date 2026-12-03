@@ -174,7 +174,13 @@ function onDocumentPointerDown(event: PointerEvent) {
 }
 let presenceTimer: ReturnType<typeof setInterval> | undefined
 
-type CursorPosition = { blockIndex: number; offset: number }
+type CursorPosition = {
+  blockIndex: number
+  offset: number
+  /** Selection end; absent when the reader's selection is collapsed to a caret. */
+  endBlockIndex?: number
+  endOffset?: number
+}
 /** Caret this tab last announced; null in read mode / after blur. */
 let currentCursor: CursorPosition | null = null
 let pendingCursor: CursorPosition | null = null
@@ -183,6 +189,15 @@ let lastCursorKey = ''
 let lastCursorAt = 0
 /** Selection changes can be very frequent; share at most this often. */
 const CURSOR_THROTTLE_MS = 150
+
+/** Identity of a caret/selection; a new range must be sent even at the same start. */
+function cursorKey(cursor: CursorPosition | null): string {
+  if (!cursor) return 'none'
+  const end = cursor.endBlockIndex != null && cursor.endOffset != null
+    ? `${cursor.endBlockIndex}:${cursor.endOffset}`
+    : ''
+  return `${cursor.blockIndex}:${cursor.offset}:${end}`
+}
 
 /**
  * Presence is best-effort: a failed beat must never interrupt reading or editing. Refreshing
@@ -198,11 +213,11 @@ async function heartbeat() {
   }
 }
 
-/** A throttled caret update; readers draw it next to the editor's name. */
+/** A throttled caret/selection update; readers draw it next to the editor's name. */
 function onCursor(cursor: CursorPosition | null) {
   currentCursor = cursor
   pendingCursor = cursor
-  const key = cursor ? `${cursor.blockIndex}:${cursor.offset}` : 'none'
+  const key = cursorKey(cursor)
   if (key === lastCursorKey) return
   if (!cursor) {
     clearTimeout(cursorTimer)
@@ -220,7 +235,7 @@ function onCursor(cursor: CursorPosition | null) {
 }
 
 async function sendCursor(cursor: CursorPosition | null) {
-  const key = cursor ? `${cursor.blockIndex}:${cursor.offset}` : 'none'
+  const key = cursorKey(cursor)
   if (key === lastCursorKey) return
   lastCursorKey = key
   lastCursorAt = Date.now()
@@ -328,6 +343,13 @@ function restoreScrollAnchor(saved: ScrollAnchor) {
 
 const CURSOR_COLORS = ['#3370ff', '#f54a45', '#2ea121', '#de7802', '#7f3bf5', '#0e9fa9']
 
+interface SelectionRect {
+  top: number
+  left: number
+  width: number
+  height: number
+}
+
 interface CursorMark {
   id: number
   name: string
@@ -335,6 +357,8 @@ interface CursorMark {
   top: number
   left: number
   height: number
+  /** One rectangle per visual line of the remote reader's selection. */
+  selections: SelectionRect[]
 }
 
 /** Other editors' carets, positioned in the article's scrolling coordinate space. */
@@ -345,23 +369,51 @@ function cursorColor(id: number): string {
   return CURSOR_COLORS[Math.abs(id) % CURSOR_COLORS.length]
 }
 
-/** A collapsed range at the Nth character of a top-level block, matching the editor's offset. */
-function cursorRangeAt(block: Element, offset: number): Range | null {
+/** A text node position matching the editor's character offset inside a top-level block. */
+function textPointAt(block: Element, offset: number): { node: Text; offset: number } | null {
   const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT)
   let remaining = Math.max(0, offset)
+  let last: Text | null = null
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = node as Text
-    if (remaining <= text.data.length) {
-      const range = document.createRange()
-      range.setStart(text, remaining)
-      range.collapse(true)
-      return range
-    }
+    last = text
+    if (remaining <= text.data.length) return { node: text, offset: remaining }
     remaining -= text.data.length
   }
+  return last ? { node: last, offset: last.data.length } : null
+}
+
+/** A collapsed range at the Nth character of a top-level block, matching the editor's offset. */
+function cursorRangeAt(block: Element, offset: number): Range {
   const range = document.createRange()
-  range.selectNodeContents(block)
-  range.collapse(false)
+  const point = textPointAt(block, offset)
+  if (point) {
+    range.setStart(point.node, point.offset)
+    range.collapse(true)
+  } else {
+    // Empty block (no text nodes): pin the caret to the line box itself.
+    range.selectNodeContents(block)
+    range.collapse(false)
+  }
+  return range
+}
+
+/**
+ * The selected range across one or more blocks. Blocks without text (empty paragraphs) are
+ * anchored to their element boundary so a selection can still start or end there.
+ */
+function selectionRangeAt(startBlock: Element, startOffset: number, endBlock: Element, endOffset: number): Range | null {
+  const start = textPointAt(startBlock, startOffset)
+  const end = textPointAt(endBlock, endOffset)
+  const range = document.createRange()
+  try {
+    if (start) range.setStart(start.node, start.offset)
+    else range.setStart(startBlock, 0)
+    if (end) range.setEnd(end.node, end.offset)
+    else range.setEnd(endBlock, endBlock.childNodes.length)
+  } catch {
+    return null
+  }
   return range
 }
 
@@ -387,11 +439,34 @@ function updateCursorMarks() {
     if (reader.cursorBlock == null || reader.cursorOffset == null) continue
     const block = doc.children[reader.cursorBlock]
     if (!block) continue
-    const caret = cursorRangeAt(block, reader.cursorOffset)?.getBoundingClientRect()
+    const caret = cursorRangeAt(block, reader.cursorOffset).getBoundingClientRect()
     const blockRect = block.getBoundingClientRect()
     // A folded heading hides its section; do not draw that caret at the top-left corner.
     if (!blockRect.width && !blockRect.height) continue
     const rect = caret && (caret.width > 0 || caret.height > 0) ? caret : blockRect
+    const selections: SelectionRect[] = []
+    if (reader.cursorEndBlock != null && reader.cursorEndOffset != null) {
+      const endBlock = doc.children[reader.cursorEndBlock]
+      const endRect = endBlock?.getBoundingClientRect()
+      if (endBlock && endRect && (endRect.width || endRect.height)) {
+        const range = selectionRangeAt(block, reader.cursorOffset, endBlock, reader.cursorEndOffset)
+        for (const line of range ? Array.from(range.getClientRects()) : []) {
+          if (line.width < 1 || line.height < 1) continue
+          const candidate = {
+            top: line.top - box.top + scroll.scrollTop,
+            left: line.left - box.left + scroll.scrollLeft,
+            width: line.width,
+            height: line.height,
+          }
+          // Inline elements can make the browser report overlapping boxes for one line;
+          // filling both would render that line twice as dark.
+          const covered = selections.some(area =>
+            candidate.top >= area.top - 0.5 && candidate.top + candidate.height <= area.top + area.height + 0.5 &&
+            candidate.left >= area.left - 0.5 && candidate.left + candidate.width <= area.left + area.width + 0.5)
+          if (!covered) selections.push(candidate)
+        }
+      }
+    }
     marks.push({
       id: reader.id,
       name: reader.name,
@@ -399,6 +474,7 @@ function updateCursorMarks() {
       top: rect.top - box.top + scroll.scrollTop,
       left: rect.left - box.left + scroll.scrollLeft,
       height: Math.max(caret?.height ?? 0, 16),
+      selections,
     })
   }
   cursorMarks.value = marks
@@ -1430,10 +1506,14 @@ onBeforeRouteLeave(async () => {
         <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll">
         <div v-if="flashRect" :key="flashTick" class="toc-flash-overlay"
              :style="{ top: flashRect.top + 'px', left: flashRect.left + 'px', width: flashRect.width + 'px', height: flashRect.height + 'px' }" />
-        <div v-for="mark in cursorMarks" :key="mark.id" class="remote-cursor" aria-hidden="true"
-             :style="{ top: mark.top + 'px', left: mark.left + 'px', height: mark.height + 'px', background: mark.color }">
-          <span class="remote-cursor-name" :style="{ background: mark.color }">{{ mark.name }}</span>
-        </div>
+        <template v-for="mark in cursorMarks" :key="mark.id">
+          <div v-for="(area, index) in mark.selections" :key="`selection-${index}`" class="remote-selection" aria-hidden="true"
+               :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', background: mark.color }" />
+          <div class="remote-cursor" aria-hidden="true"
+               :style="{ top: mark.top + 'px', left: mark.left + 'px', height: mark.height + 'px', background: mark.color }">
+            <span class="remote-cursor-name" :style="{ background: mark.color }">{{ mark.name }}</span>
+          </div>
+        </template>
         <div v-if="mentionCard" class="mention-card" role="dialog" aria-label="成员信息"
              :style="{ top: mentionCard.top + 'px', left: mentionCard.left + 'px' }">
           <div class="mention-card-head">

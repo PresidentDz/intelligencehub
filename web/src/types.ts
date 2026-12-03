@@ -72,6 +72,9 @@ export interface PageReader {
   /** Caret block/offset while this reader is editing; null in read mode. */
   cursorBlock?: number | null
   cursorOffset?: number | null
+  /** Selection end; null when the reader has a collapsed caret. */
+  cursorEndBlock?: number | null
+  cursorEndOffset?: number | null
 }
 
 export interface NotificationItem {

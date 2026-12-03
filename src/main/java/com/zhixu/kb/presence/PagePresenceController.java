@@ -26,8 +26,8 @@ public class PagePresenceController {
 
     /**
      * Heartbeat from an open page; the response is the current list of readers. An optional
-     * {@code cursor} ({blockIndex, offset}) shares where this person is editing; an explicit
-     * {@code cursor: null} removes it again.
+     * {@code cursor} ({blockIndex, offset, endBlockIndex?, endOffset?}) shares the caret or
+     * selected range; an explicit {@code cursor: null} removes it again.
      */
     @PostMapping
     @SuppressWarnings("unchecked")
@@ -41,11 +41,21 @@ public class PagePresenceController {
             Map<String, Object> cursor = (Map<String, Object>) raw;
             Integer block = Input.integerOrNull(cursor, "blockIndex");
             Integer offset = Input.integerOrNull(cursor, "offset");
-            if (block != null && offset != null && block >= 0 && offset >= 0 && block <= 1_000_000 && offset <= 1_000_000) {
-                return broadcast(pageId, presence.touchCursor(pageId, user.id(), new PagePresenceService.Cursor(block, offset)));
+            Integer endBlock = Input.integerOrNull(cursor, "endBlockIndex");
+            Integer endOffset = Input.integerOrNull(cursor, "endOffset");
+            boolean collapsed = endBlock == null && endOffset == null;
+            if (validPosition(block, offset) &&
+                    (collapsed || (validPosition(endBlock, endOffset)))) {
+                return broadcast(pageId, presence.touchCursor(pageId, user.id(),
+                        new PagePresenceService.Cursor(block, offset, endBlock, endOffset)));
             }
         }
         throw ApiException.badRequest("cursor 参数无效");
+    }
+
+    private static boolean validPosition(Integer block, Integer offset) {
+        return block != null && offset != null && block >= 0 && offset >= 0 &&
+                block <= 1_000_000 && offset <= 1_000_000;
     }
 
     /** Called when the page is closed or the client navigates away. */
