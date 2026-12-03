@@ -13,6 +13,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -33,12 +34,15 @@ public class PageController {
     private final PageService pages;
     private final SpaceAccess access;
     private final PagePresenceService presence;
+    private final PageLiveService liveEvents;
 
-    public PageController(JdbcTemplate jdbc, PageService pages, SpaceAccess access, PagePresenceService presence) {
+    public PageController(JdbcTemplate jdbc, PageService pages, SpaceAccess access, PagePresenceService presence,
+                          PageLiveService liveEvents) {
         this.jdbc = jdbc;
         this.pages = pages;
         this.access = access;
         this.presence = presence;
+        this.liveEvents = liveEvents;
     }
 
     @PostMapping("/spaces/{spaceId}/pages")
@@ -147,14 +151,47 @@ public class PageController {
     Map<String, Object> save(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
         Integer revision = Input.integerOrNull(body, "revision");
         if (revision == null) throw ApiException.badRequest("缺少 revision");
-        Map<String, Object> result = pages.save(id, Input.text(body, "title", 240).trim(), Input.text(body, "icon", 16).trim(),
-                Input.text(body, "content", MAX_CONTENT), revision, user);
+        String title = Input.text(body, "title", 240).trim();
+        String icon = Input.text(body, "icon", 16).trim();
+        String content = Input.text(body, "content", MAX_CONTENT);
+        Map<String, Object> result = pages.save(id, title, icon, content, revision, user);
+        // Open tabs receive the committed, sanitized body right away; the polling endpoint
+        // below remains as a fallback for clients without EventSource.
+        liveEvents.publishSaved(id, ((Number) result.get("revision")).intValue(), (String) result.get("content"),
+                title, icon, result.get("updatedAt"), user.name());
         // Sync clients ask for the sanitized body so they can re-serialize their local Markdown
         // and avoid a diff on every pull. Ordinary editor autosaves do not need it.
         Object echo = body.get("echoContent");
         boolean echoContent = echo instanceof Boolean value ? value : "true".equalsIgnoreCase(String.valueOf(echo));
         if (!echoContent) result.remove("content");
         return result;
+    }
+
+    /**
+     * Server-Sent Events channel for an open article. Editors push drafts here and the server
+     * fans them out to every other tab; saved revisions arrive on the same connection. The
+     * clientId identifies one browser tab so an editor never receives its own draft back.
+     */
+    @GetMapping("/pages/{id}/live")
+    SseEmitter live(@PathVariable int id, @RequestParam(defaultValue = "") String clientId,
+                    User user, HttpServletResponse response) {
+        PageRef ref = pages.ref(id);
+        access.require(ref.spaceId(), user, Role.reader);
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("X-Accel-Buffering", "no");
+        return liveEvents.subscribe(id, user.id(), clientId);
+    }
+
+    /**
+     * The editor's current body while typing. It is relayed to readers immediately but is not
+     * stored: autosave remains the only writer, so a crash never leaves a half-saved draft.
+     */
+    @PostMapping("/pages/{id}/draft")
+    Map<String, Object> draft(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+        pages.require(id, user, Role.editor);
+        liveEvents.publishDraft(id, Input.text(body, "clientId", 120), Input.text(body, "content", MAX_CONTENT),
+                Input.text(body, "title", 240).trim(), Input.text(body, "icon", 16).trim(), user.name());
+        return Map.of("ok", true);
     }
 
     @PostMapping("/pages/{id}/move")
@@ -246,6 +283,12 @@ public class PageController {
         Integer revision = Input.integerOrNull(body, "revision");
         if (revision == null) throw ApiException.badRequest("缺少 revision");
         pages.restore(id, versionId, revision, user);
+        Map<String, Object> row = jdbc.queryForMap(
+                "SELECT p.revision,p.title,p.icon,p.content,p.updated_at updatedAt,u.name updatedBy" +
+                        " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", id);
+        liveEvents.publishSaved(id, ((Number) row.get("revision")).intValue(), (String) row.get("content"),
+                (String) row.get("title"), (String) row.get("icon"), row.get("updatedAt"),
+                String.valueOf(row.get("updatedBy")));
         return Map.of("ok", true);
     }
 
