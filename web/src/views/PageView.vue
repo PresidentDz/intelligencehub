@@ -499,7 +499,7 @@ onBeforeRouteLeave(async () => {
               <span class="avatar tiny" aria-hidden="true">{{ reader.name.slice(0, 1) }}</span>{{ reader.name }}
             </span>
           </p>
-          <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :comment-anchors="commentAnchors"
+          <BlockEditor ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
                        @update="onContent" @comment-selection="onCommentSelection" @comment-click="onCommentClick" />
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />

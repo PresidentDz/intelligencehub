@@ -21,6 +21,8 @@ const props = withDefaults(defineProps<{
   editable: boolean
   /** Lets the @ picker offer only people who can open this space. */
   spaceId?: number
+  /** The signed-in user, so their own @mentions can be emphasised. */
+  currentUserId?: number
   commentAnchors?: CommentAnchor[]
   /** Read-only previews (version history) should not offer the comment action. */
   commentable?: boolean
@@ -330,9 +332,30 @@ const editor = useEditor({
       return true
     },
   },
-  onUpdate: ({ editor }) => emit('update', editor.getHTML()),
-  onCreate: ({ editor }) => editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? [])),
+  onUpdate: ({ editor }) => {
+    emit('update', editor.getHTML())
+    markMyMentions()
+  },
+  onCreate: ({ editor }) => {
+    editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? []))
+    markMyMentions()
+  },
 })
+
+/**
+ * Emphasises the signed-in user's own @mentions. The class is applied to the live DOM only;
+ * getHTML() serialises the stored attributes, so every reader still saves identical content.
+ */
+function markMyMentions() {
+  const current = editor.value
+  if (!current) return
+  const me = props.currentUserId
+  current.view.dom.querySelectorAll<HTMLElement>('span[data-mention-id]').forEach((el) => {
+    el.classList.toggle('mention-me', me != null && Number(el.getAttribute('data-mention-id')) === me)
+  })
+}
+
+watch(() => props.currentUserId, markMyMentions)
 
 const tableMenuOptions = computed(() => ({
   placement: 'top' as const,
@@ -385,6 +408,7 @@ watch(() => props.content, (html) => {
   if (editor.value && html !== editor.value.getHTML()) {
     editor.value.commands.setContent(html, { emitUpdate: false })
     editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
+    markMyMentions()
   }
 })
 
