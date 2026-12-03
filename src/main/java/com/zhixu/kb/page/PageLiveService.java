@@ -1,0 +1,153 @@
+package com.zhixu.kb.page;
+
+import org.springframework.stereotype.Service;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Server push for open articles. A browser keeps one Server-Sent Events connection per page;
+ * the editor's in-progress draft and every saved revision are fanned out to everyone else who
+ * has that page open. Drafts are ephemeral: they live only in memory and never touch the
+ * database, so typing still costs one autosave instead of one write per keystroke.
+ *
+ * <p>This is a push transport, not OT/CRDT: the editor sends its whole (sanitized on save)
+ * body, viewers replace the article. That is enough for the common one-editor / many-readers
+ * case and keeps the stored document format unchanged.
+ */
+@Service
+public class PageLiveService {
+    /** Long enough to avoid reconnect churn; the heartbeat keeps proxies from closing it. */
+    private static final long EMITTER_TIMEOUT_MS = 30 * 60_000L;
+    /** A draft older than this belongs to an editor who left; never replay it. */
+    private static final long DRAFT_TTL_MS = 30 * 60_000L;
+    private static final long HEARTBEAT_SECONDS = 15;
+
+    public record Draft(String content, String title, String icon, String by, long at) {}
+
+    private record Subscriber(int userId, String clientId, SseEmitter emitter) {}
+
+    private final Map<Integer, Set<Subscriber>> subscribers = new ConcurrentHashMap<>();
+    private final Map<Integer, Draft> drafts = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread thread = new Thread(task, "page-live-heartbeat");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    public PageLiveService() {
+        heartbeat.scheduleAtFixedRate(this::beat, HEARTBEAT_SECONDS, HEARTBEAT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /** Registers a listener. The caller has already checked that this user may read the page. */
+    public SseEmitter subscribe(int pageId, int userId, String clientId) {
+        SseEmitter emitter = new SseEmitter(EMITTER_TIMEOUT_MS);
+        Subscriber subscriber = new Subscriber(userId, clientId == null ? "" : clientId, emitter);
+        subscribers.computeIfAbsent(pageId, ignored -> ConcurrentHashMap.newKeySet()).add(subscriber);
+        emitter.onCompletion(() -> remove(pageId, subscriber));
+        emitter.onTimeout(() -> remove(pageId, subscriber));
+        emitter.onError(error -> remove(pageId, subscriber));
+        Map<String, Object> hello = new LinkedHashMap<>();
+        hello.put("type", "hello");
+        Draft draft = drafts.get(pageId);
+        if (draft != null) hello.put("draft", draft);
+        send(pageId, subscriber, hello);
+        return emitter;
+    }
+
+    /** The editor's live body; broadcast immediately, persist later with the normal autosave. */
+    public void publishDraft(int pageId, String clientId, String content, String title, String icon, String by) {
+        if (content == null || content.isEmpty()) return;
+        Draft draft = new Draft(content, title == null ? "" : title, icon == null ? "" : icon, by, System.currentTimeMillis());
+        drafts.put(pageId, draft);
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "draft");
+        message.put("clientId", clientId == null ? "" : clientId);
+        message.put("content", draft.content());
+        message.put("title", draft.title());
+        message.put("icon", draft.icon());
+        message.put("by", draft.by());
+        message.put("at", draft.at());
+        broadcast(pageId, clientId, message);
+    }
+
+    /** A revision was committed: everyone opens the stored body and drops the draft state. */
+    public void publishSaved(int pageId, int revision, String content, String title, String icon,
+                             Object updatedAt, String updatedBy) {
+        drafts.remove(pageId);
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "saved");
+        message.put("revision", revision);
+        message.put("content", content == null ? "" : content);
+        message.put("title", title == null ? "" : title);
+        message.put("icon", icon == null ? "" : icon);
+        message.put("updatedAt", updatedAt);
+        message.put("updatedBy", updatedBy);
+        broadcast(pageId, null, message);
+    }
+
+    /** Reader list and caret positions, so presence no longer needs its own polling. */
+    public void publishReaders(int pageId, List<?> readers) {
+        if (readers == null || subscribers.get(pageId) == null) return;
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "readers");
+        message.put("readers", readers);
+        broadcast(pageId, null, message);
+    }
+
+    private void beat() {
+        long now = System.currentTimeMillis();
+        drafts.entrySet().removeIf(entry -> now - entry.getValue().at() > DRAFT_TTL_MS);
+        subscribers.forEach((pageId, set) -> {
+            for (Subscriber subscriber : set) {
+                try {
+                    synchronized (subscriber) {
+                        subscriber.emitter().send(SseEmitter.event().comment("ping"));
+                    }
+                } catch (Exception e) {
+                    remove(pageId, subscriber);
+                }
+            }
+        });
+    }
+
+    private void broadcast(int pageId, String exceptClientId, Map<String, Object> message) {
+        Set<Subscriber> set = subscribers.get(pageId);
+        if (set == null || set.isEmpty()) return;
+        for (Subscriber subscriber : set) {
+            // Never echo the editor's own draft to the tab that produced it.
+            if (exceptClientId != null && exceptClientId.equals(subscriber.clientId())) continue;
+            send(pageId, subscriber, message);
+        }
+    }
+
+    private void send(int pageId, Subscriber subscriber, Map<String, Object> data) {
+        try {
+            synchronized (subscriber) {
+                subscriber.emitter().send(data);
+            }
+        } catch (IOException | IllegalStateException e) {
+            remove(pageId, subscriber);
+        }
+    }
+
+    private void remove(int pageId, Subscriber subscriber) {
+        Set<Subscriber> set = subscribers.get(pageId);
+        if (set == null) return;
+        set.remove(subscriber);
+        if (set.isEmpty()) subscribers.remove(pageId, set);
+        try {
+            subscriber.emitter().complete();
+        } catch (Exception ignored) {
+            // Already closed.
+        }
+    }
+}

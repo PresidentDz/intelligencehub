@@ -393,51 +393,180 @@ watch(readers, scheduleCursorMarks, { deep: true })
 // Opening a side panel narrows the article; caret overlays must follow.
 watch(panel, () => nextTick().then(scheduleCursorMarks))
 
+/** Drafts are relayed at most this often while typing; autosave still persists them. */
+const DRAFT_THROTTLE_MS = 220
+
+/** The tab id sent with drafts so they are never echoed back to the editor that sent them. */
+const liveClientId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+  ? crypto.randomUUID()
+  : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+/** Name of the remote editor currently typing, shown in the header. */
+const liveEditor = ref('')
+let liveEditorTimer: ReturnType<typeof setTimeout> | undefined
+let liveSource: EventSource | undefined
+/** True while the live channel is open; the polling fallback stays quiet in that case. */
+let liveConnected = false
+let draftTimer: ReturnType<typeof setTimeout> | undefined
+let lastDraftAt = 0
+
+interface LiveMessage {
+  type: 'hello' | 'draft' | 'saved' | 'readers'
+  clientId?: string
+  content?: string
+  title?: string
+  icon?: string
+  by?: string
+  revision?: number
+  updatedAt?: string
+  updatedBy?: string
+  readers?: PageReader[]
+  draft?: { content?: string; title?: string; icon?: string; by?: string }
+}
+
+function markLiveEditor(name: string) {
+  liveEditor.value = name || '有人'
+  clearTimeout(liveEditorTimer)
+  liveEditorTimer = setTimeout(() => { liveEditor.value = '' }, 6000)
+}
+
+/** One SSE connection per open article; EventSource reconnects on its own after a drop. */
+function connectLive() {
+  liveSource?.close()
+  const source = new EventSource(apiPath(`/pages/${props.pageId}/live?clientId=${encodeURIComponent(liveClientId)}`))
+  liveSource = source
+  source.onopen = () => {
+    liveConnected = true
+    // Catch up on anything saved while a broken connection was reconnecting.
+    void syncFromServer(true)
+  }
+  source.onerror = () => {
+    liveConnected = false
+  }
+  source.onmessage = (event) => {
+    let message: LiveMessage
+    try {
+      message = JSON.parse(event.data) as LiveMessage
+    } catch {
+      return
+    }
+    void onLiveMessage(message)
+  }
+}
+
+async function onLiveMessage(message: LiveMessage) {
+  if (message.type === 'readers') {
+    if (message.readers) readers.value = message.readers
+    return
+  }
+  if (!page.value) return
+  if (message.type === 'hello') {
+    if (message.draft?.content) {
+      markLiveEditor(message.draft.by ?? '')
+      if (status.value === 'saved') {
+        await applyRemoteBody(message.draft.content, message.draft.title ?? '', message.draft.icon ?? '')
+      }
+    }
+    void syncFromServer(true)
+    return
+  }
+  if (message.type === 'draft') {
+    if (message.clientId === liveClientId) return
+    markLiveEditor(message.by ?? '')
+    // A tab with unsaved edits keeps them; its next save merges through the 409 path.
+    if (status.value !== 'saved') return
+    await applyRemoteBody(message.content ?? '', message.title ?? '', message.icon ?? '')
+    return
+  }
+  if (message.revision == null || message.revision <= page.value.revision) return
+  // Same rule as polling: never replace a tab that has its own unsaved changes.
+  if (status.value !== 'saved') return
+  page.value.revision = message.revision
+  page.value.updatedAt = message.updatedAt ?? page.value.updatedAt
+  page.value.updatedBy = message.updatedBy ?? page.value.updatedBy
+  baseContent = message.content ?? ''
+  baseTitle = message.title ?? ''
+  liveEditor.value = ''
+  await applyRemoteBody(message.content ?? '', message.title ?? '', message.icon ?? '')
+}
+
+/** Relays the current body to readers while typing; persistence stays with autosave. */
+function queueDraft() {
+  if (!canEdit.value || !page.value || draftTimer) return
+  const delay = Math.max(0, DRAFT_THROTTLE_MS - (Date.now() - lastDraftAt))
+  draftTimer = setTimeout(() => {
+    draftTimer = undefined
+    void sendDraft()
+  }, delay)
+}
+
+async function sendDraft() {
+  if (!canEdit.value || !page.value) return
+  lastDraftAt = Date.now()
+  try {
+    await api.post(`/pages/${props.pageId}/draft`, {
+      clientId: liveClientId,
+      content: content.value,
+      title: title.value.trim(),
+      icon: icon.value,
+    })
+  } catch {
+    // Best-effort: the next autosave still delivers the content.
+  }
+}
+
 /**
  * Pulls edits another person just saved. A clean tab takes the new body immediately; a tab
  * with unsaved edits keeps them — its next autosave conflicts and is rebased onto the new
  * version, so the other person's change appears there too.
  */
-async function syncFromServer() {
+async function syncFromServer(force = false) {
   if (syncing || !page.value || document.visibilityState !== 'visible') return
+  // SSE is delivering drafts and saved revisions; polling is only the fallback.
+  if (liveConnected && !force) return
   syncing = true
   try {
     const state = await api.get<PageState>(`/pages/${props.pageId}/state?revision=${page.value.revision}`)
     if (state.readers) readers.value = state.readers
     if (!state.changed || !page.value || state.revision <= page.value.revision) return
     if (status.value !== 'saved') return
-    const remoteContent = state.content ?? ''
-    const remoteTitle = state.title ?? ''
     page.value.revision = state.revision
     page.value.updatedAt = state.updatedAt ?? page.value.updatedAt
     page.value.updatedBy = state.updatedBy ?? page.value.updatedBy
-    baseContent = remoteContent
-    baseTitle = remoteTitle
-    if (remoteContent !== content.value) {
-      // Someone else edited the article: swap the body without moving this reader. Tiptap
-      // replaces the document (and may scroll a focused selection into view), so the block
-      // that was under the reading line is put back at the same viewport offset.
-      closeMentionCard()
-      const anchor = captureScrollAnchor()
-      content.value = remoteContent
-      refreshHeadings()
-      await nextTick()
-      restoreScrollAnchor(anchor)
-      scheduleCursorMarks()
-    }
-    if (remoteTitle !== title.value) {
-      title.value = remoteTitle
-      spaces.patchPage(Number(props.pageId), { title: remoteTitle })
-      document.title = `${remoteTitle || '无标题'} · 知序`
-    }
-    if ((state.icon ?? '') !== icon.value) {
-      icon.value = state.icon ?? ''
-      spaces.patchPage(Number(props.pageId), { icon: icon.value })
-    }
+    baseContent = state.content ?? ''
+    baseTitle = state.title ?? ''
+    await applyRemoteBody(state.content ?? '', state.title ?? '', state.icon ?? '')
   } catch {
     // Best-effort: the next poll retries.
   } finally {
     syncing = false
+  }
+}
+
+/**
+ * Replaces the article with someone else's body without moving the reader. Shared by the
+ * polling fallback and the live channel; callers must skip tabs with unsaved edits.
+ */
+async function applyRemoteBody(remoteContent: string, remoteTitle: string, remoteIcon: string) {
+  if (!page.value) return
+  if (remoteContent !== content.value) {
+    // Tiptap replaces the document (and may scroll a focused selection into view), so the
+    // block under the reading line is put back at the same viewport offset.
+    closeMentionCard()
+    const anchor = captureScrollAnchor()
+    content.value = remoteContent
+    refreshHeadings()
+    await nextTick()
+    restoreScrollAnchor(anchor)
+    scheduleCursorMarks()
+  }
+  if (remoteTitle !== title.value) {
+    title.value = remoteTitle
+    spaces.patchPage(Number(props.pageId), { title: remoteTitle })
+    document.title = `${remoteTitle || '无标题'} · 知序`
+  }
+  if (remoteIcon !== icon.value) {
+    icon.value = remoteIcon
+    spaces.patchPage(Number(props.pageId), { icon: remoteIcon })
   }
 }
 
@@ -551,6 +680,7 @@ async function load() {
     updateScrollState()
     scheduleCursorMarks()
     void revealMentionFromRoute()
+    connectLive()
   } catch (e) {
     loadError.value = errorMessage(e)
   }
@@ -686,6 +816,7 @@ function onTitle(e: Event) {
   title.value = (e.target as HTMLTextAreaElement).value.replace(/\n/g, '')
   spaces.patchPage(Number(props.pageId), { title: title.value.trim() })
   schedule()
+  queueDraft()
 }
 
 function onTitleKey(e: KeyboardEvent) {
@@ -700,12 +831,14 @@ function chooseIcon(value: string) {
   iconPicker.value = false
   spaces.patchPage(Number(props.pageId), { icon: value })
   schedule()
+  queueDraft()
 }
 
 function onContent(html: string) {
   content.value = html
   refreshHeadings()
   schedule()
+  queueDraft()
 }
 
 function refreshHeadings() {
@@ -878,8 +1011,11 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   stopPresence()
+  liveSource?.close()
   clearInterval(syncTimer)
   clearTimeout(timer)
+  clearTimeout(draftTimer)
+  clearTimeout(liveEditorTimer)
   clearTimeout(flashTimer)
   clearTimeout(cursorTimer)
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
@@ -925,6 +1061,7 @@ onBeforeRouteLeave(async () => {
               </div>
             </div>
           </div>
+          <span v-if="liveEditor" class="live-editor"><span class="live-dot" aria-hidden="true" />{{ liveEditor }} 正在输入…</span>
           <span class="save-status" :class="status" :title="fullTime(page.updatedAt)">{{ statusText }}</span>
           <span v-if="page.myRole === 'reader'" class="badge">{{ SPACE_ROLE_LABEL.reader }}</span>
           <button class="icon-btn" :title="page.favorite ? '取消收藏' : '收藏'" @click="toggleFavorite">{{ page.favorite ? '⭐' : '☆' }}</button>
