@@ -49,8 +49,12 @@ public class PagePresenceService {
 
     /** Removes the caret while keeping the person in the reader list (read mode, blur, leave). */
     public Map<String, Object> clearCursor(int pageId, int userId) {
-        jdbc.update("UPDATE page_presence SET cursor_block=NULL,cursor_offset=NULL WHERE page_id=? AND user_id=?",
-                pageId, userId);
+        // Upsert: a reader who has not focused the editor yet still needs a presence row,
+        // otherwise read-mode tabs would never appear in the reader list.
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,cursor_block,cursor_offset)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,NULL,NULL) ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
+                        " cursor_block=NULL,cursor_offset=NULL", pageId, userId);
+        jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
         return result(readers(pageId));
     }
 
