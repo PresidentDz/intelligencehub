@@ -5,8 +5,10 @@ import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
 import com.zhixu.kb.page.PageService.ImportNode;
 import com.zhixu.kb.page.PageService.PageRef;
+import com.zhixu.kb.presence.PagePresenceService;
 import com.zhixu.kb.space.SpaceAccess;
 import com.zhixu.kb.space.SpaceAccess.Role;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,11 +32,13 @@ public class PageController {
     private final JdbcTemplate jdbc;
     private final PageService pages;
     private final SpaceAccess access;
+    private final PagePresenceService presence;
 
-    public PageController(JdbcTemplate jdbc, PageService pages, SpaceAccess access) {
+    public PageController(JdbcTemplate jdbc, PageService pages, SpaceAccess access, PagePresenceService presence) {
         this.jdbc = jdbc;
         this.pages = pages;
         this.access = access;
+        this.presence = presence;
     }
 
     @PostMapping("/spaces/{spaceId}/pages")
@@ -105,19 +109,28 @@ public class PageController {
 
     /**
      * Cheap poll for other people's edits while a page is open. The body is only sent when
-     * the revision moved, so unchanged polls stay a few dozen bytes.
+     * the revision moved, so unchanged polls stay a few dozen bytes. The reader list rides
+     * on the same poll, which keeps "who is reading" fresh without extra requests.
      */
     @GetMapping("/pages/{id}/state")
-    Map<String, Object> state(@PathVariable int id, @RequestParam(defaultValue = "0") int revision, User user) {
+    Map<String, Object> state(@PathVariable int id, @RequestParam(defaultValue = "0") int revision,
+                              User user, HttpServletResponse response) {
         PageRef ref = pages.ref(id);
         access.require(ref.spaceId(), user, Role.reader);
+        // Polls must never be answered from the browser cache: a cached "unchanged" would
+        // hide later edits until something else changed the URL.
+        response.setHeader("Cache-Control", "no-store");
+        Integer storedRevision = jdbc.queryForObject("SELECT revision FROM pages WHERE id=?", Integer.class, id);
+        int current = storedRevision == null ? 0 : storedRevision;
+        if (current == revision) {
+            return Map.of("changed", false, "revision", current, "readers", presence.readers(id));
+        }
         Map<String, Object> row = jdbc.queryForMap(
                 "SELECT p.revision,p.title,p.icon,p.content,p.updated_at updatedAt,u.name updatedBy" +
                         " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", id);
-        int current = ((Number) row.get("revision")).intValue();
-        if (current == revision) return Map.of("changed", false, "revision", current);
         return Map.of("changed", true, "revision", current, "title", row.get("title"), "icon", row.get("icon"),
-                "content", row.get("content"), "updatedAt", row.get("updatedAt"), "updatedBy", row.get("updatedBy"));
+                "content", row.get("content"), "updatedAt", row.get("updatedAt"), "updatedBy", row.get("updatedBy"),
+                "readers", presence.readers(id));
     }
 
     /** Metadata for the local sync client; deliberately excludes page bodies. */

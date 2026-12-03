@@ -47,6 +47,11 @@ export const api = {
   del: <T>(path: string) => request<T>('DELETE', path),
 }
 
+/** Absolute same-origin URL for an API route; for unload handlers that cannot await. */
+export function apiPath(path: string): string {
+  return `${BASE}/api${path}`
+}
+
 export async function uploadImage(file: File): Promise<string> {
   const form = new FormData()
   form.append('file', file)

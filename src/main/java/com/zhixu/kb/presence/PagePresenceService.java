@@ -30,12 +30,17 @@ public class PagePresenceService {
         jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen) VALUES(?,?,CURRENT_TIMESTAMP)" +
                 " ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP", pageId, userId);
         jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
-        List<Map<String, Object>> readers = jdbc.queryForList(
+        List<Map<String, Object>> readers = readers(pageId);
+        return Map.of("readers", readers, "count", readers.size());
+    }
+
+    /** Everyone still viewing the page. Read-only; does not refresh the caller's last_seen. */
+    public List<Map<String, Object>> readers(int pageId) {
+        return jdbc.queryForList(
                 "SELECT u.id,u.name,u.department FROM page_presence p JOIN users u ON u.id=p.user_id" +
                         " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
                         " ORDER BY p.last_seen DESC, u.name",
                 pageId);
-        return Map.of("readers", readers, "count", readers.size());
     }
 
     /** Best-effort removal when a client closes or navigates away from the page. */
