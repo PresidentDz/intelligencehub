@@ -383,6 +383,7 @@ const editor = useEditor({
   onCreate: ({ editor }) => {
     editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? []))
     markMyMentions()
+    observeMentions(editor.view.dom)
   },
 })
 
@@ -410,6 +411,29 @@ function markMyMentions() {
     el.classList.toggle('mention-pinned',
       pinnedMention != null && pinnedMention.userId === id && pinnedMention.occurrence === occurrence)
   })
+}
+
+/**
+ * Tiptap may redraw a node (remote sync, structural edits) and drop the classes above.
+ * Re-apply them after any DOM change; attribute changes are not observed, so toggling the
+ * classes cannot loop.
+ */
+let mentionObserver: MutationObserver | undefined
+let mentionFrame = 0
+
+function scheduleMarkMyMentions() {
+  if (mentionFrame) return
+  mentionFrame = requestAnimationFrame(() => {
+    mentionFrame = 0
+    markMyMentions()
+  })
+}
+
+function observeMentions(dom: HTMLElement | undefined = editor.value?.view.dom) {
+  if (!dom) return
+  mentionObserver?.disconnect()
+  mentionObserver = new MutationObserver(scheduleMarkMyMentions)
+  mentionObserver.observe(dom, { childList: true, subtree: true, characterData: true })
 }
 
 watch(() => props.currentUserId, markMyMentions)
@@ -479,7 +503,11 @@ watch(() => props.content, (html) => {
   }
 })
 
-onBeforeUnmount(() => editor.value?.destroy())
+onBeforeUnmount(() => {
+  mentionObserver?.disconnect()
+  if (mentionFrame) cancelAnimationFrame(mentionFrame)
+  editor.value?.destroy()
+})
 
 function setLink() {
   if (!editor.value) return
