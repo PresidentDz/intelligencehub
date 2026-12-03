@@ -63,6 +63,12 @@ export interface PageSummary {
   favoritedAt?: string
 }
 
+export interface PageReader {
+  id: number
+  name: string
+  department: string
+}
+
 export interface NotificationItem {
   id: number
   type: 'mention' | string
