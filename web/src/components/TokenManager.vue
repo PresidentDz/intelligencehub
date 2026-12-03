@@ -9,7 +9,7 @@ const loading = ref(false)
 const creating = ref(false)
 const error = ref('')
 const created = ref<string | null>(null)
-const form = reactive<{ name: string; expiresInDays: number | null }>({ name: '', expiresInDays: 365 })
+const form = reactive<{ name: string; scope: 'read' | 'write'; expiresInDays: number | null }>({ name: '', scope: 'write', expiresInDays: 365 })
 
 async function load() {
   loading.value = true
@@ -31,6 +31,7 @@ async function create() {
   try {
     const res = await api.post<{ token: string; name: string }>('/tokens', {
       name: form.name.trim(),
+      scope: form.scope,
       expiresInDays: form.expiresInDays,
     })
     created.value = res.token
@@ -70,13 +71,20 @@ async function copy() {
   <div class="token-manager">
     <p class="muted small">
       本地 Markdown 同步客户端使用访问令牌连接服务器。令牌只在创建时显示一次，
-      请立即保存；丢失后只能撤销并重新创建。
+      请立即保存；丢失后只能撤销并重新创建。只读令牌只能拉取内容，无法保存修改。
     </p>
 
     <form class="token-create" @submit.prevent="create">
       <label class="field">
         <span>名称</span>
         <input v-model="form.name" required maxlength="80" placeholder="例如：我的笔记本" />
+      </label>
+      <label class="field">
+        <span>权限</span>
+        <select v-model="form.scope">
+          <option value="write">读写</option>
+          <option value="read">只读</option>
+        </select>
       </label>
       <label class="field">
         <span>有效期</span>
@@ -106,11 +114,12 @@ async function copy() {
     <div v-else class="token-table-wrap">
       <table class="table">
         <thead>
-          <tr><th>名称</th><th>创建时间</th><th>最近使用</th><th>过期时间</th><th /></tr>
+          <tr><th>名称</th><th>权限</th><th>创建时间</th><th>最近使用</th><th>过期时间</th><th /></tr>
         </thead>
         <tbody>
           <tr v-for="t in tokens" :key="t.id">
             <td>{{ t.name }}</td>
+            <td class="muted tiny">{{ t.scope === 'read' ? '只读' : '读写' }}</td>
             <td class="muted tiny">{{ fullTime(t.createdAt) }}</td>
             <td class="muted tiny">{{ t.lastUsedAt ? relativeTime(t.lastUsedAt) : '从未' }}</td>
             <td class="muted tiny">{{ t.expiresAt ? fullTime(t.expiresAt) : '永不' }}</td>

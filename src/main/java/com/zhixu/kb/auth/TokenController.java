@@ -30,12 +30,15 @@ public class TokenController {
         return Map.of("tokens", auth.apiTokens(user.id()));
     }
 
-    /** Body: {name, expiresInDays?}. The raw token is returned once and never stored in plain text. */
+    /** Body: {name, scope?, expiresInDays?}. The raw token is returned once and never stored in plain text. */
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     Map<String, Object> create(@RequestBody Map<String, Object> body, HttpServletRequest request, User user) {
         AuthInterceptor.requireSession(request);
         String name = Input.required(body, "name", 80, "请输入令牌名称").trim();
+        String scope = Input.text(body, "scope", 16).trim();
+        if (scope.isEmpty()) scope = "write";
+        if (!"read".equals(scope) && !"write".equals(scope)) throw ApiException.badRequest("令牌权限必须是 read 或 write");
         Integer days = Input.integerOrNull(body, "expiresInDays");
         if (days != null) {
             if (days < 1) throw ApiException.badRequest("有效期至少为 1 天");
@@ -43,7 +46,8 @@ public class TokenController {
         }
         Map<String, Object> result = new HashMap<>();
         result.put("name", name);
-        result.put("token", auth.createApiToken(user.id(), name, days));
+        result.put("scope", scope);
+        result.put("token", auth.createApiToken(user.id(), name, days, "read".equals(scope)));
         return result;
     }
 

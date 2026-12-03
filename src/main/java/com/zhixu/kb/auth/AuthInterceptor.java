@@ -63,11 +63,19 @@ public class AuthInterceptor implements HandlerInterceptor, HandlerMethodArgumen
         if ("OPTIONS".equals(request.getMethod())) return true;
         String method = SESSION;
         User user = auth.resolve(token(request));
+        boolean readOnly = false;
         if (user == null) {
-            user = auth.resolveApiToken(bearerToken(request));
+            AuthService.TokenAuth apiToken = auth.resolveApiToken(bearerToken(request));
+            if (apiToken != null) {
+                user = apiToken.user();
+                readOnly = apiToken.readOnly();
+            }
             method = TOKEN;
         }
         if (user == null) throw ApiException.unauthorized("请先登录");
+        // A read-only token may pull pages but never mutate the knowledge base.
+        if (readOnly && !"GET".equals(request.getMethod()) && !"HEAD".equals(request.getMethod()))
+            throw ApiException.forbidden("只读访问令牌不能修改内容");
         if (request.getRequestURI().startsWith("/api/admin/") && !user.isAdmin())
             throw ApiException.forbidden("需要系统管理员权限");
         request.setAttribute(ATTR, user);
