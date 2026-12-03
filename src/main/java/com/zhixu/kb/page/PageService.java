@@ -20,10 +20,16 @@ import java.util.Objects;
 
 @Service
 public class PageService {
-    /** Autosaves by the same editor are folded into one version while the session stays active. */
+    /** Consecutive snapshots are folded into one auto version while the session stays active. */
     private static final int VERSION_IDLE_MINUTES = 10;
     /** A long editing session is checkpointed at least this often. */
     private static final int VERSION_SESSION_MINUTES = 30;
+    /**
+     * The collaborative version is the document clock for history. Even while a session stays
+     * active, crossing one of these boundaries forces a new auto version, so a continuous
+     * writing session still gets periodic checkpoints independent of who is typing.
+     */
+    private static final long VERSION_CHECKPOINT_STEPS = 1_000L;
     /**
      * A plain save (sync client, API token, restore) replaces the body outside Operational
      * Transformation. Adding this to the collab version makes every open editor's base version
@@ -74,7 +80,7 @@ public class PageService {
                 Integer.class, spaceId, parentId);
         int id = Db.insert(jdbc, "INSERT INTO pages(space_id,parent_id,title,content,plain_text,position,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?)",
                 spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position, user.id(), user.id());
-        insertVersion(id, title, html, user.id(), "create", "", null);
+        insertVersion(id, title, html, user.id(), "create", "", null, 0L);
         notifications.notifyMentions(id, spaceId, "", html, user);
         return id;
     }
@@ -128,7 +134,9 @@ public class PageService {
                         "collab_version=collab_version+?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND revision=?",
                 title, icon, html, HtmlSanitizer.plainText(html), EXTERNAL_WRITE_GAP, user.id(), pageId, baseRevision);
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再编辑");
-        recordVersion(pageId, title, html, user.id());
+        long collabVersion = jdbc.queryForObject(
+                "SELECT collab_version FROM pages WHERE id=?", Long.class, pageId);
+        recordVersion(pageId, title, html, user.id(), collabVersion);
         notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
         // Echo the sanitized HTML so sync clients can rewrite their local Markdown to exactly
         // what was stored. The controller strips it for ordinary editor autosaves.
@@ -155,7 +163,7 @@ public class PageService {
                         "collab_version=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND collab_version=?",
                 title, icon, html, HtmlSanitizer.plainText(html), collabVersion, user.id(), pageId, expectedVersion);
         if (changed == 0) throw ApiException.conflict("协作版本已变化，请重试");
-        recordVersion(pageId, title, html, user.id());
+        recordVersion(pageId, title, html, user.id(), collabVersion);
         notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
         Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
         result.put("content", html);
@@ -171,8 +179,10 @@ public class PageService {
         require(pageId, user, Role.editor);
         jdbc.update("UPDATE pages SET title=?,icon=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 title, icon, user.id(), pageId);
-        String content = jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId);
-        recordVersion(pageId, title, content, user.id());
+        Map<String, Object> current = jdbc.queryForMap(
+                "SELECT content,collab_version FROM pages WHERE id=?", pageId);
+        recordVersion(pageId, title, (String) current.get("content"), user.id(),
+                ((Number) current.get("collab_version")).longValue());
         return new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
     }
 
@@ -184,7 +194,7 @@ public class PageService {
     public void restore(int pageId, int versionId, int baseRevision, User user) {
         PageRef page = require(pageId, user, Role.editor);
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT title,content,kind,name FROM page_versions WHERE id=? AND page_id=?", versionId, pageId);
+                "SELECT title,content,kind,name,collab_version FROM page_versions WHERE id=? AND page_id=?", versionId, pageId);
         if (rows.isEmpty()) throw ApiException.notFound("版本不存在");
         Map<String, Object> version = rows.get(0);
         String title = (String) version.get("title");
@@ -203,7 +213,9 @@ public class PageService {
         String label = "named".equals(kind) && !name.isBlank() ? "恢复自「" + name + "」"
                 : "restore".equals(kind) && !name.isBlank() ? name
                 : "恢复自历史版本";
-        insertVersion(pageId, title, content, user.id(), "restore", limit(label, 120), versionId);
+        long sourceCollabVersion = ((Number) version.get("collab_version")).longValue();
+        insertVersion(pageId, title, content, user.id(), "restore", limit(label, 120),
+                versionId, sourceCollabVersion);
     }
 
     /** Snapshots the current page as a named version that autosave folding will never touch. */
@@ -211,16 +223,17 @@ public class PageService {
     public Map<String, Object> saveNamedVersion(int pageId, String name, Integer baseRevision, User user) {
         require(pageId, user, Role.editor);
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT title,content,revision FROM pages WHERE id=? FOR UPDATE", pageId);
+                "SELECT title,content,revision,collab_version FROM pages WHERE id=? FOR UPDATE", pageId);
         if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
         Map<String, Object> page = rows.get(0);
         if (baseRevision != null && ((Number) page.get("revision")).intValue() != baseRevision)
             throw ApiException.conflict("页面已被其他人修改，请刷新后再保存版本");
         String label = name == null || name.isBlank() ? "手动保存的版本" : name.trim();
         if (label.length() > 120) throw ApiException.badRequest("版本名称不能超过 120 字");
+        long collabVersion = ((Number) page.get("collab_version")).longValue();
         int id = insertVersion(pageId, (String) page.get("title"), (String) page.get("content"),
-                user.id(), "named", label, null);
-        return Map.of("id", id, "name", label);
+                user.id(), "named", label, null, collabVersion);
+        return Map.of("id", id, "name", label, "collabVersion", collabVersion);
     }
 
     @Transactional
@@ -339,42 +352,51 @@ public class PageService {
     }
 
     /**
-     * Stores an autosave snapshot. Consecutive saves by one editor are folded into a single
-     * version: while the editor keeps typing (saves less than {@link #VERSION_IDLE_MINUTES}
-     * apart) the latest snapshot is refreshed, and a session is checkpointed after
-     * {@link #VERSION_SESSION_MINUTES}. Saves that do not change the title or body are ignored,
-     * so icon-only edits and retries do not pollute the history.
+     * Stores an autosave snapshot. While edits keep arriving (saves less than
+     * {@link #VERSION_IDLE_MINUTES} apart) the latest auto version is refreshed, regardless of
+     * which collaborator produced the snapshot, and a session is checkpointed after
+     * {@link #VERSION_SESSION_MINUTES}. Crossing a {@link #VERSION_CHECKPOINT_STEPS} boundary in
+     * the OT version forces a new checkpoint even during a continuous session. Saves that do not
+     * change the title or body are ignored, so icon-only edits and retries do not pollute the
+     * history.
      */
-    private void recordVersion(int pageId, String title, String content, int editorId) {
+    private void recordVersion(int pageId, String title, String content, int editorId, long collabVersion) {
         List<Map<String, Object>> latest = jdbc.queryForList(
-                "SELECT id,editor_id,title,content,kind," +
+                "SELECT id,kind,title,content,collab_version," +
                         " updated_at>CURRENT_TIMESTAMP - INTERVAL ? MINUTE within_idle," +
                         " created_at>CURRENT_TIMESTAMP - INTERVAL ? MINUTE within_session" +
                         " FROM page_versions WHERE page_id=? ORDER BY id DESC LIMIT 1",
                 VERSION_IDLE_MINUTES, VERSION_SESSION_MINUTES, pageId);
         if (latest.isEmpty()) {
-            insertVersion(pageId, title, content, editorId, "auto", "", null);
+            insertVersion(pageId, title, content, editorId, "auto", "", null, collabVersion);
             return;
         }
         Map<String, Object> row = latest.get(0);
         if (Objects.equals(row.get("title"), title) && Objects.equals(row.get("content"), content)) return;
-        boolean sameEditor = ((Number) row.get("editor_id")).intValue() == editorId;
         boolean auto = "auto".equals(row.get("kind"));
         boolean active = ((Number) row.get("within_idle")).intValue() == 1;
         boolean inSession = ((Number) row.get("within_session")).intValue() == 1;
-        if (sameEditor && auto && active && inSession) {
-            jdbc.update("UPDATE page_versions SET title=?,content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    title, content, row.get("id"));
+        long previousVersion = ((Number) row.get("collab_version")).longValue();
+        // The OT version is the history clock: even within an active session, crossing a
+        // checkpoint boundary starts a new auto version. Otherwise an active session folds,
+        // regardless of which editor produced the snapshot.
+        boolean checkpoint = collabVersion / VERSION_CHECKPOINT_STEPS
+                > previousVersion / VERSION_CHECKPOINT_STEPS;
+        if (auto && active && inSession && !checkpoint) {
+            jdbc.update("UPDATE page_versions SET title=?,content=?,editor_id=?,collab_version=?," +
+                            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    title, content, editorId, collabVersion, row.get("id"));
         } else {
-            insertVersion(pageId, title, content, editorId, "auto", "", null);
+            insertVersion(pageId, title, content, editorId, "auto", "", null, collabVersion);
         }
     }
 
     private int insertVersion(int pageId, String title, String content, int editorId,
-                              String kind, String name, Integer sourceVersionId) {
+                              String kind, String name, Integer sourceVersionId, long collabVersion) {
         return Db.insert(jdbc,
-                "INSERT INTO page_versions(page_id,title,content,editor_id,kind,name,source_version_id) VALUES(?,?,?,?,?,?,?)",
-                pageId, title, content, editorId, kind, name, sourceVersionId);
+                "INSERT INTO page_versions(page_id,title,content,editor_id,kind,name,source_version_id,collab_version)" +
+                        " VALUES(?,?,?,?,?,?,?,?)",
+                pageId, title, content, editorId, kind, name, sourceVersionId, collabVersion);
     }
 
     private static String limit(String value, int max) {

@@ -321,7 +321,7 @@ public class PageController {
         pages.require(id, user, Role.editor);
         int size = Math.max(1, Math.min(limit, 100));
         String sql = "SELECT v.id,v.title,v.kind,v.name,v.source_version_id sourceVersionId," +
-                " v.created_at createdAt,v.updated_at updatedAt,u.name editor" +
+                " v.collab_version collabVersion,v.created_at createdAt,v.updated_at updatedAt,u.name editor" +
                 " FROM page_versions v JOIN users u ON u.id=v.editor_id WHERE v.page_id=?" +
                 (beforeId == null ? "" : " AND v.id<?") +
                 " ORDER BY v.id DESC LIMIT ?";
@@ -338,7 +338,8 @@ public class PageController {
         pages.require(id, user, Role.editor);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT v.id,v.title,v.content,v.kind,v.name,v.source_version_id sourceVersionId," +
-                        " v.updated_at updatedAt,u.name editor FROM page_versions v JOIN users u ON u.id=v.editor_id" +
+                        " v.collab_version collabVersion,v.updated_at updatedAt,u.name editor" +
+                        " FROM page_versions v JOIN users u ON u.id=v.editor_id" +
                         " WHERE v.id=? AND v.page_id=?",
                 versionId, id);
         if (rows.isEmpty()) throw ApiException.notFound("版本不存在");

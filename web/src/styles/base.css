@@ -444,6 +444,7 @@ button.comment-quote { cursor: pointer; }
   border-radius: 6px; background: var(--primary-soft); color: var(--primary); font-size: 12px;
 }
 .version-banner-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.version-banner-version { color: var(--text-3); }
 .version-banner-time { margin-left: auto; color: var(--text-3); }
 .version-preview-foot { align-items: center; }
 .version-confirm-text { flex: 1; min-width: 0; color: var(--text-2); font-size: 12px; }

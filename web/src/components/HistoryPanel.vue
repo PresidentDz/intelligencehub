@@ -141,7 +141,10 @@ function versionLabel(version: Version): string {
 
 function versionMeta(version: Version): string {
   const title = version.title.trim()
-  return title ? `${version.editor} · ${title}` : version.editor
+  const author = title ? `${version.editor} · ${title}` : version.editor
+  return version.collabVersion
+    ? `${author} · 协作版本 v${version.collabVersion.toLocaleString()}`
+    : author
 }
 
 function kindLabel(version: Version): string {
@@ -270,7 +273,7 @@ function closePreview() {
     <div class="panel-body">
       <div class="version-toolbar">
         <button class="btn small version-save" @click="openNaming">☆ 另存为版本</button>
-        <p class="version-hint">自动版本按编辑时段合并，命名版本会长期保留。</p>
+        <p class="version-hint">自动版本按编辑时段合并，并每跨过 1,000 个协作版本生成检查点；命名版本会长期保留。</p>
       </div>
 
       <div v-if="loading" class="version-empty muted">加载中…</div>
@@ -321,6 +324,9 @@ function closePreview() {
         <div class="version-banner">
           <span class="version-banner-dot" aria-hidden="true" />
           <span>{{ kindLabel(preview) }}</span>
+          <span v-if="preview.collabVersion" class="version-banner-version">
+            协作版本 v{{ preview.collabVersion.toLocaleString() }}
+          </span>
           <span v-if="preview.id === currentVersionId" class="badge">当前版本</span>
           <span class="version-banner-time">{{ fullTime(preview.updatedAt) }}</span>
         </div>

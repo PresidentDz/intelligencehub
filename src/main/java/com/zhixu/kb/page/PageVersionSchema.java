@@ -27,6 +27,7 @@ class PageVersionSchema implements ApplicationRunner {
         addColumn("kind", "VARCHAR(16) NOT NULL DEFAULT 'auto'");
         addColumn("name", "VARCHAR(120) NOT NULL DEFAULT ''");
         addColumn("source_version_id", "INT NULL");
+        addColumn("collab_version", "BIGINT NOT NULL DEFAULT 0");
     }
 
     private void addColumn(String name, String definition) {
