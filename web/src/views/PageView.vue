@@ -14,7 +14,7 @@ import HistoryPanel from '../components/HistoryPanel.vue'
 import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
-import { exportPageMarkdown, exportZip } from '../transfer/exporter'
+import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '../transfer/exporter'
 
 const props = defineProps<{ spaceId: string; pageId: string }>()
 const spaces = useSpaces()
@@ -620,18 +620,22 @@ function toggleComments() {
   else if (hasAnchoredComments.value) panel.value = 'comments'
 }
 
-/** Exports this page as .md, or with its subpages as a .zip. Pending edits are saved first. */
-async function exportPage(withChildren: boolean) {
+/** Exports this page in the requested format, or with its subpages as a .zip. Pending edits are saved first. */
+async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
   transferMenu.value = false
   if (!page.value || exporting.value) return
   exporting.value = true
   try {
     await save()
-    if (withChildren) {
+    if (kind === 'zip') {
       const n = await exportZip(page.value.spaceId, page.value.id, title.value.trim() || '无标题', () => {})
       toast(`已导出 ${n} 个页面`)
-    } else {
+    } else if (kind === 'md') {
       await exportPageMarkdown(page.value.spaceId, page.value.id)
+    } else if (kind === 'pdf') {
+      await exportPagePdf(page.value.spaceId, page.value.id)
+    } else {
+      await exportPageDocx(page.value.spaceId, page.value.id)
     }
   } catch (e) {
     toast(errorMessage(e), 'error')
@@ -1132,8 +1136,10 @@ onBeforeRouteLeave(async () => {
             <button v-if="page.myRole !== 'reader'" class="icon-btn" :class="{ on: transferMenu }" title="导入 / 导出" :disabled="exporting"
                     @click="transferMenu = !transferMenu">{{ exporting ? '⏳' : '⇅' }}</button>
             <div v-if="transferMenu" class="menu-popover" @mouseleave="transferMenu = false">
-              <button v-if="page.myRole !== 'reader'" @click="exportPage(false)">导出为 Markdown（.md）</button>
-              <button v-if="hasChildren && page.myRole !== 'reader'" @click="exportPage(true)">导出本页及子页面（.zip）</button>
+              <button v-if="page.myRole !== 'reader'" @click="exportPage('md')">导出为 Markdown（.md）</button>
+              <button v-if="page.myRole !== 'reader'" @click="exportPage('pdf')">导出为 PDF（.pdf）</button>
+              <button v-if="page.myRole !== 'reader'" @click="exportPage('docx')">导出为 Word（.docx）</button>
+              <button v-if="hasChildren && page.myRole !== 'reader'" @click="exportPage('zip')">导出本页及子页面（.zip）</button>
               <button v-if="page.myRole !== 'reader'" @click="transferMenu = false; importOpen = true">导入 Markdown 为子页面</button>
             </div>
           </div>

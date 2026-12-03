@@ -41,6 +41,24 @@ export async function exportPageMarkdown(spaceId: number, pageId: number) {
   saveBlob(new Blob([pageToMarkdown(page.title, doc)], { type: 'text/markdown;charset=utf-8' }), `${safeName(page.title)}.md`)
 }
 
+/** Exports one page as a PDF. Rendering runs in the browser so Chinese fonts and styles survive. */
+export async function exportPagePdf(spaceId: number, pageId: number) {
+  const [page] = await fetchTree(spaceId, pageId)
+  if (!page) throw new Error('页面不存在')
+  const { pdfFromHtml } = await import('./pdf')
+  const blob = await pdfFromHtml(page.title, page.content)
+  saveBlob(blob, `${safeName(page.title)}.pdf`)
+}
+
+/** Exports one page as an editable Word document. */
+export async function exportPageDocx(spaceId: number, pageId: number) {
+  const [page] = await fetchTree(spaceId, pageId)
+  if (!page) throw new Error('页面不存在')
+  const { docxFromHtml } = await import('./docx')
+  const blob = await docxFromHtml(page.title, page.content)
+  saveBlob(blob, `${safeName(page.title)}.docx`)
+}
+
 /**
  * Exports a page with its subpages (or the whole space when {@code pageId} is null) as a zip.
  * A page with subpages becomes "标题.md" plus a "标题/" folder, which is the layout the folder
