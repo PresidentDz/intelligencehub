@@ -1,6 +1,8 @@
 package com.zhixu.kb.presence;
 
 import com.zhixu.kb.auth.User;
+import com.zhixu.kb.common.ApiException;
+import com.zhixu.kb.common.Input;
 import com.zhixu.kb.page.PageService;
 import com.zhixu.kb.space.SpaceAccess.Role;
 import org.springframework.web.bind.annotation.*;
@@ -18,11 +20,28 @@ public class PagePresenceController {
         this.presence = presence;
     }
 
-    /** Heartbeat from an open page; the response is the current list of readers. */
+    /**
+     * Heartbeat from an open page; the response is the current list of readers. An optional
+     * {@code cursor} ({blockIndex, offset}) shares where this person is editing; an explicit
+     * {@code cursor: null} removes it again.
+     */
     @PostMapping
-    Map<String, Object> heartbeat(@PathVariable int pageId, User user) {
+    @SuppressWarnings("unchecked")
+    Map<String, Object> heartbeat(@PathVariable int pageId, @RequestBody(required = false) Map<String, Object> body,
+                                  User user) {
         pages.require(pageId, user, Role.reader);
-        return presence.touch(pageId, user.id());
+        if (body == null || !body.containsKey("cursor")) return presence.touch(pageId, user.id());
+        Object value = body.get("cursor");
+        if (value == null) return presence.clearCursor(pageId, user.id());
+        if (value instanceof Map<?, ?> raw) {
+            Map<String, Object> cursor = (Map<String, Object>) raw;
+            Integer block = Input.integerOrNull(cursor, "blockIndex");
+            Integer offset = Input.integerOrNull(cursor, "offset");
+            if (block != null && offset != null && block >= 0 && offset >= 0 && block <= 1_000_000 && offset <= 1_000_000) {
+                return presence.touchCursor(pageId, user.id(), new PagePresenceService.Cursor(block, offset));
+            }
+        }
+        throw ApiException.badRequest("cursor 参数无效");
     }
 
     /** Called when the page is closed or the client navigates away. */
