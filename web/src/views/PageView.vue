@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { api, ApiError, errorMessage } from '../api'
+import { api, apiPath, ApiError, errorMessage } from '../api'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
 import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
@@ -23,11 +23,11 @@ const route = useRoute()
 const auth = useAuth()
 const SAVE_DELAY = 800
 /** While the user types without pausing, still persist at least this often. */
-const MAX_SAVE_DELAY = 3000
+const MAX_SAVE_DELAY = 2000
 /** How many times a conflicted save is rebased onto the latest version before giving up. */
 const MERGE_ATTEMPTS = 3
-/** How often an open page checks whether someone else saved it. */
-const LIVE_SYNC_MS = 2000
+/** How often an open page checks whether someone else saved it or started reading. */
+const LIVE_SYNC_MS = 1500
 
 const page = ref<PageDetail | null>(null)
 const loadError = ref('')
@@ -122,6 +122,8 @@ interface PageState {
   content?: string
   updatedAt?: string
   updatedBy?: string
+  /** Ride along on every poll so new readers show up without waiting for a heartbeat. */
+  readers?: PageReader[]
 }
 
 let syncTimer: ReturnType<typeof setInterval> | undefined
@@ -137,6 +139,7 @@ async function syncFromServer() {
   syncing = true
   try {
     const state = await api.get<PageState>(`/pages/${props.pageId}/state?revision=${page.value.revision}`)
+    if (state.readers) readers.value = state.readers
     if (!state.changed || !page.value || state.revision <= page.value.revision) return
     if (status.value !== 'saved') return
     const remoteContent = state.content ?? ''
@@ -564,9 +567,27 @@ function beforeUnload(e: BeforeUnloadEvent) {
   }
 }
 
+/** Leaves the reader list as soon as the tab closes instead of waiting for the TTL. */
+function onPageHide() {
+  if (status.value === 'dirty' || status.value === 'error') void save()
+  fetch(apiPath(`/pages/${props.pageId}/presence`), {
+    method: 'DELETE',
+    credentials: 'include',
+    keepalive: true,
+  }).catch(() => {})
+}
+
+/** Coming back from the back-forward cache: timers were frozen, announce presence again. */
+function onPageShow() {
+  void heartbeat()
+  void syncFromServer()
+}
+
 onMounted(() => {
   load()
   window.addEventListener('beforeunload', beforeUnload)
+  window.addEventListener('pagehide', onPageHide)
+  window.addEventListener('pageshow', onPageShow)
   document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   void heartbeat()
@@ -575,6 +596,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
+  window.removeEventListener('pagehide', onPageHide)
+  window.removeEventListener('pageshow', onPageShow)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   stopPresence()
