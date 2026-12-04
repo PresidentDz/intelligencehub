@@ -46,7 +46,7 @@ async function open(item: NotificationItem) {
 </script>
 
 <template>
-  <Modal title="🔔 通知" wide @close="emit('close')">
+  <Modal title="通知" wide @close="emit('close')">
     <div class="inbox-body">
       <div class="inbox-tools">
         <span class="muted tiny">{{ store.unread ? `${store.unread} 条未读` : '全部已读' }}</span>

@@ -1,12 +1,35 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, nextTick, watch } from 'vue'
 import { api, errorMessage } from '../api'
+import { sameTextAnchor } from '../commentAnchors'
+import { commentDraftKey, listCommentDrafts } from '../commentDrafts'
 import { useAuth } from '../stores/auth'
 import type { Comment, DirectoryUser, TextAnchor } from '../types'
-import { fullTime, relativeTime, toast } from '../utils'
+import { fullTime, mentionParts, relativeTime, toast } from '../utils'
+import MentionTextarea from './MentionTextarea.vue'
+import SelectionCommentDraft from './SelectionCommentDraft.vue'
+import AppIcon from './AppIcon.vue'
 
-const props = defineProps<{ mode: 'anchor' | 'section'; pageId: number; canModerate: boolean; anchor: TextAnchor | null; anchorTop?: number | null; comments: Comment[] }>()
-const emit = defineEmits<{ close: []; commentsLoaded: [comments: Comment[]]; anchorCreated: []; selectAnchor: [anchor: TextAnchor] }>()
+const props = defineProps<{
+  mode: 'anchor' | 'section'
+  pageId: number
+  canModerate: boolean
+  anchor: TextAnchor | null
+  anchorTop?: number | null
+  resolveAnchorTop?: (anchor: TextAnchor) => number | null
+  comments: Comment[]
+  activeComment?: { id: number; request: number } | null
+}>()
+const emit = defineEmits<{
+  close: []
+  commentsLoaded: [comments: Comment[]]
+  anchorCreated: [anchor: TextAnchor]
+  selectAnchor: [anchor: TextAnchor]
+  activateComment: [commentId: number]
+  deactivateComment: []
+  draftsChanged: [anchors: TextAnchor[]]
+  scrollExtent: [bottom: number | null]
+}>()
 const auth = useAuth()
 const comments = ref<Comment[]>(props.comments)
 const body = ref('')
@@ -19,13 +42,21 @@ const mentionQuery = ref('')
 const mentionStart = ref(-1)
 const mentionEnd = ref(-1)
 const mentionIndex = ref(0)
-const textarea = ref<HTMLTextAreaElement>()
+const textarea = ref<InstanceType<typeof MentionTextarea>>()
 const selectedMentions = ref<DirectoryUser[]>([])
 const editMentions = ref<DirectoryUser[]>([])
 const mentionTarget = ref<'new' | 'edit'>('new')
 const commentPositions = ref<{ comment: Comment; top: number }[]>([])
 const moduleRoot = ref<HTMLElement>()
 const panelBody = ref<HTMLElement>()
+const draftAnchors = ref<TextAnchor[]>(props.mode === 'anchor'
+  ? listCommentDrafts(props.pageId).map((item) => item.anchor)
+  : [])
+const draftPositions = ref<Record<string, number>>({})
+const trackHeight = ref(0)
+const activeDraftKey = ref<string | null>(null)
+const activeCardKey = computed(() => activeDraftKey.value
+  ?? (props.activeComment ? `comment:${props.activeComment.id}` : null))
 const showMentionMenu = computed(() => mentionStart.value >= 0 && mentionUsers.value.length > 0)
 const visibleComments = computed(() => comments.value.filter((comment) => props.mode === 'anchor'
   ? comment.anchorStart != null && comment.anchorEnd != null && !!comment.quote
@@ -35,40 +66,408 @@ function threadCount(comment: Comment): number {
 }
 const visibleCommentCount = computed(() => visibleComments.value.reduce((total, comment) => total + threadCount(comment), 0))
 const replyingTo = computed(() => replyingToId.value == null ? null : findComment(comments.value, replyingToId.value))
-const composerTop = ref(0)
+const ANCHORED_GAP = 8
+const SAME_LINE_TOLERANCE = 4
+const TRACK_BOTTOM_PADDING = 28
+const LAYOUT_EPSILON = 1e-6
+const draftHasContent = new Map<string, boolean>()
 let mentionTimer: ReturnType<typeof setTimeout> | undefined
 let mentionRequest = 0
 let scrollContainer: HTMLElement | null = null
 let editorObserver: MutationObserver | undefined
+let layoutObserver: ResizeObserver | undefined
+let layoutFrame = 0
+let layoutRequest = 0
+let activeLayoutPinned = false
+let layoutRestoreProgress = 0
+let layoutRestoreTarget: number | null = null
+let layoutRestoreOffset = 0
+let layoutRestoreReversing = false
+let pinnedPageScrollTop = 0
+const observedLayouts = new Set<Element>()
+
+function sameAnchor(left: TextAnchor | null, right: TextAnchor | null): boolean {
+  return sameTextAnchor(left, right)
+}
+
+function commentTextAnchor(comment: Comment): TextAnchor {
+  return {
+    scope: comment.anchorScope === 'title' ? 'title' : 'body',
+    start: comment.anchorStart ?? 0,
+    end: comment.anchorEnd ?? 0,
+    quote: comment.quote ?? '',
+  }
+}
+
+function anchorDocumentOrder(anchor: Pick<TextAnchor, 'scope' | 'start' | 'end'>): [number, number, number] {
+  return [anchor.scope === 'title' ? 0 : 1, anchor.start, anchor.end]
+}
+
+function compareAnchorOrder(
+  left: Pick<TextAnchor, 'scope' | 'start' | 'end'>,
+  right: Pick<TextAnchor, 'scope' | 'start' | 'end'>,
+): number {
+  const a = anchorDocumentOrder(left)
+  const b = anchorDocumentOrder(right)
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+}
+
+function draftKey(anchor: TextAnchor): string {
+  return commentDraftKey(props.pageId, anchor)
+}
+
+function activateCommentCard(event: MouseEvent, commentId: number): void {
+  if (props.mode !== 'anchor') return
+  const target = event.target
+  if (target instanceof Element && target.closest('.comment-actions, form, textarea, input')) return
+  activeDraftKey.value = null
+  emit('activateComment', commentId)
+}
+
+function removeDraftAnchor(anchor: TextAnchor): void {
+  const key = draftKey(anchor)
+  draftAnchors.value = draftAnchors.value.filter((item) => draftKey(item) !== key)
+  draftHasContent.delete(key)
+  if (activeDraftKey.value === key) activeDraftKey.value = null
+  const next = { ...draftPositions.value }
+  delete next[key]
+  draftPositions.value = next
+  schedulePositionUpdate()
+}
+
+function ensureDraftAnchor(anchor: TextAnchor): void {
+  const index = draftAnchors.value.findIndex((item) => sameAnchor(item, anchor))
+  if (index >= 0) {
+    if (draftAnchors.value[index].quote !== anchor.quote) {
+      draftAnchors.value.splice(index, 1, anchor)
+    }
+    return
+  }
+  draftAnchors.value.push(anchor)
+}
+
+function activateDraft(anchor: TextAnchor): void {
+  const key = draftKey(anchor)
+  if (props.activeComment) emit('deactivateComment')
+  const previousKey = activeDraftKey.value
+  if (previousKey && previousKey !== key && draftHasContent.get(previousKey) === false) {
+    const previous = draftAnchors.value.find((item) => draftKey(item) === previousKey)
+    if (previous) removeDraftAnchor(previous)
+  }
+  const changed = activeDraftKey.value !== key
+  activeDraftKey.value = key
+  pinActiveLayout()
+  if (changed) schedulePositionUpdate()
+}
+
+function onDraftStateChange(anchor: TextAnchor, empty: boolean): void {
+  const key = draftKey(anchor)
+  draftHasContent.set(key, !empty)
+  if (empty && key !== activeDraftKey.value) removeDraftAnchor(anchor)
+}
+
+async function onDraftCreated(anchor: TextAnchor): Promise<void> {
+  removeDraftAnchor(anchor)
+  emit('anchorCreated', anchor)
+  if (props.mode === 'anchor') {
+    try {
+      await load()
+    } catch (e) {
+      toast(errorMessage(e), 'error')
+    }
+  }
+}
 
 async function updatePositions() {
+  const request = ++layoutRequest
   await nextTick()
-  const body = panelBody.value
-  if (!scrollContainer || !body) return
+  if (request !== layoutRequest) {
+    schedulePositionUpdate()
+    return
+  }
+  const bodyElement = panelBody.value
+  if (!scrollContainer || !bodyElement) return
   if (props.mode === 'section') {
     commentPositions.value = visibleComments.value.map((comment) => ({ comment, top: 0 }))
     return
   }
   const container = scrollContainer
-  const bodyRect = body.getBoundingClientRect()
-  const anchored = visibleComments.value.flatMap((comment) => {
-    const target = container.querySelector<HTMLElement>(`[data-comment-id="${comment.id}"]`)
-    return target ? [{ comment, top: target.getBoundingClientRect().top - bodyRect.top }] : []
+  const bodyRect = bodyElement.getBoundingClientRect()
+  const previousTops = new Map(commentPositions.value.map((position) => [position.comment.id, position.top]))
+  const previousDraftTops = draftPositions.value
+  const anchored = visibleComments.value.map((comment, order) => {
+    const anchor = commentTextAnchor(comment)
+    const target = container.querySelector<HTMLElement>(`.doc-body [data-comment-id="${comment.id}"]`)
+    const top = props.resolveAnchorTop
+      ? props.resolveAnchorTop(anchor)
+      : target?.getBoundingClientRect().top ?? null
+    return {
+      comment,
+      anchor,
+      order,
+      desiredTop: top == null
+        ? Number.POSITIVE_INFINITY
+        : top - bodyRect.top,
+    }
   })
-  commentPositions.value = anchored
-  composerTop.value = props.anchorTop == null ? 0 : props.anchorTop - bodyRect.top
+  const draftItems = draftAnchors.value.map((anchor, order) => {
+    const top = props.resolveAnchorTop?.(anchor)
+      ?? (sameAnchor(anchor, props.anchor) ? props.anchorTop : null)
+    return {
+      anchor,
+      order,
+      desiredTop: top == null
+        ? Number.POSITIVE_INFINITY
+        : top - bodyRect.top,
+    }
+  })
+  commentPositions.value = anchored.map((item) => ({
+    comment: item.comment,
+    top: previousTops.get(item.comment.id) ?? (Number.isFinite(item.desiredTop) ? item.desiredTop : 0),
+  }))
+  draftPositions.value = Object.fromEntries(draftItems.map((item) => [
+    draftKey(item.anchor),
+    previousDraftTops[draftKey(item.anchor)] ?? (Number.isFinite(item.desiredTop) ? item.desiredTop : 0),
+  ]))
+
+  await nextTick()
+  if (request !== layoutRequest) {
+    schedulePositionUpdate()
+    return
+  }
+  const heights = new Map<number, number>()
+  bodyElement.querySelectorAll<HTMLElement>('.comment-module-card[data-comment-id]').forEach((element) => {
+    heights.set(Number(element.dataset.commentId), element.offsetHeight)
+  })
+  const draftHeights = new Map<string, number>()
+  bodyElement.querySelectorAll<HTMLElement>('.comment-draft-form[data-draft-key]').forEach((element) => {
+    if (element.dataset.draftKey) draftHeights.set(element.dataset.draftKey, element.offsetHeight)
+  })
+  const blocks: {
+    key: string
+    comment?: Comment
+    draft?: TextAnchor
+    anchor: TextAnchor
+    desiredTop: number
+    height: number
+    order: number
+    top: number
+  }[] = [
+    ...anchored.map((item) => ({
+      key: `comment:${item.comment.id}`,
+      comment: item.comment,
+      anchor: item.anchor,
+      desiredTop: item.desiredTop,
+      height: heights.get(item.comment.id) ?? 0,
+      order: item.order * 2,
+      top: 0,
+    })),
+    ...draftItems.map((item) => ({
+      key: draftKey(item.anchor),
+      draft: item.anchor,
+      anchor: item.anchor,
+      desiredTop: item.desiredTop,
+      height: draftHeights.get(draftKey(item.anchor)) ?? 0,
+      order: item.order * 2,
+      top: 0,
+    })),
+  ]
+  blocks.sort((a, b) => Number(!Number.isFinite(a.desiredTop)) - Number(!Number.isFinite(b.desiredTop))
+    || (Number.isFinite(a.desiredTop) && Number.isFinite(b.desiredTop)
+      && Math.abs(a.desiredTop - b.desiredTop) >= SAME_LINE_TOLERANCE
+      ? a.desiredTop - b.desiredTop
+      : 0)
+    || compareAnchorOrder(a.anchor, b.anchor)
+    || Number(!!a.draft) - Number(!!b.draft)
+    || a.order - b.order)
+  let naturalCursor = Number.NEGATIVE_INFINITY
+  for (const block of blocks) {
+    block.top = Number.isFinite(block.desiredTop)
+      ? Math.max(block.desiredTop, naturalCursor)
+      : Number.isFinite(naturalCursor) ? naturalCursor : 0
+    naturalCursor = block.top + block.height + ANCHORED_GAP
+  }
+  const activeKey = activeCardKey.value
+  const activeBlock = activeLayoutPinned
+    ? blocks.find((block) => block.key === activeKey && Number.isFinite(block.desiredTop))
+    : undefined
+  if (activeBlock) {
+    if (layoutRestoreTarget == null) {
+      layoutRestoreTarget = activeBlock.top - activeBlock.desiredTop
+    }
+    if (layoutRestoreTarget > 0) {
+      layoutRestoreOffset = Math.min(layoutRestoreTarget, Math.max(0, layoutRestoreOffset))
+      if (Math.abs(layoutRestoreTarget - layoutRestoreOffset) < LAYOUT_EPSILON) {
+        layoutRestoreOffset = layoutRestoreTarget
+      }
+    }
+    layoutRestoreProgress = layoutRestoreTarget === 0
+      ? 1
+      : layoutRestoreOffset / layoutRestoreTarget
+    const shift = activeBlock.desiredTop - activeBlock.top + layoutRestoreOffset
+    for (const block of blocks) block.top += shift
+    if (layoutRestoreProgress >= 1 && !layoutRestoreReversing) activeLayoutPinned = false
+  }
+  const naturalBottom = blocks.length
+    ? bodyRect.top + naturalCursor - ANCHORED_GAP
+    : 0
+  trackHeight.value = Math.max(80, Number.isFinite(naturalCursor)
+    ? naturalCursor - ANCHORED_GAP + TRACK_BOTTOM_PADDING
+    : 80)
+  if (request !== layoutRequest) return
+  commentPositions.value = blocks.flatMap((block) => block.comment
+    ? [{ comment: block.comment, top: block.top }]
+    : [])
+  draftPositions.value = Object.fromEntries(blocks.flatMap((block) => block.draft
+    ? [[draftKey(block.draft), block.top]]
+    : []))
+  await nextTick()
+  if (request === layoutRequest) {
+    observeLayout()
+    reportScrollExtent(naturalBottom)
+  }
+}
+
+function reportScrollExtent(floorBottom: number): void {
+  emit('scrollExtent', props.mode === 'anchor' && trackHeight.value > 0 ? floorBottom : null)
+}
+
+function schedulePositionUpdate() {
+  if (layoutFrame) return
+  layoutFrame = requestAnimationFrame(() => {
+    layoutFrame = 0
+    void updatePositions()
+  })
+}
+
+function pinActiveLayout(): void {
+  activeLayoutPinned = true
+  layoutRestoreProgress = 0
+  layoutRestoreTarget = null
+  layoutRestoreOffset = 0
+  layoutRestoreReversing = false
+  pinnedPageScrollTop = scrollContainer?.scrollTop ?? 0
+}
+
+function clearPinnedLayout(): void {
+  if (!activeLayoutPinned) return
+  activeLayoutPinned = false
+  layoutRestoreProgress = 0
+  layoutRestoreTarget = null
+  layoutRestoreOffset = 0
+  layoutRestoreReversing = false
+}
+
+function isLayoutRestorePending(): boolean {
+  return activeLayoutPinned
+    && (layoutRestoreTarget == null || layoutRestoreOffset < layoutRestoreTarget)
+}
+
+function hasLayoutRestoreTarget(): boolean {
+  return layoutRestoreTarget != null
+}
+
+function getLayoutRestoreDistance(): number {
+  return Math.max(0, layoutRestoreTarget ?? 0)
+}
+
+function getLayoutRestoreOffset(): number {
+  return layoutRestoreOffset
+}
+
+function consumeLayoutScroll(delta: number): number {
+  if (!activeLayoutPinned || layoutRestoreTarget == null || layoutRestoreTarget === 0) return 0
+  const previousOffset = layoutRestoreOffset
+  layoutRestoreOffset = Math.max(0, Math.min(layoutRestoreTarget, previousOffset + delta))
+  if (Math.abs(layoutRestoreTarget - layoutRestoreOffset) < LAYOUT_EPSILON) {
+    layoutRestoreOffset = layoutRestoreTarget
+  }
+  if (layoutRestoreOffset < LAYOUT_EPSILON) layoutRestoreOffset = 0
+  layoutRestoreProgress = layoutRestoreOffset / layoutRestoreTarget
+  if (layoutRestoreOffset < layoutRestoreTarget) {
+    layoutRestoreReversing = false
+  }
+  if (layoutRestoreProgress >= 1 && !layoutRestoreReversing) activeLayoutPinned = false
+  schedulePositionUpdate()
+  return layoutRestoreOffset - previousOffset
+}
+
+function resumeLayoutRestore(): void {
+  if (layoutRestoreTarget == null || layoutRestoreTarget === 0 || layoutRestoreOffset <= 0) return
+  activeLayoutPinned = true
+  layoutRestoreReversing = true
+  pinnedPageScrollTop = scrollContainer?.scrollTop ?? 0
+  schedulePositionUpdate()
+}
+
+function syncPinnedPageScroll(top: number): void {
+  if (activeLayoutPinned) pinnedPageScrollTop = top
+}
+
+function onPageScroll() {
+  if (!isLayoutRestorePending()) return
+  const top = scrollContainer?.scrollTop ?? 0
+  const delta = top - pinnedPageScrollTop
+  if (!delta) return
+  scrollContainer!.scrollTop = pinnedPageScrollTop
+  consumeLayoutScroll(delta)
+}
+
+function observeLayout() {
+  const body = panelBody.value
+  if (!body) return
+  layoutObserver ??= new ResizeObserver(() => schedulePositionUpdate())
+  const next = new Set<Element>(body.querySelectorAll('.comment-module-card, .comment-anchor-form'))
+  for (const element of observedLayouts) {
+    if (!next.has(element)) {
+      layoutObserver.unobserve(element)
+      observedLayouts.delete(element)
+    }
+  }
+  for (const element of next) {
+    if (!observedLayouts.has(element)) {
+      layoutObserver.observe(element)
+      observedLayouts.add(element)
+    }
+  }
 }
 
 watch(() => props.comments, (value) => {
   comments.value = value
-  requestAnimationFrame(() => void updatePositions())
+  schedulePositionUpdate()
 }, { deep: true })
-watch(() => props.anchorTop, () => void updatePositions())
+watch(() => props.anchorTop, () => schedulePositionUpdate())
+watch(() => props.activeComment, () => {
+  if (props.activeComment) {
+    activeDraftKey.value = null
+    pinActiveLayout()
+  } else if (!props.anchor) {
+    clearPinnedLayout()
+  }
+  schedulePositionUpdate()
+}, { immediate: true })
+watch(draftAnchors, (anchors) => {
+  emit('draftsChanged', anchors.map((anchor) => ({ ...anchor })))
+}, { deep: true })
+watch(() => props.anchor, (anchor) => {
+  if (anchor) {
+    pinActiveLayout()
+    activateDraft(anchor)
+    ensureDraftAnchor(anchor)
+    activeDraftKey.value = draftKey(anchor)
+  } else {
+    activeDraftKey.value = null
+    if (!props.activeComment) clearPinnedLayout()
+  }
+  schedulePositionUpdate()
+}, { immediate: true })
 
 function updateMentionSearch(target: 'new' | 'edit' = 'new') {
   mentionTarget.value = target
   const activeInput = document.activeElement
-  const input = target === 'new' ? textarea.value : activeInput instanceof HTMLTextAreaElement ? activeInput : null
+  const input = target === 'new'
+    ? textarea.value?.getElement() ?? (activeInput instanceof HTMLTextAreaElement ? activeInput : null)
+    : activeInput instanceof HTMLTextAreaElement ? activeInput : null
   if (!input) return
   const cursor = input.selectionStart
   const text = target === 'new' ? body.value : editBody.value
@@ -101,6 +500,10 @@ function updateNewMentionSearch() {
   updateMentionSearch('new')
 }
 
+function onNewCommentInput() {
+  updateNewMentionSearch()
+}
+
 function updateEditMentionSearch() {
   updateMentionSearch('edit')
 }
@@ -108,7 +511,9 @@ function updateEditMentionSearch() {
 async function insertMention(user: DirectoryUser) {
   const target = mentionTarget.value
   const activeInput = document.activeElement
-  const input = target === 'new' ? textarea.value : activeInput instanceof HTMLTextAreaElement ? activeInput : null
+  const input = target === 'new'
+    ? textarea.value?.getElement() ?? (activeInput instanceof HTMLTextAreaElement ? activeInput : null)
+    : activeInput instanceof HTMLTextAreaElement ? activeInput : null
   if (!input || mentionStart.value < 0) return
   const start = mentionStart.value
   const end = mentionEnd.value
@@ -154,6 +559,7 @@ function beginEdit(comment: Comment) {
   editBody.value = comment.body
   editMentions.value = [...(comment.mentions ?? [])]
   mentionTarget.value = 'edit'
+  schedulePositionUpdate()
 }
 
 async function beginReply(comment: Comment) {
@@ -166,14 +572,12 @@ async function beginReply(comment: Comment) {
   mentionUsers.value = []
   await nextTick()
   textarea.value?.focus()
+  schedulePositionUpdate()
 }
 
 function cancelReply() {
   replyingToId.value = null
-  body.value = ''
-  selectedMentions.value = []
-  mentionStart.value = -1
-  mentionUsers.value = []
+  schedulePositionUpdate()
 }
 
 function findComment(commentList: Comment[], id: number): Comment | null {
@@ -204,17 +608,11 @@ function threadContains(comment: Comment, id: number): boolean {
 function cancelEdit() {
   editingId.value = null
   editMentions.value = []
-  mentionStart.value = -1
-  mentionUsers.value = []
+  schedulePositionUpdate()
 }
 
 function commentParts(comment: Comment) {
-  const users = comment.mentions ?? []
-  const tokens = users.map((user) => `@${user.name}`).sort((a, b) => b.length - a.length)
-  if (!tokens.length) return [{ text: comment.body, userId: null as number | null }]
-  const userByToken = new Map(users.map((user) => [`@${user.name}`, user.id]))
-  const expression = new RegExp(`(${tokens.map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'g')
-  return comment.body.split(expression).filter(Boolean).map((text) => ({ text, userId: userByToken.get(text) ?? null }))
+  return mentionParts(comment.body, comment.mentions)
 }
 
 async function load() {
@@ -224,7 +622,7 @@ async function load() {
 }
 onMounted(() => {
   scrollContainer = moduleRoot.value?.closest('.page-layout')?.querySelector('.page-scroll') ?? null
-  scrollContainer?.addEventListener('scroll', updatePositions)
+  scrollContainer?.addEventListener('scroll', onPageScroll, { passive: true })
   window.addEventListener('resize', updatePositions)
   const editorBody = scrollContainer?.querySelector('.doc-body')
   if (editorBody) {
@@ -237,12 +635,10 @@ onMounted(() => {
 async function submit() {
   if (!body.value.trim()) return
   const parentId = replyingToId.value
-  const anchor = parentId == null ? props.anchor : null
   busy.value = true
   try {
     await api.post(`/pages/${props.pageId}/comments`, {
       body: body.value,
-      ...(anchor ? { anchor } : {}),
       ...(parentId != null ? { parentId } : {}),
       mentions: selectedMentions.value.filter((user) => body.value.includes(`@${user.name}`)).map((user) => user.id),
     })
@@ -250,7 +646,6 @@ async function submit() {
     selectedMentions.value = []
     mentionStart.value = -1
     await load()
-    if (anchor) emit('anchorCreated')
     if (parentId != null) replyingToId.value = null
   } catch (e) {
     toast(errorMessage(e), 'error')
@@ -261,7 +656,9 @@ async function submit() {
 
 onBeforeUnmount(() => {
   clearTimeout(mentionTimer)
-  scrollContainer?.removeEventListener('scroll', updatePositions)
+  layoutObserver?.disconnect()
+  if (layoutFrame) cancelAnimationFrame(layoutFrame)
+  scrollContainer?.removeEventListener('scroll', onPageScroll)
   window.removeEventListener('resize', updatePositions)
   editorObserver?.disconnect()
 })
@@ -294,17 +691,35 @@ async function saveEdit(c: Comment) {
     toast(errorMessage(e), 'error')
   }
 }
+
+defineExpose({
+  isLayoutRestorePending,
+  hasLayoutRestoreTarget,
+  getLayoutRestoreDistance,
+  getLayoutRestoreOffset,
+  consumeLayoutScroll,
+  resumeLayoutRestore,
+  syncPinnedPageScroll,
+})
 </script>
 
 <template>
   <component :is="mode === 'anchor' ? 'aside' : 'section'" ref="moduleRoot"
-             :class="mode === 'anchor' ? ['side-panel', 'comment-module'] : 'article-comment-section'">
-    <header v-if="mode === 'anchor'" class="panel-head comment-module-head"><strong>评论（{{ visibleCommentCount }}）</strong>
-      <button class="icon-btn" type="button" aria-label="关闭评论" @click="emit('close')">✕</button>
+             :class="mode === 'anchor' ? ['side-panel', 'comment-module', 'page-comment-rail'] : 'article-comment-section'">
+    <header v-if="mode === 'anchor'" class="panel-head comment-module-head">
+      <div class="comment-panel-title"><strong>评论</strong><span class="panel-count">{{ visibleCommentCount }}</span></div>
+      <button class="icon-btn panel-close" type="button" aria-label="关闭评论" @click="emit('close')">
+        <AppIcon name="close" :size="17" />
+      </button>
     </header>
-    <h2 v-else class="article-comment-title">全文评论（{{ visibleCommentCount }}）</h2>
-    <div ref="panelBody" :class="mode === 'anchor' ? 'comment-module-body' : 'article-comment-list'">
-      <div v-for="position in commentPositions" :key="position.comment.id" class="comment-module-card" :data-comment-id="position.comment.id" :class="{ 'article-comment-card': mode === 'section' }" :style="mode === 'anchor' ? { top: `${position.top}px` } : undefined">
+    <div v-else class="article-comment-heading">
+      <h2 class="article-comment-title">全文评论</h2>
+      <span class="article-comment-count">{{ visibleCommentCount }}</span>
+    </div>
+    <div ref="panelBody" :class="mode === 'anchor' ? 'comment-module-body' : 'article-comment-list'"
+         :style="mode === 'anchor' ? { height: `${trackHeight}px` } : undefined">
+      <div v-for="position in commentPositions" :key="position.comment.id" class="comment-module-card" :data-comment-id="position.comment.id" :class="{ 'article-comment-card': mode === 'section', 'comment-active': activeCardKey === `comment:${position.comment.id}` }" :style="mode === 'anchor' ? { top: `${position.top}px` } : undefined"
+           @click="activateCommentCard($event, position.comment.id)">
         <div class="comment-head">
           <span class="avatar small">{{ position.comment.author.slice(0, 1) }}</span>
           <strong>{{ position.comment.author }}</strong>
@@ -315,10 +730,11 @@ async function saveEdit(c: Comment) {
             <button v-if="mode === 'anchor'" class="link-btn tiny" @click="beginReply(position.comment)">回复</button>
           </span>
         </div>
-        <button v-if="position.comment.anchorStart != null && position.comment.anchorEnd != null && position.comment.quote" class="comment-quote" @click="emit('selectAnchor', { start: position.comment.anchorStart, end: position.comment.anchorEnd, quote: position.comment.quote })">{{ position.comment.quote }}</button>
+        <button v-if="position.comment.anchorStart != null && position.comment.anchorEnd != null && position.comment.quote" class="comment-quote" @click="emit('selectAnchor', commentTextAnchor(position.comment))">{{ position.comment.quote }}</button>
         <form v-if="editingId === position.comment.id" class="comment-edit-form" @submit.prevent="saveEdit(position.comment)">
           <div class="mention-input-wrap">
-            <textarea v-model="editBody" rows="3" maxlength="3000" aria-label="编辑评论" @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
+            <MentionTextarea v-model="editBody" :mentions="editMentions" :current-user-id="auth.user?.id" :rows="3"
+                             aria-label="编辑评论" @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
             <div v-if="showMentionMenu && mentionTarget === 'edit'" class="mention-menu">
               <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
                 <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
@@ -342,7 +758,8 @@ async function saveEdit(c: Comment) {
             </div>
             <form v-if="editingId === item.comment.id" class="comment-edit-form" @submit.prevent="saveEdit(item.comment)">
               <div class="mention-input-wrap">
-                <textarea v-model="editBody" rows="2" maxlength="3000" aria-label="编辑回复" @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
+                <MentionTextarea v-model="editBody" :mentions="editMentions" :current-user-id="auth.user?.id" :rows="2"
+                                 aria-label="编辑回复" @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
                 <div v-if="showMentionMenu && mentionTarget === 'edit'" class="mention-menu">
                   <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
                     <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
@@ -356,7 +773,8 @@ async function saveEdit(c: Comment) {
         </div>
         <form v-if="mode === 'anchor' && replyingToId != null && threadContains(position.comment, replyingToId)" class="comment-form comment-reply-form" @submit.prevent="submit">
           <div class="mention-input-wrap">
-            <textarea ref="textarea" v-model="body" rows="2" maxlength="3000" :placeholder="`回复 ${replyingTo?.author ?? '评论'}，输入 @ 提及用户`" @input="updateNewMentionSearch" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
+          <MentionTextarea ref="textarea" v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="2"
+                             :placeholder="`回复 ${replyingTo?.author ?? '评论'}，输入 @ 提及用户`" @input="onNewCommentInput" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
             <div v-if="showMentionMenu && mentionTarget === 'new'" class="mention-menu">
               <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
                 <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
@@ -366,31 +784,30 @@ async function saveEdit(c: Comment) {
           <div class="comment-reply-actions"><button class="btn primary small" :disabled="busy || !body.trim()">发送</button><button class="btn small ghost" type="button" @click="cancelReply">取消</button></div>
         </form>
       </div>
-      <p v-if="!visibleComments.length && mode === 'anchor'" class="muted pad">还没有选中内容的评论</p>
-      <p v-if="!visibleComments.length && mode === 'section'" class="muted pad article-comment-empty">还没评论</p>
-      <form v-if="mode === 'anchor' && anchor && replyingToId == null" class="comment-form comment-anchor-form" :style="{ top: `${composerTop}px` }" @submit.prevent="submit">
-        <p class="comment-quote active">对选中内容评论：“{{ anchor.quote }}”</p>
+      <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
+                             :page-id="pageId" :anchor="draft" :active="activeCardKey === draftKey(draft)"
+                             :style="{ top: `${draftPositions[draftKey(draft)] ?? 0}px` }"
+                             @activate="activateDraft(draft)" @state-change="onDraftStateChange"
+                             @created="onDraftCreated" @removed="removeDraftAnchor" />
+      <p v-if="!visibleComments.length && !draftAnchors.length && mode === 'anchor'" class="muted pad">还没有选中内容的评论</p>
+      <p v-if="!visibleComments.length && mode === 'section'" class="muted pad article-comment-empty">还没有全文评论，写下第一条吧</p>
+    </div>
+    <form v-if="mode === 'section'" class="comment-form article-comment-form" @submit.prevent="submit">
+      <div class="article-comment-composer">
         <div class="mention-input-wrap">
-          <textarea ref="textarea" v-model="body" rows="3" maxlength="3000" placeholder="发表评论，输入 @ 提及用户" @input="updateNewMentionSearch" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
+          <MentionTextarea ref="textarea" v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="2"
+                           placeholder="写下评论，输入 @ 提及成员" @input="onNewCommentInput" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
           <div v-if="showMentionMenu && mentionTarget === 'new'" class="mention-menu">
             <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
               <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
             </button>
           </div>
         </div>
-        <button class="btn primary small" :disabled="busy || !body.trim()">发送</button>
-      </form>
-    </div>
-    <form v-if="mode === 'section'" class="comment-form article-comment-form" @submit.prevent="submit">
-      <div class="mention-input-wrap">
-        <textarea ref="textarea" v-model="body" rows="3" maxlength="3000" placeholder="发表评论，输入 @ 提及用户" @input="updateNewMentionSearch" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
-        <div v-if="showMentionMenu && mentionTarget === 'new'" class="mention-menu">
-          <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
-            <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
-          </button>
+        <div class="article-comment-compose-foot">
+          <span class="composer-hint">支持 @ 提及成员</span>
+          <button class="btn primary small" :disabled="busy || !body.trim()">{{ busy ? '发送中…' : '发送' }}</button>
         </div>
       </div>
-      <button class="btn primary small" :disabled="busy || !body.trim()">发送</button>
     </form>
   </component>
 </template>

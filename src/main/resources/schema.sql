@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS comments(
 
 CREATE TABLE IF NOT EXISTS comment_anchors(
   comment_id INT PRIMARY KEY,
+  anchor_scope VARCHAR(16) NOT NULL DEFAULT 'body',
   anchor_start INT NOT NULL,
   anchor_end INT NOT NULL,
   quote TEXT NOT NULL,

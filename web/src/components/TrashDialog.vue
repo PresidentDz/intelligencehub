@@ -48,7 +48,7 @@ onMounted(load)
 </script>
 
 <template>
-  <Modal title="🗑 回收站" wide @close="emit('close')">
+  <Modal title="回收站" wide @close="emit('close')">
     <div class="trash-body">
       <p v-if="error" class="form-error pad">{{ error }}</p>
       <p v-else-if="loading" class="muted pad">加载中…</p>

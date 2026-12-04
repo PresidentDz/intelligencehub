@@ -5,6 +5,7 @@ import { api, errorMessage } from '../api'
 import type { PageSummary } from '../types'
 import { highlight, relativeTime } from '../utils'
 import Modal from './Modal.vue'
+import AppIcon from './AppIcon.vue'
 
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
@@ -63,7 +64,7 @@ function onKey(e: KeyboardEvent) {
 <template>
   <Modal wide @close="emit('close')">
     <div class="search-box">
-      <span>🔍</span>
+      <AppIcon name="search" :size="18" />
       <input v-model="q" autofocus placeholder="搜索所有可访问空间中的页面标题和正文" @keydown="onKey" />
       <kbd>Esc</kbd>
     </div>
