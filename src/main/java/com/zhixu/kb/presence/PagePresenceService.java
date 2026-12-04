@@ -28,7 +28,8 @@ public class PagePresenceService {
     /**
      * Caret or selection inside the article. {@code blockIndex}/{@code offset} is the moving
      * caret; {@code endBlockIndex}/{@code endOffset} is the fixed anchor and is null for a
-     * collapsed caret.
+     * collapsed caret. A block index of -1 means the page title and the offsets are character
+     * positions in the title input.
      */
     public record Cursor(int blockIndex, int offset, Integer endBlockIndex, Integer endOffset) {}
 

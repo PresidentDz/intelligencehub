@@ -69,7 +69,10 @@ export interface PageReader {
   id: number
   name: string
   department: string
-  /** Caret position (selection head) while this reader is editing; null in read mode. */
+  /**
+   * Caret position (selection head) while this reader is editing; null in read mode.
+   * -1 means the page title, with offset as a character position inside the title input.
+   */
   cursorBlock?: number | null
   cursorOffset?: number | null
   /** Selection anchor, i.e. the fixed other end; null when the caret is collapsed. */
