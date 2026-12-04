@@ -69,10 +69,10 @@ export interface PageReader {
   id: number
   name: string
   department: string
-  /** Caret block/offset while this reader is editing; null in read mode. */
+  /** Caret position (selection head) while this reader is editing; null in read mode. */
   cursorBlock?: number | null
   cursorOffset?: number | null
-  /** Selection end; null when the reader has a collapsed caret. */
+  /** Selection anchor, i.e. the fixed other end; null when the caret is collapsed. */
   cursorEndBlock?: number | null
   cursorEndOffset?: number | null
 }

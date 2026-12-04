@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import type { Selection } from '@tiptap/pm/state'
 import { Step } from '@tiptap/pm/transform'
 import { CellSelection } from '@tiptap/pm/tables'
 import type { Node as PMNode } from '@tiptap/pm/model'
@@ -47,6 +48,7 @@ const emit = defineEmits<{
   cursor: [cursor: {
     blockIndex: number
     offset: number
+    /** Selection anchor; blockIndex/offset is the moving caret (selection head). */
     endBlockIndex?: number
     endOffset?: number
   } | null]
@@ -573,6 +575,21 @@ function cursorPositionAt(pos: number): { blockIndex: number; offset: number } |
   return { blockIndex, offset }
 }
 
+/**
+ * The moving side of a selection, which is where the caret is drawn. For cell selections the
+ * base anchor/head points at the first selected cell, so use the head cell instead.
+ */
+function selectionHead(selection: Selection): number {
+  if (selection instanceof CellSelection) return selection.$headCell.pos
+  return selection.head
+}
+
+/** The fixed side of a selection; together with the head it describes the highlighted range. */
+function selectionAnchor(selection: Selection): number {
+  if (selection instanceof CellSelection) return selection.$anchorCell.pos
+  return selection.anchor
+}
+
 function emitCursor() {
   if (suppressCursor) return
   const current = editor.value
@@ -581,20 +598,22 @@ function emitCursor() {
     return
   }
   const { selection } = current.state
-  const start = cursorPositionAt(selection.from)
-  if (!start) {
+  // The editor's visible caret sits at the head, not at the lower bound `from`: dragging a
+  // selection left-to-right must put the remote caret on the right, like the local one.
+  const head = cursorPositionAt(selectionHead(selection))
+  if (!head) {
     emit('cursor', null)
     return
   }
   const cursor: { blockIndex: number; offset: number; endBlockIndex?: number; endOffset?: number } = {
-    blockIndex: start.blockIndex,
-    offset: start.offset,
+    blockIndex: head.blockIndex,
+    offset: head.offset,
   }
   if (!selection.empty) {
-    const end = cursorPositionAt(selection.to)
-    if (end && (end.blockIndex !== start.blockIndex || end.offset !== start.offset)) {
-      cursor.endBlockIndex = end.blockIndex
-      cursor.endOffset = end.offset
+    const anchor = cursorPositionAt(selectionAnchor(selection))
+    if (anchor && (anchor.blockIndex !== head.blockIndex || anchor.offset !== head.offset)) {
+      cursor.endBlockIndex = anchor.blockIndex
+      cursor.endOffset = anchor.offset
     }
   }
   emit('cursor', cursor)

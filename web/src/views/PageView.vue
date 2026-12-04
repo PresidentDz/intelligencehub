@@ -176,9 +176,10 @@ function onDocumentPointerDown(event: PointerEvent) {
 let presenceTimer: ReturnType<typeof setInterval> | undefined
 
 type CursorPosition = {
+  /** Moving side of the selection: where the caret is drawn. */
   blockIndex: number
   offset: number
-  /** Selection end; absent when the reader's selection is collapsed to a caret. */
+  /** Fixed side of the selection; absent when the selection is collapsed to a caret. */
   endBlockIndex?: number
   endOffset?: number
 }
@@ -482,10 +483,23 @@ function updateCursorMarks() {
     const rect = caret ?? blockRect
     const selections: SelectionRect[] = []
     if (reader.cursorEndBlock != null && reader.cursorEndOffset != null) {
-      const endBlock = doc.children[reader.cursorEndBlock]
-      const endRect = endBlock?.getBoundingClientRect()
-      if (endBlock && endRect && (endRect.width || endRect.height)) {
-        const range = selectionRangeAt(block, reader.cursorOffset, endBlock, reader.cursorEndOffset)
+      const anchorBlock = doc.children[reader.cursorEndBlock]
+      const anchorRect = anchorBlock?.getBoundingClientRect()
+      if (anchorBlock && anchorRect && (anchorRect.width || anchorRect.height)) {
+        // The announced position is the moving caret (selection head); the extra endpoint is
+        // the fixed anchor. Dragging backwards makes the head the left edge, so sort the two
+        // endpoints before building the highlighted range.
+        const headBlockIndex = reader.cursorBlock
+        const headOffset = reader.cursorOffset
+        const anchorBlockIndex = reader.cursorEndBlock
+        const anchorOffset = reader.cursorEndOffset
+        const headFirst = headBlockIndex < anchorBlockIndex ||
+          (headBlockIndex === anchorBlockIndex && headOffset <= anchorOffset)
+        const startBlock = headFirst ? block : anchorBlock
+        const startOffset = headFirst ? headOffset : anchorOffset
+        const endBlock = headFirst ? anchorBlock : block
+        const endOffset = headFirst ? anchorOffset : headOffset
+        const range = selectionRangeAt(startBlock, startOffset, endBlock, endOffset)
         for (const line of range ? Array.from(range.getClientRects()) : []) {
           if (line.width < 1 || line.height < 1) continue
           const candidate = {
