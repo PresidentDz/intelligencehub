@@ -28,7 +28,8 @@ public class PagePresenceController {
      * Heartbeat from an open page; the response is the current list of readers. An optional
      * {@code cursor} ({blockIndex, offset, endBlockIndex?, endOffset?}) shares the caret or
      * selected range; blockIndex/offset is the moving caret (selection head) and the end pair
-     * is the fixed anchor. An explicit {@code cursor: null} removes it again.
+     * is the fixed anchor. A block index of -1 means the page title, where offset is the
+     * character position in the title textarea. An explicit {@code cursor: null} removes it.
      */
     @PostMapping
     @SuppressWarnings("unchecked")
@@ -45,8 +46,10 @@ public class PagePresenceController {
             Integer endBlock = Input.integerOrNull(cursor, "endBlockIndex");
             Integer endOffset = Input.integerOrNull(cursor, "endOffset");
             boolean collapsed = endBlock == null && endOffset == null;
-            if (validPosition(block, offset) &&
-                    (collapsed || (validPosition(endBlock, endOffset)))) {
+            boolean title = block != null && block == TITLE_CURSOR_BLOCK;
+            boolean validRange = collapsed || (validPosition(endBlock, endOffset)
+                    && title == (endBlock != null && endBlock == TITLE_CURSOR_BLOCK));
+            if (validPosition(block, offset) && validRange) {
                 return broadcast(pageId, presence.touchCursor(pageId, user.id(),
                         new PagePresenceService.Cursor(block, offset, endBlock, endOffset)));
             }
@@ -54,9 +57,14 @@ public class PagePresenceController {
         throw ApiException.badRequest("cursor 参数无效");
     }
 
+    /** Title cursors use a sentinel block index; their offsets are bounded by the title limit. */
+    private static final int TITLE_CURSOR_BLOCK = -1;
+    private static final int TITLE_MAX_LENGTH = 240;
+
     private static boolean validPosition(Integer block, Integer offset) {
-        return block != null && offset != null && block >= 0 && offset >= 0 &&
-                block <= 1_000_000 && offset <= 1_000_000;
+        if (block == null || offset == null) return false;
+        if (block == TITLE_CURSOR_BLOCK) return offset >= 0 && offset <= TITLE_MAX_LENGTH;
+        return block >= 0 && offset >= 0 && block <= 1_000_000 && offset <= 1_000_000;
     }
 
     /** Called when the page is closed or the client navigates away. */
