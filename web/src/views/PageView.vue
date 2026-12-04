@@ -60,6 +60,7 @@ const status = ref<'saved' | 'dirty' | 'saving' | 'error' | 'conflict'>('saved')
 const panel = ref<'comments' | 'history' | null>(null)
 const iconPicker = ref(false)
 const editorRef = ref<InstanceType<typeof BlockEditor>>()
+const titleRef = ref<HTMLTextAreaElement | null>(null)
 /** Bumped to remount the editor at a new collaborative version after a reset. */
 const editorKey = ref(0)
 /** Overflow menu: favourite, copy link, import/export. Keeps the header to a few icons. */
@@ -175,8 +176,11 @@ function onDocumentPointerDown(event: PointerEvent) {
 }
 let presenceTimer: ReturnType<typeof setInterval> | undefined
 
+/** Sentinel block index: the cursor is inside the page title, not the article body. */
+const TITLE_CURSOR_BLOCK = -1
+
 type CursorPosition = {
-  /** Moving side of the selection: where the caret is drawn. */
+  /** Moving side of the selection: where the caret is drawn. -1 means the page title. */
   blockIndex: number
   offset: number
   /** Fixed side of the selection; absent when the selection is collapsed to a caret. */
@@ -249,12 +253,55 @@ async function sendCursor(cursor: CursorPosition | null) {
   }
 }
 
+/**
+ * The title's caret/selection, reported with the same head/anchor shape as body cursors.
+ * Textareas expose selectionStart/End but not a caret rectangle, so readers measure the
+ * offsets against a mirror of the input; the sentinel block index marks the title.
+ */
+function titleCursor(): CursorPosition | null {
+  const textarea = titleRef.value
+  if (!textarea || !canEdit.value || document.activeElement !== textarea) return null
+  const start = textarea.selectionStart ?? 0
+  const end = textarea.selectionEnd ?? 0
+  const backward = textarea.selectionDirection === 'backward'
+  const cursor: CursorPosition = {
+    blockIndex: TITLE_CURSOR_BLOCK,
+    offset: backward ? start : end,
+  }
+  if (start !== end) {
+    cursor.endBlockIndex = TITLE_CURSOR_BLOCK
+    cursor.endOffset = backward ? end : start
+  }
+  return cursor
+}
+
+function emitTitleCursor() {
+  const cursor = titleCursor()
+  if (cursor) onCursor(cursor)
+}
+
+function onTitleBlur() {
+  // Moving into the article lets the editor announce its own caret; clearing here could race
+  // with that update and leave readers without a cursor until the next movement.
+  window.setTimeout(() => {
+    const active = document.activeElement
+    if (active instanceof HTMLElement && active.closest('.doc-body')) return
+    onCursor(null)
+  }, 0)
+}
+
+function onDocumentSelectionChange() {
+  if (document.activeElement === titleRef.value) emitTitleCursor()
+}
+
 function onVisibilityChange() {
   if (document.visibilityState === 'visible') {
     void heartbeat()
     // Background tabs may not have received every SSE event; catch up once on return even
     // while the live channel reports itself open.
     void syncFromServer(true)
+    // The cursor was cleared when the tab went to the background; announce it again.
+    if (document.activeElement === titleRef.value) emitTitleCursor()
     return
   }
   if (status.value === 'dirty' || status.value === 'error') void save()
@@ -373,6 +420,27 @@ function cursorColor(id: number): string {
   return CURSOR_COLORS[Math.abs(id) % CURSOR_COLORS.length]
 }
 
+/** Converts selected line boxes to the scrolling article's coordinates, dropping duplicates. */
+function toSelectionRects(lines: DOMRect[], box: DOMRect, scroll: HTMLElement): SelectionRect[] {
+  const rects: SelectionRect[] = []
+  for (const line of lines) {
+    if (line.width < 1 || line.height < 1) continue
+    const candidate = {
+      top: line.top - box.top + scroll.scrollTop,
+      left: line.left - box.left + scroll.scrollLeft,
+      width: line.width,
+      height: line.height,
+    }
+    // Inline elements can make the browser report overlapping boxes for one line;
+    // filling both would render that line twice as dark.
+    const covered = rects.some(area =>
+      candidate.top >= area.top - 0.5 && candidate.top + candidate.height <= area.top + area.height + 0.5 &&
+      candidate.left >= area.left - 0.5 && candidate.left + candidate.width <= area.left + area.width + 0.5)
+    if (!covered) rects.push(candidate)
+  }
+  return rects
+}
+
 function firstTextIn(node: Node): Text | null {
   if (node.nodeType === Node.TEXT_NODE) return node as Text
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
@@ -438,6 +506,95 @@ function caretRectAt(root: Element, offset: number): DOMRect | null {
   return rect
 }
 
+/**
+ * A hidden copy of the title textarea with identical box metrics. A textarea cannot expose
+ * per-character coordinates, so the copy is used to turn a title offset into a caret/line box.
+ */
+function titleMirror(textarea: HTMLTextAreaElement): HTMLDivElement {
+  const style = getComputedStyle(textarea)
+  const rect = textarea.getBoundingClientRect()
+  const mirror = document.createElement('div')
+  mirror.setAttribute('aria-hidden', 'true')
+  Object.assign(mirror.style, {
+    position: 'fixed',
+    left: `${rect.left}px`,
+    top: `${rect.top}px`,
+    width: `${rect.width}px`,
+    height: 'auto',
+    margin: '0',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    borderTopWidth: style.borderTopWidth,
+    borderRightWidth: style.borderRightWidth,
+    borderBottomWidth: style.borderBottomWidth,
+    borderLeftWidth: style.borderLeftWidth,
+    paddingTop: style.paddingTop,
+    paddingRight: style.paddingRight,
+    paddingBottom: style.paddingBottom,
+    paddingLeft: style.paddingLeft,
+    boxSizing: style.boxSizing,
+    fontFamily: style.fontFamily,
+    fontSize: style.fontSize,
+    fontWeight: style.fontWeight,
+    fontStyle: style.fontStyle,
+    lineHeight: style.lineHeight,
+    letterSpacing: style.letterSpacing,
+    textAlign: style.textAlign,
+    textTransform: style.textTransform,
+    textIndent: style.textIndent,
+    whiteSpace: style.whiteSpace,
+    wordBreak: style.wordBreak,
+    overflowWrap: style.overflowWrap,
+    visibility: 'hidden',
+    pointerEvents: 'none',
+    zIndex: '-1',
+  })
+  mirror.appendChild(document.createTextNode(textarea.value))
+  document.body.appendChild(mirror)
+  return mirror
+}
+
+/** Caret box and selected line boxes for a title offset, in viewport coordinates. */
+function measureTitle(head: number, anchor: number | null): { caret: DOMRect; lines: DOMRect[] } | null {
+  const textarea = titleRef.value
+  if (!textarea) return null
+  const box = textarea.getBoundingClientRect()
+  if (!box.width && !box.height) return null
+  const value = textarea.value
+  const headAt = Math.max(0, Math.min(head, value.length))
+  const anchorAt = anchor == null ? null : Math.max(0, Math.min(anchor, value.length))
+  const mirror = titleMirror(textarea)
+  try {
+    const text = mirror.firstChild
+    if (!(text instanceof Text)) return null
+    const caretRange = document.createRange()
+    caretRange.setStart(text, headAt)
+    caretRange.collapse(true)
+    let caret = caretRange.getBoundingClientRect()
+    if (!caret.width && !caret.height) {
+      // An empty title has no text box; use the content origin inside the textarea padding.
+      const style = getComputedStyle(textarea)
+      const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.35
+      caret = new DOMRect(
+        box.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
+        box.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop),
+        0,
+        height,
+      )
+    }
+    const lines: DOMRect[] = []
+    if (anchorAt != null && anchorAt !== headAt) {
+      const range = document.createRange()
+      range.setStart(text, Math.min(headAt, anchorAt))
+      range.setEnd(text, Math.max(headAt, anchorAt))
+      lines.push(...Array.from(range.getClientRects()))
+    }
+    return { caret, lines }
+  } finally {
+    mirror.remove()
+  }
+}
+
 /** The selected range across one or more blocks, including empty table cells. */
 function selectionRangeAt(startBlock: Element, startOffset: number, endBlock: Element, endOffset: number): Range | null {
   const start = flatPointAt(startBlock, startOffset)
@@ -474,6 +631,21 @@ function updateCursorMarks() {
   for (const reader of readers.value) {
     if (reader.id === auth.user?.id) continue
     if (reader.cursorBlock == null || reader.cursorOffset == null) continue
+    if (reader.cursorBlock === TITLE_CURSOR_BLOCK) {
+      const anchor = reader.cursorEndBlock === TITLE_CURSOR_BLOCK ? reader.cursorEndOffset ?? null : null
+      const geometry = measureTitle(reader.cursorOffset, anchor)
+      if (!geometry) continue
+      marks.push({
+        id: reader.id,
+        name: reader.name,
+        color: cursorColor(reader.id),
+        top: geometry.caret.top - box.top + scroll.scrollTop,
+        left: geometry.caret.left - box.left + scroll.scrollLeft,
+        height: Math.max(geometry.caret.height, 16),
+        selections: toSelectionRects(geometry.lines, box, scroll),
+      })
+      continue
+    }
     const block = doc.children[reader.cursorBlock]
     if (!block) continue
     const caret = caretRectAt(block, reader.cursorOffset)
@@ -481,7 +653,7 @@ function updateCursorMarks() {
     // A folded heading hides its section; do not draw that caret at the top-left corner.
     if (!blockRect.width && !blockRect.height) continue
     const rect = caret ?? blockRect
-    const selections: SelectionRect[] = []
+    let selections: SelectionRect[] = []
     if (reader.cursorEndBlock != null && reader.cursorEndOffset != null) {
       const anchorBlock = doc.children[reader.cursorEndBlock]
       const anchorRect = anchorBlock?.getBoundingClientRect()
@@ -500,21 +672,7 @@ function updateCursorMarks() {
         const endBlock = headFirst ? anchorBlock : block
         const endOffset = headFirst ? anchorOffset : headOffset
         const range = selectionRangeAt(startBlock, startOffset, endBlock, endOffset)
-        for (const line of range ? Array.from(range.getClientRects()) : []) {
-          if (line.width < 1 || line.height < 1) continue
-          const candidate = {
-            top: line.top - box.top + scroll.scrollTop,
-            left: line.left - box.left + scroll.scrollLeft,
-            width: line.width,
-            height: line.height,
-          }
-          // Inline elements can make the browser report overlapping boxes for one line;
-          // filling both would render that line twice as dark.
-          const covered = selections.some(area =>
-            candidate.top >= area.top - 0.5 && candidate.top + candidate.height <= area.top + area.height + 0.5 &&
-            candidate.left >= area.left - 0.5 && candidate.left + candidate.width <= area.left + area.width + 0.5)
-          if (!covered) selections.push(candidate)
-        }
+        selections = toSelectionRects(range ? Array.from(range.getClientRects()) : [], box, scroll)
       }
     }
     marks.push({
@@ -531,6 +689,8 @@ function updateCursorMarks() {
 }
 
 watch(readers, scheduleCursorMarks, { deep: true })
+// A remote title cursor is relative to the title text; re-measure when the local title changes.
+watch(title, scheduleCursorMarks)
 // Opening a side panel narrows the article; caret overlays must follow.
 watch(panel, () => nextTick().then(scheduleCursorMarks))
 
@@ -1205,6 +1365,8 @@ async function rebaseOntoLatest(): Promise<boolean> {
 function onTitle(e: Event) {
   title.value = (e.target as HTMLTextAreaElement).value.replace(/\n/g, '')
   spaces.patchPage(Number(props.pageId), { title: title.value.trim() })
+  scheduleCursorMarks()
+  emitTitleCursor()
   if (collabMode.value) {
     queueMetaSave()
     return
@@ -1409,6 +1571,7 @@ onMounted(() => {
   window.addEventListener('resize', scheduleCursorMarks)
   document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('pointerdown', onDocumentPointerDown)
+  document.addEventListener('selectionchange', onDocumentSelectionChange)
   void heartbeat()
   presenceTimer = setInterval(() => void heartbeat(), 10_000)
   syncTimer = setInterval(() => void syncFromServer(), LIVE_SYNC_MS)
@@ -1420,6 +1583,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', scheduleCursorMarks)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
+  document.removeEventListener('selectionchange', onDocumentSelectionChange)
   stopPresence()
   liveSource?.close()
   clearInterval(syncTimer)
@@ -1599,8 +1763,9 @@ onBeforeRouteLeave(async () => {
               <button class="btn small ghost" @click="chooseIcon('')">移除</button>
             </div>
           </div>
-          <textarea class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
-                    placeholder="无标题" @input="onTitle" @keydown="onTitleKey" />
+          <textarea ref="titleRef" class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
+                    placeholder="无标题" @input="onTitle" @keydown="onTitleKey" @keyup="emitTitleCursor"
+                    @select="emitTitleCursor" @mouseup="emitTitleCursor" @focus="emitTitleCursor" @blur="onTitleBlur" />
           <p class="doc-meta tiny" :title="`${page.createdBy} 创建于 ${fullTime(page.createdAt)}`">
             {{ page.updatedBy }} 修改于 {{ relativeTime(page.updatedAt) }}
           </p>
