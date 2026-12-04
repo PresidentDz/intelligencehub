@@ -136,6 +136,7 @@ export interface Comment {
   createdAt: string
   userId: number
   author: string
+  anchorScope?: AnchorScope | null
   anchorStart: number | null
   anchorEnd: number | null
   quote: string | null
@@ -143,7 +144,10 @@ export interface Comment {
   replies?: Comment[]
 }
 
+export type AnchorScope = 'body' | 'title'
+
 export interface TextAnchor {
+  scope?: AnchorScope
   start: number
   end: number
   quote: string

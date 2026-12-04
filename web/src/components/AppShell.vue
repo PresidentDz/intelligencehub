@@ -14,6 +14,7 @@ import Modal from './Modal.vue'
 import TokenDialog from './TokenDialog.vue'
 import TrashDialog from './TrashDialog.vue'
 import NotificationDialog from './NotificationDialog.vue'
+import AppIcon from './AppIcon.vue'
 
 const auth = useAuth()
 const spaces = useSpaces()
@@ -132,16 +133,24 @@ function onSpaceCreated(id: number) {
       <div class="sidebar-top">
         <RouterLink to="/" class="brand small"><span class="brand-mark">知</span>知序</RouterLink>
         <button class="search-trigger" @click="searchOpen = true">
-          <span>🔍 搜索</span><kbd>Ctrl K</kbd>
+          <span class="search-trigger-label"><AppIcon name="search" :size="17" />搜索</span><kbd>Ctrl K</kbd>
         </button>
-        <RouterLink to="/" class="nav-item" exact-active-class="active">🏠 首页</RouterLink>
+        <RouterLink to="/" class="nav-item" exact-active-class="active">
+          <AppIcon name="home" /><span>首页</span>
+        </RouterLink>
         <button class="nav-item notif-nav" @click="notificationsOpen = true">
-          <span>🔔 通知</span>
+          <AppIcon name="bell" /><span>通知</span>
           <span v-if="notifications.unread" class="nav-badge">{{ notifications.unread > 99 ? '99+' : notifications.unread }}</span>
         </button>
-        <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">⚙️ 成员管理</RouterLink>
-        <RouterLink to="/profile" class="nav-item" active-class="active">👤 个人中心</RouterLink>
-        <button class="nav-item" @click="trashOpen = true">🗑 回收站</button>
+        <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">
+          <AppIcon name="users" /><span>成员管理</span>
+        </RouterLink>
+        <RouterLink to="/profile" class="nav-item" active-class="active">
+          <AppIcon name="user" /><span>个人中心</span>
+        </RouterLink>
+        <button class="nav-item" @click="trashOpen = true">
+          <AppIcon name="trash" /><span>回收站</span>
+        </button>
       </div>
 
       <div class="sidebar-section">
@@ -155,7 +164,7 @@ function onSpaceCreated(id: number) {
                       @dragover="onSpaceDragOver(s, $event)" @dragleave="onSpaceDragLeave(s.id, $event)" @drop="onSpaceDrop(s.id, $event)"
                       @click.prevent="toggleSpace(s.id)">
             <span class="space-icon">{{ s.icon }}</span><span class="ellipsis">{{ s.name }}</span>
-            <span v-if="s.visibility === 'private'" class="lock" title="仅成员可见">🔒</span>
+            <AppIcon v-if="s.visibility === 'private'" class="lock" name="lock" :size="13" title="仅成员可见" />
           </RouterLink>
           <PageTree v-if="expandedSpaceId === s.id && currentSpace" :space="currentSpace" />
         </template>
@@ -170,7 +179,9 @@ function onSpaceCreated(id: number) {
             <span class="muted tiny">{{ auth.user?.department || auth.user?.username }}</span>
           </div>
         </RouterLink>
-        <button class="icon-btn" title="访问令牌（本地同步）" @click="tokensOpen = true">🔑</button>
+        <button class="icon-btn sidebar-tool" title="访问令牌（本地同步）" @click="tokensOpen = true">
+          <AppIcon name="key" :size="17" />
+        </button>
         <button class="btn ghost small" @click="logout">退出</button>
       </div>
     </aside>

@@ -1,4 +1,5 @@
 import { reactive } from 'vue'
+import type { DirectoryUser } from './types'
 
 /** Server timestamps are SQLite CURRENT_TIMESTAMP values in UTC: "YYYY-MM-DD HH:MM:SS". */
 export function parseTime(s: string): Date {
@@ -46,6 +47,25 @@ export function highlight(text: string, query: string): { text: string; hit: boo
   }
   if (from < text.length) parts.push({ text: text.slice(from), hit: false })
   return parts
+}
+
+export interface MentionPart {
+  text: string
+  userId: number | null
+}
+
+/** Splits plain comment text into normal text and the user mentions embedded in it. */
+export function mentionParts(text: string, users: DirectoryUser[] = []): MentionPart[] {
+  if (!text) return []
+  const names = Array.from(new Set(users.map((user) => user.name).filter(Boolean)))
+    .sort((a, b) => b.length - a.length)
+  if (!names.length) return [{ text, userId: null }]
+  const userByToken = new Map(users.map((user) => [`@${user.name}`, user.id]))
+  const expression = new RegExp(`(${names.map((name) => `@${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).join('|')})`, 'g')
+  return text.split(expression).filter(Boolean).map((part) => ({
+    text: part,
+    userId: userByToken.get(part) ?? null,
+  }))
 }
 
 export const PAGE_ICONS = ['📄', '📘', '📗', '📙', '📝', '📌', '💡', '🚀', '🎯', '🔧', '🧭', '📊', '🗓️', '✅', '⚠️', '🚨', '👋', '🎨', '🧪', '📦', '🔒', '💬', '⭐', '🏁']

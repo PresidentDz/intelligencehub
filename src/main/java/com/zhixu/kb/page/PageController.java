@@ -382,7 +382,7 @@ public class PageController {
         pages.require(id, user, Role.reader);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT c.id,c.parent_id parentId,c.body,c.created_at createdAt,c.user_id userId,u.name author," +
-                        "a.anchor_start anchorStart,a.anchor_end anchorEnd,a.quote FROM comments c JOIN users u ON u.id=c.user_id" +
+                        "a.anchor_scope anchorScope,a.anchor_start anchorStart,a.anchor_end anchorEnd,a.quote FROM comments c JOIN users u ON u.id=c.user_id" +
                         " LEFT JOIN comment_anchors a ON a.comment_id=c.id" +
                         " WHERE c.page_id=? ORDER BY c.id", id);
         List<Map<String, Object>> result = rows.stream().map(LinkedHashMap::new).map(row -> (Map<String, Object>) row).toList();
@@ -444,12 +444,18 @@ public class PageController {
             });
             Integer start = Input.integerOrNull(anchorBody, "start");
             Integer end = Input.integerOrNull(anchorBody, "end");
+            Object scopeValue = anchorBody.get("scope");
+            String scope = scopeValue == null ? "body" : String.valueOf(scopeValue);
             Object quoteValue = anchorBody.get("quote");
-            String quote = quoteValue == null ? "" : String.valueOf(quoteValue).trim();
-            if (start == null || end == null || start < 1 || end <= start || quote.isEmpty() || quote.length() > 5000)
+            String quote = quoteValue == null ? "" : String.valueOf(quoteValue);
+            if (!"body".equals(scope) && !"title".equals(scope))
+                throw ApiException.badRequest("评论锚点范围无效");
+            if (!"title".equals(scope)) quote = quote.trim();
+            int minimumStart = "title".equals(scope) ? 0 : 1;
+            if (start == null || end == null || start < minimumStart || end <= start || quote.isBlank() || quote.length() > 5000)
                 throw ApiException.badRequest("选中内容无效或过长");
-            jdbc.update("INSERT INTO comment_anchors(comment_id,anchor_start,anchor_end,quote) VALUES(?,?,?,?)",
-                    commentId, start, end, quote);
+            jdbc.update("INSERT INTO comment_anchors(comment_id,anchor_scope,anchor_start,anchor_end,quote) VALUES(?,?,?,?,?)",
+                    commentId, scope, start, end, quote);
         } else if (anchorValue != null) {
             throw ApiException.badRequest("评论锚点无效");
         }
