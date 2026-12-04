@@ -55,6 +55,7 @@ const draftAnchors = ref<TextAnchor[]>(props.mode === 'anchor'
 const draftPositions = ref<Record<string, number>>({})
 const trackHeight = ref(0)
 const activeDraftKey = ref<string | null>(null)
+const autoFocusDraftKey = ref<string | null>(null)
 const activeCardKey = computed(() => activeDraftKey.value
   ?? (props.activeComment ? `comment:${props.activeComment.id}` : null))
 const showMentionMenu = computed(() => mentionStart.value >= 0 && mentionUsers.value.length > 0)
@@ -451,10 +452,12 @@ watch(draftAnchors, (anchors) => {
 }, { deep: true })
 watch(() => props.anchor, (anchor) => {
   if (anchor) {
+    const isNewDraft = !draftAnchors.value.some((item) => sameAnchor(item, anchor))
     pinActiveLayout()
     activateDraft(anchor)
     ensureDraftAnchor(anchor)
     activeDraftKey.value = draftKey(anchor)
+    if (isNewDraft) autoFocusDraftKey.value = activeDraftKey.value
   } else {
     activeDraftKey.value = null
     if (!props.activeComment) clearPinnedLayout()
@@ -786,6 +789,7 @@ defineExpose({
       </div>
       <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
                              :page-id="pageId" :anchor="draft" :active="activeCardKey === draftKey(draft)"
+                             :auto-focus="autoFocusDraftKey === draftKey(draft)"
                              :style="{ top: `${draftPositions[draftKey(draft)] ?? 0}px` }"
                              @activate="activateDraft(draft)" @state-change="onDraftStateChange"
                              @created="onDraftCreated" @removed="removeDraftAnchor" />

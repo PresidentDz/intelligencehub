@@ -17,6 +17,7 @@ const props = defineProps<{
   pageId: number
   anchor: TextAnchor
   active: boolean
+  autoFocus?: boolean
 }>()
 const emit = defineEmits<{
   created: [anchor: TextAnchor]
@@ -163,6 +164,13 @@ function saveOnPageHide(): void {
 onMounted(() => {
   window.addEventListener('pagehide', saveOnPageHide)
   emit('stateChange', props.anchor, !body.value.trim())
+  if (props.autoFocus) {
+    void nextTick().then(() => {
+      const input = textarea.value?.getElement()
+      input?.focus({ preventScroll: true })
+      input?.setSelectionRange(input.value.length, input.value.length)
+    })
+  }
 })
 
 onBeforeUnmount(() => {
