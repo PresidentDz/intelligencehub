@@ -27,7 +27,8 @@ public class PagePresenceController {
     /**
      * Heartbeat from an open page; the response is the current list of readers. An optional
      * {@code cursor} ({blockIndex, offset, endBlockIndex?, endOffset?}) shares the caret or
-     * selected range; an explicit {@code cursor: null} removes it again.
+     * selected range; blockIndex/offset is the moving caret (selection head) and the end pair
+     * is the fixed anchor. An explicit {@code cursor: null} removes it again.
      */
     @PostMapping
     @SuppressWarnings("unchecked")
