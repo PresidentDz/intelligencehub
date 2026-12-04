@@ -6,6 +6,7 @@ import { setUnauthorizedHandler } from './api'
 import { useAuth } from './stores/auth'
 import './styles/base.css'
 import './styles/editor.css'
+import './styles/polish.css'
 
 const app = createApp(App)
 app.use(createPinia())

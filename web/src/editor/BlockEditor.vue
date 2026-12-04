@@ -18,6 +18,7 @@ import { SlashCommands } from './slashCommands'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import { flatOffsetWithin, flatSize, type DomPoint } from './cursorPosition'
+import AppIcon from '../components/AppIcon.vue'
 import type { CommentAnchor, TextAnchor } from '../types'
 
 const props = withDefaults(defineProps<{
@@ -940,12 +941,16 @@ defineExpose({
       <button :class="{ on: editor.isActive('underline') }" title="下划线 Ctrl+U" @click="editor.chain().focus().toggleUnderline().run()"><u>U</u></button>
       <button :class="{ on: editor.isActive('strike') }" title="删除线" @click="editor.chain().focus().toggleStrike().run()"><s>S</s></button>
       <button :class="{ on: editor.isActive('code') }" title="行内代码" @click="editor.chain().focus().toggleCode().run()">&lt;/&gt;</button>
-      <button :class="{ on: editor.isActive('link') }" title="链接" @click="setLink">🔗</button>
-      <button title="评论选中内容" @mousedown.prevent="commentSelection">💬 评论</button>
+      <button :class="{ on: editor.isActive('link') }" title="链接" @click="setLink"><AppIcon name="link" :size="15" /></button>
+      <button class="bubble-comment" title="评论选中内容" @mousedown.prevent="commentSelection">
+        <AppIcon name="comment" :size="15" />评论
+      </button>
     </BubbleMenu>
     <BubbleMenu v-if="editor && !editable && commentable" :editor="editor" class="bubble-menu"
                 :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
-      <button title="评论选中内容" @mousedown.prevent="commentSelection">💬 评论</button>
+      <button class="bubble-comment" title="评论选中内容" @mousedown.prevent="commentSelection">
+        <AppIcon name="comment" :size="15" />评论
+      </button>
     </BubbleMenu>
 
     <BubbleMenu v-if="editor && editable" :editor="editor" class="table-tools" plugin-key="tableTools"

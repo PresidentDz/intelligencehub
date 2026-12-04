@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted } from 'vue'
+import AppIcon from './AppIcon.vue'
 
 defineProps<{ title?: string; wide?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
@@ -17,7 +18,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       <div class="modal" :class="{ wide }" role="dialog" aria-modal="true">
         <header v-if="title" class="modal-head">
           <h3>{{ title }}</h3>
-          <button class="icon-btn" aria-label="关闭" @click="emit('close')">✕</button>
+          <button class="icon-btn" aria-label="关闭" @click="emit('close')"><AppIcon name="close" :size="17" /></button>
         </header>
         <slot />
       </div>

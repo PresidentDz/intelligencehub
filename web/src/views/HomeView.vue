@@ -5,6 +5,7 @@ import { useAuth } from '../stores/auth'
 import { useSpaces } from '../stores/spaces'
 import type { PageSummary } from '../types'
 import { relativeTime, toast } from '../utils'
+import AppIcon from '../components/AppIcon.vue'
 
 const auth = useAuth()
 const spaces = useSpaces()
@@ -42,8 +43,8 @@ function greeting() {
 
       <section>
         <div class="tabs">
-          <button :class="{ on: tab === 'recent' }" @click="tab = 'recent'">🕘 最近访问</button>
-          <button :class="{ on: tab === 'favorites' }" @click="tab = 'favorites'">⭐ 我的收藏</button>
+          <button :class="{ on: tab === 'recent' }" @click="tab = 'recent'"><AppIcon name="clock" :size="16" />最近访问</button>
+          <button :class="{ on: tab === 'favorites' }" @click="tab = 'favorites'"><AppIcon name="star" :size="16" />我的收藏</button>
         </div>
         <div class="doc-list">
           <RouterLink v-for="p in tab === 'recent' ? recent : favorites" :key="p.id" class="doc-row"
@@ -66,7 +67,12 @@ function greeting() {
             <span class="space-card-icon">{{ s.icon }}</span>
             <strong>{{ s.name }}</strong>
             <span class="muted small two-lines">{{ s.description || '暂无简介' }}</span>
-            <span class="muted tiny">{{ s.pageCount ?? 0 }} 个页面 · {{ s.visibility === 'public' ? '🌐 公开' : '🔒 成员可见' }}</span>
+            <span class="muted tiny space-card-meta">
+              {{ s.pageCount ?? 0 }} 个页面
+              <span>·</span>
+              <AppIcon :name="s.visibility === 'public' ? 'globe' : 'lock'" :size="13" />
+              {{ s.visibility === 'public' ? '公开' : '成员可见' }}
+            </span>
           </RouterLink>
         </div>
       </section>

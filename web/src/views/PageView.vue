@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, apiPath, ApiError, errorMessage } from '../api'
+import { anchorScope, sameTextAnchor } from '../commentAnchors'
+import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
 import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
@@ -11,6 +13,7 @@ import BlockEditor from '../editor/BlockEditor.vue'
 import { flatPointAt } from '../editor/cursorPosition'
 import { mergeArticle, mergeTitle } from '../editor/mergeContent'
 import CommentPanel from '../components/CommentPanel.vue'
+import AppIcon from '../components/AppIcon.vue'
 import HistoryPanel from '../components/HistoryPanel.vue'
 import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
@@ -38,17 +41,38 @@ const content = ref('')
 const headings = ref<TocHeading[]>([])
 const activeHeading = ref(-1)
 const scrollRef = ref<HTMLElement | null>(null)
+const commentRailRef = ref<InstanceType<typeof CommentPanel> | null>(null)
+const pageScrollbar = ref<HTMLElement | null>(null)
+const pageScrollMetrics = ref({ visible: false, top: 0, height: 32 })
+const pageScrollbarVirtualTop = ref<number | null>(null)
+const pageScrollbarTop = computed(() => pageScrollbarVirtualTop.value ?? pageScrollMetrics.value.top)
+const pageScrollbarActive = ref(false)
 const flashRect = ref<{ top: number; left: number; width: number; height: number } | null>(null)
 const flashTick = ref(0)
 let scrollFrame = 0
+let scrollbarFrame = 0
+let scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined
+let scrollbarObserver: ResizeObserver | undefined
+let virtualModeFrame = 0
+let pendingVirtualWheel = 0
+let virtualModeRequested = false
+let pageScrollbarVirtualSide: 'top' | 'bottom' = 'bottom'
+type ScrollbarDrag =
+  | { mode: 'page'; startY: number; startScroll: number }
+  | { mode: 'virtual'; startY: number; startThumbTop: number }
+let scrollbarDrag: ScrollbarDrag | null = null
 let flashTimer: ReturnType<typeof setTimeout> | undefined
 const commentAnchors = ref<CommentAnchor[]>([])
+const draftCommentAnchors = ref<TextAnchor[]>([])
 const comments = ref<Comment[]>([])
+const draftCommentMarks = computed<CommentAnchor[]>(() =>
+  draftCommentAnchors.value.map((anchor, index) => ({ ...anchor, id: -(index + 1) })),
+)
+const bodyCommentAnchors = computed(() => [...commentAnchors.value, ...draftCommentMarks.value])
 const selectionAnchor = ref<TextAnchor | null>(null)
 const selectionTop = ref<number | null>(null)
-const hasAnchoredComments = computed(() => comments.value.some((comment) =>
-  comment.anchorStart != null && comment.anchorEnd != null && !!comment.quote,
-))
+const activeComment = ref<{ id: number; request: number } | null>(null)
+let commentFocusRequest = 0
 const hasFullTextComments = computed(() => comments.value.some((comment) =>
   comment.anchorStart == null && comment.anchorEnd == null && !comment.quote,
 ))
@@ -61,6 +85,11 @@ const panel = ref<'comments' | 'history' | null>(null)
 const iconPicker = ref(false)
 const editorRef = ref<InstanceType<typeof BlockEditor>>()
 const titleRef = ref<HTMLTextAreaElement | null>(null)
+const titleWrap = ref<HTMLElement | null>(null)
+const titleCommentRects = ref<{ id: number; top: number; left: number; width: number; height: number }[]>([])
+const titleCommentBubble = ref<{ top: number; left: number; start: number; end: number } | null>(null)
+let titleCommentRange: { start: number; end: number } | null = null
+let titleVisualFrame = 0
 /** Bumped to remount the editor at a new collaborative version after a reset. */
 const editorKey = ref(0)
 /** Overflow menu: favourite, copy link, import/export. Keeps the header to a few icons. */
@@ -280,7 +309,7 @@ function onTitlePointerUp(e: PointerEvent) {
     }
     titlePointerDownAt = null
   }
-  emitTitleCursor()
+  onTitleSelectionChange()
 }
 
 /** The end of a mouse-dragged title selection nearest to the pointer, or null if unmeasurable. */
@@ -337,6 +366,8 @@ function emitTitleCursor() {
 function onTitleBlur() {
   titlePointerDownAt = null
   titlePointerDrag = null
+  titleCommentBubble.value = null
+  scheduleTitleVisuals()
   // Moving into the article lets the editor announce its own caret; clearing here could race
   // with that update and leave readers without a cursor until the next movement.
   window.setTimeout(() => {
@@ -347,7 +378,7 @@ function onTitleBlur() {
 }
 
 function onDocumentSelectionChange() {
-  if (document.activeElement === titleRef.value) emitTitleCursor()
+  if (document.activeElement === titleRef.value) onTitleSelectionChange()
 }
 
 function onVisibilityChange() {
@@ -651,6 +682,178 @@ function measureTitle(head: number, anchor: number | null): { caret: DOMRect; li
   }
 }
 
+function resolveTitleAnchor(anchor: TextAnchor): { start: number; end: number } | null {
+  const quote = anchor.quote
+  if (!quote) return null
+  const start = Math.max(0, Math.min(anchor.start, title.value.length))
+  const end = Math.max(0, Math.min(anchor.end, title.value.length))
+  if (end > start && title.value.slice(start, end) === quote) return { start, end }
+  let best = -1
+  let distance = Number.POSITIVE_INFINITY
+  let index = title.value.indexOf(quote)
+  while (index >= 0) {
+    const currentDistance = Math.abs(index - start)
+    if (currentDistance < distance) {
+      best = index
+      distance = currentDistance
+    }
+    index = title.value.indexOf(quote, index + 1)
+  }
+  return best < 0 ? null : { start: best, end: best + quote.length }
+}
+
+function updateTitleCommentRects() {
+  const wrap = titleWrap.value
+  if (!wrap) {
+    titleCommentRects.value = []
+    return
+  }
+  const box = wrap.getBoundingClientRect()
+  const rects: { id: number; top: number; left: number; width: number; height: number }[] = []
+  const anchors = [
+    ...comments.value.flatMap((comment) => comment.anchorScope === 'title'
+      && comment.anchorStart != null
+      && comment.anchorEnd != null
+      && comment.quote
+      ? [{
+          id: comment.id,
+          scope: 'title' as const,
+          start: comment.anchorStart,
+          end: comment.anchorEnd,
+          quote: comment.quote,
+        }]
+      : []),
+    ...draftCommentAnchors.value.flatMap((anchor, index) => anchorScope(anchor) === 'title'
+      ? [{ ...anchor, id: -(index + 1) }]
+      : []),
+  ]
+  for (const anchor of anchors) {
+    const range = resolveTitleAnchor(anchor)
+    if (!range) continue
+    const geometry = measureTitle(range.end, range.start)
+    if (!geometry) continue
+    for (const rect of geometry.lines) {
+      if (rect.width < 0.5 || rect.height < 0.5) continue
+      rects.push({
+        id: anchor.id,
+        top: rect.top - box.top,
+        left: rect.left - box.left,
+        width: rect.width,
+        height: rect.height,
+      })
+    }
+  }
+  titleCommentRects.value = rects
+}
+
+function updateTitleCommentBubble() {
+  const textarea = titleRef.value
+  const scroll = scrollRef.value
+  if (!textarea || !scroll || document.activeElement !== textarea) {
+    titleCommentBubble.value = null
+    return
+  }
+  const start = textarea.selectionStart ?? 0
+  const end = textarea.selectionEnd ?? 0
+  if (start === end || !title.value.slice(Math.min(start, end), Math.max(start, end)).trim()) {
+    titleCommentBubble.value = null
+    return
+  }
+  const geometry = measureTitle(Math.max(start, end), Math.min(start, end))
+  const line = geometry?.lines[geometry.lines.length - 1]
+  if (!line) {
+    titleCommentBubble.value = null
+    return
+  }
+  const box = scroll.getBoundingClientRect()
+  if (line.bottom < box.top || line.top > box.bottom) {
+    titleCommentBubble.value = null
+    return
+  }
+  titleCommentRange = { start: Math.min(start, end), end: Math.max(start, end) }
+  titleCommentBubble.value = {
+    top: line.bottom - box.top + scroll.scrollTop + 6,
+    left: Math.min(
+      Math.max(8, scroll.clientWidth - 104),
+      Math.max(8, line.left - box.left + scroll.scrollLeft),
+    ),
+    start: Math.min(start, end),
+    end: Math.max(start, end),
+  }
+}
+
+function scheduleTitleVisuals() {
+  if (titleVisualFrame) return
+  titleVisualFrame = requestAnimationFrame(() => {
+    titleVisualFrame = 0
+    updateTitleCommentRects()
+    updateTitleCommentBubble()
+  })
+}
+
+function onTitleSelectionChange() {
+  emitTitleCursor()
+  scheduleTitleVisuals()
+}
+
+function onTitleClick() {
+  const textarea = titleRef.value
+  if (!textarea || textarea.selectionStart !== textarea.selectionEnd) return
+  const caret = textarea.selectionStart ?? 0
+  const comment = comments.value.find((item) => {
+    if (item.anchorScope !== 'title' || item.anchorStart == null || item.anchorEnd == null || !item.quote) return false
+    const range = resolveTitleAnchor({
+      scope: 'title',
+      start: item.anchorStart,
+      end: item.anchorEnd,
+      quote: item.quote,
+    })
+    return range != null && caret >= range.start && caret <= range.end
+  })
+  if (comment) onCommentClick(comment.id)
+  else {
+    const draft = draftCommentAnchors.value.find((anchor) => {
+      if (anchorScope(anchor) !== 'title') return false
+      const range = resolveTitleAnchor(anchor)
+      return range != null && caret >= range.start && caret <= range.end
+    })
+    if (draft) onCommentSelection(draft)
+  }
+}
+
+function startTitleComment(useSelection = false) {
+  const textarea = titleRef.value
+  let range: { start: number; end: number } | null = null
+  if (useSelection) {
+    if (textarea && document.activeElement === textarea
+      && textarea.selectionStart !== textarea.selectionEnd) {
+      range = {
+        start: Math.min(textarea.selectionStart, textarea.selectionEnd),
+        end: Math.max(textarea.selectionStart, textarea.selectionEnd),
+      }
+    } else {
+      range = titleCommentRange
+    }
+  }
+  const start = range?.start ?? 0
+  const end = range?.end ?? title.value.length
+  const quote = title.value.slice(start, end)
+  if (!quote.trim()) return
+  titleCommentRange = null
+  titleCommentBubble.value = null
+  onCommentSelection({ scope: 'title', start, end, quote })
+}
+
+function focusTitleAnchor(anchor: TextAnchor) {
+  const textarea = titleRef.value
+  if (!textarea) return
+  const range = resolveTitleAnchor(anchor)
+  textarea.focus({ preventScroll: true })
+  if (range) textarea.setSelectionRange(range.start, range.end)
+  textarea.scrollIntoView({ block: 'nearest' })
+  scheduleTitleVisuals()
+}
+
 /** The selected range across one or more blocks, including empty table cells. */
 function selectionRangeAt(startBlock: Element, startOffset: number, endBlock: Element, endOffset: number): Range | null {
   const start = flatPointAt(startBlock, startOffset)
@@ -746,9 +949,26 @@ function updateCursorMarks() {
 
 watch(readers, scheduleCursorMarks, { deep: true })
 // A remote title cursor is relative to the title text; re-measure when the local title changes.
-watch(title, scheduleCursorMarks)
+watch(title, () => {
+  scheduleCursorMarks()
+  scheduleTitleVisuals()
+})
 // Opening a side panel narrows the article; caret overlays must follow.
-watch(panel, () => nextTick().then(scheduleCursorMarks))
+watch(panel, () => nextTick().then(() => {
+  scheduleCursorMarks()
+  scheduleTitleVisuals()
+  schedulePageScrollbarUpdate()
+}))
+watch(scrollRef, (scroll) => {
+  scrollbarObserver?.disconnect()
+  scrollbarObserver = undefined
+  if (!scroll) return
+  scrollbarObserver = new ResizeObserver(schedulePageScrollbarUpdate)
+  scrollbarObserver.observe(scroll)
+  const body = scroll.querySelector('.doc-body')
+  if (body) scrollbarObserver.observe(body)
+  schedulePageScrollbarUpdate()
+}, { flush: 'post' })
 
 /** Drafts are relayed at most this often while typing; autosave still persists them. */
 const DRAFT_THROTTLE_MS = 220
@@ -1092,47 +1312,111 @@ function onCollabSaved(saved: { revision: number; updatedAt?: string }) {
   page.value.updatedAt = saved.updatedAt ?? page.value.updatedAt
 }
 
+function rememberDraftComment(anchor: TextAnchor) {
+  const index = draftCommentAnchors.value.findIndex((item) => sameTextAnchor(item, anchor))
+  if (index >= 0) draftCommentAnchors.value.splice(index, 1, { ...anchor })
+  else draftCommentAnchors.value.push({ ...anchor })
+  scheduleTitleVisuals()
+}
+
+function refreshDraftCommentAnchors() {
+  draftCommentAnchors.value = listCommentDrafts(Number(props.pageId)).map((item) => item.anchor)
+  scheduleTitleVisuals()
+}
+
 function onCommentSelection(anchor: TextAnchor) {
+  resetPageScrollbarVirtualMode()
+  pageScrollbarVirtualSide = choosePageScrollbarVirtualSide()
+  activeComment.value = null
+  rememberDraftComment(anchor)
   selectionAnchor.value = anchor
   panel.value = 'comments'
   void updateSelectionTop()
+  schedulePageScrollbarVirtualMode()
 }
 
 function onCommentClick(commentId: number) {
+  resetPageScrollbarVirtualMode()
+  pageScrollbarVirtualSide = choosePageScrollbarVirtualSide()
+  if (commentId < 0) {
+    const draft = draftCommentAnchors.value[-commentId - 1]
+    if (draft) onCommentSelection(draft)
+    return
+  }
   const comment = comments.value.find((item) => item.id === commentId)
   if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
-  selectionAnchor.value = { start: comment.anchorStart, end: comment.anchorEnd, quote: comment.quote }
+  activeComment.value = { id: commentId, request: ++commentFocusRequest }
+  selectionAnchor.value = null
+  selectionTop.value = null
   panel.value = 'comments'
-  void updateSelectionTop()
+  schedulePageScrollbarVirtualMode()
+}
+
+function onDeactivateComment() {
+  resetPageScrollbarVirtualMode()
+  activeComment.value = null
+}
+
+function commentAnchorTop(anchor: TextAnchor): number | null {
+  if (anchorScope(anchor) === 'title') {
+    const textarea = titleRef.value
+    const range = resolveTitleAnchor(anchor)
+    if (!range) return textarea?.getBoundingClientRect().top ?? null
+    const geometry = measureTitle(range.end, range.start)
+    return geometry?.lines[0]?.top ?? geometry?.caret.top ?? textarea?.getBoundingClientRect().top ?? null
+  }
+  return editorRef.value?.anchorTop(anchor) ?? null
+}
+
+function resolveCommentAnchorTop(anchor: TextAnchor): number | null {
+  return commentAnchorTop(anchor)
 }
 
 async function updateSelectionTop() {
   await nextTick()
-  if (selectionAnchor.value) selectionTop.value = editorRef.value?.anchorTop(selectionAnchor.value) ?? null
+  if (selectionAnchor.value) selectionTop.value = commentAnchorTop(selectionAnchor.value)
+}
+
+function onAnchorCreated(anchor: TextAnchor) {
+  if (sameTextAnchor(selectionAnchor.value, anchor)) {
+    activeComment.value = null
+    selectionAnchor.value = null
+    selectionTop.value = null
+  }
 }
 
 function onCommentsLoaded(loadedComments: Comment[]) {
   comments.value = loadedComments
   commentAnchors.value = loadedComments.flatMap((comment) =>
-    comment.anchorStart != null && comment.anchorEnd != null && comment.quote
+    comment.anchorScope !== 'title' && comment.anchorStart != null && comment.anchorEnd != null && comment.quote
       ? [{ id: comment.id, start: comment.anchorStart, end: comment.anchorEnd, quote: comment.quote }]
       : [],
   )
+  scheduleTitleVisuals()
+}
+
+function onDraftsChanged(anchors: TextAnchor[]) {
+  draftCommentAnchors.value = anchors.map((anchor) => ({ ...anchor }))
+  scheduleTitleVisuals()
 }
 
 function selectCommentAnchor(anchor: TextAnchor) {
-  editorRef.value?.focusAnchor(anchor)
+  if (anchorScope(anchor) === 'title') focusTitleAnchor(anchor)
+  else editorRef.value?.focusAnchor(anchor)
 }
 
 function closeComments() {
+  resetPageScrollbarVirtualMode()
   panel.value = null
+  activeComment.value = null
   selectionAnchor.value = null
   selectionTop.value = null
+  void nextTick(refreshDraftCommentAnchors)
 }
 
 function toggleComments() {
   if (panel.value === 'comments') closeComments()
-  else if (hasAnchoredComments.value) panel.value = 'comments'
+  else panel.value = 'comments'
 }
 
 function toggleMoreMenu() {
@@ -1213,6 +1497,7 @@ async function load() {
     baseTitle = data.page.title
     refreshHeadings()
     commentAnchors.value = []
+    refreshDraftCommentAnchors()
     try {
       const commentsData = await api.get<{ comments: Comment[] }>(`/pages/${props.pageId}/comments`)
       onCommentsLoaded(commentsData.comments)
@@ -1224,6 +1509,7 @@ async function load() {
     activeHeading.value = -1
     await nextTick()
     updateScrollState()
+    updatePageScrollbar()
     scheduleCursorMarks()
     void revealMentionFromRoute()
     void revealCommentFromRoute()
@@ -1420,6 +1706,7 @@ async function rebaseOntoLatest(): Promise<boolean> {
 
 function onTitle(e: Event) {
   title.value = (e.target as HTMLTextAreaElement).value.replace(/\n/g, '')
+  titleCommentRange = null
   spaces.patchPage(Number(props.pageId), { title: title.value.trim() })
   scheduleCursorMarks()
   emitTitleCursor()
@@ -1456,6 +1743,7 @@ function chooseIcon(value: string) {
 function onContent(html: string) {
   content.value = html
   refreshHeadings()
+  schedulePageScrollbarUpdate()
   // Remote caret positions are expressed as block index + character offset, so they can
   // be outdated while the text they point at is still arriving. Replacing the DOM is the
   // signal to re-measure; otherwise a cursor that arrived just before the steps would
@@ -1494,15 +1782,327 @@ function updateScrollState() {
   activeHeading.value = current
 }
 
+function updatePageScrollbar() {
+  const scroll = scrollRef.value
+  if (!scroll) {
+    pageScrollMetrics.value = { visible: false, top: 0, height: 32 }
+    return
+  }
+  const maxScroll = scroll.scrollHeight - scroll.clientHeight
+  if (maxScroll <= 1) {
+    pageScrollMetrics.value = { visible: false, top: 0, height: 32 }
+    return
+  }
+  const trackHeight = Math.max(1, scroll.clientHeight)
+  const height = Math.max(32, Math.min(trackHeight, trackHeight * scroll.clientHeight / scroll.scrollHeight))
+  const top = (scroll.scrollTop / maxScroll) * Math.max(0, trackHeight - height)
+  pageScrollMetrics.value = { visible: true, top, height }
+  if (pageScrollbarVirtualTop.value != null) {
+    const geometry = pageScrollbarVirtualGeometry()
+    if (geometry) pageScrollbarVirtualTop.value = geometry.top
+  }
+}
+
+function isCommentRestorePending(): boolean {
+  return commentRailRef.value?.isLayoutRestorePending() ?? false
+}
+
+function choosePageScrollbarVirtualSide(): 'top' | 'bottom' {
+  const scroll = scrollRef.value
+  if (!scroll) return 'bottom'
+  const maxScroll = scroll.scrollHeight - scroll.clientHeight
+  return scroll.scrollTop <= maxScroll / 2 ? 'top' : 'bottom'
+}
+
+interface PageScrollbarVirtualGeometry {
+  travel: number
+  scale: number
+  top: number
+}
+
+/** The virtual track spans the whole page plus the comment cards' restore distance. */
+function pageScrollbarVirtualGeometry(): PageScrollbarVirtualGeometry | null {
+  const scroll = scrollRef.value
+  const track = pageScrollbar.value
+  const panel = commentRailRef.value
+  if (!scroll || !track || !panel) return null
+  const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+  const restoreDistance = panel.getLayoutRestoreDistance()
+  const totalDistance = maxScroll + restoreDistance
+  if (totalDistance <= 0) return null
+  const travel = Math.max(1, track.clientHeight - pageScrollMetrics.value.height)
+  const scale = travel / totalDistance
+  const restoreOffset = panel.getLayoutRestoreOffset()
+  const virtualScroll = pageScrollbarVirtualSide === 'top'
+    ? restoreDistance + scroll.scrollTop - restoreOffset
+    : scroll.scrollTop + restoreOffset
+  const top = Math.max(
+    0,
+    Math.min(travel, virtualScroll * scale),
+  )
+  return { travel, scale, top }
+}
+
+function ensurePageScrollbarVirtualMode(): boolean {
+  if (pageScrollbarVirtualTop.value != null) return true
+  const panel = commentRailRef.value
+  if (!panel) return false
+  if (panel.isLayoutRestorePending() && !panel.hasLayoutRestoreTarget()) return false
+  const geometry = pageScrollbarVirtualGeometry()
+  if (!geometry) return false
+  pageScrollbarVirtualTop.value = geometry.top
+  return true
+}
+
+function schedulePageScrollbarVirtualMode(): void {
+  virtualModeRequested = true
+  if (virtualModeFrame) cancelAnimationFrame(virtualModeFrame)
+  let attempts = 0
+  const tick = () => {
+    virtualModeFrame = 0
+    if (pageScrollbarVirtualTop.value != null) return
+    if (!virtualModeRequested) return
+    const panel = commentRailRef.value
+    if (panel?.hasLayoutRestoreTarget() && panel.getLayoutRestoreDistance() <= 0) {
+      virtualModeRequested = false
+      if (pendingVirtualWheel) {
+        const delta = pendingVirtualWheel
+        pendingVirtualWheel = 0
+        movePageScroll(delta)
+      }
+      return
+    }
+    if (ensurePageScrollbarVirtualMode()) {
+      virtualModeRequested = false
+      if (pendingVirtualWheel) {
+        const delta = pendingVirtualWheel
+        pendingVirtualWheel = 0
+        scrollPageVirtualBy(delta)
+      }
+      return
+    }
+    if (attempts++ < 20) virtualModeFrame = requestAnimationFrame(tick)
+  }
+  virtualModeFrame = requestAnimationFrame(tick)
+}
+
+function resetPageScrollbarVirtualMode(): void {
+  if (virtualModeFrame) cancelAnimationFrame(virtualModeFrame)
+  virtualModeFrame = 0
+  pendingVirtualWheel = 0
+  virtualModeRequested = false
+  pageScrollbarVirtualTop.value = null
+}
+
+function movePageScroll(delta: number): number {
+  const scroll = scrollRef.value
+  if (!scroll) return 0
+  const maxScroll = scroll.scrollHeight - scroll.clientHeight
+  const before = scroll.scrollTop
+  scroll.scrollTop = Math.max(0, Math.min(maxScroll, before + delta))
+  return scroll.scrollTop - before
+}
+
+function applyPageScrollbarVirtualTop(target: number): void {
+  const scroll = scrollRef.value
+  const track = pageScrollbar.value
+  if (!scroll || !track || !ensurePageScrollbarVirtualMode()) return
+  const geometry = pageScrollbarVirtualGeometry()
+  if (!geometry) return
+  const current = pageScrollbarVirtualTop.value ?? geometry.top
+  const next = Math.max(0, Math.min(geometry.travel, target))
+  let remaining = (next - current) / geometry.scale
+  if (Math.abs(remaining) < 0.01) return
+  const panel = commentRailRef.value
+  if (pageScrollbarVirtualSide === 'top') {
+    if (remaining > 0) {
+      if (panel && panel.getLayoutRestoreOffset() > 0) {
+        if (!panel.isLayoutRestorePending()) panel.resumeLayoutRestore()
+        remaining += panel.consumeLayoutScroll(-remaining)
+      }
+      if (remaining > 0) {
+        const moved = movePageScroll(remaining)
+        if (moved > 0) panel?.syncPinnedPageScroll(scroll.scrollTop)
+      }
+    } else if (remaining < 0) {
+      let upward = -remaining
+      if (scroll.scrollTop > 0) {
+        const moved = -movePageScroll(-upward)
+        upward -= moved
+        if (moved > 0) panel?.syncPinnedPageScroll(scroll.scrollTop)
+      }
+      if (upward > 0 && panel && panel.getLayoutRestoreOffset() < panel.getLayoutRestoreDistance()) {
+        if (!panel.isLayoutRestorePending()) panel.resumeLayoutRestore()
+        panel.consumeLayoutScroll(upward)
+      }
+    }
+  } else if (remaining > 0) {
+    const moved = movePageScroll(remaining)
+    remaining -= moved
+    if (moved > 0) panel?.syncPinnedPageScroll(scroll.scrollTop)
+    if (remaining > 0 && panel && panel.getLayoutRestoreOffset() < panel.getLayoutRestoreDistance()) {
+      if (!panel.isLayoutRestorePending()) panel.resumeLayoutRestore()
+      panel.consumeLayoutScroll(remaining)
+    }
+  } else if (remaining < 0) {
+    let upward = -remaining
+    if (scroll.scrollTop > 0) {
+      const moved = -movePageScroll(-upward)
+      upward -= moved
+      if (moved > 0) panel?.syncPinnedPageScroll(scroll.scrollTop)
+    }
+    if (upward > 0 && panel && panel.getLayoutRestoreOffset() > 0) {
+      if (!panel.isLayoutRestorePending()) panel.resumeLayoutRestore()
+      panel.consumeLayoutScroll(-upward)
+    }
+  }
+  pageScrollbarVirtualTop.value = pageScrollbarVirtualGeometry()?.top ?? current
+  schedulePageScrollbarUpdate()
+}
+
+function scrollPageVirtualBy(delta: number): boolean {
+  if (!ensurePageScrollbarVirtualMode()) {
+    pendingVirtualWheel += delta
+    schedulePageScrollbarVirtualMode()
+    return false
+  }
+  if (pendingVirtualWheel) {
+    delta += pendingVirtualWheel
+    pendingVirtualWheel = 0
+  }
+  const geometry = pageScrollbarVirtualGeometry()
+  if (!geometry) return false
+  applyPageScrollbarVirtualTop(
+    (pageScrollbarVirtualTop.value ?? geometry.top) + delta * geometry.scale,
+  )
+  return true
+}
+
+function wheelDeltaPixels(event: WheelEvent): number {
+  const scroll = scrollRef.value
+  if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) return event.deltaY * 16
+  if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) return event.deltaY * (scroll?.clientHeight ?? 1)
+  return event.deltaY
+}
+
+function onCommentScrollExtent(): void {
+  schedulePageScrollbarUpdate()
+}
+
+function schedulePageScrollbarUpdate() {
+  if (scrollbarFrame) return
+  scrollbarFrame = requestAnimationFrame(() => {
+    scrollbarFrame = 0
+    updatePageScrollbar()
+  })
+}
+
+function onPageScrollbarPointerMove(event: PointerEvent) {
+  const scroll = scrollRef.value
+  const track = pageScrollbar.value
+  if (!scrollbarDrag || !scroll || !track) return
+  showPageScrollbar()
+  const travel = Math.max(1, track.clientHeight - pageScrollMetrics.value.height)
+  const maxScroll = scroll.scrollHeight - scroll.clientHeight
+  if (scrollbarDrag.mode === 'virtual') {
+    applyPageScrollbarVirtualTop(
+      scrollbarDrag.startThumbTop + event.clientY - scrollbarDrag.startY,
+    )
+    return
+  }
+  scroll.scrollTop = scrollbarDrag.startScroll + ((event.clientY - scrollbarDrag.startY) / travel) * maxScroll
+}
+
+function onPageScrollbarPointerUp() {
+  scrollbarDrag = null
+  window.removeEventListener('pointermove', onPageScrollbarPointerMove)
+  window.removeEventListener('pointerup', onPageScrollbarPointerUp)
+  schedulePageScrollbarUpdate()
+}
+
+function onPageScrollbarPointerDown(event: PointerEvent) {
+  if (event.button !== 0) return
+  const scroll = scrollRef.value
+  const track = pageScrollbar.value
+  if (!scroll || !track || !pageScrollMetrics.value.visible) return
+  showPageScrollbar()
+  const isThumb = event.target instanceof Element && !!event.target.closest('.page-scrollbar-thumb')
+  const travel = Math.max(1, track.clientHeight - pageScrollMetrics.value.height)
+  const maxScroll = scroll.scrollHeight - scroll.clientHeight
+  if (isCommentRestorePending() || pageScrollbarVirtualTop.value != null) {
+    if (!ensurePageScrollbarVirtualMode()) {
+      event.preventDefault()
+      return
+    }
+    let startThumbTop = pageScrollbarVirtualTop.value ?? pageScrollMetrics.value.top
+    if (!isThumb) {
+      const rect = track.getBoundingClientRect()
+      startThumbTop = Math.max(
+        0,
+        Math.min(travel, event.clientY - rect.top - pageScrollMetrics.value.height / 2),
+      )
+      applyPageScrollbarVirtualTop(startThumbTop)
+      startThumbTop = pageScrollbarVirtualTop.value ?? startThumbTop
+    }
+    scrollbarDrag = { mode: 'virtual', startY: event.clientY, startThumbTop }
+    window.addEventListener('pointermove', onPageScrollbarPointerMove)
+    window.addEventListener('pointerup', onPageScrollbarPointerUp)
+    event.preventDefault()
+    return
+  }
+  if (!isThumb) {
+    const rect = track.getBoundingClientRect()
+    const thumbTop = Math.max(0, Math.min(travel, event.clientY - rect.top - pageScrollMetrics.value.height / 2))
+    scroll.scrollTop = (thumbTop / travel) * maxScroll
+  }
+  scrollbarDrag = { mode: 'page', startY: event.clientY, startScroll: scroll.scrollTop }
+  window.addEventListener('pointermove', onPageScrollbarPointerMove)
+  window.addEventListener('pointerup', onPageScrollbarPointerUp)
+  event.preventDefault()
+}
+
+function onPageScrollbarWheel(event: WheelEvent) {
+  const scroll = scrollRef.value
+  if (!scroll || event.ctrlKey) return
+  showPageScrollbar()
+  const delta = wheelDeltaPixels(event)
+  if (isCommentRestorePending() || pageScrollbarVirtualTop.value != null) {
+    scrollPageVirtualBy(delta)
+  } else {
+    scroll.scrollTop += delta
+  }
+  event.preventDefault()
+}
+
+function onPageWheel(event: WheelEvent) {
+  if (event.ctrlKey || (!isCommentRestorePending() && pageScrollbarVirtualTop.value == null)) return
+  const delta = wheelDeltaPixels(event)
+  if (!delta) return
+  event.preventDefault()
+  showPageScrollbar()
+  scrollPageVirtualBy(delta)
+}
+
 function onPageScroll() {
+  showPageScrollbar()
   closeMentionCard()
   updateSelectionTop()
   scheduleCursorMarks()
+  scheduleTitleVisuals()
   if (scrollFrame) return
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = 0
     updateScrollState()
+    updatePageScrollbar()
   })
+}
+
+function showPageScrollbar() {
+  pageScrollbarActive.value = true
+  clearTimeout(scrollbarHideTimer)
+  scrollbarHideTimer = setTimeout(() => {
+    if (!scrollbarDrag) pageScrollbarActive.value = false
+  }, 900)
 }
 
 async function jumpToHeading(index: number) {
@@ -1628,6 +2228,8 @@ onMounted(() => {
   window.addEventListener('pagehide', onPageHide)
   window.addEventListener('pageshow', onPageShow)
   window.addEventListener('resize', scheduleCursorMarks)
+  window.addEventListener('resize', scheduleTitleVisuals)
+  window.addEventListener('resize', schedulePageScrollbarUpdate)
   document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   document.addEventListener('selectionchange', onDocumentSelectionChange)
@@ -1640,6 +2242,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('pageshow', onPageShow)
   window.removeEventListener('resize', scheduleCursorMarks)
+  window.removeEventListener('resize', scheduleTitleVisuals)
+  window.removeEventListener('resize', schedulePageScrollbarUpdate)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('selectionchange', onDocumentSelectionChange)
@@ -1651,8 +2255,14 @@ onBeforeUnmount(() => {
   clearTimeout(liveEditorTimer)
   clearTimeout(flashTimer)
   clearTimeout(cursorTimer)
+  scrollbarObserver?.disconnect()
+  clearTimeout(scrollbarHideTimer)
+  onPageScrollbarPointerUp()
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
+  if (scrollbarFrame) cancelAnimationFrame(scrollbarFrame)
+  if (virtualModeFrame) cancelAnimationFrame(virtualModeFrame)
   if (cursorFrame) cancelAnimationFrame(cursorFrame)
+  if (titleVisualFrame) cancelAnimationFrame(titleVisualFrame)
   document.title = '知序 · 团队知识库'
 })
 onBeforeRouteLeave(async () => {
@@ -1786,9 +2396,12 @@ onBeforeRouteLeave(async () => {
 
       <div class="page-body">
         <TocPanel :headings="headings" :active-index="activeHeading" @jump="jumpToHeading" />
-        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll">
+        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll" @wheel="onPageWheel">
         <div v-if="flashRect" :key="flashTick" class="toc-flash-overlay"
              :style="{ top: flashRect.top + 'px', left: flashRect.left + 'px', width: flashRect.width + 'px', height: flashRect.height + 'px' }" />
+        <button v-if="titleCommentBubble" class="title-comment-bubble" type="button"
+                :style="{ top: titleCommentBubble.top + 'px', left: titleCommentBubble.left + 'px' }"
+                @mousedown.prevent @click="startTitleComment(true)"><AppIcon name="comment" :size="15" />评论</button>
         <template v-for="mark in cursorMarks" :key="mark.id">
           <div v-for="(area, index) in mark.selections" :key="`selection-${index}`" class="remote-selection" aria-hidden="true"
                :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', background: mark.color }" />
@@ -1812,6 +2425,8 @@ onBeforeRouteLeave(async () => {
           </div>
           <p v-else class="mention-card-loading muted">{{ mentionLoading ? '加载中…' : '' }}</p>
         </div>
+        <div class="page-canvas">
+        <div class="page-document">
         <article class="doc">
           <div class="doc-icon-row">
             <button class="doc-icon" :class="{ empty: !icon }" :disabled="!canEdit" @click="iconPicker = !iconPicker">
@@ -1822,15 +2437,21 @@ onBeforeRouteLeave(async () => {
               <button class="btn small ghost" @click="chooseIcon('')">移除</button>
             </div>
           </div>
-          <textarea ref="titleRef" class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
-                    placeholder="无标题" @input="onTitle" @keydown="onTitleKey" @keyup="emitTitleCursor"
-                    @pointerdown="onTitlePointerDown" @pointermove="onTitlePointerMove"
-                    @pointerup="onTitlePointerUp" @select="emitTitleCursor" @mouseup="emitTitleCursor"
-                    @focus="emitTitleCursor" @blur="onTitleBlur" />
+          <div ref="titleWrap" class="doc-title-wrap">
+            <div class="title-comment-highlights" aria-hidden="true">
+              <span v-for="(rect, index) in titleCommentRects" :key="`${rect.id}-${index}`" class="title-comment-highlight"
+                    :style="{ top: rect.top + 'px', left: rect.left + 'px', width: rect.width + 'px', height: rect.height + 'px' }" />
+            </div>
+            <textarea ref="titleRef" class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
+                      placeholder="无标题" @input="onTitle" @keydown="onTitleKey" @keyup="onTitleSelectionChange"
+                      @pointerdown="onTitlePointerDown" @pointermove="onTitlePointerMove"
+                      @pointerup="onTitlePointerUp" @select="onTitleSelectionChange" @mouseup="onTitleSelectionChange"
+                      @click="onTitleClick" @focus="onTitleSelectionChange" @blur="onTitleBlur" />
+          </div>
           <p class="doc-meta tiny" :title="`${page.createdBy} 创建于 ${fullTime(page.createdAt)}`">
             {{ page.updatedBy }} 修改于 {{ relativeTime(page.updatedAt) }}
           </p>
-          <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="commentAnchors"
+          <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="bodyCommentAnchors"
                        :page-id="page.id" :client-id="liveClientId" :collab-version="page.collabVersion" :title="title" :icon="icon"
                        @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection" @comment-click="onCommentClick"
                        @collab-saved="onCollabSaved" @collab-reset="resetCollab" />
@@ -1838,13 +2459,22 @@ onBeforeRouteLeave(async () => {
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />
         </article>
         </div>
+        <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
+                      :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
+                      @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
+                      @drafts-changed="onDraftsChanged" @select-anchor="selectCommentAnchor" @activate-comment="onCommentClick"
+                      @deactivate-comment="onDeactivateComment"
+                      @scroll-extent="onCommentScrollExtent" />
+        </div>
+        </div>
       </div>
     </div>
-    <CommentPanel v-if="panel === 'comments' && (hasAnchoredComments || selectionAnchor)" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop" :comments="comments"
-                  @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="selectionAnchor = null"
-                  @select-anchor="selectCommentAnchor" />
     <HistoryPanel v-if="panel === 'history'" :page-id="page.id" :can-restore="canEdit" :save-pending="savePendingVersion"
                   @close="panel = null" @restored="onRestored" @conflict="onVersionConflict" />
+    <div v-show="pageScrollMetrics.visible" ref="pageScrollbar" class="page-scrollbar" :class="{ active: pageScrollbarActive }" aria-hidden="true"
+         @pointerdown="onPageScrollbarPointerDown" @wheel="onPageScrollbarWheel">
+      <div class="page-scrollbar-thumb" :style="{ top: `${pageScrollbarTop}px`, height: `${pageScrollMetrics.height}px` }" />
+    </div>
     <ImportDialog v-if="importOpen" :space-id="page.spaceId" :parent="{ id: page.id, title }" @close="importOpen = false" />
   </div>
 </template>

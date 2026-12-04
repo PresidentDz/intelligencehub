@@ -5,6 +5,7 @@ import { useSpaces, type TreeNode } from '../stores/spaces'
 import { api, errorMessage } from '../api'
 import { toast } from '../utils'
 import { createPage, drag, dropOn, zoneFor } from './treeActions'
+import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{ node: TreeNode; spaceId: number; depth: number; canEdit: boolean }>()
 const spaces = useSpaces()
@@ -84,8 +85,8 @@ async function remove() {
         <span class="ellipsis" :class="{ untitled: !node.title }">{{ node.title || '无标题' }}</span>
       </RouterLink>
       <span v-if="canEdit" class="row-actions">
-        <button class="icon-btn" title="删除" @click.stop="remove">🗑</button>
-        <button class="icon-btn" title="新建子页面" @click.stop="createPage(router, spaceId, node.id)">＋</button>
+        <button class="icon-btn" title="删除" @click.stop="remove"><AppIcon name="trash" :size="14" /></button>
+        <button class="icon-btn" title="新建子页面" @click.stop="createPage(router, spaceId, node.id)"><AppIcon name="plus" :size="14" /></button>
       </span>
     </div>
     <template v-if="open">
