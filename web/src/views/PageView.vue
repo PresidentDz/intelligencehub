@@ -254,6 +254,57 @@ async function sendCursor(cursor: CursorPosition | null) {
 }
 
 /**
+ * Chrome reports selectionDirection "none" for selections made with the mouse, so the drag
+ * endpoint is tracked from the pointer instead: the head of a mouse selection is whichever
+ * end of the range sits closer to where the pointer currently/last was.
+ */
+let titlePointerDownAt: { x: number; y: number } | null = null
+let titlePointerDrag: { x: number; y: number } | null = null
+
+function onTitlePointerDown(e: PointerEvent) {
+  titlePointerDownAt = { x: e.clientX, y: e.clientY }
+  titlePointerDrag = null
+}
+
+function onTitlePointerMove(e: PointerEvent) {
+  if (!titlePointerDownAt) return
+  if (Math.abs(e.clientX - titlePointerDownAt.x) + Math.abs(e.clientY - titlePointerDownAt.y) > 3) {
+    titlePointerDrag = { x: e.clientX, y: e.clientY }
+  }
+}
+
+function onTitlePointerUp(e: PointerEvent) {
+  if (titlePointerDownAt) {
+    if (Math.abs(e.clientX - titlePointerDownAt.x) + Math.abs(e.clientY - titlePointerDownAt.y) > 3) {
+      titlePointerDrag = { x: e.clientX, y: e.clientY }
+    }
+    titlePointerDownAt = null
+  }
+  emitTitleCursor()
+}
+
+/** The end of a mouse-dragged title selection nearest to the pointer, or null if unmeasurable. */
+function titlePointerHead(start: number, end: number): number | null {
+  const pointer = titlePointerDrag
+  if (!pointer) return null
+  const distance = (offset: number): number | null => {
+    const geometry = measureTitle(offset, null)
+    if (!geometry) return null
+    const rect = geometry.caret
+    const lineGap = pointer.y < rect.top
+      ? rect.top - pointer.y
+      : pointer.y > rect.bottom
+        ? pointer.y - rect.bottom
+        : 0
+    return lineGap * 1000 + Math.abs(pointer.x - rect.left)
+  }
+  const startDistance = distance(start)
+  const endDistance = distance(end)
+  if (startDistance == null || endDistance == null) return null
+  return startDistance <= endDistance ? start : end
+}
+
+/**
  * The title's caret/selection, reported with the same head/anchor shape as body cursors.
  * Textareas expose selectionStart/End but not a caret rectangle, so readers measure the
  * offsets against a mirror of the input; the sentinel block index marks the title.
@@ -263,14 +314,17 @@ function titleCursor(): CursorPosition | null {
   if (!textarea || !canEdit.value || document.activeElement !== textarea) return null
   const start = textarea.selectionStart ?? 0
   const end = textarea.selectionEnd ?? 0
-  const backward = textarea.selectionDirection === 'backward'
+  const direction = textarea.selectionDirection
+  let head = end
+  if (direction === 'backward') head = start
+  else if (direction !== 'forward' && start !== end) head = titlePointerHead(start, end) ?? end
   const cursor: CursorPosition = {
     blockIndex: TITLE_CURSOR_BLOCK,
-    offset: backward ? start : end,
+    offset: head,
   }
   if (start !== end) {
     cursor.endBlockIndex = TITLE_CURSOR_BLOCK
-    cursor.endOffset = backward ? end : start
+    cursor.endOffset = head === start ? end : start
   }
   return cursor
 }
@@ -281,6 +335,8 @@ function emitTitleCursor() {
 }
 
 function onTitleBlur() {
+  titlePointerDownAt = null
+  titlePointerDrag = null
   // Moving into the article lets the editor announce its own caret; clearing here could race
   // with that update and leave readers without a cursor until the next movement.
   window.setTimeout(() => {
@@ -1376,6 +1432,9 @@ function onTitle(e: Event) {
 }
 
 function onTitleKey(e: KeyboardEvent) {
+  // Keyboard moves track their own direction; drop the mouse state so it cannot mislead.
+  titlePointerDownAt = null
+  titlePointerDrag = null
   if (e.key === 'Enter') {
     e.preventDefault()
     editorRef.value?.focusEnd()
@@ -1765,7 +1824,9 @@ onBeforeRouteLeave(async () => {
           </div>
           <textarea ref="titleRef" class="doc-title-input" :value="title" :readonly="!canEdit" rows="1" maxlength="240"
                     placeholder="无标题" @input="onTitle" @keydown="onTitleKey" @keyup="emitTitleCursor"
-                    @select="emitTitleCursor" @mouseup="emitTitleCursor" @focus="emitTitleCursor" @blur="onTitleBlur" />
+                    @pointerdown="onTitlePointerDown" @pointermove="onTitlePointerMove"
+                    @pointerup="onTitlePointerUp" @select="emitTitleCursor" @mouseup="emitTitleCursor"
+                    @focus="emitTitleCursor" @blur="onTitleBlur" />
           <p class="doc-meta tiny" :title="`${page.createdBy} 创建于 ${fullTime(page.createdAt)}`">
             {{ page.updatedBy }} 修改于 {{ relativeTime(page.updatedAt) }}
           </p>
