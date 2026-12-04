@@ -26,8 +26,9 @@ public class PagePresenceService {
     }
 
     /**
-     * Caret or selection inside the article. {@code endBlockIndex}/{@code endOffset} are null
-     * for a collapsed caret and present for a text selection.
+     * Caret or selection inside the article. {@code blockIndex}/{@code offset} is the moving
+     * caret; {@code endBlockIndex}/{@code endOffset} is the fixed anchor and is null for a
+     * collapsed caret.
      */
     public record Cursor(int blockIndex, int offset, Integer endBlockIndex, Integer endOffset) {}
 
