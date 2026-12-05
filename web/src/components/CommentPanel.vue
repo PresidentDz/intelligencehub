@@ -85,9 +85,6 @@ let layoutRestoreTarget: number | null = null
 let layoutRestoreOffset = 0
 let layoutRestoreReversing = false
 let pinnedPageScrollTop = 0
-/** Card click keeps the clicked card at its viewport position while the page scrolls. */
-let syncActivation: { card: Element; top: number } | null = null
-let syncActivationTimer: ReturnType<typeof setTimeout> | undefined
 const observedLayouts = new Set<Element>()
 
 function sameAnchor(left: TextAnchor | null, right: TextAnchor | null): boolean {
@@ -125,12 +122,6 @@ function activateCommentCard(event: MouseEvent, commentId: number): void {
   const target = event.target
   if (target instanceof Element && target.closest('.comment-actions, form, textarea, input')) return
   activeDraftKey.value = null
-  const card = event.currentTarget
-  if (card instanceof Element) {
-    syncActivation = { card, top: card.getBoundingClientRect().top }
-    clearTimeout(syncActivationTimer)
-    syncActivationTimer = setTimeout(() => { syncActivation = null }, 1200)
-  }
   emit('activateComment', commentId)
 }
 
@@ -166,7 +157,6 @@ function ensureDraftAnchor(anchor: TextAnchor): void {
 function activateDraft(anchor: TextAnchor): void {
   const key = draftKey(anchor)
   if (props.activeComment) emit('deactivateComment')
-  syncActivation = null
   const previousKey = activeDraftKey.value
   if (previousKey && previousKey !== key && draftHasContent.get(previousKey) === false) {
     const previous = draftAnchors.value.find((item) => draftKey(item) === previousKey)
@@ -329,9 +319,8 @@ async function updatePositions() {
     if (Number.isFinite(naturalCursor)) naturalCursor += shift
     if (layoutRestoreProgress >= 1 && !layoutRestoreReversing) activeLayoutPinned = false
   }
-  const bodyTop = bodyElement.getBoundingClientRect().top
   const naturalBottom = blocks.length
-    ? bodyTop + naturalCursor - ANCHORED_GAP
+    ? bodyRect.top + naturalCursor - ANCHORED_GAP
     : 0
   trackHeight.value = Math.max(80, Number.isFinite(naturalCursor)
     ? naturalCursor - ANCHORED_GAP + TRACK_BOTTOM_PADDING
@@ -345,27 +334,8 @@ async function updatePositions() {
     : []))
   await nextTick()
   if (request === layoutRequest) {
-    let floorBottom = naturalBottom
-    if (syncActivation) {
-      const { card, top } = syncActivation
-      if (!card.isConnected) {
-        syncActivation = null
-      } else {
-        // Aligning the active card may move it in the document. Scroll the page by the
-        // same delta so the clicked card keeps its viewport position and the article
-        // visibly moves to meet it, instead of the card jumping while the page sits still.
-        const delta = card.getBoundingClientRect().top - top
-        if (Math.abs(delta) >= 0.5) {
-          const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
-          const before = container.scrollTop
-          container.scrollTop = Math.max(0, Math.min(maxScroll, before + delta))
-          pinnedPageScrollTop = container.scrollTop
-          floorBottom -= container.scrollTop - before
-        }
-      }
-    }
     observeLayout()
-    reportScrollExtent(floorBottom)
+    reportScrollExtent(naturalBottom)
   }
 }
 
@@ -391,7 +361,6 @@ function pinActiveLayout(): void {
 }
 
 function clearPinnedLayout(): void {
-  syncActivation = null
   if (!activeLayoutPinned) return
   activeLayoutPinned = false
   layoutRestoreProgress = 0
@@ -419,8 +388,6 @@ function getLayoutRestoreOffset(): number {
 
 function consumeLayoutScroll(delta: number): number {
   if (!activeLayoutPinned || layoutRestoreTarget == null || layoutRestoreTarget === 0) return 0
-  // The user took over scrolling; stop forcing the clicked card to its old position.
-  if (delta) syncActivation = null
   const previousOffset = layoutRestoreOffset
   layoutRestoreOffset = Math.max(0, Math.min(layoutRestoreTarget, previousOffset + delta))
   if (Math.abs(layoutRestoreTarget - layoutRestoreOffset) < LAYOUT_EPSILON) {
