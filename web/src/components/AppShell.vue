@@ -32,7 +32,12 @@ const pendingMove = ref<{ pageId: number; sourceSpaceId: number; targetSpaceId: 
 const moving = ref(false)
 let notificationTimer: ReturnType<typeof setInterval> | undefined
 
-const spaceId = computed(() => (route.params.spaceId ? Number(route.params.spaceId) : null))
+const spaceId = computed(() => {
+  const raw = route.params.spaceId
+  if (typeof raw === 'string' && raw) return Number(raw)
+  // Canonical article URLs omit the space; PageView publishes it once the page loads.
+  return route.name === 'page' ? spaces.pageSpaceId : null
+})
 const currentSpace = computed(() => spaces.list.find((s) => s.id === spaceId.value) ?? null)
 
 onMounted(() => {
@@ -89,13 +94,18 @@ async function confirmMove() {
   const move = pendingMove.value
   if (!move || moving.value) return
   moving.value = true
-  const currentPageId = Number(route.params.pageId)
+  const key = route.params.key
+  const currentPageId = spaces.pages.find((p) => p.publicId === key)?.id
+    ?? (typeof key === 'string' && /^\d+$/.test(key) ? Number(key) : 0)
   const moveIncludesCurrentPage = currentPageId > 0 && spaces.isAncestor(move.pageId, currentPageId)
   try {
     await api.post(`/pages/${move.pageId}/move`, { targetSpaceId: move.targetSpaceId, parentId: null })
     pendingMove.value = null
     if (moveIncludesCurrentPage) {
-      await router.replace({ name: 'page', params: { spaceId: move.targetSpaceId, pageId: currentPageId } })
+      // The URL has no space segment now; refresh the sidebar context and remount the
+      // article so its breadcrumb/ancestors reflect the new space.
+      spaces.pageSpaceId = move.targetSpaceId
+      spaces.pageEpoch++
     } else if (spaces.treeSpaceId === move.sourceSpaceId) {
       await spaces.loadTree(move.sourceSpaceId)
     }
@@ -187,7 +197,7 @@ function onSpaceCreated(id: number) {
     </aside>
 
     <main class="main">
-      <RouterView :key="route.params.pageId ? `p${route.params.pageId}` : route.fullPath" />
+      <RouterView :key="route.params.key ? `p${route.params.key}-${spaces.pageEpoch}` : route.fullPath" />
     </main>
 
     <SearchDialog v-if="searchOpen" @close="searchOpen = false" />

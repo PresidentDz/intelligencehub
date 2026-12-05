@@ -586,6 +586,20 @@ button.comment-quote { cursor: pointer; }
   .sidebar { width: 220px; }
   .side-panel:not(.page-comment-rail) { position: fixed; right: 0; top: var(--page-header-height); bottom: 0; z-index: 100; box-shadow: var(--shadow); }
   .doc { padding: 32px 24px 120px; }
-  .page-comment-rail { width: min(340px, 82vw); }
+  /* The rail still scrolls with the article (its cards are absolutely positioned against the
+     page), but is pulled out of the flex row so it overlays instead of squeezing the document. */
+  .page-canvas { position: relative; }
+  .page-comment-rail {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    width: min(340px, 82vw);
+    max-width: 100%;
+    background: #fff;
+    border-left: 1px solid var(--line-soft);
+    box-shadow: var(--shadow);
+  }
   .home, .space-home, .settings { padding: 28px 20px 60px; }
 }

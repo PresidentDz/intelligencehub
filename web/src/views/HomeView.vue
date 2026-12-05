@@ -5,6 +5,7 @@ import { useAuth } from '../stores/auth'
 import { useSpaces } from '../stores/spaces'
 import type { PageSummary } from '../types'
 import { relativeTime, toast } from '../utils'
+import { pageLocation } from '../pageLinks'
 import AppIcon from '../components/AppIcon.vue'
 
 const auth = useAuth()
@@ -48,7 +49,7 @@ function greeting() {
         </div>
         <div class="doc-list">
           <RouterLink v-for="p in tab === 'recent' ? recent : favorites" :key="p.id" class="doc-row"
-                      :to="{ name: 'page', params: { spaceId: p.spaceId, pageId: p.id } }">
+                      :to="pageLocation(p.publicId, p.title)">
             <span class="page-icon">{{ p.icon || '📄' }}</span>
             <span class="doc-title ellipsis">{{ p.title || '无标题' }}</span>
             <span class="muted tiny ellipsis doc-space">{{ p.spaceIcon }} {{ p.spaceName }}</span>
