@@ -300,7 +300,7 @@ const CommentAnchors = Extension.create({
             const ranges = anchors.flatMap((anchor) => {
               const range = resolveAnchor(transaction.doc, anchor)
               return range ? [Decoration.inline(range.start, range.end, {
-                class: 'comment-anchor',
+                class: `comment-anchor${anchor.active ? ' comment-anchor-active' : ''}`,
                 'data-comment-id': String(anchor.id),
               })] : []
             })
