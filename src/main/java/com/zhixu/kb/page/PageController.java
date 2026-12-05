@@ -55,7 +55,7 @@ public class PageController {
     Map<String, Object> create(@PathVariable int spaceId, @RequestBody Map<String, Object> body, User user) {
         int id = pages.create(spaceId, Input.integerOrNull(body, "parentId"), Input.text(body, "title", 240).trim(),
                 Input.text(body, "content", MAX_CONTENT), user);
-        return Map.of("id", id);
+        return Map.of("id", id, "publicId", pages.publicId(id));
     }
 
     /** Body: {parentId, pages: [{title, content, children: [...]}]}, content already converted to HTML. */
@@ -66,7 +66,11 @@ public class PageController {
         List<ImportNode> nodes = importNodes(body.get("pages"), budget, 0);
         if (nodes.isEmpty()) throw ApiException.badRequest("没有可导入的页面");
         List<Integer> ids = pages.importTree(spaceId, Input.integerOrNull(body, "parentId"), nodes, user);
-        return Map.of("ids", ids, "count", MAX_IMPORT_PAGES - budget[0]);
+        Map<String, Object> result = new HashMap<>();
+        result.put("ids", ids);
+        result.put("count", MAX_IMPORT_PAGES - budget[0]);
+        if (!ids.isEmpty()) result.put("firstPublicId", pages.publicId(ids.get(0)));
+        return result;
     }
 
     @GetMapping("/spaces/{spaceId}/export")
@@ -96,12 +100,26 @@ public class PageController {
      * Page detail. {@code sync=true} is used by the local sync client: it skips the
      * "recently visited" write so pulling hundreds of pages does not flood the home page.
      */
+    @GetMapping("/pages/by-key/{key}")
+    Map<String, Object> detailByKey(@PathVariable String key, @RequestParam(name = "sync", defaultValue = "false") boolean sync, User user) {
+        return detailBody(resolveKey(key), sync, user);
+    }
+
     @GetMapping("/pages/{id}")
     Map<String, Object> detail(@PathVariable int id, @RequestParam(name = "sync", defaultValue = "false") boolean sync, User user) {
-        PageRef ref = pages.ref(id);
+        return detailBody(pages.ref(id), sync, user);
+    }
+
+    /** Accepts legacy numeric ids as well as the opaque tokens that article URLs use. */
+    private PageRef resolveKey(String key) {
+        return PublicId.isNumeric(key) ? pages.ref(Integer.parseInt(key)) : pages.refByPublicId(key);
+    }
+
+    private Map<String, Object> detailBody(PageRef ref, boolean sync, User user) {
+        int id = ref.id();
         Role role = access.require(ref.spaceId(), user, Role.reader);
         Map<String, Object> page = jdbc.queryForMap(
-                "SELECT p.id,p.space_id spaceId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
+                "SELECT p.id,p.public_id publicId,p.space_id spaceId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
                         "p.created_at createdAt,p.updated_at updatedAt," +
                         " c.name createdBy,u.name updatedBy,s.name spaceName,s.icon spaceIcon," +
                         " EXISTS(SELECT 1 FROM favorites f WHERE f.page_id=p.id AND f.user_id=?) favorite" +
@@ -148,7 +166,7 @@ public class PageController {
     Map<String, Object> manifest(@PathVariable int spaceId, User user) {
         access.require(spaceId, user, Role.reader);
         List<Map<String, Object>> pages = jdbc.queryForList(
-                "SELECT id,parent_id parentId,title,icon,position,revision,updated_at updatedAt" +
+                "SELECT id,public_id publicId,parent_id parentId,title,icon,position,revision,updated_at updatedAt" +
                         " FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
         return Map.of("spaceId", spaceId, "pages", pages);
     }

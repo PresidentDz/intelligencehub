@@ -5,6 +5,7 @@ import { useSpaces, type TreeNode } from '../stores/spaces'
 import { api, errorMessage } from '../api'
 import { toast } from '../utils'
 import { createPage, drag, dropOn, zoneFor } from './treeActions'
+import { pageLocation } from '../pageLinks'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{ node: TreeNode; spaceId: number; depth: number; canEdit: boolean }>()
@@ -13,7 +14,10 @@ const route = useRoute()
 const router = useRouter()
 
 const open = computed(() => spaces.expanded.has(props.node.id))
-const active = computed(() => Number(route.params.pageId) === props.node.id)
+const active = computed(() => {
+  const key = route.params.key
+  return key === props.node.publicId || (typeof key === 'string' && /^\d+$/.test(key) && Number(key) === props.node.id)
+})
 const dropClass = computed(() => (drag.overId === props.node.id && drag.zone ? `drop-${drag.zone}` : ''))
 
 function toggle() {
@@ -61,8 +65,10 @@ async function remove() {
   if (!confirm(`删除「${props.node.title || '无标题'}」${hasChildren ? '及其所有子页面' : ''}？删除后可在回收站恢复。`)) return
   try {
     await api.del(`/pages/${props.node.id}`)
-    const currentId = Number(route.params.pageId)
-    const affected = currentId && spaces.isAncestor(props.node.id, currentId)
+    const key = route.params.key
+    const currentId = spaces.pages.find((p) => p.publicId === key)?.id
+      ?? (typeof key === 'string' && /^\d+$/.test(key) ? Number(key) : 0)
+    const affected = currentId > 0 && spaces.isAncestor(props.node.id, currentId)
     await spaces.loadTree(props.spaceId)
     if (affected) router.replace({ name: 'space', params: { spaceId: props.spaceId } })
     toast('已移入回收站')
@@ -80,7 +86,7 @@ async function remove() {
          @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
       <button class="caret" :class="{ open, hidden: !node.children.length }" :tabindex="node.children.length ? 0 : -1"
               :aria-label="open ? '收起' : '展开'" @click.stop="toggle">▸</button>
-      <RouterLink class="tree-link" :to="{ name: 'page', params: { spaceId, pageId: node.id } }">
+      <RouterLink class="tree-link" :to="pageLocation(node.publicId, node.title)">
         <span class="page-icon">{{ node.icon || '📄' }}</span>
         <span class="ellipsis" :class="{ untitled: !node.title }">{{ node.title || '无标题' }}</span>
       </RouterLink>

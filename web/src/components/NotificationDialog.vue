@@ -5,6 +5,7 @@ import { errorMessage } from '../api'
 import { useNotifications } from '../stores/notifications'
 import type { NotificationItem } from '../types'
 import { relativeTime } from '../utils'
+import { pageLocation } from '../pageLinks'
 import Modal from './Modal.vue'
 
 const emit = defineEmits<{ close: [] }>()
@@ -34,14 +35,13 @@ async function readAll() {
 async function open(item: NotificationItem) {
   void store.markRead(item.id)
   emit('close')
-  const query = item.type === 'comment' && item.commentId
+  const query: Record<string, string> = item.type === 'comment' && item.commentId
     ? { comment: String(item.commentId) }
     : { mention: String(item.occurrence) }
-  await router.push({
-    name: 'page',
-    params: { spaceId: item.spaceId, pageId: item.pageId },
-    query,
-  })
+  // Keep the marker in the URL so it can be shared/reloaded, and change the nonce so the
+  // same notification reveals again even when its article is already open.
+  query.reveal = String(Date.now())
+  await router.push(pageLocation(item.pagePublicId, item.pageTitle, query))
 }
 </script>
 

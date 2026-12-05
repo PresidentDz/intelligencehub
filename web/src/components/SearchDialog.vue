@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { api, errorMessage } from '../api'
 import type { PageSummary } from '../types'
 import { highlight, relativeTime } from '../utils'
+import { pageLocation } from '../pageLinks'
 import Modal from './Modal.vue'
 import AppIcon from './AppIcon.vue'
 
@@ -45,7 +46,7 @@ async function run(value: string) {
 
 function open(r: PageSummary) {
   emit('close')
-  router.push({ name: 'page', params: { spaceId: r.spaceId, pageId: r.id } })
+  router.push(pageLocation(r.publicId, r.title))
 }
 
 function onKey(e: KeyboardEvent) {

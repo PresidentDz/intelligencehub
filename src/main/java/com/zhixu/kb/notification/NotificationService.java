@@ -125,7 +125,7 @@ public class NotificationService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT n.id,n.type,n.occurrence,n.comment_id commentId,n.excerpt,n.read_at readAt,n.created_at createdAt," +
                         " a.id actorId,a.name actorName,a.department actorDepartment," +
-                        " p.id pageId,p.title pageTitle,p.space_id spaceId,s.name spaceName,s.icon spaceIcon" +
+                        " p.id pageId,p.public_id pagePublicId,p.title pageTitle,p.space_id spaceId,s.name spaceName,s.icon spaceIcon" +
                         " FROM notifications n JOIN users a ON a.id=n.actor_id JOIN pages p ON p.id=n.page_id" +
                         " JOIN spaces s ON s.id=p.space_id LEFT JOIN comments c ON c.id=n.comment_id" +
                         " WHERE n.user_id=? AND p.deleted_at IS NULL AND (n.comment_id IS NULL OR c.id IS NOT NULL)" +

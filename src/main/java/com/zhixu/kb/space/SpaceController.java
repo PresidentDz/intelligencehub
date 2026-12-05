@@ -111,7 +111,7 @@ public class SpaceController {
     Map<String, Object> pages(@PathVariable int id, User user) {
         access.require(id, user, Role.reader);
         return Map.of("pages", jdbc.queryForList(
-                "SELECT id,parent_id parentId,title,icon,position FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", id));
+                "SELECT id,public_id publicId,parent_id parentId,title,icon,position FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", id));
     }
 
     private void ensureAdminRemains(int spaceId) {

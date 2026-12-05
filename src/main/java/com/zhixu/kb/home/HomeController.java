@@ -18,7 +18,7 @@ import java.util.Map;
 @RequestMapping("/api")
 public class HomeController {
     private static final String PAGE_FIELDS =
-            "p.id,p.title,p.icon,p.updated_at updatedAt,s.id spaceId,s.name spaceName,s.icon spaceIcon,u.name updatedBy";
+            "p.id,p.public_id publicId,p.title,p.icon,p.updated_at updatedAt,s.id spaceId,s.name spaceName,s.icon spaceIcon,u.name updatedBy";
     private static final String PAGE_JOIN = " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users u ON u.id=p.updated_by";
 
     private final JdbcTemplate jdbc;

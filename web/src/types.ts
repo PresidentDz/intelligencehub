@@ -24,6 +24,8 @@ export interface Space {
 
 export interface TreePage {
   id: number
+  /** Opaque token used in article URLs; never exposes the numeric id. */
+  publicId: string
   parentId: number | null
   title: string
   icon: string
@@ -32,6 +34,7 @@ export interface TreePage {
 
 export interface PageDetail {
   id: number
+  publicId: string
   spaceId: number
   parentId: number | null
   title: string
@@ -47,12 +50,13 @@ export interface PageDetail {
   spaceName: string
   spaceIcon: string
   favorite: boolean
-  ancestors: { id: number; title: string }[]
+  ancestors: { id: number; publicId: string; title: string }[]
   myRole: SpaceRole
 }
 
 export interface PageSummary {
   id: number
+  publicId: string
   title: string
   icon: string
   updatedAt: string
@@ -93,6 +97,7 @@ export interface NotificationItem {
   actorName: string
   actorDepartment: string
   pageId: number
+  pagePublicId: string
   pageTitle: string
   spaceId: number
   spaceName: string
@@ -101,6 +106,7 @@ export interface NotificationItem {
 
 export interface TrashItem {
   id: number
+  publicId: string
   title: string
   spaceId: number
   spaceName: string

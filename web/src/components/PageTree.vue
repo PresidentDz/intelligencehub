@@ -15,9 +15,13 @@ const rootOver = ref(false)
 const canEdit = computed(() => props.space.myRole !== 'reader')
 const roots = computed(() => (spaces.treeSpaceId === props.space.id ? spaces.tree() : []))
 
-// Reveal the open page in the tree, including after a reload.
-watch(() => [route.params.pageId, spaces.pages] as const, ([pageId]) => {
-  if (pageId) spaces.expandTo(Number(pageId))
+// Reveal the open page in the tree, including after a reload. The URL carries an opaque
+// key, so map it back to the numeric node id used by the tree store.
+watch(() => [route.params.key, spaces.pages] as const, ([key]) => {
+  if (typeof key !== 'string' || !key) return
+  const node = spaces.pages.find((p) => p.publicId === key)
+  if (node) spaces.expandTo(node.id)
+  else if (/^\d+$/.test(key)) spaces.expandTo(Number(key))
 }, { immediate: true })
 
 function onRootDragLeave(e: DragEvent) {

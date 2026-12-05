@@ -3,6 +3,7 @@ import type { Router } from 'vue-router'
 import { api, errorMessage } from '../api'
 import { useSpaces } from '../stores/spaces'
 import { toast } from '../utils'
+import { pageLocation } from '../pageLinks'
 
 export type DropZone = 'before' | 'after' | 'inside'
 
@@ -24,10 +25,10 @@ export function zoneFor(e: DragEvent): DropZone {
 export async function createPage(router: Router, spaceId: number, parentId: number | null) {
   const spaces = useSpaces()
   try {
-    const { id } = await api.post<{ id: number }>(`/spaces/${spaceId}/pages`, { parentId, title: '' })
+    const { publicId } = await api.post<{ id: number; publicId: string }>(`/spaces/${spaceId}/pages`, { parentId, title: '' })
     if (parentId != null) spaces.expanded.add(parentId)
     await spaces.loadTree(spaceId)
-    router.push({ name: 'page', params: { spaceId, pageId: id } })
+    router.push(pageLocation(publicId))
   } catch (e) {
     toast(errorMessage(e), 'error')
   }

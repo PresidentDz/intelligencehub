@@ -12,6 +12,10 @@ export const useSpaces = defineStore('spaces', () => {
   const list = ref<Space[]>([])
   const treeSpaceId = ref<number | null>(null)
   const pages = ref<TreePage[]>([])
+  /** Space of the article currently open, since the canonical page URL omits it. */
+  const pageSpaceId = ref<number | null>(null)
+  /** Bumped when the open article is moved so PageView remounts and reloads its space data. */
+  const pageEpoch = ref(0)
   /** Page ids expanded in the sidebar tree, kept across navigation. */
   const expanded = ref(new Set<number>())
 
@@ -64,5 +68,5 @@ export const useSpaces = defineStore('spaces', () => {
     return false
   }
 
-  return { list, treeSpaceId, pages, expanded, loadList, loadTree, tree, patchPage, expandTo, isAncestor }
+  return { list, treeSpaceId, pages, pageSpaceId, pageEpoch, expanded, loadList, loadTree, tree, patchPage, expandTo, isAncestor }
 })

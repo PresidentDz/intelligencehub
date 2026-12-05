@@ -7,6 +7,7 @@ import com.zhixu.kb.common.HtmlSanitizer;
 import com.zhixu.kb.notification.NotificationService;
 import com.zhixu.kb.space.SpaceAccess;
 import com.zhixu.kb.space.SpaceAccess.Role;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -47,19 +48,30 @@ public class PageService {
         this.notifications = notifications;
     }
 
-    public record PageRef(int id, int spaceId, Integer parentId) {}
+    public record PageRef(int id, String publicId, int spaceId, Integer parentId) {}
 
     public PageRef ref(int pageId) {
-        List<PageRef> rows = jdbc.query("SELECT id,space_id,parent_id FROM pages WHERE id=? AND deleted_at IS NULL",
-                (rs, n) -> new PageRef(rs.getInt("id"), rs.getInt("space_id"), rs.getObject("parent_id", Integer.class)), pageId);
+        List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE id=? AND deleted_at IS NULL",
+                (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
+                        rs.getObject("parent_id", Integer.class)), pageId);
+        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        return rows.get(0);
+    }
+
+    /** Resolves the opaque token used in article URLs. */
+    public PageRef refByPublicId(String publicId) {
+        List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE public_id=? AND deleted_at IS NULL",
+                (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
+                        rs.getObject("parent_id", Integer.class)), publicId);
         if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
         return rows.get(0);
     }
 
     /** Like {@link #ref} but also matches soft-deleted pages, for restore/purge. */
     public PageRef refTrashed(int pageId) {
-        List<PageRef> rows = jdbc.query("SELECT id,space_id,parent_id FROM pages WHERE id=?",
-                (rs, n) -> new PageRef(rs.getInt("id"), rs.getInt("space_id"), rs.getObject("parent_id", Integer.class)), pageId);
+        List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE id=?",
+                (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
+                        rs.getObject("parent_id", Integer.class)), pageId);
         if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
         return rows.get(0);
     }
@@ -78,11 +90,26 @@ public class PageService {
         String html = HtmlSanitizer.clean(content);
         Integer position = jdbc.queryForObject("SELECT COALESCE(MAX(position),-1)+1 FROM pages WHERE space_id=? AND parent_id <=> ? AND deleted_at IS NULL",
                 Integer.class, spaceId, parentId);
-        int id = Db.insert(jdbc, "INSERT INTO pages(space_id,parent_id,title,content,plain_text,position,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?)",
-                spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position, user.id(), user.id());
+        int id = insertPage(spaceId, parentId, title, html, position, user);
         insertVersion(id, title, html, user.id(), "create", "", null, 0L);
         notifications.notifyMentions(id, spaceId, "", html, user);
         return id;
+    }
+
+    /** Inserts with a fresh opaque token, retrying the astronomically unlikely collision. */
+    private int insertPage(int spaceId, Integer parentId, String title, String html, int position, User user) {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return Db.insert(jdbc, "INSERT INTO pages(public_id,space_id,parent_id,title,content,plain_text,position,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?,?)",
+                        PublicId.generate(), spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position, user.id(), user.id());
+            } catch (DuplicateKeyException e) {
+                if (attempt >= 4) throw e;
+            }
+        }
+    }
+
+    public String publicId(int pageId) {
+        return jdbc.queryForObject("SELECT public_id FROM pages WHERE id=?", String.class, pageId);
     }
 
     /** A page to import together with its subpages. */
@@ -110,11 +137,11 @@ public class PageService {
     public List<Map<String, Object>> exportTree(int spaceId, Integer rootId, User user) {
         access.require(spaceId, user, Role.editor);
         if (rootId == null)
-            return jdbc.queryForList("SELECT id,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
+            return jdbc.queryForList("SELECT id,public_id publicId,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
         if (ref(rootId).spaceId() != spaceId) throw ApiException.notFound("页面不存在");
         return jdbc.queryForList(
                 "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? AND deleted_at IS NULL UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id AND p.deleted_at IS NULL)" +
-                        " SELECT p.id,p.parent_id parentId,p.title,p.icon,p.content,p.position,p.revision,p.updated_at updatedAt FROM pages p JOIN t ON t.id=p.id ORDER BY p.position,p.id",
+                        " SELECT p.id,p.public_id publicId,p.parent_id parentId,p.title,p.icon,p.content,p.position,p.revision,p.updated_at updatedAt FROM pages p JOIN t ON t.id=p.id ORDER BY p.position,p.id",
                 rootId);
     }
 
@@ -311,7 +338,7 @@ public class PageService {
     /** Lists the caller's trashed pages across spaces they can see, newest first. */
     public List<Map<String, Object>> trash(User user) {
         return jdbc.queryForList(
-                "SELECT p.id,p.title,p.space_id spaceId,s.name spaceName,s.icon spaceIcon,p.deleted_at deletedAt,p.updated_at updatedAt,u.name updatedBy" +
+                "SELECT p.id,p.public_id publicId,p.title,p.space_id spaceId,s.name spaceName,s.icon spaceIcon,p.deleted_at deletedAt,p.updated_at updatedAt,u.name updatedBy" +
                         " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users u ON u.id=p.updated_by" +
                         " WHERE p.deleted_at IS NOT NULL AND " + SpaceAccess.VISIBLE +
                         " ORDER BY p.deleted_at DESC LIMIT 200",
@@ -346,9 +373,9 @@ public class PageService {
 
     public List<Map<String, Object>> ancestors(int pageId) {
         return jdbc.queryForList(
-                "WITH RECURSIVE a(id,parent_id,title,depth) AS (SELECT id,parent_id,title,0 FROM pages WHERE id=? AND deleted_at IS NULL" +
-                        " UNION ALL SELECT p.id,p.parent_id,p.title,a.depth+1 FROM pages p JOIN a ON p.id=a.parent_id AND p.deleted_at IS NULL)" +
-                        " SELECT id,title FROM a WHERE depth>0 ORDER BY depth DESC", pageId);
+                "WITH RECURSIVE a(id,public_id,parent_id,title,depth) AS (SELECT id,public_id,parent_id,title,0 FROM pages WHERE id=? AND deleted_at IS NULL" +
+                        " UNION ALL SELECT p.id,p.public_id,p.parent_id,p.title,a.depth+1 FROM pages p JOIN a ON p.id=a.parent_id AND p.deleted_at IS NULL)" +
+                        " SELECT id,public_id publicId,title FROM a WHERE depth>0 ORDER BY depth DESC", pageId);
     }
 
     /**

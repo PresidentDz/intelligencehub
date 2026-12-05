@@ -8,6 +8,7 @@ import ImportDialog from '../components/ImportDialog.vue'
 import { errorMessage } from '../api'
 import { toast } from '../utils'
 import { exportZip } from '../transfer/exporter'
+import { pageLocation } from '../pageLinks'
 
 const props = defineProps<{ spaceId: string }>()
 const spaces = useSpaces()
@@ -55,7 +56,7 @@ const roots = computed(() => (spaces.treeSpaceId === id.value ? spaces.tree() : 
       </div>
       <h2 class="section-title">目录</h2>
       <div class="doc-list">
-        <RouterLink v-for="p in roots" :key="p.id" class="doc-row" :to="{ name: 'page', params: { spaceId: space.id, pageId: p.id } }">
+        <RouterLink v-for="p in roots" :key="p.id" class="doc-row" :to="pageLocation(p.publicId, p.title)">
           <span class="page-icon">{{ p.icon || '📄' }}</span>
           <span class="doc-title ellipsis">{{ p.title || '无标题' }}</span>
           <span v-if="p.children.length" class="muted tiny">{{ p.children.length }} 个子页面</span>
