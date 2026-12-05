@@ -28,8 +28,10 @@ const emit = defineEmits<{
   activateComment: [commentId: number]
   deactivateComment: []
   draftsChanged: [anchors: TextAnchor[]]
+  activeDraftChanged: [anchor: TextAnchor | null]
   scrollExtent: [bottom: number | null]
   revealCard: [delta: number]
+  requestScrollAlignment: []
 }>()
 const auth = useAuth()
 const comments = ref<Comment[]>(props.comments)
@@ -59,6 +61,12 @@ const activeDraftKey = ref<string | null>(null)
 const autoFocusDraftKey = ref<string | null>(null)
 const activeCardKey = computed(() => activeDraftKey.value
   ?? (props.activeComment ? `comment:${props.activeComment.id}` : null))
+watch(activeDraftKey, (key) => {
+  const anchor = key
+    ? draftAnchors.value.find((item) => draftKey(item) === key)
+    : null
+  emit('activeDraftChanged', anchor ? { ...anchor } : null)
+})
 const showMentionMenu = computed(() => mentionStart.value >= 0 && mentionUsers.value.length > 0)
 const visibleComments = computed(() => comments.value.filter((comment) => props.mode === 'anchor'
   ? comment.anchorStart != null && comment.anchorEnd != null && !!comment.quote
@@ -81,13 +89,12 @@ let layoutObserver: ResizeObserver | undefined
 let layoutFrame = 0
 let layoutRequest = 0
 let activeLayoutPinned = false
-let layoutRestoreProgress = 0
 let layoutRestoreTarget: number | null = null
 let layoutRestoreOffset = 0
-let layoutRestoreReversing = false
-let pinnedPageScrollTop = 0
-/** A card click that lands off-screen asks PageView to reveal the aligned position. */
+/** A click asks PageView to keep the clicked card at its on-screen position as it pins. */
 let revealActiveCard = false
+/** Viewport top of the clicked card before it is pinned to its anchor line. */
+let revealCardTop = 0
 const observedLayouts = new Set<Element>()
 
 function sameAnchor(left: TextAnchor | null, right: TextAnchor | null): boolean {
@@ -123,9 +130,30 @@ function draftKey(anchor: TextAnchor): string {
 function activateCommentCard(event: MouseEvent, commentId: number): void {
   if (props.mode !== 'anchor') return
   const target = event.target
-  if (target instanceof Element && target.closest('.comment-actions, form, textarea, input')) return
+  if (target instanceof Element && target.closest('.comment-actions')) return
+  const cardTop = event.currentTarget instanceof HTMLElement
+    ? event.currentTarget.getBoundingClientRect().top
+    : undefined
+  requestCommentCard(commentId, cardTop)
+}
+
+function activateCommentCardById(commentId: number): void {
+  if (props.mode !== 'anchor') return
+  const card = moduleRoot.value?.querySelector<HTMLElement>(
+    `.comment-module-card[data-comment-id="${commentId}"]`,
+  )
+  requestCommentCard(commentId, card?.getBoundingClientRect().top)
+}
+
+function requestCommentCard(commentId: number, cardTop?: number): void {
   activeDraftKey.value = null
+  // Rebuild the alignment on every explicit click. Reusing a previous "already aligned"
+  // flag can leave the card at its natural track position after the page has been
+  // scrolled to the article end and back.
+  if (cardTop != null) revealCardTop = cardTop
   revealActiveCard = true
+  pinActiveLayout()
+  schedulePositionUpdate()
   emit('activateComment', commentId)
 }
 
@@ -158,18 +186,29 @@ function ensureDraftAnchor(anchor: TextAnchor): void {
   draftAnchors.value.push(anchor)
 }
 
-function activateDraft(anchor: TextAnchor): void {
+function activateDraft(anchor: TextAnchor, reveal = false): void {
   const key = draftKey(anchor)
+  const alreadyAligned = activeDraftKey.value === key
+    && activeLayoutPinned
+    && layoutRestoreOffset <= LAYOUT_EPSILON
+  if (reveal && !alreadyAligned) {
+    const element = moduleRoot.value?.querySelector<HTMLElement>(
+      `.comment-draft-form[data-draft-key="${CSS.escape(key)}"]`,
+    )
+    if (element) revealCardTop = element.getBoundingClientRect().top
+    revealActiveCard = true
+  }
   if (props.activeComment) emit('deactivateComment')
   const previousKey = activeDraftKey.value
   if (previousKey && previousKey !== key && draftHasContent.get(previousKey) === false) {
     const previous = draftAnchors.value.find((item) => draftKey(item) === previousKey)
     if (previous) removeDraftAnchor(previous)
   }
-  const changed = activeDraftKey.value !== key
   activeDraftKey.value = key
-  pinActiveLayout()
-  if (changed) schedulePositionUpdate()
+  if (!alreadyAligned) pinActiveLayout()
+  // Re-clicking the same draft keeps activeDraftKey unchanged, so relying on the
+  // watcher would leave revealActiveCard unconsumed and the page would not move.
+  schedulePositionUpdate()
 }
 
 function onDraftStateChange(anchor: TextAnchor, empty: boolean): void {
@@ -313,15 +352,11 @@ async function updatePositions() {
         layoutRestoreOffset = layoutRestoreTarget
       }
     }
-    layoutRestoreProgress = layoutRestoreTarget === 0
-      ? 1
-      : layoutRestoreOffset / layoutRestoreTarget
     const shift = activeBlock.desiredTop - activeBlock.top + layoutRestoreOffset
     for (const block of blocks) block.top += shift
-    // Keep the natural track height while the active card is lifted. The gap it leaves
-    // is the reset range the scrollbar traverses before the page scrolls again; shrinking
-    // the track here would change the page height and jump the article on click.
-    if (layoutRestoreProgress >= 1 && !layoutRestoreReversing) activeLayoutPinned = false
+    // Keep the natural track height while the active card is lifted. The displaced range
+    // is driven by the page's single scrollbar, so changing the track here would resize
+    // the page under the pointer and make the article jump during reset.
   }
   const naturalBottom = blocks.length
     ? bodyRect.top + naturalCursor - ANCHORED_GAP
@@ -340,18 +375,15 @@ async function updatePositions() {
   if (request === layoutRequest) {
     if (revealActiveCard) {
       revealActiveCard = false
-      const card = bodyElement.querySelector<HTMLElement>('.comment-module-card.comment-active')
+      const card = bodyElement.querySelector<HTMLElement>(
+        '.comment-module-card.comment-active, .comment-draft-form.active',
+      )
       if (card) {
-        const cardRect = card.getBoundingClientRect()
-        const viewTop = container.getBoundingClientRect().top
-        const viewBottom = viewTop + container.clientHeight
-        if (cardRect.top < viewTop + 24 || cardRect.bottom > viewBottom - 24) {
-          // The clicked card aligned off-screen (common when clicking the last card from
-          // the bottom of a long list). Ask PageView to move the page through its own
-          // scroll path instead of writing scrollTop here, so the article, the comment
-          // rail and the scrollbar keep sharing one coordinate/reset state.
-          emit('revealCard', cardRect.top + cardRect.height / 2 - (viewTop + container.clientHeight / 2))
-        }
+        // The pin lifts the clicked card onto its anchor line. Move the page by the
+        // same displacement so the card stays where the user clicked and the article
+        // line slides to it; PageView applies this through its virtual scroll path.
+        const delta = card.getBoundingClientRect().top - revealCardTop
+        if (Math.abs(delta) >= 1) emit('revealCard', delta)
       }
     }
     observeLayout()
@@ -373,25 +405,27 @@ function schedulePositionUpdate() {
 
 function pinActiveLayout(): void {
   activeLayoutPinned = true
-  layoutRestoreProgress = 0
   layoutRestoreTarget = null
   layoutRestoreOffset = 0
-  layoutRestoreReversing = false
-  pinnedPageScrollTop = scrollContainer?.scrollTop ?? 0
+  emit('requestScrollAlignment')
 }
 
 function clearPinnedLayout(): void {
   if (!activeLayoutPinned) return
   activeLayoutPinned = false
-  layoutRestoreProgress = 0
   layoutRestoreTarget = null
   layoutRestoreOffset = 0
-  layoutRestoreReversing = false
+}
+
+/** Last-resort recovery when the page cannot initialize its virtual scroll range. */
+function resetPinnedLayout(): void {
+  clearPinnedLayout()
+  schedulePositionUpdate()
 }
 
 function isLayoutRestorePending(): boolean {
-  return activeLayoutPinned
-    && (layoutRestoreTarget == null || layoutRestoreOffset < layoutRestoreTarget)
+  if (!activeLayoutPinned) return false
+  return layoutRestoreTarget == null || layoutRestoreOffset < layoutRestoreTarget
 }
 
 function hasLayoutRestoreTarget(): boolean {
@@ -406,42 +440,24 @@ function getLayoutRestoreOffset(): number {
   return layoutRestoreOffset
 }
 
-function consumeLayoutScroll(delta: number): number {
-  if (!activeLayoutPinned || layoutRestoreTarget == null || layoutRestoreTarget === 0) return 0
-  const previousOffset = layoutRestoreOffset
-  layoutRestoreOffset = Math.max(0, Math.min(layoutRestoreTarget, previousOffset + delta))
-  if (Math.abs(layoutRestoreTarget - layoutRestoreOffset) < LAYOUT_EPSILON) {
+/**
+ * Sets how much of the stacked card offset has been reset. Zero keeps the active card on
+ * its anchor line; the target restores the natural, non-overlapping card order.
+ */
+function setLayoutRestoreOffset(value: number): void {
+  if (layoutRestoreTarget == null) return
+  layoutRestoreOffset = Math.max(0, Math.min(layoutRestoreTarget, value))
+  // Scrollbar coordinates are pixel based. Snap sub-pixel leftovers to the target;
+  // otherwise the page and the card rail can disagree about whether the reset finished.
+  if (layoutRestoreTarget - layoutRestoreOffset <= 0.5) {
     layoutRestoreOffset = layoutRestoreTarget
+    activeLayoutPinned = false
+    layoutRestoreTarget = null
+    layoutRestoreOffset = 0
+  } else if (layoutRestoreOffset < LAYOUT_EPSILON) {
+    layoutRestoreOffset = 0
   }
-  if (layoutRestoreOffset < LAYOUT_EPSILON) layoutRestoreOffset = 0
-  layoutRestoreProgress = layoutRestoreOffset / layoutRestoreTarget
-  if (layoutRestoreOffset < layoutRestoreTarget) {
-    layoutRestoreReversing = false
-  }
-  if (layoutRestoreProgress >= 1 && !layoutRestoreReversing) activeLayoutPinned = false
   schedulePositionUpdate()
-  return layoutRestoreOffset - previousOffset
-}
-
-function resumeLayoutRestore(): void {
-  if (layoutRestoreTarget == null || layoutRestoreTarget === 0 || layoutRestoreOffset <= 0) return
-  activeLayoutPinned = true
-  layoutRestoreReversing = true
-  pinnedPageScrollTop = scrollContainer?.scrollTop ?? 0
-  schedulePositionUpdate()
-}
-
-function syncPinnedPageScroll(top: number): void {
-  if (activeLayoutPinned) pinnedPageScrollTop = top
-}
-
-function onPageScroll() {
-  if (!isLayoutRestorePending()) return
-  const top = scrollContainer?.scrollTop ?? 0
-  const delta = top - pinnedPageScrollTop
-  if (!delta) return
-  scrollContainer!.scrollTop = pinnedPageScrollTop
-  consumeLayoutScroll(delta)
 }
 
 function observeLayout() {
@@ -471,8 +487,18 @@ watch(() => props.anchorTop, () => schedulePositionUpdate())
 watch(() => props.activeComment, () => {
   if (props.activeComment) {
     activeDraftKey.value = null
+    // The parent assigns a new request object even when the same card is clicked again.
+    // Re-capture its on-screen position here so a stale click setup cannot suppress the
+    // jump after the rail has been scrolled back to the same card.
+    const card = moduleRoot.value?.querySelector<HTMLElement>(
+      `.comment-module-card[data-comment-id="${props.activeComment.id}"]`,
+    )
+    if (card) {
+      revealCardTop = card.getBoundingClientRect().top
+      revealActiveCard = true
+    }
     pinActiveLayout()
-  } else if (!props.anchor) {
+  } else if (!props.anchor && !activeDraftKey.value) {
     clearPinnedLayout()
   }
   schedulePositionUpdate()
@@ -605,7 +631,7 @@ async function beginReply(comment: Comment) {
   mentionStart.value = -1
   mentionUsers.value = []
   await nextTick()
-  textarea.value?.focus()
+  moduleRoot.value?.querySelector<HTMLTextAreaElement>('.comment-reply-form textarea')?.focus()
   schedulePositionUpdate()
 }
 
@@ -656,12 +682,6 @@ async function load() {
 }
 onMounted(() => {
   scrollContainer = moduleRoot.value?.closest('.page-layout')?.querySelector('.page-scroll') ?? null
-  if (scrollContainer) {
-    // The immediate watchers above run during setup, before this container is resolved,
-    // so a pin taken then recorded scrollTop 0. Seed the baseline from the real element.
-    pinnedPageScrollTop = scrollContainer.scrollTop
-  }
-  scrollContainer?.addEventListener('scroll', onPageScroll, { passive: true })
   window.addEventListener('resize', updatePositions)
   const editorBody = scrollContainer?.querySelector('.doc-body')
   if (editorBody) {
@@ -697,16 +717,20 @@ onBeforeUnmount(() => {
   clearTimeout(mentionTimer)
   layoutObserver?.disconnect()
   if (layoutFrame) cancelAnimationFrame(layoutFrame)
-  scrollContainer?.removeEventListener('scroll', onPageScroll)
   window.removeEventListener('resize', updatePositions)
   editorObserver?.disconnect()
 })
 
 async function remove(c: Comment) {
   if (!confirm('删除这条评论？')) return
+  const removingActive = props.activeComment?.id === c.id
   try {
     await api.del(`/comments/${c.id}`)
     await load()
+    if (removingActive) {
+      clearPinnedLayout()
+      emit('deactivateComment')
+    }
   } catch (e) {
     toast(errorMessage(e), 'error')
   }
@@ -736,9 +760,8 @@ defineExpose({
   hasLayoutRestoreTarget,
   getLayoutRestoreDistance,
   getLayoutRestoreOffset,
-  consumeLayoutScroll,
-  resumeLayoutRestore,
-  syncPinnedPageScroll,
+  setLayoutRestoreOffset,
+  resetPinnedLayout,
   refreshPositions: schedulePositionUpdate,
 })
 </script>
@@ -774,7 +797,8 @@ defineExpose({
         <form v-if="editingId === position.comment.id" class="comment-edit-form" @submit.prevent="saveEdit(position.comment)">
           <div class="mention-input-wrap">
             <MentionTextarea v-model="editBody" :mentions="editMentions" :current-user-id="auth.user?.id" :rows="3"
-                             aria-label="编辑评论" @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
+                             aria-label="编辑评论" @focus="activateCommentCardById(position.comment.id)"
+                             @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
             <div v-if="showMentionMenu && mentionTarget === 'edit'" class="mention-menu">
               <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
                 <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
@@ -799,7 +823,8 @@ defineExpose({
             <form v-if="editingId === item.comment.id" class="comment-edit-form" @submit.prevent="saveEdit(item.comment)">
               <div class="mention-input-wrap">
                 <MentionTextarea v-model="editBody" :mentions="editMentions" :current-user-id="auth.user?.id" :rows="2"
-                                 aria-label="编辑回复" @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
+                                 aria-label="编辑回复" @focus="activateCommentCardById(position.comment.id)"
+                                 @input="updateEditMentionSearch" @click="updateEditMentionSearch" @keydown="onBodyKeydown" />
                 <div v-if="showMentionMenu && mentionTarget === 'edit'" class="mention-menu">
                   <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
                     <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
@@ -813,8 +838,10 @@ defineExpose({
         </div>
         <form v-if="mode === 'anchor' && replyingToId != null && threadContains(position.comment, replyingToId)" class="comment-form comment-reply-form" @submit.prevent="submit">
           <div class="mention-input-wrap">
-          <MentionTextarea ref="textarea" v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="2"
-                             :placeholder="`回复 ${replyingTo?.author ?? '评论'}，输入 @ 提及用户`" @input="onNewCommentInput" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
+          <MentionTextarea v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="2"
+                             :placeholder="`回复 ${replyingTo?.author ?? '评论'}，输入 @ 提及用户`"
+                             @focus="activateCommentCardById(position.comment.id)"
+                             @input="onNewCommentInput" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
             <div v-if="showMentionMenu && mentionTarget === 'new'" class="mention-menu">
               <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
                 <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
@@ -828,7 +855,8 @@ defineExpose({
                              :page-id="pageId" :anchor="draft" :active="activeCardKey === draftKey(draft)"
                              :auto-focus="autoFocusDraftKey === draftKey(draft)"
                              :style="{ top: `${draftPositions[draftKey(draft)] ?? 0}px` }"
-                             @activate="activateDraft(draft)" @state-change="onDraftStateChange"
+                             @activate="activateDraft(draft, true)" @state-change="onDraftStateChange"
+                             @select-anchor="emit('selectAnchor', $event)"
                              @created="onDraftCreated" @removed="removeDraftAnchor" />
       <p v-if="!visibleComments.length && !draftAnchors.length && mode === 'anchor'" class="muted pad">还没有选中内容的评论</p>
       <p v-if="!visibleComments.length && mode === 'section'" class="muted pad article-comment-empty">还没有全文评论，写下第一条吧</p>
