@@ -85,6 +85,8 @@ let layoutRestoreTarget: number | null = null
 let layoutRestoreOffset = 0
 let layoutRestoreReversing = false
 let pinnedPageScrollTop = 0
+/** A card click that lands off-screen should bring the page to the aligned card. */
+let revealActiveCard = false
 const observedLayouts = new Set<Element>()
 
 function sameAnchor(left: TextAnchor | null, right: TextAnchor | null): boolean {
@@ -122,6 +124,7 @@ function activateCommentCard(event: MouseEvent, commentId: number): void {
   const target = event.target
   if (target instanceof Element && target.closest('.comment-actions, form, textarea, input')) return
   activeDraftKey.value = null
+  revealActiveCard = true
   emit('activateComment', commentId)
 }
 
@@ -334,8 +337,28 @@ async function updatePositions() {
     : []))
   await nextTick()
   if (request === layoutRequest) {
+    let floorBottom = naturalBottom
+    if (revealActiveCard) {
+      revealActiveCard = false
+      const card = bodyElement.querySelector<HTMLElement>('.comment-module-card.comment-active')
+      if (card) {
+        const cardRect = card.getBoundingClientRect()
+        const viewTop = container.getBoundingClientRect().top
+        const viewBottom = viewTop + container.clientHeight
+        if (cardRect.top < viewTop + 24 || cardRect.bottom > viewBottom - 24) {
+          // The clicked card was aligned off-screen (common when clicking the last card
+          // from the bottom of a long list): scroll the page to the aligned position.
+          const delta = cardRect.top + cardRect.height / 2 - (viewTop + container.clientHeight / 2)
+          const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
+          const before = container.scrollTop
+          container.scrollTop = Math.max(0, Math.min(maxScroll, before + delta))
+          pinnedPageScrollTop = container.scrollTop
+          floorBottom -= container.scrollTop - before
+        }
+      }
+    }
     observeLayout()
-    reportScrollExtent(naturalBottom)
+    reportScrollExtent(floorBottom)
   }
 }
 
