@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { errorMessage } from '../api'
 import { useSpaces } from '../stores/spaces'
 import { toast } from '../utils'
+import { pageLocation } from '../pageLinks'
 import { pickFiles } from '../transfer/files'
 import { planImport, runImport, type ImportPlan, type PlanNode } from '../transfer/importer'
 import Modal from './Modal.vue'
@@ -65,7 +66,7 @@ async function submit() {
     } else {
       emit('close')
     }
-    if (result.firstId != null) router.push({ name: 'page', params: { spaceId: props.spaceId, pageId: result.firstId } })
+    if (result.firstPublicId != null) router.push(pageLocation(result.firstPublicId))
   } catch (e) {
     error.value = `导入失败：${errorMessage(e)}`
   } finally {

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, apiPath, ApiError, errorMessage } from '../api'
 import { anchorScope, sameTextAnchor } from '../commentAnchors'
+import { pageLocation, pageSlug, slugify } from '../pageLinks'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
@@ -20,7 +21,7 @@ import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
 import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '../transfer/exporter'
 
-const props = defineProps<{ spaceId: string; pageId: string }>()
+const props = defineProps<{ pageKey: string }>()
 const spaces = useSpaces()
 const router = useRouter()
 const route = useRoute()
@@ -34,11 +35,27 @@ const MERGE_ATTEMPTS = 3
 const LIVE_SYNC_MS = 1500
 
 const page = ref<PageDetail | null>(null)
+/** Numeric primary key used by the APIs; article URLs only carry {@link props.pageKey}. */
+const pageId = computed(() => page.value?.id ?? null)
 const loadError = ref('')
 const title = ref('')
 const icon = ref('')
 const content = ref('')
 const headings = ref<TocHeading[]>([])
+/** Stable, shareable fragment for each heading (duplicates get -2, -3, …). */
+const headingSlugsByIndex = computed<Map<number, string>>(() => {
+  const used = new Set<string>()
+  const result = new Map<number, string>()
+  for (const heading of headings.value) {
+    const base = slugify(heading.text) || `section-${heading.index + 1}`
+    let slug = base
+    let suffix = 2
+    while (used.has(slug)) slug = `${base}-${suffix++}`
+    used.add(slug)
+    result.set(heading.index, slug)
+  }
+  return result
+})
 const activeHeading = ref(-1)
 const scrollRef = ref<HTMLElement | null>(null)
 const commentRailRef = ref<InstanceType<typeof CommentPanel> | null>(null)
@@ -65,8 +82,13 @@ let flashTimer: ReturnType<typeof setTimeout> | undefined
 const commentAnchors = ref<CommentAnchor[]>([])
 const draftCommentAnchors = ref<TextAnchor[]>([])
 const comments = ref<Comment[]>([])
+// Title drafts are painted by the title overlay, not the body editor. Keep the original
+// array index so negative ids still map back to draftCommentAnchors on click.
 const draftCommentMarks = computed<CommentAnchor[]>(() =>
-  draftCommentAnchors.value.map((anchor, index) => ({ ...anchor, id: -(index + 1) })),
+  draftCommentAnchors.value
+    .map((anchor, index) => ({ anchor, index }))
+    .filter(({ anchor }) => anchorScope(anchor) !== 'title')
+    .map(({ anchor, index }) => ({ ...anchor, id: -(index + 1) })),
 )
 const bodyCommentAnchors = computed(() => [...commentAnchors.value, ...draftCommentMarks.value])
 const selectionAnchor = ref<TextAnchor | null>(null)
@@ -90,6 +112,9 @@ const titleCommentRects = ref<{ id: number; top: number; left: number; width: nu
 const titleCommentBubble = ref<{ top: number; left: number; start: number; end: number } | null>(null)
 let titleCommentRange: { start: number; end: number } | null = null
 let titleVisualFrame = 0
+/** Cached hidden mirror used to measure title caret/selection boxes. */
+let titleMirrorEl: HTMLDivElement | null = null
+let titleMirrorText: Text | null = null
 /** Bumped to remount the editor at a new collaborative version after a reset. */
 const editorKey = ref(0)
 /** Overflow menu: favourite, copy link, import/export. Keeps the header to a few icons. */
@@ -97,7 +122,7 @@ const moreMenuOpen = ref(false)
 const moreMenu = ref<HTMLElement | null>(null)
 const importOpen = ref(false)
 const exporting = ref(false)
-const hasChildren = computed(() => spaces.pages.some((p) => p.parentId === Number(props.pageId)))
+const hasChildren = computed(() => pageId.value != null && spaces.pages.some((p) => p.parentId === pageId.value))
 const commentCount = computed(() => comments.value.length)
 
 /** Everyone whose open tab is currently heartbeating this page (including this user). */
@@ -240,8 +265,10 @@ function cursorKey(cursor: CursorPosition | null): string {
  */
 async function heartbeat() {
   if (document.visibilityState !== 'visible') return
+  const id = pageId.value
+  if (id == null) return
   try {
-    const data = await api.post<{ readers: PageReader[] }>(`/pages/${props.pageId}/presence`, { cursor: currentCursor })
+    const data = await api.post<{ readers: PageReader[] }>(`/pages/${id}/presence`, { cursor: currentCursor })
     readers.value = data.readers
   } catch {
     // Ignore: the next beat retries.
@@ -272,10 +299,12 @@ function onCursor(cursor: CursorPosition | null) {
 async function sendCursor(cursor: CursorPosition | null) {
   const key = cursorKey(cursor)
   if (key === lastCursorKey) return
+  const id = pageId.value
+  if (id == null) return
   lastCursorKey = key
   lastCursorAt = Date.now()
   try {
-    const data = await api.post<{ readers: PageReader[] }>(`/pages/${props.pageId}/presence`, { cursor })
+    const data = await api.post<{ readers: PageReader[] }>(`/pages/${id}/presence`, { cursor })
     if (data.readers) readers.value = data.readers
   } catch {
     lastCursorKey = '' // retry with the next selection change or heartbeat
@@ -368,6 +397,8 @@ function onTitleBlur() {
   titlePointerDrag = null
   titleCommentBubble.value = null
   scheduleTitleVisuals()
+  // Keep the cosmetic slug in the address bar in sync once the title edit settles.
+  if (page.value) canonicalizePageUrl({ ...page.value, title: title.value })
   // Moving into the article lets the editor announce its own caret; clearing here could race
   // with that update and leave readers without a cursor until the next movement.
   window.setTimeout(() => {
@@ -402,7 +433,8 @@ function onVisibilityChange() {
 function stopPresence() {
   clearInterval(presenceTimer)
   presenceTimer = undefined
-  void api.del<{ ok: boolean }>(`/pages/${props.pageId}/presence`).catch(() => {})
+  const id = pageId.value
+  if (id != null) void api.del<{ ok: boolean }>(`/pages/${id}/presence`).catch(() => {})
 }
 
 interface PageState {
@@ -600,7 +632,7 @@ function caretRectAt(root: Element, offset: number): DOMRect | null {
 function titleMirror(textarea: HTMLTextAreaElement): HTMLDivElement {
   const style = getComputedStyle(textarea)
   const rect = textarea.getBoundingClientRect()
-  const mirror = document.createElement('div')
+  const mirror = titleMirrorEl ?? (titleMirrorEl = document.createElement('div'))
   mirror.setAttribute('aria-hidden', 'true')
   Object.assign(mirror.style, {
     position: 'fixed',
@@ -636,8 +668,15 @@ function titleMirror(textarea: HTMLTextAreaElement): HTMLDivElement {
     pointerEvents: 'none',
     zIndex: '-1',
   })
-  mirror.appendChild(document.createTextNode(textarea.value))
-  document.body.appendChild(mirror)
+  // Reuse one text node and one mirror element across calls; cursor/comment measurement
+  // runs per animation frame, so creating and removing them each time forced repeated layout.
+  const text = titleMirrorText ?? (titleMirrorText = document.createTextNode(''))
+  if (text.data !== textarea.value) text.data = textarea.value
+  if (text.parentNode !== mirror) {
+    mirror.textContent = ''
+    mirror.appendChild(text)
+  }
+  if (!mirror.isConnected) document.body.appendChild(mirror)
   return mirror
 }
 
@@ -651,35 +690,31 @@ function measureTitle(head: number, anchor: number | null): { caret: DOMRect; li
   const headAt = Math.max(0, Math.min(head, value.length))
   const anchorAt = anchor == null ? null : Math.max(0, Math.min(anchor, value.length))
   const mirror = titleMirror(textarea)
-  try {
-    const text = mirror.firstChild
-    if (!(text instanceof Text)) return null
-    const caretRange = document.createRange()
-    caretRange.setStart(text, headAt)
-    caretRange.collapse(true)
-    let caret = caretRange.getBoundingClientRect()
-    if (!caret.width && !caret.height) {
-      // An empty title has no text box; use the content origin inside the textarea padding.
-      const style = getComputedStyle(textarea)
-      const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.35
-      caret = new DOMRect(
-        box.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
-        box.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop),
-        0,
-        height,
-      )
-    }
-    const lines: DOMRect[] = []
-    if (anchorAt != null && anchorAt !== headAt) {
-      const range = document.createRange()
-      range.setStart(text, Math.min(headAt, anchorAt))
-      range.setEnd(text, Math.max(headAt, anchorAt))
-      lines.push(...Array.from(range.getClientRects()))
-    }
-    return { caret, lines }
-  } finally {
-    mirror.remove()
+  const text = mirror.firstChild
+  if (!(text instanceof Text)) return null
+  const caretRange = document.createRange()
+  caretRange.setStart(text, headAt)
+  caretRange.collapse(true)
+  let caret = caretRange.getBoundingClientRect()
+  if (!caret.width && !caret.height) {
+    // An empty title has no text box; use the content origin inside the textarea padding.
+    const style = getComputedStyle(textarea)
+    const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.35
+    caret = new DOMRect(
+      box.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft),
+      box.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop),
+      0,
+      height,
+    )
   }
+  const lines: DOMRect[] = []
+  if (anchorAt != null && anchorAt !== headAt) {
+    const range = document.createRange()
+    range.setStart(text, Math.min(headAt, anchorAt))
+    range.setEnd(text, Math.max(headAt, anchorAt))
+    lines.push(...Array.from(range.getClientRects()))
+  }
+  return { caret, lines }
 }
 
 function resolveTitleAnchor(anchor: TextAnchor): { start: number; end: number } | null {
@@ -949,9 +984,12 @@ function updateCursorMarks() {
 
 watch(readers, scheduleCursorMarks, { deep: true })
 // A remote title cursor is relative to the title text; re-measure when the local title changes.
+// A wrapped title also shifts the body down, so anchored comment cards and the scrollbar follow.
 watch(title, () => {
   scheduleCursorMarks()
   scheduleTitleVisuals()
+  schedulePageScrollbarUpdate()
+  commentRailRef.value?.refreshPositions()
 })
 // Opening a side panel narrows the article; caret overlays must follow.
 watch(panel, () => nextTick().then(() => {
@@ -1015,7 +1053,7 @@ function markLiveEditor(name: string) {
 /** One SSE connection per open article; EventSource reconnects on its own after a drop. */
 function connectLive() {
   liveSource?.close()
-  const source = new EventSource(apiPath(`/pages/${props.pageId}/live?clientId=${encodeURIComponent(liveClientId)}`))
+  const source = new EventSource(apiPath(`/pages/${pageId.value}/live?clientId=${encodeURIComponent(liveClientId)}`))
   liveSource = source
   source.onopen = () => {
     liveConnected = true
@@ -1121,12 +1159,12 @@ function applyRemoteMeta(remoteTitle?: string, remoteIcon?: string, fromClientId
     document.activeElement.classList.contains('doc-title-input')
   if (remoteTitle != null && remoteTitle !== title.value && !editingTitle && fromClientId !== liveClientId) {
     title.value = remoteTitle
-    spaces.patchPage(Number(props.pageId), { title: remoteTitle })
+    spaces.patchPage(pageId.value!, { title: remoteTitle })
     document.title = `${remoteTitle || '无标题'} · 知序`
   }
   if (remoteIcon != null && remoteIcon !== icon.value) {
     icon.value = remoteIcon
-    spaces.patchPage(Number(props.pageId), { icon: remoteIcon })
+    spaces.patchPage(pageId.value!, { icon: remoteIcon })
   }
 }
 
@@ -1144,7 +1182,7 @@ async function sendDraft() {
   if (!canEdit.value || !page.value) return
   lastDraftAt = Date.now()
   try {
-    await api.post(`/pages/${props.pageId}/draft`, {
+    await api.post(`/pages/${pageId.value}/draft`, {
       clientId: liveClientId,
       content: content.value,
       title: title.value.trim(),
@@ -1179,7 +1217,7 @@ async function syncFromServer(force = false) {
   }
   syncing = true
   try {
-    const state = await api.get<PageState>(`/pages/${props.pageId}/state?revision=${page.value.revision}`)
+    const state = await api.get<PageState>(`/pages/${pageId.value}/state?revision=${page.value.revision}`)
     if (state.readers) readers.value = state.readers
     if (!state.changed || !page.value || state.revision <= page.value.revision) return
     if (status.value !== 'saved') return
@@ -1217,12 +1255,12 @@ async function applyRemoteBody(remoteContent: string, remoteTitle: string, remot
   }
   if (remoteTitle !== title.value) {
     title.value = remoteTitle
-    spaces.patchPage(Number(props.pageId), { title: remoteTitle })
+    spaces.patchPage(pageId.value!, { title: remoteTitle })
     document.title = `${remoteTitle || '无标题'} · 知序`
   }
   if (remoteIcon !== icon.value) {
     icon.value = remoteIcon
-    spaces.patchPage(Number(props.pageId), { icon: remoteIcon })
+    spaces.patchPage(pageId.value!, { icon: remoteIcon })
   }
 }
 
@@ -1246,7 +1284,7 @@ async function syncCollab(attempt = 0): Promise<void> {
       steps: unknown[]
       clientIds: string[]
       reset: boolean
-    }>(`/pages/${props.pageId}/collab/state?version=${editor.collabVersionNow()}`)
+    }>(`/pages/${pageId.value}/collab/state?version=${editor.collabVersionNow()}`)
     if (state.reset) {
       await resetCollab()
       return
@@ -1293,7 +1331,7 @@ async function saveMetaNow(): Promise<void> {
   if (!page.value || !canEdit.value) return
   const value = title.value.trim()
   try {
-    const saved = await api.post<{ revision: number; updatedAt?: string }>(`/pages/${props.pageId}/collab/meta`, {
+    const saved = await api.post<{ revision: number; updatedAt?: string }>(`/pages/${pageId.value}/collab/meta`, {
       clientId: liveClientId,
       title: value,
       icon: icon.value,
@@ -1320,7 +1358,8 @@ function rememberDraftComment(anchor: TextAnchor) {
 }
 
 function refreshDraftCommentAnchors() {
-  draftCommentAnchors.value = listCommentDrafts(Number(props.pageId)).map((item) => item.anchor)
+  if (pageId.value == null) return
+  draftCommentAnchors.value = listCommentDrafts(pageId.value).map((item) => item.anchor)
   scheduleTitleVisuals()
 }
 
@@ -1484,12 +1523,16 @@ let dirtySince: number | null = null
 
 async function load() {
   try {
-    const data = await api.get<{ page: PageDetail }>(`/pages/${props.pageId}`)
-    if (String(data.page.spaceId) !== props.spaceId) {
-      router.replace({ name: 'page', params: { spaceId: data.page.spaceId, pageId: data.page.id } })
+    const data = await api.get<{ page: PageDetail }>(`/pages/by-key/${encodeURIComponent(props.pageKey)}`)
+    // Legacy numeric links and stale bookmarks are upgraded to the opaque token in place;
+    // the keyed RouterView remounts and reloads by the canonical key.
+    if (props.pageKey !== data.page.publicId) {
+      await router.replace({ name: 'page', params: pageRouteParamsFor(data.page), query: route.query, hash: route.hash })
       return
     }
     page.value = data.page
+    // The canonical URL has no space segment; the sidebar follows the loaded page.
+    spaces.pageSpaceId = data.page.spaceId
     title.value = data.page.title
     icon.value = data.page.icon
     content.value = data.page.content
@@ -1499,18 +1542,20 @@ async function load() {
     commentAnchors.value = []
     refreshDraftCommentAnchors()
     try {
-      const commentsData = await api.get<{ comments: Comment[] }>(`/pages/${props.pageId}/comments`)
+      const commentsData = await api.get<{ comments: Comment[] }>(`/pages/${data.page.id}/comments`)
       onCommentsLoaded(commentsData.comments)
     } catch (e) {
       toast(errorMessage(e), 'error')
     }
     status.value = 'saved'
     document.title = `${data.page.title || '无标题'} · 知序`
+    canonicalizePageUrl(data.page)
     activeHeading.value = -1
     await nextTick()
     updateScrollState()
     updatePageScrollbar()
     scheduleCursorMarks()
+    revealHeadingFromRoute()
     void revealMentionFromRoute()
     void revealCommentFromRoute()
     connectLive()
@@ -1519,24 +1564,50 @@ async function load() {
   }
 }
 
-/** Drops the one-shot ?mention= marker without reloading the page. */
-function clearMentionQuery() {
-  if (!('mention' in route.query)) return
+/** Parameters for the canonical article URL, including its readable slug. */
+function pageRouteParamsFor(page: PageDetail): Record<string, string> {
+  const params: Record<string, string> = { key: page.publicId }
+  const slug = pageSlug(page.title)
+  if (slug) params.slug = slug
+  return params
+}
+
+/** Parameters for the canonical article URL, including its readable slug. */
+function pageRouteParams(): Record<string, string> {
+  const params: Record<string, string> = { key: page.value?.publicId ?? props.pageKey }
+  const slug = pageSlug(page.value?.title ?? title.value)
+  if (slug) params.slug = slug
+  return params
+}
+
+/** Adds/refreshes the cosmetic slug without reloading the page. */
+function canonicalizePageUrl(page: PageDetail) {
+  const slug = pageSlug(page.title)
+  const currentKey = typeof route.params.key === 'string' ? route.params.key : ''
+  const current = typeof route.params.slug === 'string' ? route.params.slug : ''
+  if (currentKey === page.publicId && current === slug) return
+  void router.replace({ name: 'page', params: pageRouteParamsFor(page), query: route.query, hash: route.hash })
+}
+
+/** Drops the transient ?reveal= nonce while keeping the shareable comment/mention marker. */
+function stripRevealQuery() {
+  if (!('reveal' in route.query)) return
   const query = { ...route.query }
-  delete query.mention
-  void router.replace({ name: 'page', params: { spaceId: props.spaceId, pageId: props.pageId }, query })
+  delete query.reveal
+  void router.replace({ name: 'page', params: pageRouteParams(), query, hash: route.hash })
 }
 
 /**
  * A notification link lands here with ?mention=<occurrence>. Wait for the editor to mount
  * (it is created in the child after the page data arrives), then scroll to the Nth mention
  * of the signed-in user and pulse it. If the passage was removed meanwhile, keep the page.
+ * The marker stays in the URL so the link can be reloaded or shared.
  */
 async function revealMentionFromRoute() {
   const raw = route.query.mention
   if (typeof raw !== 'string') return
   const occurrence = Number(raw)
-  clearMentionQuery()
+  stripRevealQuery()
   if (!Number.isInteger(occurrence) || occurrence < 0 || !auth.user) return
   for (let attempt = 0; attempt < 25; attempt++) {
     if (editorRef.value?.revealMention(auth.user.id, occurrence)) return
@@ -1548,14 +1619,6 @@ async function revealMentionFromRoute() {
 watch(() => route.query.mention, () => {
   if (page.value) void revealMentionFromRoute()
 })
-
-/** Drops the one-shot ?comment= marker without reloading the page. */
-function clearCommentQuery() {
-  if (!('comment' in route.query)) return
-  const query = { ...route.query }
-  delete query.comment
-  void router.replace({ name: 'page', params: { spaceId: props.spaceId, pageId: props.pageId }, query })
-}
 
 function findComment(items: Comment[], id: number): Comment | null {
   for (const comment of items) {
@@ -1575,7 +1638,7 @@ async function revealCommentFromRoute() {
   const raw = route.query.comment
   if (typeof raw !== 'string') return
   const commentId = Number(raw)
-  clearCommentQuery()
+  stripRevealQuery()
   if (!Number.isInteger(commentId) || commentId < 1) return
   const target = findComment(comments.value, commentId)
   if (target && target.anchorStart != null && target.anchorEnd != null && target.quote) panel.value = 'comments'
@@ -1599,6 +1662,13 @@ async function revealCommentFromRoute() {
 
 watch(() => route.query.comment, () => {
   if (page.value) void revealCommentFromRoute()
+})
+// Clicking the same notification again keeps the same article URL, so a changing nonce is
+// what tells the open page to reveal the target a second time.
+watch(() => route.query.reveal, (nonce) => {
+  if (!nonce || !page.value) return
+  void revealMentionFromRoute()
+  void revealCommentFromRoute()
 })
 
 function schedule() {
@@ -1648,7 +1718,7 @@ async function performSave(): Promise<void> {
         revision: page.value!.revision,
       }
       try {
-        const res = await api.put<{ revision: number; updatedAt: string }>(`/pages/${props.pageId}`, body)
+        const res = await api.put<{ revision: number; updatedAt: string }>(`/pages/${pageId.value}`, body)
         page.value!.revision = res.revision
         page.value!.updatedAt = res.updatedAt
         baseTitle = body.title
@@ -1682,7 +1752,7 @@ async function performSave(): Promise<void> {
  */
 async function rebaseOntoLatest(): Promise<boolean> {
   try {
-    const data = await api.get<{ page: PageDetail }>(`/pages/${props.pageId}`)
+    const data = await api.get<{ page: PageDetail }>(`/pages/${pageId.value}`)
     const localContent = content.value
     const localTitle = title.value.trim()
     const merged = mergeArticle(baseContent, localContent, data.page.content)
@@ -1692,7 +1762,7 @@ async function rebaseOntoLatest(): Promise<boolean> {
     if (merged.content !== content.value) content.value = merged.content
     if (mergedTitle !== title.value) {
       title.value = mergedTitle
-      spaces.patchPage(Number(props.pageId), { title: mergedTitle })
+      spaces.patchPage(pageId.value!, { title: mergedTitle })
     }
     // The next attempt assumes the fetched revision and its body as the merge base.
     baseContent = data.page.content
@@ -1707,7 +1777,7 @@ async function rebaseOntoLatest(): Promise<boolean> {
 function onTitle(e: Event) {
   title.value = (e.target as HTMLTextAreaElement).value.replace(/\n/g, '')
   titleCommentRange = null
-  spaces.patchPage(Number(props.pageId), { title: title.value.trim() })
+  spaces.patchPage(pageId.value!, { title: title.value.trim() })
   scheduleCursorMarks()
   emitTitleCursor()
   if (collabMode.value) {
@@ -1731,7 +1801,7 @@ function onTitleKey(e: KeyboardEvent) {
 function chooseIcon(value: string) {
   icon.value = value
   iconPicker.value = false
-  spaces.patchPage(Number(props.pageId), { icon: value })
+  spaces.patchPage(pageId.value!, { icon: value })
   if (collabMode.value) {
     queueMetaSave()
     return
@@ -2105,7 +2175,25 @@ function showPageScrollbar() {
   }, 900)
 }
 
-async function jumpToHeading(index: number) {
+function currentHashSlug(): string {
+  const raw = route.hash.startsWith('#') ? route.hash.slice(1) : route.hash
+  if (!raw) return ''
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function headingIndexForSlug(slug: string): number {
+  if (!slug) return -1
+  for (const [index, candidate] of headingSlugsByIndex.value) {
+    if (candidate === slug) return index
+  }
+  return -1
+}
+
+async function scrollToHeading(index: number) {
   activeHeading.value = index
   editorRef.value?.revealHeading(index)
   await nextTick()
@@ -2117,6 +2205,25 @@ async function jumpToHeading(index: number) {
   target.scrollIntoView({ behavior: 'smooth', block: 'start' })
   flashHeading(target)
 }
+
+/** Jumping from the TOC writes a shareable `#heading-slug` and pushes a history entry. */
+function jumpToHeading(index: number) {
+  const slug = headingSlugsByIndex.value.get(index) ?? ''
+  if (!slug || currentHashSlug() === slug) {
+    void scrollToHeading(index)
+    return
+  }
+  void router.push({ name: 'page', params: pageRouteParams(), query: route.query, hash: `#${slug}` })
+}
+
+function revealHeadingFromRoute() {
+  const index = headingIndexForSlug(currentHashSlug())
+  if (index >= 0) void scrollToHeading(index)
+}
+
+watch(() => route.hash, () => {
+  if (page.value) revealHeadingFromRoute()
+})
 
 /**
  * Briefly tints the target heading so the eye lands on the right one after a jump.
@@ -2174,8 +2281,8 @@ async function toggleFavorite() {
   if (!page.value) return
   try {
     const res = page.value.favorite
-      ? await api.del<{ favorite: boolean }>(`/pages/${props.pageId}/favorite`)
-      : await api.put<{ favorite: boolean }>(`/pages/${props.pageId}/favorite`)
+      ? await api.del<{ favorite: boolean }>(`/pages/${pageId.value}/favorite`)
+      : await api.put<{ favorite: boolean }>(`/pages/${pageId.value}/favorite`)
     page.value.favorite = res.favorite
     toast(res.favorite ? '已收藏' : '已取消收藏')
   } catch (e) {
@@ -2190,12 +2297,15 @@ async function onRestored() {
   editorKey.value++
   await nextTick()
   void syncCollab()
-  await spaces.loadTree(Number(props.spaceId))
+  if (page.value) await spaces.loadTree(page.value.spaceId)
   toast('已恢复到该版本')
 }
 
 function copyLink() {
-  navigator.clipboard?.writeText(location.href).then(() => toast('链接已复制'), () => toast('复制失败', 'error'))
+  // Copy the canonical article URL (readable slug, no transient query markers).
+  const href = router.resolve({ name: 'page', params: pageRouteParams() }).href
+  const url = new URL(href, location.href).href
+  navigator.clipboard?.writeText(url).then(() => toast('链接已复制'), () => toast('复制失败', 'error'))
 }
 
 function beforeUnload(e: BeforeUnloadEvent) {
@@ -2209,7 +2319,9 @@ function beforeUnload(e: BeforeUnloadEvent) {
 function onPageHide() {
   if (collabMode.value) void editorRef.value?.flushCollab()
   else if (status.value === 'dirty' || status.value === 'error') void save()
-  fetch(apiPath(`/pages/${props.pageId}/presence`), {
+  const id = pageId.value
+  if (id == null) return
+  fetch(apiPath(`/pages/${id}/presence`), {
     method: 'DELETE',
     credentials: 'include',
     keepalive: true,
@@ -2263,6 +2375,9 @@ onBeforeUnmount(() => {
   if (virtualModeFrame) cancelAnimationFrame(virtualModeFrame)
   if (cursorFrame) cancelAnimationFrame(cursorFrame)
   if (titleVisualFrame) cancelAnimationFrame(titleVisualFrame)
+  titleMirrorEl?.remove()
+  titleMirrorEl = null
+  titleMirrorText = null
   document.title = '知序 · 团队知识库'
 })
 onBeforeRouteLeave(async () => {
@@ -2283,7 +2398,7 @@ onBeforeRouteLeave(async () => {
           </RouterLink>
           <template v-for="a in page.ancestors" :key="a.id">
             <span class="crumb-sep" aria-hidden="true">/</span>
-            <RouterLink class="crumb ellipsis" :to="{ name: 'page', params: { spaceId: page.spaceId, pageId: a.id } }">{{ a.title || '无标题' }}</RouterLink>
+            <RouterLink class="crumb ellipsis" :to="pageLocation(a.publicId, a.title)">{{ a.title || '无标题' }}</RouterLink>
           </template>
           <span class="crumb-sep" aria-hidden="true">/</span>
           <span class="crumb-current ellipsis" :title="title || '无标题'">{{ title || '无标题' }}</span>

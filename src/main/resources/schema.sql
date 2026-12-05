@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS space_members(
 -- deletes a subtree explicitly instead.
 CREATE TABLE IF NOT EXISTS pages(
   id INT AUTO_INCREMENT PRIMARY KEY,
+  public_id VARCHAR(24) NOT NULL UNIQUE,
   space_id INT NOT NULL,
   parent_id INT NULL,
   title VARCHAR(240) NOT NULL DEFAULT '',

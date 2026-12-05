@@ -136,6 +136,13 @@ function removeDraftAnchor(anchor: TextAnchor): void {
   schedulePositionUpdate()
 }
 
+/** Drop drafts the user never typed into once their selection is cleared. */
+function removeEmptyDrafts(): void {
+  for (const anchor of [...draftAnchors.value]) {
+    if (draftHasContent.get(draftKey(anchor)) === false) removeDraftAnchor(anchor)
+  }
+}
+
 function ensureDraftAnchor(anchor: TextAnchor): void {
   const index = draftAnchors.value.findIndex((item) => sameAnchor(item, anchor))
   if (index >= 0) {
@@ -461,6 +468,7 @@ watch(() => props.anchor, (anchor) => {
   } else {
     activeDraftKey.value = null
     if (!props.activeComment) clearPinnedLayout()
+    removeEmptyDrafts()
   }
   schedulePositionUpdate()
 }, { immediate: true })
@@ -549,7 +557,7 @@ function onBodyKeydown(event: KeyboardEvent) {
     event.preventDefault()
     if (mentionTarget.value === 'new') void submit()
     else {
-      const comment = comments.value.find((item) => item.id === editingId.value)
+      const comment = editingId.value == null ? null : findComment(comments.value, editingId.value)
       if (comment) void saveEdit(comment)
     }
   }
@@ -625,6 +633,11 @@ async function load() {
 }
 onMounted(() => {
   scrollContainer = moduleRoot.value?.closest('.page-layout')?.querySelector('.page-scroll') ?? null
+  if (scrollContainer) {
+    // The immediate watchers above run during setup, before this container is resolved,
+    // so a pin taken then recorded scrollTop 0. Seed the baseline from the real element.
+    pinnedPageScrollTop = scrollContainer.scrollTop
+  }
   scrollContainer?.addEventListener('scroll', onPageScroll, { passive: true })
   window.addEventListener('resize', updatePositions)
   const editorBody = scrollContainer?.querySelector('.doc-body')
@@ -703,6 +716,7 @@ defineExpose({
   consumeLayoutScroll,
   resumeLayoutRestore,
   syncPinnedPageScroll,
+  refreshPositions: schedulePositionUpdate,
 })
 </script>
 

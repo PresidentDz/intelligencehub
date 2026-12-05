@@ -12,7 +12,28 @@ const router = createRouter({
         { path: '', name: 'home', component: () => import('./views/HomeView.vue') },
         { path: 'profile', name: 'profile', component: () => import('./views/ProfileView.vue') },
         { path: 'spaces/:spaceId(\\d+)', name: 'space', component: () => import('./views/SpaceHome.vue'), props: true },
-        { path: 'spaces/:spaceId(\\d+)/pages/:pageId(\\d+)', name: 'page', component: () => import('./views/PageView.vue'), props: true },
+        // Canonical article address. The key is an opaque token (legacy numeric ids still
+        // resolve); the slug is decorative and ignored when looking the page up.
+        {
+          path: 'pages/:key([0-9A-Za-z]{1,24})/:slug?',
+          name: 'page',
+          component: () => import('./views/PageView.vue'),
+          props: (route) => ({ pageKey: String(route.params.key) }),
+        },
+        // Older links carried the space in the path; keep them working and strip the redundancy.
+        {
+          path: 'spaces/:spaceId(\\d+)/pages/:pageId(\\d+)/:slug?',
+          name: 'legacy-page',
+          redirect: (to) => ({
+            name: 'page',
+            params: {
+              key: String(to.params.pageId),
+              ...(typeof to.params.slug === 'string' && to.params.slug ? { slug: to.params.slug } : {}),
+            },
+            query: to.query,
+            hash: to.hash,
+          }),
+        },
         { path: 'spaces/:spaceId(\\d+)/settings', name: 'space-settings', component: () => import('./views/SpaceSettings.vue'), props: true },
         { path: 'admin', name: 'admin', component: () => import('./views/AdminView.vue'), meta: { admin: true } },
       ],

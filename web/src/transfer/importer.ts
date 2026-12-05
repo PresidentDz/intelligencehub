@@ -89,8 +89,8 @@ interface ImportPage {
 
 export interface ImportResult {
   count: number
-  /** Id of the first created top-level page, to open after the import. */
-  firstId: number | null
+  /** Opaque key of the first created top-level page, to open after the import. */
+  firstPublicId: string | null
   /** Local images that were referenced but not found among the picked files. */
   missingImages: string[]
 }
@@ -126,21 +126,21 @@ export async function runImport(spaceId: number, parentId: number | null, plan: 
   for (const node of plan.nodes) pages.push(await convert(node))
 
   let created = 0
-  let firstId: number | null = null
+  let firstPublicId: string | null = null
   async function send(parent: number | null, list: ImportPage[]) {
     for (const batch of batches(list)) {
       // A subtree too large for one request is created level by level instead.
       const split = batch.length === 1 && (size(batch[0]) > MAX_REQUEST_BYTES || count(batch[0]) > MAX_REQUEST_PAGES)
       const body = split ? [{ ...batch[0], children: [] }] : batch
-      const res = await api.post<{ ids: number[]; count: number }>(`/spaces/${spaceId}/import`, { parentId: parent, pages: body })
+      const res = await api.post<{ ids: number[]; count: number; firstPublicId?: string }>(`/spaces/${spaceId}/import`, { parentId: parent, pages: body })
       created += res.count
-      firstId ??= res.ids[0] ?? null
+      firstPublicId ??= res.firstPublicId ?? null
       onProgress(`正在创建页面 ${created}/${plan.pageCount}`)
       if (split) await send(res.ids[0], batch[0].children)
     }
   }
   await send(parentId, pages)
-  return { count: created, firstId, missingImages: [...missing] }
+  return { count: created, firstPublicId, missingImages: [...missing] }
 }
 
 const encoder = new TextEncoder()
