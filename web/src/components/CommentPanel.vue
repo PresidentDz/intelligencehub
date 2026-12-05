@@ -69,7 +69,7 @@ const visibleCommentCount = computed(() => visibleComments.value.reduce((total, 
 const replyingTo = computed(() => replyingToId.value == null ? null : findComment(comments.value, replyingToId.value))
 const ANCHORED_GAP = 8
 const SAME_LINE_TOLERANCE = 4
-const TRACK_BOTTOM_PADDING = 28
+const TRACK_BOTTOM_PADDING = 52
 const LAYOUT_EPSILON = 1e-6
 const draftHasContent = new Map<string, boolean>()
 let mentionTimer: ReturnType<typeof setTimeout> | undefined
