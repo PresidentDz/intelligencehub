@@ -67,7 +67,7 @@ function threadCount(comment: Comment): number {
 }
 const visibleCommentCount = computed(() => visibleComments.value.reduce((total, comment) => total + threadCount(comment), 0))
 const replyingTo = computed(() => replyingToId.value == null ? null : findComment(comments.value, replyingToId.value))
-const ANCHORED_GAP = 8
+const ANCHORED_GAP = 16
 const SAME_LINE_TOLERANCE = 4
 const TRACK_BOTTOM_PADDING = 52
 const LAYOUT_EPSILON = 1e-6
