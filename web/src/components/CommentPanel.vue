@@ -29,6 +29,7 @@ const emit = defineEmits<{
   deactivateComment: []
   draftsChanged: [anchors: TextAnchor[]]
   scrollExtent: [bottom: number | null]
+  revealCard: [delta: number]
 }>()
 const auth = useAuth()
 const comments = ref<Comment[]>(props.comments)
@@ -85,7 +86,7 @@ let layoutRestoreTarget: number | null = null
 let layoutRestoreOffset = 0
 let layoutRestoreReversing = false
 let pinnedPageScrollTop = 0
-/** A card click that lands off-screen should bring the page to the aligned card. */
+/** A card click that lands off-screen asks PageView to reveal the aligned position. */
 let revealActiveCard = false
 const observedLayouts = new Set<Element>()
 
@@ -337,7 +338,6 @@ async function updatePositions() {
     : []))
   await nextTick()
   if (request === layoutRequest) {
-    let floorBottom = naturalBottom
     if (revealActiveCard) {
       revealActiveCard = false
       const card = bodyElement.querySelector<HTMLElement>('.comment-module-card.comment-active')
@@ -346,19 +346,16 @@ async function updatePositions() {
         const viewTop = container.getBoundingClientRect().top
         const viewBottom = viewTop + container.clientHeight
         if (cardRect.top < viewTop + 24 || cardRect.bottom > viewBottom - 24) {
-          // The clicked card was aligned off-screen (common when clicking the last card
-          // from the bottom of a long list): scroll the page to the aligned position.
-          const delta = cardRect.top + cardRect.height / 2 - (viewTop + container.clientHeight / 2)
-          const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
-          const before = container.scrollTop
-          container.scrollTop = Math.max(0, Math.min(maxScroll, before + delta))
-          pinnedPageScrollTop = container.scrollTop
-          floorBottom -= container.scrollTop - before
+          // The clicked card aligned off-screen (common when clicking the last card from
+          // the bottom of a long list). Ask PageView to move the page through its own
+          // scroll path instead of writing scrollTop here, so the article, the comment
+          // rail and the scrollbar keep sharing one coordinate/reset state.
+          emit('revealCard', cardRect.top + cardRect.height / 2 - (viewTop + container.clientHeight / 2))
         }
       }
     }
     observeLayout()
-    reportScrollExtent(floorBottom)
+    reportScrollExtent(naturalBottom)
   }
 }
 
