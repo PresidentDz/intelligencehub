@@ -24,6 +24,7 @@ const emit = defineEmits<{
   removed: [anchor: TextAnchor]
   stateChange: [anchor: TextAnchor, empty: boolean]
   activate: []
+  selectAnchor: [anchor: TextAnchor]
 }>()
 
 const auth = useAuth()
@@ -186,7 +187,8 @@ onBeforeUnmount(() => {
     <div class="comment-draft-head">
       <div class="comment-draft-quote">
         <span class="comment-draft-label">评论选中内容</span>
-        <p class="comment-quote active">“{{ anchor.quote }}”</p>
+        <button class="comment-quote active" type="button" title="定位到被评论内容"
+                aria-label="定位到被评论内容" @click="emit('selectAnchor', anchor)">“{{ anchor.quote }}”</button>
       </div>
       <button class="icon-btn comment-draft-remove" type="button" title="移除未发送评论" aria-label="移除未发送评论" @click="discard">
         <AppIcon name="close" :size="14" />

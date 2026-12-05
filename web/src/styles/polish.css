@@ -300,6 +300,11 @@ input:focus, select:focus, textarea:focus {
   transition: background 0.13s ease;
 }
 .doc-body .comment-anchor:hover { background: rgba(255, 208, 0, 0.29); }
+.doc-body .comment-anchor.comment-anchor-active,
+.doc-body .comment-anchor.comment-anchor-active:hover {
+  background: rgba(255, 199, 0, 0.42);
+  box-shadow: inset 0 -2px 0 rgba(214, 143, 0, 0.9);
+}
 .doc-body span[data-mention-id] { color: #245bdb; font-weight: 500; }
 .title-comment-bubble {
   display: inline-flex;
@@ -427,27 +432,25 @@ input:focus, select:focus, textarea:focus {
 .comment-panel-title strong { color: #1f2329; font-size: 14px; font-weight: 600; }
 .panel-close { width: 30px; height: 30px; color: #7d838b; }
 .comment-module-body { background: #f7f8fa; }
-.comment-module-card {
+.comment-module-card,
+.comment-anchor-form {
   left: 10px;
   right: 10px;
   padding: 12px 13px;
-  border-color: #e5e6eb;
+  border: 1px solid #e5e6eb;
   border-radius: 10px;
   background: #fff;
   box-shadow: 0 1px 2px rgba(31, 35, 41, 0.035);
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
-.comment-module-card:hover {
+.page-comment-rail .comment-module-card,
+.comment-anchor-form { z-index: 5; }
+.comment-module-card:hover,
+.comment-module-card:focus-within,
+.comment-anchor-form:hover,
+.comment-anchor-form:focus-within {
   border-color: #d7d9dd;
   box-shadow: 0 4px 12px rgba(31, 35, 41, 0.07);
-}
-.comment-module-card.comment-active {
-  z-index: 8;
-}
-.comment-module-card.comment-active::before {
-  height: 8px;
-  border-radius: 9px 9px 0 0;
-  background: linear-gradient(90deg, #ffd84d, #eeb21e);
 }
 .comment-head { gap: 7px; min-width: 0; }
 .comment-head .avatar.small { width: 24px; height: 24px; font-size: 11px; }
@@ -487,23 +490,13 @@ input:focus, select:focus, textarea:focus {
 }
 .comment-reply-form { padding-top: 8px; }
 
-.comment-anchor-form {
-  left: 10px;
-  right: 10px;
-  padding: 12px 13px;
-  border-color: #e5e6eb;
-  border-radius: 10px;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(31, 35, 41, 0.035);
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
-}
-.comment-anchor-form:focus-within {
-  border-color: #d7d9dd;
-  box-shadow: 0 4px 12px rgba(31, 35, 41, 0.07);
-}
+.comment-module-card.comment-active,
 .comment-draft-form.active {
   z-index: 9;
+  border-color: #e5e6eb;
+  box-shadow: 0 1px 2px rgba(31, 35, 41, 0.035);
 }
+.comment-module-card.comment-active::before,
 .comment-draft-form.active::before {
   height: 8px;
   border-radius: 9px 9px 0 0;

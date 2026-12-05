@@ -161,6 +161,7 @@ export interface TextAnchor {
 
 export interface CommentAnchor extends TextAnchor {
   id: number
+  active?: boolean
 }
 
 export interface DirectoryUser {
