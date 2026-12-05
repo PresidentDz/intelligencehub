@@ -2059,6 +2059,23 @@ function onCommentScrollExtent(): void {
   schedulePageScrollbarUpdate()
 }
 
+/**
+ * A clicked comment card can be pinned off-screen when the rail is scrolled far away
+ * from its anchor. Apply that offset through the same virtual scroll path as the wheel
+ * and the scrollbar so the page, the pinned rail and the thumb stay in one coordinate
+ * system (reset distance included) instead of jumping the raw scrollTop.
+ */
+function onCommentReveal(delta: number): void {
+  if (!delta) return
+  showPageScrollbar()
+  if (isCommentRestorePending() || pageScrollbarVirtualTop.value != null) {
+    scrollPageVirtualBy(delta)
+    return
+  }
+  const scroll = scrollRef.value
+  if (scroll) scroll.scrollTop += delta
+}
+
 function schedulePageScrollbarUpdate() {
   if (scrollbarFrame) return
   scrollbarFrame = requestAnimationFrame(() => {
@@ -2579,7 +2596,7 @@ onBeforeRouteLeave(async () => {
                       @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
                       @drafts-changed="onDraftsChanged" @select-anchor="selectCommentAnchor" @activate-comment="onCommentClick"
                       @deactivate-comment="onDeactivateComment"
-                      @scroll-extent="onCommentScrollExtent" />
+                      @scroll-extent="onCommentScrollExtent" @reveal-card="onCommentReveal" />
         </div>
         </div>
       </div>
