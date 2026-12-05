@@ -314,6 +314,9 @@ async function updatePositions() {
       : layoutRestoreOffset / layoutRestoreTarget
     const shift = activeBlock.desiredTop - activeBlock.top + layoutRestoreOffset
     for (const block of blocks) block.top += shift
+    // The track height must follow the shifted cards. Without this the rail kept the
+    // pre-shift bottom (one stacked card taller) and showed a long blank below the list.
+    if (Number.isFinite(naturalCursor)) naturalCursor += shift
     if (layoutRestoreProgress >= 1 && !layoutRestoreReversing) activeLayoutPinned = false
   }
   const naturalBottom = blocks.length

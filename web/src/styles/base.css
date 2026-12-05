@@ -403,9 +403,11 @@ button.comment-quote { cursor: pointer; }
 .comment-module { height: 100%; min-height: 0; overflow: clip; }
 .page-comment-rail {
   height: auto;
-  min-height: 100%;
+  /* The rail only needs to cover its cards, not the whole article: stretching it to the
+     document height left a long empty panel below the last comment. */
+  min-height: 0;
   overflow: visible;
-  align-self: stretch;
+  align-self: flex-start;
 }
 .page-comment-rail .comment-module-head {
   position: sticky;
