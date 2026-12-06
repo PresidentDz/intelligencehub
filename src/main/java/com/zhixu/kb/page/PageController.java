@@ -16,6 +16,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -23,6 +24,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @RestController
 @RequestMapping("/api")
@@ -30,6 +33,9 @@ public class PageController {
     private static final int MAX_CONTENT = 2_000_000;
     private static final int MAX_IMPORT_PAGES = 2000;
     private static final int MAX_IMPORT_DEPTH = 30;
+    private static final int MAX_COMMENT_IMAGES = 6;
+    private static final Pattern COMMENT_IMAGE_PATH =
+            Pattern.compile("/api/files/([a-f0-9]{32}\\.(?:png|jpg|gif|webp))");
 
     private final JdbcTemplate jdbc;
     private final PageService pages;
@@ -122,10 +128,15 @@ public class PageController {
                 "SELECT p.id,p.public_id publicId,p.space_id spaceId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
                         "p.created_at createdAt,p.updated_at updatedAt," +
                         " c.name createdBy,u.name updatedBy,s.name spaceName,s.icon spaceIcon," +
-                        " EXISTS(SELECT 1 FROM favorites f WHERE f.page_id=p.id AND f.user_id=?) favorite" +
+                        " EXISTS(SELECT 1 FROM favorites f WHERE f.page_id=p.id AND f.user_id=?) favorite," +
+                        " (SELECT COUNT(*) FROM page_likes pl WHERE pl.page_id=p.id) likeCount," +
+                        " EXISTS(SELECT 1 FROM page_likes pl WHERE pl.page_id=p.id AND pl.user_id=?) likedByMe" +
                         " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users c ON c.id=p.created_by JOIN users u ON u.id=p.updated_by WHERE p.id=?",
-                user.id(), id);
+                user.id(), user.id(), id);
         page.put("favorite", ((Number) page.get("favorite")).intValue() == 1);
+        page.put("likeCount", ((Number) page.get("likeCount")).intValue());
+        page.put("likedByMe", ((Number) page.get("likedByMe")).intValue() == 1);
+        page.put("likers", pageLikers(id));
         page.put("ancestors", pages.ancestors(id));
         page.put("myRole", role.name());
         if (!sync) {
@@ -400,11 +411,19 @@ public class PageController {
         pages.require(id, user, Role.reader);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT c.id,c.parent_id parentId,c.body,c.created_at createdAt,c.user_id userId,u.name author," +
-                        "a.anchor_scope anchorScope,a.anchor_start anchorStart,a.anchor_end anchorEnd,a.quote FROM comments c JOIN users u ON u.id=c.user_id" +
+                        "a.anchor_scope anchorScope,a.anchor_start anchorStart,a.anchor_end anchorEnd,a.quote," +
+                        " (SELECT COUNT(*) FROM comment_likes cl WHERE cl.comment_id=c.id) likeCount," +
+                        " EXISTS(SELECT 1 FROM comment_likes cl WHERE cl.comment_id=c.id AND cl.user_id=?) likedByMe" +
+                        " FROM comments c JOIN users u ON u.id=c.user_id" +
                         " LEFT JOIN comment_anchors a ON a.comment_id=c.id" +
-                        " WHERE c.page_id=? ORDER BY c.id", id);
+                        " WHERE c.page_id=? ORDER BY c.id", user.id(), id);
         List<Map<String, Object>> result = rows.stream().map(LinkedHashMap::new).map(row -> (Map<String, Object>) row).toList();
         if (!result.isEmpty()) {
+            for (Map<String, Object> comment : result) {
+                comment.put("likeCount", ((Number) comment.get("likeCount")).intValue());
+                comment.put("likedByMe", ((Number) comment.get("likedByMe")).intValue() == 1);
+                comment.put("images", new ArrayList<String>());
+            }
             List<Integer> commentIds = result.stream().map(row -> ((Number) row.get("id")).intValue()).toList();
             String placeholders = String.join(",", java.util.Collections.nCopies(commentIds.size(), "?"));
             List<Map<String, Object>> mentionRows = jdbc.queryForList(
@@ -420,6 +439,32 @@ public class PageController {
             }
             for (Map<String, Object> comment : result)
                 comment.put("mentions", mentionsByComment.getOrDefault(((Number) comment.get("id")).intValue(), List.of()));
+            List<Map<String, Object>> imageRows = jdbc.queryForList(
+                    "SELECT comment_id commentId,CONCAT('/api/files/',file_name) url FROM comment_images" +
+                            " WHERE comment_id IN (" + placeholders + ") ORDER BY comment_id,position,id",
+                    commentIds.toArray());
+            Map<Integer, List<String>> imagesByComment = new HashMap<>();
+            for (Map<String, Object> image : imageRows) {
+                int commentId = ((Number) image.get("commentId")).intValue();
+                imagesByComment.computeIfAbsent(commentId, ignored -> new ArrayList<>())
+                        .add(String.valueOf(image.get("url")));
+            }
+            for (Map<String, Object> comment : result)
+                comment.put("images", imagesByComment.getOrDefault(((Number) comment.get("id")).intValue(), List.of()));
+            List<Map<String, Object>> likerRows = jdbc.queryForList(
+                    "SELECT cl.comment_id commentId,u.id,u.name,u.username FROM comment_likes cl" +
+                            " JOIN users u ON u.id=cl.user_id WHERE cl.comment_id IN (" + placeholders + ")" +
+                            " ORDER BY cl.comment_id,cl.created_at,u.id",
+                    commentIds.toArray());
+            Map<Integer, List<Map<String, Object>>> likersByComment = new HashMap<>();
+            for (Map<String, Object> liker : likerRows) {
+                int commentId = ((Number) liker.get("commentId")).intValue();
+                Map<String, Object> userInfo = new LinkedHashMap<>(liker);
+                userInfo.remove("commentId");
+                likersByComment.computeIfAbsent(commentId, ignored -> new ArrayList<>()).add(userInfo);
+            }
+            for (Map<String, Object> comment : result)
+                comment.put("likers", likersByComment.getOrDefault(((Number) comment.get("id")).intValue(), List.of()));
         }
         Map<Integer, Map<String, Object>> commentsById = new HashMap<>();
         for (Map<String, Object> comment : result) {
@@ -445,7 +490,8 @@ public class PageController {
     Map<String, Object> addComment(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
         PageRef ref = pages.require(id, user, Role.reader);
         String text = Input.text(body, "body", 3000).trim();
-        if (text.isEmpty()) throw ApiException.badRequest("评论不能为空且不超过 3000 字");
+        List<String> images = commentImages(body.get("images"));
+        if (text.isEmpty() && images.isEmpty()) throw ApiException.badRequest("评论内容和图片不能同时为空");
         Integer parentId = Input.integerOrNull(body, "parentId");
         if (parentId != null) {
             Integer validParent = jdbc.query("SELECT id FROM comments WHERE id=? AND page_id=?",
@@ -454,6 +500,9 @@ public class PageController {
         }
         jdbc.update("INSERT INTO comments(page_id,user_id,parent_id,body) VALUES(?,?,?,?)", id, user.id(), parentId, text);
         Integer commentId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
+        for (int index = 0; index < images.size(); index++)
+            jdbc.update("INSERT INTO comment_images(comment_id,file_name,position) VALUES(?,?,?)",
+                    commentId, images.get(index), index);
         Object anchorValue = body.get("anchor");
         if (anchorValue instanceof Map<?, ?> anchor) {
             Map<String, Object> anchorBody = new java.util.HashMap<>();
@@ -466,7 +515,7 @@ public class PageController {
             String scope = scopeValue == null ? "body" : String.valueOf(scopeValue);
             Object quoteValue = anchorBody.get("quote");
             String quote = quoteValue == null ? "" : String.valueOf(quoteValue);
-            if (!"body".equals(scope) && !"title".equals(scope))
+            if (!"body".equals(scope) && !"title".equals(scope) && !"image".equals(scope))
                 throw ApiException.badRequest("评论锚点范围无效");
             if (!"title".equals(scope)) quote = quote.trim();
             int minimumStart = "title".equals(scope) ? 0 : 1;
@@ -496,7 +545,8 @@ public class PageController {
                     jdbc.update("INSERT INTO comment_mentions(comment_id,user_id) VALUES(?,?)", commentId, mentionId);
             }
         }
-        notifications.notifyComment(id, ref.spaceId(), commentId, text, user, mentionIds);
+        notifications.notifyComment(id, ref.spaceId(), commentId,
+                text.isEmpty() ? "发送了一张图片" : text, user, mentionIds);
         return Map.of("ok", true);
     }
 
@@ -509,8 +559,18 @@ public class PageController {
         boolean own = ((Number) rows.get(0).get("user_id")).intValue() == user.id();
         PageRef ref = pages.require(pageId, user, own ? Role.reader : Role.admin);
         String text = Input.text(body, "body", 3000).trim();
-        if (text.isEmpty()) throw ApiException.badRequest("璇勮涓嶈兘涓虹┖涓斾笉瓒呰繃 3000 瀛?");
+        List<String> images = body.containsKey("images") ? commentImages(body.get("images")) : null;
+        int existingImages = images == null
+                ? jdbc.queryForObject("SELECT COUNT(*) FROM comment_images WHERE comment_id=?", Integer.class, commentId)
+                : images.size();
+        if (text.isEmpty() && existingImages == 0) throw ApiException.badRequest("评论内容和图片不能同时为空");
         jdbc.update("UPDATE comments SET body=? WHERE id=?", text, commentId);
+        if (images != null) {
+            jdbc.update("DELETE FROM comment_images WHERE comment_id=?", commentId);
+            for (int index = 0; index < images.size(); index++)
+                jdbc.update("INSERT INTO comment_images(comment_id,file_name,position) VALUES(?,?,?)",
+                        commentId, images.get(index), index);
+        }
         if (body.containsKey("mentions")) {
             Object mentionsValue = body.get("mentions");
             if (!(mentionsValue instanceof List<?> mentions)) throw ApiException.badRequest("@鐢ㄦ埛鍒楄〃鏃犳晥");
@@ -534,9 +594,42 @@ public class PageController {
                 jdbc.update("INSERT INTO comment_mentions(comment_id,user_id) VALUES(?,?)", commentId, mentionId);
             Set<Integer> added = new LinkedHashSet<>(mentionIds);
             added.removeAll(before);
-            notifications.notifyComment(pageId, ref.spaceId(), commentId, text, user, added);
+            notifications.notifyComment(pageId, ref.spaceId(), commentId,
+                    text.isEmpty() ? "发送了一张图片" : text, user, added);
         }
         return Map.of("ok", true);
+    }
+
+    /** Accepts only images already stored by this service and returns their stored file names. */
+    private List<String> commentImages(Object value) {
+        if (value == null) return List.of();
+        if (!(value instanceof List<?> images)) throw ApiException.badRequest("评论图片列表无效");
+        if (images.size() > MAX_COMMENT_IMAGES) throw ApiException.badRequest("每条评论最多添加 6 张图片");
+        Set<String> names = new LinkedHashSet<>();
+        for (Object item : images) {
+            if (!(item instanceof String raw) || raw.length() > 2048)
+                throw ApiException.badRequest("评论图片地址无效");
+            String name = commentImageName(raw);
+            if (name == null) throw ApiException.badRequest("评论图片不存在或格式不支持");
+            Integer exists = jdbc.queryForObject("SELECT COUNT(*) FROM files WHERE name=?", Integer.class, name);
+            if (exists == null || exists == 0) throw ApiException.badRequest("评论图片不存在");
+            names.add(name);
+        }
+        return new ArrayList<>(names);
+    }
+
+    private static String commentImageName(String raw) {
+        try {
+            URI uri = URI.create(raw);
+            String path = uri.isAbsolute() ? uri.getPath() : raw;
+            if (path == null) return null;
+            int query = path.indexOf('?');
+            if (query >= 0) path = path.substring(0, query);
+            Matcher matcher = COMMENT_IMAGE_PATH.matcher(path);
+            return matcher.matches() ? matcher.group(1) : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     @DeleteMapping("/comments/{commentId}")
@@ -548,6 +641,74 @@ public class PageController {
         pages.require(pageId, user, own ? Role.reader : Role.admin);
         jdbc.update("DELETE FROM comments WHERE id=?", commentId);
         return Map.of("ok", true);
+    }
+
+    @PutMapping("/pages/{id}/like")
+    Map<String, Object> likePage(@PathVariable int id, User user) {
+        pages.require(id, user, Role.reader);
+        jdbc.update("INSERT IGNORE INTO page_likes(page_id,user_id) VALUES(?,?)", id, user.id());
+        return pageLikeState(id, user);
+    }
+
+    @DeleteMapping("/pages/{id}/like")
+    Map<String, Object> unlikePage(@PathVariable int id, User user) {
+        pages.require(id, user, Role.reader);
+        jdbc.update("DELETE FROM page_likes WHERE page_id=? AND user_id=?", id, user.id());
+        return pageLikeState(id, user);
+    }
+
+    private Map<String, Object> pageLikeState(int pageId, User user) {
+        Map<String, Object> state = jdbc.queryForMap(
+                "SELECT (SELECT COUNT(*) FROM page_likes WHERE page_id=?) likeCount," +
+                        " EXISTS(SELECT 1 FROM page_likes WHERE page_id=? AND user_id=?) likedByMe",
+                pageId, pageId, user.id());
+        return Map.of(
+                "likeCount", ((Number) state.get("likeCount")).intValue(),
+                "likedByMe", ((Number) state.get("likedByMe")).intValue() == 1,
+                "likers", pageLikers(pageId));
+    }
+
+    private List<Map<String, Object>> pageLikers(int pageId) {
+        return jdbc.queryForList(
+                "SELECT u.id,u.name,u.username FROM page_likes pl JOIN users u ON u.id=pl.user_id" +
+                        " WHERE pl.page_id=? ORDER BY pl.created_at DESC,u.id LIMIT 5",
+                pageId);
+    }
+
+    @PutMapping("/comments/{commentId}/like")
+    Map<String, Object> likeComment(@PathVariable int commentId, User user) {
+        int pageId = commentPageId(commentId);
+        pages.require(pageId, user, Role.reader);
+        jdbc.update("INSERT IGNORE INTO comment_likes(comment_id,user_id) VALUES(?,?)", commentId, user.id());
+        return commentLikeState(commentId, user);
+    }
+
+    @DeleteMapping("/comments/{commentId}/like")
+    Map<String, Object> unlikeComment(@PathVariable int commentId, User user) {
+        int pageId = commentPageId(commentId);
+        pages.require(pageId, user, Role.reader);
+        jdbc.update("DELETE FROM comment_likes WHERE comment_id=? AND user_id=?", commentId, user.id());
+        return commentLikeState(commentId, user);
+    }
+
+    private int commentPageId(int commentId) {
+        List<Integer> pageIds = jdbc.queryForList("SELECT page_id FROM comments WHERE id=?", Integer.class, commentId);
+        if (pageIds.isEmpty()) throw ApiException.notFound("评论不存在");
+        return pageIds.get(0);
+    }
+
+    private Map<String, Object> commentLikeState(int commentId, User user) {
+        Map<String, Object> state = jdbc.queryForMap(
+                "SELECT (SELECT COUNT(*) FROM comment_likes WHERE comment_id=?) likeCount," +
+                        " EXISTS(SELECT 1 FROM comment_likes WHERE comment_id=? AND user_id=?) likedByMe",
+                commentId, commentId, user.id());
+        return Map.of(
+                "likeCount", ((Number) state.get("likeCount")).intValue(),
+                "likedByMe", ((Number) state.get("likedByMe")).intValue() == 1,
+                "likers", jdbc.queryForList(
+                        "SELECT u.id,u.name,u.username FROM comment_likes cl JOIN users u ON u.id=cl.user_id" +
+                                " WHERE cl.comment_id=? ORDER BY cl.created_at,u.id",
+                        commentId));
     }
 
     @PutMapping("/pages/{id}/favorite")

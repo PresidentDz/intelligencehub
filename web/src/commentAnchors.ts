@@ -1,7 +1,9 @@
 import type { AnchorScope, TextAnchor } from './types'
 
 export function anchorScope(anchor: Pick<TextAnchor, 'scope'> | null | undefined): AnchorScope {
-  return anchor?.scope === 'title' ? 'title' : 'body'
+  if (anchor?.scope === 'title') return 'title'
+  if (anchor?.scope === 'image') return 'image'
+  return 'body'
 }
 
 export function sameTextAnchor(

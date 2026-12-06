@@ -112,6 +112,7 @@ const hasDocumentContent = computed(() =>
   /<(?:img|table|video|audio|iframe)\b/i.test(content.value) ||
   content.value.replace(/<[^>]*>/g, '').replace(/&nbsp;|&#160;/gi, ' ').trim().length > 0,
 )
+const pageLikers = computed(() => page.value?.likers ?? [])
 const status = ref<'saved' | 'dirty' | 'saving' | 'error' | 'conflict'>('saved')
 const panel = ref<'comments' | 'history' | null>(null)
 const iconPicker = ref(false)
@@ -1404,6 +1405,10 @@ function onCommentSelection(anchor: TextAnchor) {
   void updateSelectionTop()
 }
 
+function onImageComment(anchor: TextAnchor) {
+  onCommentSelection(anchor)
+}
+
 function onCommentClick(commentId: number) {
   if (commentId < 0) {
     const draft = draftCommentAnchors.value[-commentId - 1]
@@ -1478,11 +1483,19 @@ function onAnchorCreated(anchor: TextAnchor) {
 
 function onCommentsLoaded(loadedComments: Comment[]) {
   comments.value = loadedComments
-  commentAnchors.value = loadedComments.flatMap((comment) =>
-    comment.anchorScope !== 'title' && comment.anchorStart != null && comment.anchorEnd != null && comment.quote
-      ? [{ id: comment.id, start: comment.anchorStart, end: comment.anchorEnd, quote: comment.quote }]
-      : [],
-  )
+  commentAnchors.value = loadedComments.flatMap((comment) => {
+    if (comment.anchorScope === 'title'
+      || comment.anchorStart == null
+      || comment.anchorEnd == null
+      || !comment.quote) return []
+    return [{
+      id: comment.id,
+      scope: comment.anchorScope === 'image' ? 'image' as const : 'body' as const,
+      start: comment.anchorStart,
+      end: comment.anchorEnd,
+      quote: comment.quote,
+    }]
+  })
   scheduleTitleVisuals()
 }
 
@@ -2299,6 +2312,37 @@ async function toggleFavorite() {
   }
 }
 
+const articleLikeBusy = ref(false)
+const articleLikeAnimation = ref<'like' | 'unlike' | null>(null)
+let articleLikeAnimationTimer: ReturnType<typeof setTimeout> | undefined
+
+function playArticleLikeAnimation(liked: boolean): void {
+  clearTimeout(articleLikeAnimationTimer)
+  articleLikeAnimation.value = liked ? 'like' : 'unlike'
+  articleLikeAnimationTimer = setTimeout(() => {
+    articleLikeAnimation.value = null
+  }, liked ? 960 : 320)
+}
+
+async function togglePageLike() {
+  if (!page.value || articleLikeBusy.value) return
+  const nextLiked = !page.value.likedByMe
+  playArticleLikeAnimation(nextLiked)
+  articleLikeBusy.value = true
+  try {
+    const res = page.value.likedByMe
+      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(`/pages/${pageId.value}/like`)
+      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(`/pages/${pageId.value}/like`)
+    page.value.likeCount = res.likeCount
+    page.value.likedByMe = res.likedByMe
+    page.value.likers = res.likers
+  } catch (e) {
+    toast(errorMessage(e), 'error')
+  } finally {
+    articleLikeBusy.value = false
+  }
+}
+
 async function onRestored() {
   panel.value = null
   await load()
@@ -2376,6 +2420,7 @@ onBeforeUnmount(() => {
   clearTimeout(liveEditorTimer)
   clearTimeout(flashTimer)
   clearTimeout(cursorTimer)
+  clearTimeout(articleLikeAnimationTimer)
   scrollbarObserver?.disconnect()
   clearTimeout(scrollbarHideTimer)
   onPageScrollbarPointerUp()
@@ -2577,10 +2622,41 @@ onBeforeRouteLeave(async () => {
           </p>
           <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="bodyCommentAnchors"
                        :page-id="page.id" :client-id="liveClientId" :collab-version="page.collabVersion" :title="title" :icon="icon"
-                       @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection" @comment-click="onCommentClick"
+                       @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection"
+                       @image-comment="onImageComment" @comment-click="onCommentClick"
                        @collab-saved="onCollabSaved" @collab-reset="resetCollab" />
+          <div class="article-like-row" :class="{ 'is-liking': articleLikeAnimation === 'like' }">
+            <button class="article-like-circle" :class="{
+                      liked: page.likedByMe,
+                      busy: articleLikeBusy,
+                      'is-liking': articleLikeAnimation === 'like',
+                      'is-unliking': articleLikeAnimation === 'unlike',
+                    }" type="button"
+                    :disabled="articleLikeBusy" :aria-pressed="page.likedByMe ? 'true' : 'false'"
+                    :aria-label="page.likedByMe ? '取消点赞' : '点赞'"
+                    :title="page.likedByMe ? '取消点赞' : '点赞'" @click="togglePageLike">
+              <span v-if="articleLikeAnimation === 'like'" class="article-like-burst" aria-hidden="true">
+                <i v-for="index in 24" :key="index" class="article-like-particle"
+                   :style="{ '--particle-index': index }"></i>
+              </span>
+              <AppIcon name="like" :size="34" />
+            </button>
+            <div class="article-like-caption" :class="{ liked: page.likedByMe }">
+              <Transition name="article-like-caption-swap" mode="out-in">
+                <span :key="page.likedByMe ? 'liked' : page.likeCount ? 'count' : 'empty'">
+                  {{ page.likedByMe ? '你已赞' : (page.likeCount ? `${page.likeCount} 人赞过` : '点赞') }}
+                </span>
+              </Transition>
+            </div>
+            <div v-if="pageLikers.length" class="article-like-avatars" aria-label="点赞成员">
+              <span v-for="(liker, index) in pageLikers" :key="liker.id" class="avatar article-like-avatar"
+                    :style="{ animationDelay: `${Math.min(index, 6) * 35}ms` }"
+                    :title="`${liker.name} 点赞了`">{{ liker.name.slice(0, 1) }}</span>
+              <span v-if="page.likeCount > pageLikers.length" class="article-like-more">+{{ page.likeCount - pageLikers.length }}</span>
+            </div>
+          </div>
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
-                        @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" />
+                        @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" @mention-click="onMentionClick" />
         </article>
         </div>
         <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
@@ -2589,7 +2665,8 @@ onBeforeRouteLeave(async () => {
                       @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
                       @select-anchor="selectCommentAnchor" @activate-comment="onCommentCardActivate"
                       @deactivate-comment="onDeactivateComment"
-                      @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged" />
+                      @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged"
+                      @mention-click="onMentionClick" />
         </div>
         </div>
       </div>

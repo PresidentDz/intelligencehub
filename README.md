@@ -22,7 +22,7 @@
 - **版本历史**：自动版本按编辑时段合并（同一编辑会话不再因多人交替输入而碎片化），并每跨过 1,000 个协作版本生成检查点；命名版本锚定当时的协作版本。预览时可按 Git 风格红/绿高亮差异，也可任选两个版本进行对比；支持预览和恢复。
 - **空间成员权限**：管理员（管理成员和设置）、可编辑（增删改页面）、可阅读（查看和评论）三级；系统管理员可以管理所有空间。
 - **首页**：显示最近访问和我的收藏；`Ctrl+K` 打开全局搜索，在所有可访问的空间中搜索标题和正文。
-- 评论、复制页面链接、成员管理（添加账号、停用、重置密码）。
+- 标题、正文与图片评论，评论回复和点赞；复制页面链接、成员管理（添加账号、停用、重置密码）。
 
 ## 开发
 
@@ -99,7 +99,8 @@ GRANT ALL PRIVILEGES ON zhixu_kb.* TO 'zhixu_kb'@'%';
 | `GET/POST /api/spaces/{id}/pages` | 目录树（扁平列表，带 parentId 和 position），新建页面 |
 | `GET/PUT/DELETE /api/pages/{id}`，`POST /api/pages/{id}/move` | 页面读取、保存（需带 revision）、删除、移动 |
 | `GET /api/pages/{id}/versions[/{vid}]`，`POST .../versions/{vid}/restore` | 版本历史 |
-| `GET/POST /api/pages/{id}/comments`，`DELETE /api/comments/{id}` | 评论 |
+| `GET/POST /api/pages/{id}/comments`，`DELETE /api/comments/{id}` | 评论与回复（`parentId` 表示回复目标，含点赞数与当前用户点赞状态） |
+| `PUT/DELETE /api/pages/{id}/like`，`PUT/DELETE /api/comments/{id}/like` | 文章与评论点赞/取消点赞 |
 | `PUT/DELETE /api/pages/{id}/favorite` | 收藏 |
 | `GET /api/home/recent`、`GET /api/home/favorites`、`GET /api/search?q=` | 首页与搜索 |
 | `POST /api/files`，`GET /api/files/{name}` | 图片上传与读取（PNG/JPEG/GIF/WebP，按文件头校验，≤10 MB） |

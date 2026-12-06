@@ -10,6 +10,9 @@ type IconName =
   | 'clock'
   | 'star'
   | 'comment'
+  | 'like'
+  | 'reply'
+  | 'image'
   | 'close'
   | 'plus'
   | 'file'
@@ -67,6 +70,21 @@ const paths: Record<IconName, string[]> = {
   comment: [
     'M4 4h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9l-4 3v-3H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z',
   ],
+  like: [
+    'M4.7 9h-2v7h2z',
+    'M4.7 9.7 7.4 4.6c.3-.6 1-.9 1.6-.6.6.2 1 .8 1 1.5v3.2h3.7c1 0 1.8.9 1.6 1.9l-.8 4.6c-.2.9-.9 1.5-1.8 1.5H4.7',
+  ],
+  reply: [
+    'M4.5 3h11A2.5 2.5 0 0 1 18 5.5v7a2.5 2.5 0 0 1-2.5 2.5H9l-2.7 2.1a.65.65 0 0 1-1.05-.5V15H4.5a2.5 2.5 0 0 1-2.5-2.5v-7A2.5 2.5 0 0 1 4.5 3Z'
+    + 'M6.6 9.9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z'
+    + 'M10 9.9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z'
+    + 'M13.4 9.9a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z',
+  ],
+  image: [
+    'M3 4.5h14v11H3z',
+    'm4.5 14 4-4.5 3 3 2.2-2.4 3 3.9',
+    'M12.8 7.4h.1',
+  ],
   close: [
     'm5 5 10 10',
     'm15 5-10 10',
@@ -104,7 +122,7 @@ const paths: Record<IconName, string[]> = {
 </script>
 
 <template>
-  <svg class="app-icon" :width="size" :height="size" viewBox="0 0 20 20" aria-hidden="true">
+  <svg class="app-icon" :width="size" :height="size" viewBox="0 0 20 20" fill-rule="evenodd" aria-hidden="true">
     <path v-for="path in paths[name]" :key="path" :d="path" />
   </svg>
 </template>
