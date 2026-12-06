@@ -2418,9 +2418,10 @@ function createArticleLikeCenterParticles(): Record<string, string>[] {
 
 function articleLikeHaloStyle(index: number): Record<string, string> {
   const color = ARTICLE_LIKE_BURST_COLORS[index - 1]
-  const angle = -ARTICLE_LIKE_FAN_HALF_ANGLE + ((index - 1) / 7) * ARTICLE_LIKE_FAN_ANGLE
+  const angle = (index - 1) * 45
   return {
     '--halo-angle': `${angle.toFixed(1)}deg`,
+    '--halo-start-angle': `${(angle - 90).toFixed(1)}deg`,
     '--halo-color': color,
     '--halo-delay': `${(index - 1) * 12}ms`,
   }
@@ -2740,15 +2741,7 @@ onBeforeRouteLeave(async () => {
                        @image-comment="onImageComment" @comment-click="onCommentClick"
                        @collab-saved="onCollabSaved" @collab-reset="resetCollab" />
           <div class="article-like-row" :class="{ 'is-liking': articleLikeAnimation === 'like' }">
-            <button class="article-like-circle" :class="{
-                      liked: page.likedByMe,
-                      busy: articleLikeBusy,
-                      'is-liking': articleLikeAnimation === 'like',
-                      'is-unliking': articleLikeAnimation === 'unlike',
-                    }" type="button"
-                    :disabled="articleLikeBusy" :aria-pressed="page.likedByMe ? 'true' : 'false'"
-                    :aria-label="page.likedByMe ? '取消点赞' : '点赞'"
-                    :title="page.likedByMe ? '取消点赞' : '点赞'" @click="togglePageLike">
+            <div class="article-like-circle-wrap">
               <span v-if="articleLikeAnimation === 'like'" class="article-like-burst" aria-hidden="true">
                 <i v-for="index in 8" :key="`halo-${index}`" class="article-like-halo"
                    :style="articleLikeHaloStyle(index)"></i>
@@ -2757,8 +2750,18 @@ onBeforeRouteLeave(async () => {
                 <i v-for="(particle, index) in articleLikeParticles" :key="index" class="article-like-particle"
                    :style="particle"></i>
               </span>
-              <AppIcon name="like" :size="34" />
-            </button>
+              <button class="article-like-circle" :class="{
+                        liked: page.likedByMe,
+                        busy: articleLikeBusy,
+                        'is-liking': articleLikeAnimation === 'like',
+                        'is-unliking': articleLikeAnimation === 'unlike',
+                      }" type="button"
+                      :disabled="articleLikeBusy" :aria-pressed="page.likedByMe ? 'true' : 'false'"
+                      :aria-label="page.likedByMe ? '取消点赞' : '点赞'"
+                      :title="page.likedByMe ? '取消点赞' : '点赞'" @click="togglePageLike">
+                <AppIcon name="like" :size="34" />
+              </button>
+            </div>
             <div class="article-like-caption" :class="{ liked: page.likedByMe }">
               <Transition name="article-like-caption-swap" mode="out-in">
                 <span :key="page.likedByMe ? 'liked' : page.likeCount ? 'count' : 'empty'">
