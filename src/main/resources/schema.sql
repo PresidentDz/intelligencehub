@@ -230,3 +230,22 @@ CREATE TABLE IF NOT EXISTS api_tokens(
   KEY tokens_user (user_id),
   CONSTRAINT tokens_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Personal shortcuts pinned to the sidebar. Two nullable foreign keys instead of a
+-- polymorphic target_type/target_id pair, because MySQL cannot put a foreign key on a
+-- polymorphic column. Exactly one of them is set (enforced by the CHECK below).
+-- A soft-deleted page keeps its shortcut row, which is what the "keep the entry, mark it
+-- invalid" behaviour needs; a hard purge or a deleted space cascades the row away.
+CREATE TABLE IF NOT EXISTS shortcuts(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  page_id INT NULL,
+  space_id INT NULL,
+  position INT NOT NULL DEFAULT 0,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY shortcuts_user (user_id, position, id),
+  CONSTRAINT shortcuts_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT shortcuts_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT shortcuts_space FOREIGN KEY (space_id) REFERENCES spaces(id) ON DELETE CASCADE,
+  CONSTRAINT shortcuts_target CHECK ((page_id IS NULL) <> (space_id IS NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

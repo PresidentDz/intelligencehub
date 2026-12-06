@@ -7,6 +7,7 @@ import { pageLocation, pageSlug, slugify } from '../pageLinks'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
+import { useShortcuts } from '../stores/shortcuts'
 import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
@@ -23,6 +24,7 @@ import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '..
 
 const props = defineProps<{ pageKey: string }>()
 const spaces = useSpaces()
+const shortcuts = useShortcuts()
 const router = useRouter()
 const route = useRoute()
 const auth = useAuth()
@@ -1547,6 +1549,18 @@ function favoriteFromMenu() {
   void toggleFavorite()
 }
 
+/** Pins this article to the personal shortcut list (F-2). */
+async function addShortcutFromMenu() {
+  moreMenuOpen.value = false
+  if (!page.value) return
+  try {
+    const created = await shortcuts.add('page', page.value.id)
+    toast(created ? '已添加到快捷方式' : '已在快捷方式中')
+  } catch (e) {
+    toast(errorMessage(e), 'error')
+  }
+}
+
 function copyLinkFromMenu() {
   moreMenuOpen.value = false
   copyLink()
@@ -2628,6 +2642,13 @@ onBeforeRouteLeave(async () => {
                   <path d="m10 3 2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 13.8 5.8 16l.8-4.7L3.2 8l4.7-.7z" />
                 </svg>
                 <span>{{ page.favorite ? '取消收藏' : '收藏' }}</span>
+              </button>
+              <button type="button" role="menuitem" @click="addShortcutFromMenu">
+                <svg class="menu-icon" viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M10 2.2c-3 0-5.4 2.4-5.4 5.4 0 4 5.4 9.2 5.4 9.2s5.4-5.2 5.4-9.2c0-3-2.4-5.4-5.4-5.4Z" />
+                  <path d="M10 6.2a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z" />
+                </svg>
+                <span>添加到快捷方式</span>
               </button>
               <button type="button" role="menuitem" @click="copyLinkFromMenu">
                 <svg class="menu-icon" viewBox="0 0 20 20" aria-hidden="true">
