@@ -10,6 +10,7 @@ import { fullTime, mentionParts, relativeTime, toast } from '../utils'
 import MentionTextarea from './MentionTextarea.vue'
 import SelectionCommentDraft from './SelectionCommentDraft.vue'
 import AppIcon from './AppIcon.vue'
+import CommentImageButton from './CommentImageButton.vue'
 import CommentImageEditor from './CommentImageEditor.vue'
 import CommentImageGallery from './CommentImageGallery.vue'
 
@@ -904,7 +905,7 @@ defineExpose({
            @click="activateCommentCard($event, position.comment.id)">
         <button v-if="position.comment.anchorStart != null && position.comment.anchorEnd != null && position.comment.quote"
                 class="comment-quote" :class="{ 'comment-image-quote': position.comment.anchorScope === 'image' }"
-                type="button" @click.stop="emit('selectAnchor', commentTextAnchor(position.comment))">
+                type="button">
           <img v-if="position.comment.anchorScope === 'image'" :src="position.comment.quote" alt="被评论的图片" />
           <template v-else>{{ position.comment.quote }}</template>
         </button>
@@ -1040,9 +1041,13 @@ defineExpose({
               </button>
             </div>
           </div>
-          <CommentImageEditor v-model="replyImages" :disabled="busy" @uploading="replyImagesUploading = $event" />
-          <div class="comment-reply-actions"><button class="btn primary small"
-                                                     :disabled="busy || replyImagesUploading || (!replyBody.trim() && !replyImages.length)">发送</button><button class="btn small ghost" type="button" @click="cancelReply">取消</button></div>
+          <CommentImageEditor v-if="replyImages.length" v-model="replyImages" :disabled="busy" :show-picker="false" />
+          <div class="comment-reply-actions">
+            <CommentImageButton v-model="replyImages" :disabled="busy" @uploading="replyImagesUploading = $event" />
+            <button class="btn primary small"
+                    :disabled="busy || replyImagesUploading || (!replyBody.trim() && !replyImages.length)">发送</button>
+            <button class="btn small ghost" type="button" @click="cancelReply">取消</button>
+          </div>
         </form>
       </div>
       <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
@@ -1066,8 +1071,9 @@ defineExpose({
             </button>
           </div>
         </div>
-        <CommentImageEditor v-model="bodyImages" :disabled="busy" @uploading="bodyImagesUploading = $event" />
+        <CommentImageEditor v-if="bodyImages.length" v-model="bodyImages" :disabled="busy" :show-picker="false" />
         <div class="article-comment-compose-foot">
+          <CommentImageButton v-model="bodyImages" :disabled="busy" @uploading="bodyImagesUploading = $event" />
           <button class="btn primary small"
                   :disabled="busy || bodyImagesUploading || (!body.trim() && !bodyImages.length)">{{ busy ? '发送中…' : '发送' }}</button>
         </div>
