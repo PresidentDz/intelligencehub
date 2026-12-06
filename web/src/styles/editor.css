@@ -117,11 +117,51 @@
 }
 .doc-body .tableWrapper {
   /* The space above a table hosts the floating table toolbar and the edge insert
-     dots, so it is wider than the gap below the table. */
-  margin: 54px 0 32px;
+     dots, so it is wider than the gap below the table. The room is only needed while
+     editing; a page that is only read keeps the rhythm of the document. */
+  margin: 32px 0;
   max-height: min(70vh, 640px);
   overflow: auto;
 }
+.doc-body.is-editing .tableWrapper {
+  margin: 54px 0 32px;
+}
+
+/* The board block in the document. The document itself only stores the placeholder; the
+   canvas is drawn by the board module (PRD F-1). */
+.doc-body .board-block {
+  margin: 14px 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg);
+  user-select: none;
+}
+.doc-body .board-block-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 13px;
+  color: var(--text-2);
+}
+.doc-body .board-block-title { font-weight: 600; color: var(--text); }
+.doc-body .board-block-hint { margin-left: auto; font-size: 12px; color: var(--text-3); }
+.doc-body .board-block-canvas {
+  position: relative;
+  height: 320px;
+  background: #fbfbfc;
+}
+.doc-body .board-block-loading,
+.doc-body .board-block-error {
+  margin: 0;
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-3);
+}
+.doc-body .board-block-error { color: var(--danger); }
 .doc-body th, .doc-body td {
   width: auto;
   min-width: 48px;

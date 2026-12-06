@@ -38,6 +38,21 @@
 
 （每完成一个功能，在此记录：日期、分支、改动摘要、验证方式）
 
+### 2026-12-07 · 画板 V1 迭代 1 · 前端编辑器接入与画布骨架
+
+- **分支**：`feature/board`（未 push、未合并 master）
+- **范围**：迭代 1 的**前端部分**。后端（表结构 + 画板 API + op 落库）由并行任务在同一分支交付，见 `docs/PRD/board.md` §6.2 的接口契约。
+- **改动摘要**：
+  - 正文新增 `board` 块类型（atom，属性 `boardId`），挂进 `schemaExtensions`，编辑器与 Markdown 导入导出共用；`/ 菜单` 与工具栏插入菜单都有「画板」项，插入时先 `POST /api/pages/{pageId}/boards` 再把返回的 id 写进节点。
+  - 新增 `web/src/board/` 模块：`BoardEditor`（全屏浮层）/ `BoardStage`（Konva 舞台）/ `BoardToolbar`（左侧竖向工具栏）/ `BoardTextOverlay`（原生 textarea 覆盖层）/ `boardModel`（对象模型与几何计算）/ `boardOps`（op 生成与合并）/ `boardEngine`（`await import()` 动态加载引擎）/ `boardEvents`（正文与浮层之间的通道）。
+  - 画布视口：空格拖动平移、`Ctrl/⌘ + 滚轮`以指针为中心缩放、网格背景显隐、右下角缩放菜单「缩放至 100%」。
+  - 基础图形（矩形 / 圆角矩形 / 圆形 / 菱形 / 直线，快捷键 `R`/`S`/`O`/`D`）、8 向缩放手柄（`Shift` 等比）、旋转手柄（不改宽高）、图形内文字与独立文本框（单框 1,500 字符上限 + 「1500」提示）。
+  - 自动落库：改动按 150 ms 批量提交 `POST /api/boards/{boardId}/ops`，`baseSeq` 落后时按 409 走全量重拉。
+  - 依赖只新增 `konva@^10.13.0` 与 `vue-konva@^4.0.1`（均 MIT），引擎经 `await import()` 加载，不进主 chunk。
+  - 顺带修掉上一轮遗留的表格留白问题：`.doc-body .tableWrapper` 的 54px 上留白限定在 `.doc-body.is-editing`，阅读态恢复 32px。
+- **验证方式**：真实 Chrome（Playwright 驱动本机 Chrome）跑脚本，覆盖 AC-1~AC-10、AC-14、AC-15、AC-19、AC-20；另有 Markdown 往返、表格留白与既有功能（正文编辑 / 评论 / 收藏 / 通知 / 回收站 / 版本历史 / 快捷方式 / 搜索）回归。构建产物已确认 konva 落在独立 chunk、主 chunk 不含 konva 代码。
+- **本轮不做**（属迭代 2 / 3）：选择体系与精准框选、分组、层级、锁定、连线、便签、样式面板、撤销重做、复制粘贴、PNG / PDF 导出、画板整体评论、容量上限提示、`board-ops` 的服务端广播与属性级合并（前端已预留 `board-ops` 消息分支）。
+
 ---
 
 ## 四、画板（Board）— 当前重点
