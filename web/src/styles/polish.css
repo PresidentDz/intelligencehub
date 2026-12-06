@@ -291,7 +291,6 @@ input:focus, select:focus, textarea:focus {
   border-radius: 0 7px 7px 0;
 }
 .doc-body pre { border: 1px solid #eaebee; background: #f7f8fa; }
-.doc-body th { background: #f7f8fa; }
 .doc-body .comment-anchor {
   border-radius: 3px;
   background: rgba(255, 208, 0, 0.2);
