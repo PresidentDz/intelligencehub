@@ -249,3 +249,58 @@ CREATE TABLE IF NOT EXISTS shortcuts(
   CONSTRAINT shortcuts_space FOREIGN KEY (space_id) REFERENCES spaces(id) ON DELETE CASCADE,
   CONSTRAINT shortcuts_target CHECK ((page_id IS NULL) <> (space_id IS NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 画板元数据：一张画板属于一个页面，权限继承页面
+CREATE TABLE IF NOT EXISTS boards(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  page_id INT NOT NULL,
+  title VARCHAR(120) NOT NULL DEFAULT '',
+  theme VARCHAR(16) NOT NULL DEFAULT 'default',
+  op_seq BIGINT NOT NULL DEFAULT 0,          -- 已落库的对象操作序号（客户端据此提交 baseSeq）
+  created_by INT NOT NULL,
+  updated_by INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  deleted_at DATETIME NULL,
+  KEY boards_page (page_id, deleted_at),
+  CONSTRAINT boards_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT boards_creator FOREIGN KEY (created_by) REFERENCES users(id),
+  CONSTRAINT boards_updater FOREIGN KEY (updated_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 画布对象：行级存储，一行一个对象
+CREATE TABLE IF NOT EXISTS board_nodes(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  board_id INT NOT NULL,
+  parent_id INT NULL,                        -- 分组的父对象；为 NULL 表示挂在画布根下
+  type VARCHAR(16) NOT NULL,                 -- shape | text | sticky | connector | group
+  subtype VARCHAR(32) NOT NULL DEFAULT '',   -- rect | ellipse | diamond | line | note | ...
+  x DOUBLE NOT NULL DEFAULT 0,
+  y DOUBLE NOT NULL DEFAULT 0,
+  width DOUBLE NOT NULL DEFAULT 0,
+  height DOUBLE NOT NULL DEFAULT 0,
+  rotation DOUBLE NOT NULL DEFAULT 0,
+  z_index INT NOT NULL DEFAULT 0,
+  text MEDIUMTEXT NOT NULL,
+  style JSON NOT NULL,                       -- fill / stroke / strokeWidth / opacity / fontSize / textAlign / bold ...
+  data JSON NOT NULL,                        -- 类型私有：连线端点、便签颜色、分组成员顺序 ...
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY board_nodes_board (board_id, z_index),
+  KEY board_nodes_parent (parent_id),
+  CONSTRAINT board_nodes_board FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE,
+  CONSTRAINT board_nodes_parent FOREIGN KEY (parent_id) REFERENCES board_nodes(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 画板快照：随页面版本留档，用于整体回滚（V1 不做差异高亮）
+CREATE TABLE IF NOT EXISTS board_snapshots(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  board_id INT NOT NULL,
+  page_version_id INT NULL,                 -- 关联的页面版本；页面版本被删时置空
+  data MEDIUMTEXT NOT NULL,                 -- 该画板完整节点树的 JSON
+  created_by INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY board_snapshots_board (board_id, id),
+  CONSTRAINT board_snapshots_board FOREIGN KEY (board_id) REFERENCES boards(id) ON DELETE CASCADE,
+  CONSTRAINT board_snapshots_version FOREIGN KEY (page_version_id) REFERENCES page_versions(id) ON DELETE SET NULL,
+  CONSTRAINT board_snapshots_creator FOREIGN KEY (created_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
