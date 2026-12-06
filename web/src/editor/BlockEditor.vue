@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import type { Selection } from '@tiptap/pm/state'
@@ -13,8 +13,9 @@ import { BubbleMenu } from '@tiptap/vue-3/menus'
 import { Placeholder } from '@tiptap/extensions'
 import { ApiError, api, uploadImage, errorMessage } from '../api'
 import { toast } from '../utils'
-import { pickImage } from './commands'
+import { blockCommands, pickImage, type BlockCommand } from './commands'
 import { SlashCommands } from './slashCommands'
+import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import { flatOffsetWithin, flatSize, type DomPoint } from './cursorPosition'
@@ -535,6 +536,161 @@ async function chooseImage(editor: Editor) {
   if (file) await insertFiles(editor, [file])
 }
 
+interface BlockInsertTarget {
+  top: number
+  left: number
+  menuTop: number
+  menuLeft: number
+  start: number
+  end: number
+  empty: boolean
+  safeTop: number
+  safeBottom: number
+  safeLeft: number
+  safeRight: number
+}
+
+const insertCommands = blockCommands(chooseImage)
+const insertTarget = ref<BlockInsertTarget | null>(null)
+const insertMenuOpen = ref(false)
+const insertMenuPanel = ref<HTMLElement>()
+const insertMenuRef = ref<InstanceType<typeof SlashMenu>>()
+const INSERT_BUTTON_SIZE = 24
+const INSERT_BUTTON_GAP = 8
+let insertHideTimer: ReturnType<typeof setTimeout> | undefined
+
+function updateInsertTarget(event: PointerEvent): void {
+  cancelHideInsertTarget()
+  const current = editor.value
+  const root = editorRoot.value
+  if (!props.editable || !current || !root || insertMenuOpen.value) return
+  const target = event.target instanceof Element ? event.target : null
+  if (!target?.closest('.doc-body')) return
+  const hit = current.view.posAtCoords({ left: event.clientX, top: event.clientY })
+  if (hit == null) return
+  const resolved = current.state.doc.resolve(hit.pos)
+  if (resolved.depth < 1) return
+  const start = resolved.before(1)
+  const node = resolved.node(1)
+  const dom = current.view.nodeDOM(start)
+  if (!(dom instanceof HTMLElement)) return
+  const rootRect = root.getBoundingClientRect()
+  const rect = dom.getBoundingClientRect()
+  if (rect.height <= 0) return
+  const line = current.view.coordsAtPos(start + 1)
+  const lineTop = line.top - rootRect.top
+  const lineHeight = Math.max(INSERT_BUTTON_SIZE, line.bottom - line.top)
+  insertTarget.value = {
+    top: Math.max(0, lineTop + (lineHeight - INSERT_BUTTON_SIZE) / 2),
+    left: Math.max(2, rect.left - rootRect.left - INSERT_BUTTON_SIZE - INSERT_BUTTON_GAP),
+    menuTop: Math.max(0, line.bottom - rootRect.top + 4),
+    menuLeft: Math.max(0, rect.left - rootRect.left),
+    start,
+    end: start + node.nodeSize,
+    empty: node.content.size === 0,
+    safeTop: line.top - 12,
+    safeBottom: line.bottom + 12,
+    safeLeft: rect.left - 56,
+    safeRight: rect.left + 4,
+  }
+}
+
+function cancelHideInsertTarget(): void {
+  clearTimeout(insertHideTimer)
+  insertHideTimer = undefined
+}
+
+function scheduleHideInsertTarget(): void {
+  cancelHideInsertTarget()
+  insertHideTimer = setTimeout(() => {
+    insertHideTimer = undefined
+    if (!insertMenuOpen.value) insertTarget.value = null
+  }, 320)
+}
+
+function onWindowPointerMove(event: PointerEvent): void {
+  const target = insertTarget.value
+  if (!target || insertMenuOpen.value) return
+  const element = event.target instanceof Element ? event.target : null
+  if (element?.closest('.doc-body, .block-insert-trigger, .block-insert-panel')) {
+    cancelHideInsertTarget()
+    return
+  }
+  const inLeftRail =
+    event.clientX >= target.safeLeft &&
+    event.clientX <= target.safeRight &&
+    event.clientY >= target.safeTop &&
+    event.clientY <= target.safeBottom
+  if (inLeftRail) cancelHideInsertTarget()
+  else scheduleHideInsertTarget()
+}
+
+function openInsertMenu(): void {
+  if (!insertTarget.value) return
+  insertMenuOpen.value = true
+  void nextTick(() => insertMenuPanel.value?.focus())
+}
+
+function closeInsertMenu(): void {
+  insertMenuOpen.value = false
+  insertTarget.value = null
+}
+
+function chooseInsertCommand(item: BlockCommand): void {
+  const current = editor.value
+  const target = insertTarget.value
+  if (!current || !target) return
+  let position = target.start + 1
+  if (!target.empty) {
+    current.chain().focus().insertContentAt(target.end, { type: 'paragraph' }).run()
+    position = target.end + 1
+  }
+  closeInsertMenu()
+  current.chain().focus().setTextSelection(position).run()
+  item.run(current, { from: position, to: position })
+}
+
+function onInsertMenuKeyDown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeInsertMenu()
+    editor.value?.commands.focus()
+    return
+  }
+  if (insertMenuRef.value?.onKeyDown(event)) {
+    event.preventDefault()
+    event.stopPropagation()
+  }
+}
+
+function onInsertMenuOutsidePointer(event: PointerEvent): void {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.block-insert-panel, .block-insert-trigger')) return
+  closeInsertMenu()
+}
+
+function onInsertMenuEscape(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  event.preventDefault()
+  closeInsertMenu()
+  editor.value?.commands.focus()
+}
+
+watch(insertMenuOpen, (open) => {
+  if (open) {
+    window.addEventListener('pointerdown', onInsertMenuOutsidePointer, true)
+    window.addEventListener('keydown', onInsertMenuEscape, true)
+  } else {
+    window.removeEventListener('pointerdown', onInsertMenuOutsidePointer, true)
+    window.removeEventListener('keydown', onInsertMenuEscape, true)
+  }
+})
+
+watch(insertTarget, (target) => {
+  window.removeEventListener('pointermove', onWindowPointerMove, true)
+  if (target) window.addEventListener('pointermove', onWindowPointerMove, true)
+})
+
 interface CellClick {
   /** Outer position of the cell that was pressed. */
   targetCell: number
@@ -886,6 +1042,10 @@ watch(() => props.content, (html) => {
 })
 
 onBeforeUnmount(() => {
+  clearTimeout(insertHideTimer)
+  window.removeEventListener('pointermove', onWindowPointerMove, true)
+  window.removeEventListener('pointerdown', onInsertMenuOutsidePointer, true)
+  window.removeEventListener('keydown', onInsertMenuEscape, true)
   clearTimeout(collabSendTimer)
   clearTimeout(collabSnapshotTimer)
   mentionObserver?.disconnect()
@@ -1031,7 +1191,21 @@ defineExpose({
 </script>
 
 <template>
-  <div ref="editorRoot" class="block-editor">
+  <div ref="editorRoot" class="block-editor"
+       @pointermove="updateInsertTarget" @pointerleave="scheduleHideInsertTarget">
+    <button v-if="editable && insertTarget" class="block-insert-trigger" type="button"
+            :style="{ top: `${insertTarget.top}px`, left: `${insertTarget.left}px` }"
+            title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
+            :aria-expanded="insertMenuOpen" @pointerenter="cancelHideInsertTarget"
+            @pointerleave="scheduleHideInsertTarget" @pointerdown.prevent.stop @click.stop="openInsertMenu">
+      <AppIcon name="plus" :size="15" />
+    </button>
+    <div v-if="editable && insertTarget && insertMenuOpen" ref="insertMenuPanel"
+         class="block-insert-panel" tabindex="-1"
+         :style="{ top: `${insertTarget.menuTop}px`, left: `${insertTarget.menuLeft}px` }"
+         @pointerdown.stop @keydown="onInsertMenuKeyDown">
+      <SlashMenu ref="insertMenuRef" :items="insertCommands" :command="chooseInsertCommand" />
+    </div>
     <BubbleMenu v-if="editor && editable" :editor="editor" class="bubble-menu"
                 :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
       <button :class="{ on: editor.isActive('heading', { level: 1 }) }" title="一级标题" @click="editor.chain().focus().toggleHeading({ level: 1 }).run()">H1</button>

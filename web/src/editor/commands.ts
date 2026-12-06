@@ -24,7 +24,7 @@ export function pickImage(): Promise<File | null> {
 export function blockCommands(insertImage: (editor: Editor) => void): BlockCommand[] {
   const chain = (editor: Editor, range: Range) => editor.chain().focus().deleteRange(range)
   return [
-    { title: '正文', hint: '普通段落', icon: '¶', keywords: ['text', 'p', 'zw'], run: (e, r) => chain(e, r).setParagraph().run() },
+    { title: '正文', hint: '普通段落', icon: 'T', keywords: ['text', 'p', 'zw'], run: (e, r) => chain(e, r).setParagraph().run() },
     { title: '一级标题', hint: '#', icon: 'H1', keywords: ['h1', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 1 }).run() },
     { title: '二级标题', hint: '##', icon: 'H2', keywords: ['h2', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 2 }).run() },
     { title: '三级标题', hint: '###', icon: 'H3', keywords: ['h3', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 3 }).run() },
