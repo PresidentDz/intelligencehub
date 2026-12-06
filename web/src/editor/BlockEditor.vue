@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import type { Selection } from '@tiptap/pm/state'
 import { Step } from '@tiptap/pm/transform'
-import { CellSelection } from '@tiptap/pm/tables'
+import { addColumnBefore, addRowBefore, CellSelection } from '@tiptap/pm/tables'
 import type { Node as PMNode } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { collab, getVersion, receiveTransaction, sendableSteps } from 'prosemirror-collab'
@@ -347,6 +347,47 @@ const CommentAnchors = Extension.create({
   },
 })
 
+interface RowResizePreview {
+  rowPos: number
+  height: number
+}
+
+const rowResizePreviewKey = new PluginKey<RowResizePreview | null>('tableRowResizePreview')
+
+/** Draws a row's live drag height without putting every mouse movement into the document. */
+const TableRowResizePreview = Extension.create({
+  name: 'tableRowResizePreview',
+  addProseMirrorPlugins() {
+    return [new Plugin<RowResizePreview | null>({
+      key: rowResizePreviewKey,
+      state: {
+        init: () => null,
+        apply(transaction, preview) {
+          const meta = transaction.getMeta(rowResizePreviewKey) as RowResizePreview | null | undefined
+          if (meta !== undefined) return meta
+          if (!preview) return null
+          const mapped = transaction.mapping.mapResult(preview.rowPos)
+          if (mapped.deleted || transaction.doc.nodeAt(mapped.pos)?.type.name !== 'tableRow') return null
+          return { ...preview, rowPos: mapped.pos }
+        },
+      },
+      props: {
+        decorations(state) {
+          const preview = rowResizePreviewKey.getState(state)
+          if (!preview) return DecorationSet.empty
+          const row = state.doc.nodeAt(preview.rowPos)
+          if (!row || row.type.name !== 'tableRow') return DecorationSet.empty
+          return DecorationSet.create(state.doc, [
+            Decoration.node(preview.rowPos, preview.rowPos + row.nodeSize, {
+              style: `height:${preview.height}px`,
+            }),
+          ])
+        },
+      },
+    })]
+  },
+})
+
 const headingFoldKey = new PluginKey<{ collapsed: Set<number> }>('headingFold')
 type FoldMeta = { toggle: number } | { open: number[] } | { reset: true }
 
@@ -557,7 +598,74 @@ const insertMenuPanel = ref<HTMLElement>()
 const insertMenuRef = ref<InstanceType<typeof SlashMenu>>()
 const INSERT_BUTTON_SIZE = 24
 const INSERT_BUTTON_GAP = 8
+const INSERT_MENU_WIDTH = 260
+const TABLE_INSERT_DOT_OFFSET = 18
+const TABLE_INSERT_SHADOW_SIZE = 10
+const TABLE_INSERT_HOVER_REACH = 32
 let insertHideTimer: ReturnType<typeof setTimeout> | undefined
+
+interface InsertBlockTarget {
+  start: number
+  node: PMNode
+  cellStart: number | null
+}
+
+function firstTextblockIn(node: PMNode, start: number): InsertBlockTarget | null {
+  let offset = 0
+  for (let index = 0; index < node.childCount; index++) {
+    const child = node.child(index)
+    const childStart = start + 1 + offset
+    if (child.isTextblock) return { start: childStart, node: child, cellStart: null }
+    const nested = firstTextblockIn(child, childStart)
+    if (nested) return nested
+    offset += child.nodeSize
+  }
+  return null
+}
+
+/**
+ * Finds the block that the insert menu should act on. Inside a table the target is the
+ * nearest text block in that cell, rather than the whole table at the document root.
+ */
+function insertBlockAt(doc: PMNode, pos: number): InsertBlockTarget | null {
+  const $pos = doc.resolve(pos)
+  let cellDepth = 0
+  for (let depth = $pos.depth; depth > 0; depth--) {
+    const role = ($pos.node(depth).type.spec as { tableRole?: string }).tableRole
+    if (role === 'cell' || role === 'header_cell') {
+      cellDepth = depth
+      break
+    }
+  }
+  if (cellDepth > 0) {
+    const cellStart = $pos.before(cellDepth)
+    for (let depth = $pos.depth; depth > cellDepth; depth--) {
+      const node = $pos.node(depth)
+      if (node.isTextblock) return { start: $pos.before(depth), node, cellStart }
+    }
+    const first = firstTextblockIn($pos.node(cellDepth), cellStart)
+    return first ? { ...first, cellStart } : null
+  }
+  if ($pos.depth < 1) return null
+  return { start: $pos.before(1), node: $pos.node(1), cellStart: null }
+}
+
+/**
+ * The block-insert button sits in the table gutter. Keep it out of the narrow resize zones,
+ * otherwise it steals pointerdown from both column and row resize handles.
+ */
+function nearTableResizeEdge(event: PointerEvent): boolean {
+  const cell = document.elementsFromPoint(event.clientX, event.clientY)
+    .map((element) => element.closest('td, th'))
+    .find((element): element is HTMLTableCellElement => element instanceof HTMLTableCellElement)
+  if (!cell) return false
+  const rect = cell.getBoundingClientRect()
+  return (
+    event.clientX - rect.left <= 8 ||
+    rect.right - event.clientX <= 8 ||
+    rect.bottom - event.clientY <= 8
+  )
+}
 
 function updateInsertTarget(event: PointerEvent): void {
   cancelHideInsertTarget()
@@ -565,33 +673,59 @@ function updateInsertTarget(event: PointerEvent): void {
   const root = editorRoot.value
   if (!props.editable || !current || !root || insertMenuOpen.value) return
   const target = event.target instanceof Element ? event.target : null
-  if (!target?.closest('.doc-body')) return
+  if (nearTableResizeEdge(event)) {
+    insertTarget.value = null
+    return
+  }
+  if (!target?.closest('.doc-body')) {
+    // Keep the button while moving onto itself so it stays clickable, but never leave
+    // it hovering over the table rails, insert dots, or empty corner of that control area.
+    if (!target?.closest('.block-insert-trigger')) insertTarget.value = null
+    return
+  }
   const hit = current.view.posAtCoords({ left: event.clientX, top: event.clientY })
   if (hit == null) return
-  const resolved = current.state.doc.resolve(hit.pos)
-  if (resolved.depth < 1) return
-  const start = resolved.before(1)
-  const node = resolved.node(1)
+  const block = insertBlockAt(current.state.doc, hit.pos)
+  if (!block) return
+  const { start, node, cellStart } = block
   const dom = current.view.nodeDOM(start)
   if (!(dom instanceof HTMLElement)) return
   const rootRect = root.getBoundingClientRect()
   const rect = dom.getBoundingClientRect()
   if (rect.height <= 0) return
+  const cellDom = cellStart == null
+    ? null
+    : target.closest('td, th') ?? current.view.nodeDOM(cellStart)
+  const anchorRect = cellDom instanceof HTMLElement ? cellDom.getBoundingClientRect() : rect
   const line = current.view.coordsAtPos(start + 1)
   const lineTop = line.top - rootRect.top
   const lineHeight = Math.max(INSERT_BUTTON_SIZE, line.bottom - line.top)
+  let insertLeft =
+    anchorRect.left - rootRect.left - INSERT_BUTTON_SIZE - (cellStart == null ? INSERT_BUTTON_GAP : 2)
+  if (cellStart != null && cellDom instanceof HTMLElement) {
+    const table = cellDom.closest('table')
+    const frame = table?.closest<HTMLElement>('.tableWrapper') ?? table
+    if (frame) {
+      // Table rails and insert dots occupy the left gutter. Keep the block menu button
+      // inside the visible table edge so it never covers those controls.
+      insertLeft = Math.max(insertLeft, frame.getBoundingClientRect().left - rootRect.left + 2)
+    }
+  }
   insertTarget.value = {
     top: Math.max(0, lineTop + (lineHeight - INSERT_BUTTON_SIZE) / 2),
-    left: Math.max(2, rect.left - rootRect.left - INSERT_BUTTON_SIZE - INSERT_BUTTON_GAP),
+    left: cellStart == null ? Math.max(2, insertLeft) : insertLeft,
     menuTop: Math.max(0, line.bottom - rootRect.top + 4),
-    menuLeft: Math.max(0, rect.left - rootRect.left),
+    menuLeft: Math.max(
+      0,
+      Math.min(rect.left - rootRect.left, rootRect.width - INSERT_MENU_WIDTH - 8),
+    ),
     start,
     end: start + node.nodeSize,
     empty: node.content.size === 0,
     safeTop: line.top - 12,
     safeBottom: line.bottom + 12,
-    safeLeft: rect.left - 56,
-    safeRight: rect.left + 4,
+    safeLeft: anchorRect.left - 56,
+    safeRight: anchorRect.left + 4,
   }
 }
 
@@ -625,6 +759,441 @@ function onWindowPointerMove(event: PointerEvent): void {
   else scheduleHideInsertTarget()
 }
 
+interface TableInsertHandle {
+  key: string
+  kind: 'row' | 'column'
+  index: number
+  top: number
+  left: number
+  cell: HTMLTableCellElement
+  line: TableInsertFrame
+}
+
+interface TableInsertFrame {
+  top: number
+  left: number
+  width: number
+  height: number
+}
+
+interface TableInsertRailTrack {
+  kind: 'row' | 'column'
+  index: number
+  rail: TableInsertFrame
+  band: TableInsertFrame
+  cells: HTMLTableCellElement[]
+}
+
+const tableInsertHandles = shallowRef<TableInsertHandle[]>([])
+const tableInsertHoveredKey = ref<string | null>(null)
+const hoveredTableInsertHandle = computed(() =>
+  tableInsertHandles.value.find((handle) => handle.key === tableInsertHoveredKey.value) ?? null,
+)
+const hoveredTableInsertGuide = computed<{ kind: 'row' | 'column'; line: TableInsertFrame } | null>(() => {
+  const handle = hoveredTableInsertHandle.value
+  return handle ? { kind: handle.kind, line: handle.line } : null
+})
+const tableInsertClipStyle = shallowRef<TableInsertFrame | null>(null)
+const tableInsertTopShadowStyle = shallowRef<TableInsertFrame | null>(null)
+const tableInsertRailTrack = shallowRef<TableInsertRailTrack | null>(null)
+let tableInsertTable: HTMLTableElement | null = null
+let tableHandleHideTimer: ReturnType<typeof setTimeout> | undefined
+let tableHandleFrame = 0
+
+function cancelHideTableInsertHandles(): void {
+  clearTimeout(tableHandleHideTimer)
+  tableHandleHideTimer = undefined
+}
+
+function hideTableInsertHandles(): void {
+  cancelHideTableInsertHandles()
+  tableInsertTable = null
+  tableInsertClipStyle.value = null
+  tableInsertTopShadowStyle.value = null
+  tableInsertRailTrack.value = null
+  tableInsertHoveredKey.value = null
+  tableInsertHandles.value = []
+}
+
+function scheduleHideTableInsertHandles(): void {
+  cancelHideTableInsertHandles()
+  tableHandleHideTimer = setTimeout(hideTableInsertHandles, 180)
+}
+
+/** Keeps the controls alive in the gap between the table and its floating dots. */
+function nearTableInsertControls(event: PointerEvent, table: HTMLTableElement): boolean {
+  const wrapper = table.closest<HTMLElement>('.tableWrapper') ?? table
+  const rect = wrapper.getBoundingClientRect()
+  return (
+    event.clientX >= rect.left - TABLE_INSERT_HOVER_REACH &&
+    event.clientX <= rect.right + TABLE_INSERT_SHADOW_SIZE &&
+    event.clientY >= rect.top - TABLE_INSERT_HOVER_REACH &&
+    event.clientY <= rect.bottom + TABLE_INSERT_SHADOW_SIZE
+  )
+}
+
+/** Locates the table whose gutter is under the pointer, even before its controls exist. */
+function tableInsertTableAt(event: PointerEvent): HTMLTableElement | null {
+  const root = editorRoot.value
+  if (!root) return null
+  let nearest: HTMLTableElement | null = null
+  let nearestDistance = Infinity
+  for (const table of root.querySelectorAll<HTMLTableElement>('.doc-body table')) {
+    if (!table.isConnected) continue
+    const wrapper = table.closest<HTMLElement>('.tableWrapper') ?? table
+    const rect = wrapper.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    if (
+      event.clientX < rect.left - TABLE_INSERT_HOVER_REACH ||
+      event.clientX > rect.right + TABLE_INSERT_SHADOW_SIZE ||
+      event.clientY < rect.top - TABLE_INSERT_HOVER_REACH ||
+      event.clientY > rect.bottom + TABLE_INSERT_SHADOW_SIZE
+    ) continue
+    const dx = event.clientX < rect.left
+      ? rect.left - event.clientX
+      : event.clientX > rect.right
+        ? event.clientX - rect.right
+        : 0
+    const dy = event.clientY < rect.top
+      ? rect.top - event.clientY
+      : event.clientY > rect.bottom
+        ? event.clientY - rect.bottom
+        : 0
+    const distance = dx * dx + dy * dy
+    if (distance < nearestDistance) {
+      nearest = table
+      nearestDistance = distance
+    }
+  }
+  return nearest
+}
+
+function onTableInsertDotLeave(event: PointerEvent, handle: TableInsertHandle): void {
+  deactivateTableInsertHandle(handle)
+  if (tableInsertTable && nearTableInsertControls(event, tableInsertTable)) return
+  scheduleHideTableInsertHandles()
+}
+
+function activateTableInsertHandle(handle: TableInsertHandle): void {
+  tableInsertHoveredKey.value = handle.key
+  cancelHideTableInsertHandles()
+}
+
+function deactivateTableInsertHandle(handle: TableInsertHandle): void {
+  if (tableInsertHoveredKey.value === handle.key) tableInsertHoveredKey.value = null
+}
+
+function tableInsertRailAt(event: PointerEvent, kind: 'row' | 'column'): TableInsertRailTrack | null {
+  const table = tableInsertTable
+  if (!table || !table.isConnected) return null
+  const frame = table.closest<HTMLElement>('.tableWrapper') ?? table
+  const frameRect = frame.getBoundingClientRect()
+  const tableRect = table.getBoundingClientRect()
+  const clipLeft = frameRect.left - TABLE_INSERT_SHADOW_SIZE
+  const clipTop = frameRect.top - TABLE_INSERT_SHADOW_SIZE
+  const visibleLeft = Math.max(tableRect.left, frameRect.left)
+  const visibleRight = Math.min(tableRect.right, frameRect.right)
+  const visibleTop = Math.max(tableRect.top, frameRect.top)
+  const visibleBottom = Math.min(tableRect.bottom, frameRect.bottom)
+  if (visibleRight <= visibleLeft || visibleBottom <= visibleTop) return null
+
+  if (kind === 'column') {
+    const firstRow = table.rows.item(0)
+    if (!firstRow) return null
+    const cells = Array.from(firstRow.cells)
+    let target: HTMLTableCellElement | null = null
+    let nearest = Infinity
+    for (const cell of cells) {
+      const rect = cell.getBoundingClientRect()
+      const distance = event.clientX < rect.left
+        ? rect.left - event.clientX
+        : event.clientX > rect.right
+          ? event.clientX - rect.right
+          : 0
+      if (distance < nearest) {
+        nearest = distance
+        target = cell
+      }
+    }
+    if (!target) return null
+    const rect = target.getBoundingClientRect()
+    const left = Math.max(rect.left, visibleLeft)
+    const right = Math.min(rect.right, visibleRight)
+    if (right <= left) return null
+    const selectedCells: HTMLTableCellElement[] = []
+    for (let index = 0; index < table.rows.length; index++) {
+      const row = table.rows.item(index)
+      if (!row) continue
+      for (const cell of Array.from(row.cells)) {
+        const cellRect = cell.getBoundingClientRect()
+        if (cellRect.right > left + 0.5 && cellRect.left < right - 0.5) {
+          selectedCells.push(cell)
+          break
+        }
+      }
+    }
+    return {
+      kind,
+      index: cells.indexOf(target),
+      rail: {
+        top: 0,
+        left: left - clipLeft,
+        width: right - left,
+        height: TABLE_INSERT_SHADOW_SIZE,
+      },
+      band: {
+        top: visibleTop - clipTop,
+        left: left - clipLeft,
+        width: right - left,
+        height: visibleBottom - visibleTop,
+      },
+      cells: selectedCells,
+    }
+  }
+
+  const rows = Array.from(table.rows)
+  let target: HTMLTableRowElement | null = null
+  let nearest = Infinity
+  for (const row of rows) {
+    const rect = row.getBoundingClientRect()
+    const distance = event.clientY < rect.top
+      ? rect.top - event.clientY
+      : event.clientY > rect.bottom
+        ? event.clientY - rect.bottom
+        : 0
+    if (distance < nearest) {
+      nearest = distance
+      target = row
+    }
+  }
+  if (!target) return null
+  const rect = target.getBoundingClientRect()
+  const top = Math.max(rect.top, visibleTop)
+  const bottom = Math.min(rect.bottom, visibleBottom)
+  if (bottom <= top) return null
+  return {
+    kind,
+    index: rows.indexOf(target),
+    rail: {
+      top: top - clipTop,
+      left: 0,
+      width: TABLE_INSERT_SHADOW_SIZE,
+      height: bottom - top,
+    },
+    band: {
+      top: top - clipTop,
+      left: visibleLeft - clipLeft,
+      width: visibleRight - visibleLeft,
+      height: bottom - top,
+    },
+    cells: Array.from(target.cells),
+  }
+}
+
+function updateTableInsertRailTrack(event: PointerEvent, kind: 'row' | 'column'): void {
+  cancelHideTableInsertHandles()
+  tableInsertRailTrack.value = tableInsertRailAt(event, kind)
+}
+
+function onTableInsertRailLeave(): void {
+  tableInsertRailTrack.value = null
+}
+
+function selectTableInsertRailTrack(): void {
+  const current = editor.value
+  const track = tableInsertRailTrack.value
+  if (!current || !track || track.cells.length === 0) return
+  const first = track.cells[0]
+  const last = track.cells[track.cells.length - 1]
+  if (!first || !last) return
+  try {
+    const anchor = current.view.posAtDOM(first, 0) - 1
+    const head = current.view.posAtDOM(last, 0) - 1
+    const selection = CellSelection.create(current.state.doc, anchor, head)
+    current.view.dispatch(current.state.tr.setSelection(selection))
+    current.view.focus()
+  } catch {
+    // The table can be replaced by a collaborative update while the rail is pressed.
+  }
+}
+
+/** Recomputes the row and column affordances from the table's rendered geometry. */
+function refreshTableInsertHandles(): void {
+  const current = editor.value
+  const root = editorRoot.value
+  const table = tableInsertTable
+  if (!current || !root || !table || !table.isConnected || !current.view.dom.contains(table)) {
+    hideTableInsertHandles()
+    return
+  }
+  const rootRect = root.getBoundingClientRect()
+  const tableRect = table.getBoundingClientRect()
+  if (tableRect.height <= 0 || tableRect.width <= 0) {
+    hideTableInsertHandles()
+    return
+  }
+  const frame = table.closest<HTMLElement>('.tableWrapper') ?? table
+  const frameRect = frame.getBoundingClientRect()
+  tableInsertClipStyle.value = {
+    top: frameRect.top - rootRect.top - TABLE_INSERT_SHADOW_SIZE,
+    left: frameRect.left - rootRect.left - TABLE_INSERT_SHADOW_SIZE,
+    width: frameRect.width + TABLE_INSERT_SHADOW_SIZE,
+    height: frameRect.height + TABLE_INSERT_SHADOW_SIZE,
+  }
+  const visibleLeft = Math.max(tableRect.left, frameRect.left)
+  const visibleRight = Math.min(tableRect.right, frameRect.right)
+  const visibleTop = Math.max(tableRect.top, frameRect.top)
+  const visibleBottom = Math.min(tableRect.bottom, frameRect.bottom)
+  // Both rails start after the corner square, leaving the top-left intersection empty.
+  tableInsertTopShadowStyle.value = {
+    top: 0,
+    left: visibleLeft - frameRect.left + TABLE_INSERT_SHADOW_SIZE,
+    width: Math.max(0, visibleRight - visibleLeft),
+    height: TABLE_INSERT_SHADOW_SIZE,
+  }
+  const handles: TableInsertHandle[] = []
+  const firstRow = table.rows.item(0)
+  if (firstRow) {
+    for (let index = 0; index < firstRow.cells.length; index++) {
+      const cell = firstRow.cells.item(index)
+      if (!cell) continue
+      const rect = cell.getBoundingClientRect()
+      if (rect.right <= frameRect.left || rect.left >= frameRect.right) continue
+      handles.push({
+        key: `column-${index}`,
+        kind: 'column',
+        index,
+        top: tableRect.top - rootRect.top - TABLE_INSERT_DOT_OFFSET,
+        left: rect.left - rootRect.left,
+        cell,
+        line: {
+          top: visibleTop - rootRect.top,
+          left: rect.left - rootRect.left - 1,
+          width: 2,
+          height: Math.max(0, visibleBottom - visibleTop),
+        },
+      })
+    }
+  }
+  for (let index = 0; index < table.rows.length; index++) {
+    const row = table.rows.item(index)
+    const cell = row?.cells.item(0)
+    if (!row || !cell) continue
+    const rect = row.getBoundingClientRect()
+    if (rect.bottom <= frameRect.top || rect.top >= frameRect.bottom) continue
+    handles.push({
+      key: `row-${index}`,
+      kind: 'row',
+      index,
+      top: rect.top - rootRect.top,
+      left: frameRect.left - rootRect.left - TABLE_INSERT_DOT_OFFSET,
+      cell,
+      line: {
+        top: rect.top - rootRect.top - 1,
+        left: visibleLeft - rootRect.left,
+        width: Math.max(0, visibleRight - visibleLeft),
+        height: 2,
+      },
+    })
+  }
+  tableInsertHandles.value = handles
+}
+
+function scheduleRefreshTableInsertHandles(): void {
+  if (!tableInsertTable || tableHandleFrame) return
+  tableHandleFrame = requestAnimationFrame(() => {
+    tableHandleFrame = 0
+    refreshTableInsertHandles()
+  })
+}
+
+function updateTableInsertHandles(event: PointerEvent): void {
+  if (!props.editable || !editor.value || !editorRoot.value) {
+    hideTableInsertHandles()
+    return
+  }
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.table-insert-dot')) {
+    cancelHideTableInsertHandles()
+    return
+  }
+  const table = target?.closest('table') ?? tableInsertTableAt(event)
+  if (!(table instanceof HTMLTableElement)) {
+    if (tableInsertTable?.isConnected && nearTableInsertControls(event, tableInsertTable)) {
+      cancelHideTableInsertHandles()
+      return
+    }
+    scheduleHideTableInsertHandles()
+    return
+  }
+  cancelHideTableInsertHandles()
+  if (table !== tableInsertTable) {
+    tableInsertTable = table
+    refreshTableInsertHandles()
+  } else {
+    scheduleRefreshTableInsertHandles()
+  }
+}
+
+function applyTableInsert(handle: TableInsertHandle, kind: 'row' | 'column'): boolean {
+  const current = editor.value
+  if (!current) return false
+  const rect = handle.cell.getBoundingClientRect()
+  const hit = current.view.posAtCoords({
+    left: rect.left + rect.width / 2,
+    top: rect.top + Math.min(rect.height / 2, 20),
+  })
+  if (!hit) return false
+  const targetState = current.state.apply(
+    current.state.tr.setSelection(TextSelection.create(current.state.doc, hit.pos)),
+  )
+  let transaction = targetState.tr
+  const inserted = kind === 'row'
+    ? addRowBefore(targetState, (next) => { transaction = next })
+    : addColumnBefore(targetState, (next) => { transaction = next })
+  if (inserted) {
+    const selection = current.state.selection.map(transaction.doc, transaction.mapping)
+    if (selection) transaction.setSelection(selection)
+    current.view.dispatch(transaction)
+  }
+  return inserted
+}
+
+function insertTableRowOrColumn(handle: TableInsertHandle): void {
+  applyTableInsert(handle, handle.kind)
+  hideTableInsertHandles()
+}
+
+function onEditorPointerMove(event: PointerEvent): void {
+  updateInsertTarget(event)
+  updateTableInsertHandles(event)
+}
+
+function onEditorPointerLeave(): void {
+  scheduleHideInsertTarget()
+  scheduleHideTableInsertHandles()
+}
+
+function onViewportChange(): void {
+  scheduleRefreshTableInsertHandles()
+}
+
+let tableControlScope: HTMLElement | null = null
+
+/**
+ * The gutter around a table can sit outside the editor root. Listen on the page scroller
+ * so both entering and leaving the rail area between insertion points are tracked.
+ */
+function onTableControlScopePointerMove(event: PointerEvent): void {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.block-editor')) return
+  updateTableInsertHandles(event)
+}
+
+function onTableControlScopePointerLeave(): void {
+  scheduleHideTableInsertHandles()
+}
+
 function openInsertMenu(): void {
   if (!insertTarget.value) return
   insertMenuOpen.value = true
@@ -647,7 +1216,7 @@ function chooseInsertCommand(item: BlockCommand): void {
   }
   closeInsertMenu()
   current.chain().focus().setTextSelection(position).run()
-  item.run(current, { from: position, to: position })
+  item.run(current, { from: position, to: position }, item.tableSize)
 }
 
 function onInsertMenuKeyDown(event: KeyboardEvent): void {
@@ -702,6 +1271,20 @@ interface CellClick {
 }
 let cellClick: CellClick | null = null
 
+const ROW_RESIZE_MIN_HEIGHT = 48
+const ROW_RESIZE_EDGE = 5
+const COLUMN_RESIZE_EDGE = 6
+
+interface RowResize {
+  view: Editor['view']
+  row: HTMLTableRowElement
+  startY: number
+  startHeight: number
+  height: number
+  changed: boolean
+}
+let rowResize: RowResize | null = null
+
 /** Outer position of the table cell containing `pos`, if any. */
 function cellPosAround(doc: PMNode, pos: number): number | null {
   if (pos < 0 || pos > doc.content.size) return null
@@ -711,6 +1294,133 @@ function cellPosAround(doc: PMNode, pos: number): number | null {
     if (role === 'cell' || role === 'header_cell') return $pos.before(depth)
   }
   return null
+}
+
+/** Document position of the table row represented by a rendered `<tr>`. */
+function rowPositionForDom(view: Editor['view'], row: HTMLTableRowElement): number | null {
+  const cell = row.cells.item(0)
+  if (!cell || !view.dom.contains(cell)) return null
+  try {
+    const $pos = view.state.doc.resolve(view.posAtDOM(cell, 0))
+    for (let depth = $pos.depth; depth > 0; depth--) {
+      const role = ($pos.node(depth).type.spec as { tableRole?: string }).tableRole
+      if (role === 'row') return $pos.before(depth)
+    }
+  } catch {
+    // A collaborative update can replace this row between mousedown and mouseup.
+  }
+  return null
+}
+
+/** Hit testing is kept away from the cell's left and right edges so column resizing wins there. */
+function rowResizeAt(view: Editor['view'], event: MouseEvent): HTMLTableRowElement | null {
+  if (!view.editable || event.button !== 0) return null
+  const target = event.target instanceof Element ? event.target : null
+  const cell = target?.closest('td, th')
+  if (!(cell instanceof HTMLTableCellElement) || !view.dom.contains(cell)) return null
+  const rect = cell.getBoundingClientRect()
+  if (event.clientY < rect.bottom - ROW_RESIZE_EDGE || event.clientY > rect.bottom + 1) return null
+  if (
+    event.clientX - rect.left <= COLUMN_RESIZE_EDGE ||
+    rect.right - event.clientX <= COLUMN_RESIZE_EDGE
+  ) return null
+  const row = cell.parentElement
+  if (!(row instanceof HTMLTableRowElement) || rowPositionForDom(view, row) == null) return null
+  return row
+}
+
+function setRowResizeCursor(view: Editor['view'], active: boolean): void {
+  view.dom.classList.toggle('row-resize-cursor', active)
+}
+
+function previewRowHeight(view: Editor['view'], row: HTMLTableRowElement, height: number): void {
+  const rowPos = rowPositionForDom(view, row)
+  if (rowPos == null) return
+  view.dispatch(
+    view.state.tr
+      .setMeta(rowResizePreviewKey, { rowPos, height })
+      .setMeta('addToHistory', false),
+  )
+}
+
+function onRowResizeMove(event: MouseEvent): void {
+  const current = rowResize
+  if (!current) return
+  if (event.buttons === 0) {
+    finishRowResize()
+    return
+  }
+  const height = Math.max(
+    ROW_RESIZE_MIN_HEIGHT,
+    Math.round(current.startHeight + event.clientY - current.startY),
+  )
+  if (height === current.height) return
+  current.height = height
+  current.changed = true
+  previewRowHeight(current.view, current.row, height)
+  event.preventDefault()
+}
+
+function onRowResizeEnd(event: MouseEvent): void {
+  if (event.type !== 'mouseup') return
+  finishRowResize()
+}
+
+function stopRowResizeListeners(current: RowResize): void {
+  const win = current.view.dom.ownerDocument.defaultView ?? window
+  win.removeEventListener('mousemove', onRowResizeMove, true)
+  win.removeEventListener('mouseup', onRowResizeEnd, true)
+  current.view.dom.classList.remove('row-resize-dragging')
+}
+
+/** Writes the final height into the tableRow node so it survives editor updates and reloads. */
+function finishRowResize(commit = true): void {
+  const current = rowResize
+  if (!current) return
+  rowResize = null
+  stopRowResizeListeners(current)
+  setRowResizeCursor(current.view, false)
+  let transaction = current.view.state.tr.setMeta(rowResizePreviewKey, null)
+  if (!commit || !current.changed) {
+    current.view.dispatch(transaction)
+    return
+  }
+  const pos = rowPositionForDom(current.view, current.row)
+  if (pos == null) {
+    current.view.dispatch(transaction)
+    return
+  }
+  const node = current.view.state.doc.nodeAt(pos)
+  if (!node || node.type.name !== 'tableRow') {
+    current.view.dispatch(transaction)
+    return
+  }
+  transaction = transaction.setNodeMarkup(pos, undefined, {
+    ...node.attrs,
+    rowHeight: current.height,
+  })
+  current.view.dispatch(transaction)
+}
+
+function startRowResize(view: Editor['view'], row: HTMLTableRowElement, event: MouseEvent): void {
+  finishRowResize(false)
+  const win = view.dom.ownerDocument.defaultView ?? window
+  const height = Math.max(ROW_RESIZE_MIN_HEIGHT, Math.round(row.getBoundingClientRect().height))
+  rowResize = {
+    view,
+    row,
+    startY: event.clientY,
+    startHeight: height,
+    height,
+    changed: false,
+  }
+  cellClick = null
+  setRowResizeCursor(view, false)
+  view.dom.classList.add('row-resize-dragging')
+  previewRowHeight(view, row, height)
+  win.addEventListener('mousemove', onRowResizeMove, true)
+  win.addEventListener('mouseup', onRowResizeEnd, true)
+  event.preventDefault()
 }
 
 /**
@@ -724,6 +1434,11 @@ const cellClickHandlers = {
     if (!view.editable) return false
     const e = event as MouseEvent
     if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false
+    const resizeRow = rowResizeAt(view, e)
+    if (resizeRow) {
+      startRowResize(view, resizeRow, e)
+      return true
+    }
     const target = e.target instanceof Element ? e.target : null
     if (!target || target.closest('.column-resize-handle')) return false
     const cell = target.closest('td, th')
@@ -739,9 +1454,17 @@ const cellClickHandlers = {
     return false
   },
   mousemove: (_view: Editor['view'], event: Event) => {
+    if (!rowResize) {
+      const e = event as MouseEvent
+      setRowResizeCursor(_view, rowResizeAt(_view, e) != null)
+    }
     if (!cellClick || cellClick.moved) return false
     const e = event as MouseEvent
     if (Math.abs(e.clientX - cellClick.x) > 4 || Math.abs(e.clientY - cellClick.y) > 4) cellClick.moved = true
+    return false
+  },
+  mouseleave: (view: Editor['view']) => {
+    setRowResizeCursor(view, false)
     return false
   },
   mouseup: (view: Editor['view'], event: Event) => {
@@ -854,6 +1577,7 @@ const editor = useEditor({
     ...schemaExtensions,
     ...(collabOn() ? [CollabBridge] : []),
     CommentAnchors,
+    TableRowResizePreview,
     HeadingFold,
     Placeholder.configure({
       placeholder: ({ node }) => (node.type.name === 'heading' ? '标题' : '输入 / 插入内容块'),
@@ -1042,15 +1766,32 @@ watch(() => props.content, (html) => {
 })
 
 onBeforeUnmount(() => {
+  finishRowResize(false)
   clearTimeout(insertHideTimer)
+  clearTimeout(tableHandleHideTimer)
+  if (tableHandleFrame) cancelAnimationFrame(tableHandleFrame)
   window.removeEventListener('pointermove', onWindowPointerMove, true)
   window.removeEventListener('pointerdown', onInsertMenuOutsidePointer, true)
   window.removeEventListener('keydown', onInsertMenuEscape, true)
+  window.removeEventListener('scroll', onViewportChange, true)
+  window.removeEventListener('resize', onViewportChange)
+  tableControlScope?.removeEventListener('pointermove', onTableControlScopePointerMove)
+  tableControlScope?.removeEventListener('pointerleave', onTableControlScopePointerLeave)
   clearTimeout(collabSendTimer)
   clearTimeout(collabSnapshotTimer)
   mentionObserver?.disconnect()
   if (mentionFrame) cancelAnimationFrame(mentionFrame)
   editor.value?.destroy()
+})
+
+onMounted(() => {
+  tableControlScope = editorRoot.value?.closest<HTMLElement>('.page-scroll')
+    ?? editorRoot.value?.closest<HTMLElement>('.doc')
+    ?? null
+  tableControlScope?.addEventListener('pointermove', onTableControlScopePointerMove)
+  tableControlScope?.addEventListener('pointerleave', onTableControlScopePointerLeave)
+  window.addEventListener('scroll', onViewportChange, true)
+  window.addEventListener('resize', onViewportChange)
 })
 
 function setLink() {
@@ -1192,7 +1933,7 @@ defineExpose({
 
 <template>
   <div ref="editorRoot" class="block-editor"
-       @pointermove="updateInsertTarget" @pointerleave="scheduleHideInsertTarget">
+       @pointermove="onEditorPointerMove" @pointerleave="onEditorPointerLeave">
     <button v-if="editable && insertTarget" class="block-insert-trigger" type="button"
             :style="{ top: `${insertTarget.top}px`, left: `${insertTarget.left}px` }"
             title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
@@ -1206,6 +1947,37 @@ defineExpose({
          @pointerdown.stop @keydown="onInsertMenuKeyDown">
       <SlashMenu ref="insertMenuRef" :items="insertCommands" :command="chooseInsertCommand" />
     </div>
+    <div v-if="tableInsertClipStyle && tableInsertTopShadowStyle" class="table-insert-shadow-clip"
+         :style="{ top: `${tableInsertClipStyle.top}px`, left: `${tableInsertClipStyle.left}px`, width: `${tableInsertClipStyle.width}px`, height: `${tableInsertClipStyle.height}px` }">
+      <div v-if="tableInsertRailTrack" class="table-insert-track-band"
+           :class="`table-insert-track-band--${tableInsertRailTrack.kind}`"
+           :style="{ top: `${tableInsertRailTrack.band.top}px`, left: `${tableInsertRailTrack.band.left}px`, width: `${tableInsertRailTrack.band.width}px`, height: `${tableInsertRailTrack.band.height}px` }" />
+      <div class="table-insert-left-shadow"
+           @pointerenter="updateTableInsertRailTrack($event, 'row')"
+           @pointermove="updateTableInsertRailTrack($event, 'row')"
+           @pointerleave="onTableInsertRailLeave"
+           @pointerdown.prevent.stop @click.stop="selectTableInsertRailTrack" />
+      <div class="table-insert-top-shadow"
+           :style="{ top: `${tableInsertTopShadowStyle.top}px`, left: `${tableInsertTopShadowStyle.left}px`, width: `${tableInsertTopShadowStyle.width}px`, height: `${tableInsertTopShadowStyle.height}px` }"
+           @pointerenter="updateTableInsertRailTrack($event, 'column')"
+           @pointermove="updateTableInsertRailTrack($event, 'column')"
+           @pointerleave="onTableInsertRailLeave"
+           @pointerdown.prevent.stop @click.stop="selectTableInsertRailTrack" />
+      <div v-if="tableInsertRailTrack" class="table-insert-rail-highlight"
+           :style="{ top: `${tableInsertRailTrack.rail.top}px`, left: `${tableInsertRailTrack.rail.left}px`, width: `${tableInsertRailTrack.rail.width}px`, height: `${tableInsertRailTrack.rail.height}px` }" />
+    </div>
+    <div v-if="hoveredTableInsertGuide" class="table-insert-guide"
+         :class="`table-insert-guide--${hoveredTableInsertGuide.kind}`"
+         :style="{ top: `${hoveredTableInsertGuide.line.top}px`, left: `${hoveredTableInsertGuide.line.left}px`, width: `${hoveredTableInsertGuide.line.width}px`, height: `${hoveredTableInsertGuide.line.height}px` }" />
+    <button v-for="handle in tableInsertHandles" :key="`${handle.kind}-${handle.index}`" type="button"
+            class="table-insert-dot" :class="[`table-insert-dot--${handle.kind}`, { 'is-active': tableInsertHoveredKey === handle.key }]"
+            :style="{ top: `${handle.top}px`, left: `${handle.left}px` }"
+            :title="handle.kind === 'row' ? '在上方插入行' : '在左侧插入列'"
+            :aria-label="handle.kind === 'row' ? '在上方插入行' : '在左侧插入列'"
+            @pointerenter="activateTableInsertHandle(handle)"
+            @pointerleave="onTableInsertDotLeave($event, handle)"
+            @focus="activateTableInsertHandle(handle)" @blur="deactivateTableInsertHandle(handle)"
+            @mousedown.prevent.stop @click.stop="insertTableRowOrColumn(handle)" />
     <BubbleMenu v-if="editor && editable" :editor="editor" class="bubble-menu"
                 :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
       <button :class="{ on: editor.isActive('heading', { level: 1 }) }" title="一级标题" @click="editor.chain().focus().toggleHeading({ level: 1 }).run()">H1</button>

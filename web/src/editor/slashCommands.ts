@@ -28,7 +28,7 @@ export const SlashCommands = Extension.create<SlashOptions>({
         // Do not trigger inside code blocks, where "/" is ordinary text.
         allow: ({ editor }) => !editor.isActive('codeBlock'),
         items: ({ query }) => filterCommands(commands, query),
-        command: ({ editor, range, props }) => props.run(editor as Editor, range),
+        command: ({ editor, range, props }) => props.run(editor as Editor, range, props.tableSize),
         render: () => {
           let component: VueRenderer | null = null
           let unmount: (() => void) | undefined
