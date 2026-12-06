@@ -600,8 +600,16 @@ const INSERT_BUTTON_SIZE = 24
 const INSERT_BUTTON_GAP = 8
 const INSERT_MENU_WIDTH = 260
 const TABLE_INSERT_DOT_OFFSET = 18
+/** Mirrors the 22px box of `.table-insert-dot` in editor.css. */
+const TABLE_INSERT_DOT_SIZE = 22
 const TABLE_INSERT_SHADOW_SIZE = 10
 const TABLE_INSERT_HOVER_REACH = 32
+/**
+ * The table toolbar floats above the table. It has to clear the band occupied by
+ * the edge insert dots, otherwise their mostly transparent hit boxes cover the
+ * toolbar buttons and swallow their clicks.
+ */
+const TABLE_TOOLS_OFFSET = TABLE_INSERT_DOT_OFFSET + TABLE_INSERT_DOT_SIZE / 2 + 1
 let insertHideTimer: ReturnType<typeof setTimeout> | undefined
 
 interface InsertBlockTarget {
@@ -1702,7 +1710,7 @@ watch(() => props.currentUserId, markMyMentions)
 
 const tableMenuOptions = computed(() => ({
   placement: 'top' as const,
-  offset: 8,
+  offset: TABLE_TOOLS_OFFSET,
   scrollTarget: editor.value?.view.dom.closest<HTMLElement>('.page-scroll') ?? window,
 }))
 

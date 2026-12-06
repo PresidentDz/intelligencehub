@@ -116,7 +116,9 @@
   overflow: hidden;
 }
 .doc-body .tableWrapper {
-  margin: 32px 0;
+  /* The space above a table hosts the floating table toolbar and the edge insert
+     dots, so it is wider than the gap below the table. */
+  margin: 54px 0 32px;
   max-height: min(70vh, 640px);
   overflow: auto;
 }
@@ -152,7 +154,9 @@
 .bubble-menu button.on { color: var(--primary); background: var(--primary-soft); }
 .bubble-menu .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
 
-.table-tools { z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: min(720px, calc(100vw - 24px)); padding: 6px 8px; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); }
+/* The toolbar must paint above the edge insert dots: their hit boxes are mostly
+   transparent, so a lower toolbar would silently swallow the button clicks. */
+.table-tools { z-index: 63; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: min(720px, calc(100vw - 24px)); padding: 6px 8px; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); }
 .table-tools .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
 .table-tools button { height: 26px; padding: 0 10px; border: 1px solid var(--line); background: #fff; border-radius: 5px; font-size: 12px; }
 .table-tools button:hover { background: #f2f3f5; }
