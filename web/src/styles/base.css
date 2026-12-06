@@ -435,7 +435,7 @@ button.comment-quote { cursor: pointer; }
 .comment-draft-head { display: flex; align-items: flex-start; gap: 6px; width: 100%; }
 .comment-draft-head .comment-quote { flex: 1; min-width: 0; margin: 0; }
 .comment-draft-remove { flex: none; margin-top: 3px; color: var(--text-3); }
-.comment-draft-actions { display: flex; justify-content: flex-end; width: 100%; }
+.comment-draft-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; width: 100%; }
 .comment-module-card .comment-head .tiny { margin-left: auto; }
 .comment-module-card .comment-quote { max-width: 100%; margin-left: 0; }
 .comment-module-card .comment-body { margin-left: 0; }
@@ -464,7 +464,7 @@ button.comment-quote { cursor: pointer; }
 .comment-reply { padding: 7px 9px; border-radius: 6px; background: rgba(31, 35, 41, 0.035); }
 .comment-reply .comment-body { margin: 4px 0 0; }
 .comment-reply-form { gap: 8px; margin: 10px 0 0 12px; padding: 8px 0 0; border-top: 0; }
-.comment-reply-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.comment-reply-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 /* Version history */
 .version-toolbar { padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
 .version-toolbar-actions { display: flex; gap: 8px; }
