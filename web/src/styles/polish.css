@@ -369,8 +369,18 @@ input:focus, select:focus, textarea:focus {
   justify-content: center;
   margin: 48px auto 4px;
 }
+.article-like-circle-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 76px;
+  height: 76px;
+  isolation: isolate;
+}
 .article-like-circle {
   position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -425,6 +435,7 @@ input:focus, select:focus, textarea:focus {
 .article-like-burst {
   position: absolute;
   inset: 0;
+  z-index: 0;
   pointer-events: none;
 }
 .article-like-burst::before {
@@ -456,13 +467,13 @@ input:focus, select:focus, textarea:focus {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--halo-color);
   opacity: 0;
-  transform: translate3d(-50%, -50%, 0) rotate(var(--halo-angle)) translate3d(0, 0, 0) scale(0.2);
-  animation: article-like-halo-burst 620ms cubic-bezier(0.2, 0.72, 0.28, 1) var(--halo-delay) forwards;
+  transform: translate3d(-50%, -50%, 0) rotate(var(--halo-start-angle)) translate3d(0, -18px, 0) scale(0.35);
+  animation: article-like-halo-spiral 1400ms cubic-bezier(0.2, 0.72, 0.28, 1) var(--halo-delay) forwards;
   backface-visibility: hidden;
   will-change: transform, opacity;
 }
@@ -622,15 +633,24 @@ input:focus, select:focus, textarea:focus {
       translate3d(0, var(--spark-distance), 0) rotate(var(--spark-spin)) scale(0.72);
   }
 }
-@keyframes article-like-halo-burst {
+@keyframes article-like-halo-spiral {
   0% {
     opacity: 0;
-    transform: translate3d(-50%, -50%, 0) rotate(var(--halo-angle)) translate3d(0, 0, 0) scale(0.2);
+    transform: translate3d(-50%, -50%, 0) rotate(var(--halo-start-angle)) translate3d(0, -18px, 0) scale(0.35);
   }
-  14% { opacity: 1; }
+  18% {
+    opacity: 1;
+    transform: translate3d(-50%, -50%, 0) rotate(var(--halo-angle)) translate3d(0, -60px, 0) scale(1);
+    animation-timing-function: linear;
+  }
+  71.4% {
+    opacity: 1;
+    transform: translate3d(-50%, -50%, 0) rotate(var(--halo-angle)) translate3d(0, -60px, 0) scale(1);
+  }
   100% {
     opacity: 0;
-    transform: translate3d(-50%, -50%, 0) rotate(var(--halo-angle)) translate3d(0, -78px, 0) scale(0.72);
+    transform: translate3d(-50%, -50%, 0) rotate(calc(var(--halo-angle) + 18deg)) translate3d(0, -66px, 0)
+      scale(0.8);
   }
 }
 @keyframes article-like-petal-flight {
