@@ -163,7 +163,7 @@
 /* Profile card opened by clicking an @mention in the article. */
 .mention-card {
   position: absolute;
-  z-index: 6;
+  z-index: 60;
   width: 264px;
   padding: 14px;
   background: #fff;

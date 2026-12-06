@@ -50,8 +50,17 @@ export interface PageDetail {
   spaceName: string
   spaceIcon: string
   favorite: boolean
+  likeCount: number
+  likedByMe: boolean
+  likers: PageLiker[]
   ancestors: { id: number; publicId: string; title: string }[]
   myRole: SpaceRole
+}
+
+export interface PageLiker {
+  id: number
+  name: string
+  username: string
 }
 
 export interface PageSummary {
@@ -147,10 +156,14 @@ export interface Comment {
   anchorEnd: number | null
   quote: string | null
   mentions?: DirectoryUser[]
+  images?: string[]
+  likeCount: number
+  likedByMe: boolean
+  likers: PageLiker[]
   replies?: Comment[]
 }
 
-export type AnchorScope = 'body' | 'title'
+export type AnchorScope = 'body' | 'title' | 'image'
 
 export interface TextAnchor {
   scope?: AnchorScope

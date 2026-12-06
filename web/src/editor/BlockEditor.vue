@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Extension } from '@tiptap/core'
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import type { Selection } from '@tiptap/pm/state'
 import { Step } from '@tiptap/pm/transform'
 import { CellSelection } from '@tiptap/pm/tables'
@@ -44,6 +44,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   update: [html: string]
   commentSelection: [anchor: TextAnchor]
+  imageComment: [anchor: TextAnchor]
   commentClick: [commentId: number]
   /** Where this person is editing, so other readers can draw their caret or selection. */
   cursor: [cursor: {
@@ -269,6 +270,8 @@ const CollabBridge = Extension.create({
 })
 
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
+const editorRoot = ref<HTMLElement>()
+const imageAction = ref<{ anchor: TextAnchor; top: number; left: number } | null>(null)
 
 function resolveAnchor(doc: Parameters<typeof DecorationSet.create>[0], anchor: TextAnchor): TextAnchor | null {
   if (anchor.start >= 1 && anchor.end > anchor.start && anchor.end <= doc.content.size &&
@@ -287,6 +290,24 @@ function resolveAnchor(doc: Parameters<typeof DecorationSet.create>[0], anchor: 
   return matches.sort((a, b) => Math.abs(a.start - anchor.start) - Math.abs(b.start - anchor.start))[0] ?? null
 }
 
+function resolveImageAnchor(
+  doc: Parameters<typeof DecorationSet.create>[0],
+  anchor: Pick<TextAnchor, 'start' | 'quote'>,
+): { start: number; end: number; quote: string } | null {
+  if (!anchor.quote) return null
+  let best: { start: number; end: number; quote: string } | null = null
+  let distance = Number.POSITIVE_INFINITY
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'image' || String(node.attrs.src ?? '') !== anchor.quote) return
+    const current = Math.abs(pos - anchor.start)
+    if (current < distance) {
+      best = { start: pos, end: pos + node.nodeSize, quote: anchor.quote }
+      distance = current
+    }
+  })
+  return best
+}
+
 const CommentAnchors = Extension.create({
   name: 'commentAnchors',
   addProseMirrorPlugins() {
@@ -298,6 +319,13 @@ const CommentAnchors = Extension.create({
           const anchors = transaction.getMeta(commentAnchorsKey) as CommentAnchor[] | undefined
           if (anchors) {
             const ranges = anchors.flatMap((anchor) => {
+              if (anchor.scope === 'image') {
+                const range = resolveImageAnchor(transaction.doc, anchor)
+                return range ? [Decoration.node(range.start, range.end, {
+                  class: `comment-image-anchor${anchor.active ? ' comment-image-anchor-active' : ''}`,
+                  'data-comment-id': String(anchor.id),
+                })] : []
+              }
               const range = resolveAnchor(transaction.doc, anchor)
               return range ? [Decoration.inline(range.start, range.end, {
                 class: `comment-anchor${anchor.active ? ' comment-anchor-active' : ''}`,
@@ -446,6 +474,49 @@ const HeadingFold = Extension.create({
 })
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+
+/** Locate the inline image node the reader just clicked, using its src and visible position. */
+function imageAnchorAt(
+  view: Editor['view'],
+  image: HTMLImageElement,
+  clientX: number,
+  clientY: number,
+): TextAnchor | null {
+  const src = image.getAttribute('src')
+  if (!src) return null
+  const point = view.posAtCoords({ left: clientX, top: clientY })?.pos
+  let best: TextAnchor | null = null
+  let distance = Number.POSITIVE_INFINITY
+  view.state.doc.descendants((node, pos) => {
+    if (node.type.name !== 'image' || String(node.attrs.src ?? '') !== src) return
+    const current = point == null ? 0 : Math.abs(pos - point)
+    if (current < distance) {
+      best = { scope: 'image', start: pos, end: pos + node.nodeSize, quote: src }
+      distance = current
+    }
+  })
+  return best
+}
+
+function showImageAction(view: Editor['view'], image: HTMLImageElement, clientX: number, clientY: number): void {
+  const anchor = imageAnchorAt(view, image, clientX, clientY)
+  const root = editorRoot.value
+  if (!anchor || !root) return
+  const rootRect = root.getBoundingClientRect()
+  const rect = image.getBoundingClientRect()
+  imageAction.value = {
+    anchor,
+    top: Math.max(4, rect.top - rootRect.top + 8),
+    left: Math.max(4, rect.right - rootRect.left - 96),
+  }
+}
+
+function startImageComment(): void {
+  const action = imageAction.value
+  if (!action) return
+  imageAction.value = null
+  emit('imageComment', action.anchor)
+}
 
 async function insertFiles(editor: Editor, files: File[], pos?: number) {
   for (const file of files.filter((f) => IMAGE_TYPES.includes(f.type))) {
@@ -655,9 +726,18 @@ const editor = useEditor({
         return false
       }
       const marker = target.closest<HTMLElement>('[data-comment-id]')
-      if (!marker) return false
-      const commentId = Number(marker.dataset.commentId)
-      if (Number.isFinite(commentId)) emit('commentClick', commentId)
+      if (marker) {
+        imageAction.value = null
+        const commentId = Number(marker.dataset.commentId)
+        if (Number.isFinite(commentId)) emit('commentClick', commentId)
+        return false
+      }
+      const image = target.closest('img')
+      if (image && props.commentable && _view.dom.contains(image)) {
+        showImageAction(_view, image, event.clientX, event.clientY)
+        return false
+      }
+      imageAction.value = null
       return false
     },
     handlePaste: (_view, event) => {
@@ -845,6 +925,20 @@ function commentSelection() {
 
 function focusAnchor(anchor: TextAnchor) {
   if (!editor.value) return
+  if (anchor.scope === 'image') {
+    const resolution = resolveImageAnchor(editor.value.state.doc, anchor)
+    if (!resolution) return
+    const node = editor.value.view.nodeDOM(resolution.start)
+    if (node instanceof Element) node.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    try {
+      editor.value.view.dispatch(editor.value.state.tr.setSelection(
+        NodeSelection.create(editor.value.state.doc, resolution.start),
+      ))
+    } catch {
+      // The image may have been removed between resolution and selection.
+    }
+    return
+  }
   const range = resolveAnchor(editor.value.state.doc, anchor)
   if (!range) return
   editor.value.view.dispatch(editor.value.state.tr.setSelection(TextSelection.create(editor.value.state.doc, range.start, range.end)))
@@ -853,6 +947,14 @@ function focusAnchor(anchor: TextAnchor) {
 
 function anchorTop(anchor: TextAnchor): number | null {
   if (!editor.value) return null
+  if (anchor.scope === 'image') {
+    const resolution = resolveImageAnchor(editor.value.state.doc, anchor)
+    if (!resolution) return null
+    const node = editor.value.view.nodeDOM(resolution.start)
+    return node instanceof Element
+      ? node.getBoundingClientRect().top
+      : editor.value.view.coordsAtPos(resolution.start).top
+  }
   const range = resolveAnchor(editor.value.state.doc, anchor)
   if (!range) return null
   return editor.value.view.coordsAtPos(range.start).top
@@ -929,7 +1031,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="block-editor">
+  <div ref="editorRoot" class="block-editor">
     <BubbleMenu v-if="editor && editable" :editor="editor" class="bubble-menu"
                 :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
       <button :class="{ on: editor.isActive('heading', { level: 1 }) }" title="一级标题" @click="editor.chain().focus().toggleHeading({ level: 1 }).run()">H1</button>
@@ -952,6 +1054,12 @@ defineExpose({
         <AppIcon name="comment" :size="15" />评论
       </button>
     </BubbleMenu>
+
+    <button v-if="imageAction" class="image-comment-trigger" type="button"
+            :style="{ top: `${imageAction.top}px`, left: `${imageAction.left}px` }"
+            @mousedown.prevent @click="startImageComment">
+      <AppIcon name="comment" :size="14" />评论图片
+    </button>
 
     <BubbleMenu v-if="editor && editable" :editor="editor" class="table-tools" plugin-key="tableTools"
                 :should-show="({ editor: ed, state }) => ed.isActive('table') && (state.selection.empty || state.selection instanceof CellSelection)" :options="tableMenuOptions"

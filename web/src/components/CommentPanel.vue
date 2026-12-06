@@ -3,12 +3,15 @@ import { computed, onBeforeUnmount, onMounted, ref, nextTick, watch } from 'vue'
 import { api, errorMessage } from '../api'
 import { sameTextAnchor } from '../commentAnchors'
 import { commentDraftKey, listCommentDrafts } from '../commentDrafts'
+import { COMMENT_LIKE_EMOJI } from '../commentLikeEmoji'
 import { useAuth } from '../stores/auth'
-import type { Comment, DirectoryUser, TextAnchor } from '../types'
+import type { Comment, DirectoryUser, PageLiker, TextAnchor } from '../types'
 import { fullTime, mentionParts, relativeTime, toast } from '../utils'
 import MentionTextarea from './MentionTextarea.vue'
 import SelectionCommentDraft from './SelectionCommentDraft.vue'
 import AppIcon from './AppIcon.vue'
+import CommentImageEditor from './CommentImageEditor.vue'
+import CommentImageGallery from './CommentImageGallery.vue'
 
 const props = defineProps<{
   mode: 'anchor' | 'section'
@@ -35,10 +38,22 @@ const emit = defineEmits<{
   activeDraftChanged: [anchor: TextAnchor | null]
   alignActive: [anchor: TextAnchor, viewportTop: number | null, isLast: boolean]
   layoutChanged: []
+  mentionClick: [mention: {
+    id: number
+    name: string
+    rect: { top: number; bottom: number; left: number; right: number }
+  }]
 }>()
 const auth = useAuth()
 const comments = ref<Comment[]>(props.comments)
 const body = ref('')
+const replyBody = ref('')
+const bodyImages = ref<string[]>([])
+const replyImages = ref<string[]>([])
+const editImages = ref<string[]>([])
+const bodyImagesUploading = ref(false)
+const replyImagesUploading = ref(false)
+const editImagesUploading = ref(false)
 const busy = ref(false)
 const editingId = ref<number | null>(null)
 const replyingToId = ref<number | null>(null)
@@ -50,8 +65,9 @@ const mentionEnd = ref(-1)
 const mentionIndex = ref(0)
 const textarea = ref<InstanceType<typeof MentionTextarea>>()
 const selectedMentions = ref<DirectoryUser[]>([])
+const replyMentions = ref<DirectoryUser[]>([])
 const editMentions = ref<DirectoryUser[]>([])
-const mentionTarget = ref<'new' | 'edit'>('new')
+const mentionTarget = ref<'new' | 'reply' | 'edit'>('new')
 const commentPositions = ref<{ comment: Comment; top: number }[]>([])
 const moduleRoot = ref<HTMLElement>()
 const panelBody = ref<HTMLElement>()
@@ -78,11 +94,14 @@ function threadCount(comment: Comment): number {
   return 1 + (comment.replies ?? []).reduce((total, reply) => total + threadCount(reply), 0)
 }
 const visibleCommentCount = computed(() => visibleComments.value.reduce((total, comment) => total + threadCount(comment), 0))
+const totalCommentCount = computed(() => comments.value.reduce((total, comment) => total + threadCount(comment), 0))
 const replyingTo = computed(() => replyingToId.value == null ? null : findComment(comments.value, replyingToId.value))
 const ANCHORED_GAP = 16
 const SAME_LINE_TOLERANCE = 4
 const TRACK_BOTTOM_PADDING = 52
 const draftHasContent = new Map<string, boolean>()
+const likeBusy = ref<Record<number, boolean>>({})
+const openMenuId = ref<number | null>(null)
 let mentionTimer: ReturnType<typeof setTimeout> | undefined
 let mentionRequest = 0
 let scrollContainer: HTMLElement | null = null
@@ -102,7 +121,9 @@ function sameAnchor(left: TextAnchor | null, right: TextAnchor | null): boolean 
 
 function commentTextAnchor(comment: Comment): TextAnchor {
   return {
-    scope: comment.anchorScope === 'title' ? 'title' : 'body',
+    scope: comment.anchorScope === 'title'
+      ? 'title'
+      : comment.anchorScope === 'image' ? 'image' : 'body',
     start: comment.anchorStart ?? 0,
     end: comment.anchorEnd ?? 0,
     quote: comment.quote ?? '',
@@ -129,11 +150,24 @@ function draftKey(anchor: TextAnchor): string {
 function activateCommentCard(event: MouseEvent, commentId: number): void {
   if (props.mode !== 'anchor') return
   const target = event.target
-  if (target instanceof Element && target.closest('.comment-actions')) return
+  if (target instanceof Element && target.closest('.comment-actions, .comment-engagement, .comment-head-tools')) return
   const cardTop = event.currentTarget instanceof HTMLElement
     ? event.currentTarget.getBoundingClientRect().top
     : undefined
   requestCommentCard(commentId, cardTop)
+}
+
+function openCommentMention(event: MouseEvent, userId: number | null): void {
+  if (userId == null) return
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement)) return
+  event.stopPropagation()
+  const rect = target.getBoundingClientRect()
+  emit('mentionClick', {
+    id: userId,
+    name: (target.textContent ?? '').trim().replace(/^@/, ''),
+    rect: { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right },
+  })
 }
 
 function activateCommentCardById(commentId: number): void {
@@ -145,6 +179,7 @@ function activateCommentCardById(commentId: number): void {
 }
 
 function requestCommentCard(commentId: number, cardTop?: number): void {
+  openMenuId.value = null
   activeDraftKey.value = null
   const comment = findComment(comments.value, commentId)
   if (comment) {
@@ -497,15 +532,19 @@ watch(() => props.anchor, (anchor) => {
   schedulePositionUpdate()
 }, { immediate: true })
 
-function updateMentionSearch(target: 'new' | 'edit' = 'new') {
+function updateMentionSearch(target: 'new' | 'reply' | 'edit' = 'new') {
   mentionTarget.value = target
   const activeInput = document.activeElement
   const input = target === 'new'
     ? textarea.value?.getElement() ?? (activeInput instanceof HTMLTextAreaElement ? activeInput : null)
+    : target === 'reply'
+      ? activeInput instanceof HTMLTextAreaElement ? activeInput : null
     : activeInput instanceof HTMLTextAreaElement ? activeInput : null
   if (!input) return
   const cursor = input.selectionStart
-  const text = target === 'new' ? body.value : editBody.value
+  const text = target === 'new'
+    ? body.value
+    : target === 'reply' ? replyBody.value : editBody.value
   const beforeCursor = text.slice(0, cursor)
   const match = /(?:^|\s)@([^\s@]*)$/.exec(beforeCursor)
   if (!match) {
@@ -539,6 +578,10 @@ function onNewCommentInput() {
   updateNewMentionSearch()
 }
 
+function updateReplyMentionSearch() {
+  updateMentionSearch('reply')
+}
+
 function updateEditMentionSearch() {
   updateMentionSearch('edit')
 }
@@ -548,16 +591,23 @@ async function insertMention(user: DirectoryUser) {
   const activeInput = document.activeElement
   const input = target === 'new'
     ? textarea.value?.getElement() ?? (activeInput instanceof HTMLTextAreaElement ? activeInput : null)
+    : target === 'reply'
+      ? activeInput instanceof HTMLTextAreaElement ? activeInput : null
     : activeInput instanceof HTMLTextAreaElement ? activeInput : null
   if (!input || mentionStart.value < 0) return
   const start = mentionStart.value
   const end = mentionEnd.value
   const inserted = `@${user.name} `
-  const text = target === 'new' ? body.value : editBody.value
+  const text = target === 'new'
+    ? body.value
+    : target === 'reply' ? replyBody.value : editBody.value
   const nextText = text.slice(0, start) + inserted + text.slice(end)
   if (target === 'new') body.value = nextText
+  else if (target === 'reply') replyBody.value = nextText
   else editBody.value = nextText
-  const recipients = target === 'new' ? selectedMentions.value : editMentions.value
+  const recipients = target === 'new'
+    ? selectedMentions.value
+    : target === 'reply' ? replyMentions.value : editMentions.value
   if (!recipients.some((item) => item.id === user.id)) recipients.push(user)
   mentionStart.value = -1
   mentionUsers.value = []
@@ -579,7 +629,8 @@ function onBodyKeydown(event: KeyboardEvent) {
     mentionUsers.value = []
   } else if (event.key === 'Enter' && event.ctrlKey) {
     event.preventDefault()
-    if (mentionTarget.value === 'new') void submit()
+    if (mentionTarget.value === 'reply') void submitReply()
+    else if (mentionTarget.value === 'new') void submit()
     else {
       const comment = editingId.value == null ? null : findComment(comments.value, editingId.value)
       if (comment) void saveEdit(comment)
@@ -588,11 +639,12 @@ function onBodyKeydown(event: KeyboardEvent) {
 }
 
 function beginEdit(comment: Comment) {
+  openMenuId.value = null
   editingId.value = comment.id
   replyingToId.value = null
-  body.value = ''
   editBody.value = comment.body
   editMentions.value = [...(comment.mentions ?? [])]
+  editImages.value = [...(comment.images ?? [])]
   mentionTarget.value = 'edit'
   schedulePositionUpdate()
 }
@@ -600,9 +652,10 @@ function beginEdit(comment: Comment) {
 async function beginReply(comment: Comment) {
   replyingToId.value = comment.id
   editingId.value = null
-  body.value = ''
-  selectedMentions.value = []
-  mentionTarget.value = 'new'
+  replyBody.value = ''
+  replyMentions.value = []
+  replyImages.value = []
+  mentionTarget.value = 'reply'
   mentionStart.value = -1
   mentionUsers.value = []
   await nextTick()
@@ -612,6 +665,11 @@ async function beginReply(comment: Comment) {
 
 function cancelReply() {
   replyingToId.value = null
+  replyBody.value = ''
+  replyMentions.value = []
+  replyImages.value = []
+  mentionStart.value = -1
+  mentionUsers.value = []
   schedulePositionUpdate()
 }
 
@@ -643,6 +701,7 @@ function threadContains(comment: Comment, id: number): boolean {
 function cancelEdit() {
   editingId.value = null
   editMentions.value = []
+  editImages.value = []
   schedulePositionUpdate()
 }
 
@@ -658,6 +717,8 @@ async function load() {
 onMounted(() => {
   scrollContainer = moduleRoot.value?.closest('.page-layout')?.querySelector('.page-scroll') ?? null
   window.addEventListener('resize', updatePositions)
+  window.addEventListener('pointerdown', closeCommentMenuOnOutside)
+  window.addEventListener('keydown', closeCommentMenuOnEscape)
   const editorBody = scrollContainer?.querySelector('.doc-body')
   if (editorBody) {
     editorObserver = new MutationObserver(() => requestAnimationFrame(() => void updatePositions()))
@@ -667,20 +728,47 @@ onMounted(() => {
 })
 
 async function submit() {
-  if (!body.value.trim()) return
-  const parentId = replyingToId.value
+  if ((!body.value.trim() && !bodyImages.value.length) || bodyImagesUploading.value) return
   busy.value = true
   try {
     await api.post(`/pages/${props.pageId}/comments`, {
       body: body.value,
-      ...(parentId != null ? { parentId } : {}),
       mentions: selectedMentions.value.filter((user) => body.value.includes(`@${user.name}`)).map((user) => user.id),
+      images: bodyImages.value,
     })
     body.value = ''
     selectedMentions.value = []
+    bodyImages.value = []
     mentionStart.value = -1
     await load()
-    if (parentId != null) replyingToId.value = null
+  } catch (e) {
+    toast(errorMessage(e), 'error')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitReply() {
+  const parentId = replyingToId.value
+  if (parentId == null
+    || (!replyBody.value.trim() && !replyImages.value.length)
+    || replyImagesUploading.value) return
+  busy.value = true
+  try {
+    await api.post(`/pages/${props.pageId}/comments`, {
+      body: replyBody.value,
+      parentId,
+      mentions: replyMentions.value
+        .filter((user) => replyBody.value.includes(`@${user.name}`))
+        .map((user) => user.id),
+      images: replyImages.value,
+    })
+    replyBody.value = ''
+    replyMentions.value = []
+    replyImages.value = []
+    mentionStart.value = -1
+    replyingToId.value = null
+    await load()
   } catch (e) {
     toast(errorMessage(e), 'error')
   } finally {
@@ -693,10 +781,13 @@ onBeforeUnmount(() => {
   layoutObserver?.disconnect()
   if (layoutFrame) cancelAnimationFrame(layoutFrame)
   window.removeEventListener('resize', updatePositions)
+  window.removeEventListener('pointerdown', closeCommentMenuOnOutside)
+  window.removeEventListener('keydown', closeCommentMenuOnEscape)
   editorObserver?.disconnect()
 })
 
 async function remove(c: Comment) {
+  openMenuId.value = null
   if (!confirm('删除这条评论？')) return
   const removingActive = props.activeComment?.id === c.id
   try {
@@ -712,15 +803,18 @@ async function remove(c: Comment) {
 }
 
 async function saveEdit(c: Comment) {
+  openMenuId.value = null
   const text = editBody.value.trim()
-  if (!text) return
+  if ((!text && !editImages.value.length) || editImagesUploading.value) return
   try {
     await api.put(`/comments/${c.id}`, {
       body: text,
       mentions: editMentions.value.filter((user) => text.includes(`@${user.name}`)).map((user) => user.id),
+      images: editImages.value,
     })
     editingId.value = null
     editMentions.value = []
+    editImages.value = []
     mentionStart.value = -1
     mentionUsers.value = []
     await load()
@@ -728,6 +822,57 @@ async function saveEdit(c: Comment) {
   } catch (e) {
     toast(errorMessage(e), 'error')
   }
+}
+
+async function toggleCommentLike(comment: Comment): Promise<void> {
+  openMenuId.value = null
+  if (likeBusy.value[comment.id]) return
+  likeBusy.value = { ...likeBusy.value, [comment.id]: true }
+  try {
+    const result = comment.likedByMe
+      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(`/comments/${comment.id}/like`)
+      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(`/comments/${comment.id}/like`)
+    comment.likeCount = result.likeCount
+    comment.likedByMe = result.likedByMe
+    comment.likers = result.likers
+    schedulePositionUpdate()
+  } catch (e) {
+    toast(errorMessage(e), 'error')
+  } finally {
+    const next = { ...likeBusy.value }
+    delete next[comment.id]
+    likeBusy.value = next
+  }
+}
+
+function replyToComment(cardId: number, comment: Comment): void {
+  openMenuId.value = null
+  activateCommentCardById(cardId)
+  void beginReply(comment)
+}
+
+function canManageComment(comment: Comment): boolean {
+  return comment.userId === auth.user?.id || props.canModerate
+}
+
+function cardMenuOpen(comment: Comment): boolean {
+  if (openMenuId.value === comment.id) return true
+  return flattenReplies(comment).some((item) => item.comment.id === openMenuId.value)
+}
+
+function toggleCommentMenu(commentId: number): void {
+  openMenuId.value = openMenuId.value === commentId ? null : commentId
+}
+
+function closeCommentMenuOnOutside(event: PointerEvent): void {
+  if (openMenuId.value == null) return
+  const target = event.target
+  if (target instanceof Element && target.closest('.comment-more-wrap')) return
+  openMenuId.value = null
+}
+
+function closeCommentMenuOnEscape(event: KeyboardEvent): void {
+  if (event.key === 'Escape') openMenuId.value = null
 }
 
 defineExpose({
@@ -744,30 +889,56 @@ defineExpose({
   <component :is="mode === 'anchor' ? 'aside' : 'section'" ref="moduleRoot"
              :class="mode === 'anchor' ? ['side-panel', 'comment-module', 'page-comment-rail'] : 'article-comment-section'">
     <header v-if="mode === 'anchor'" class="panel-head comment-module-head">
-      <div class="comment-panel-title"><strong>评论</strong><span class="panel-count">{{ visibleCommentCount }}</span></div>
+      <div class="comment-panel-title"><strong>评论</strong><span class="panel-count">（{{ totalCommentCount }}）</span></div>
       <button class="icon-btn panel-close" type="button" aria-label="关闭评论" @click="emit('close')">
         <AppIcon name="close" :size="17" />
       </button>
     </header>
     <div v-else class="article-comment-heading">
       <h2 class="article-comment-title">全文评论</h2>
-      <span class="article-comment-count">{{ visibleCommentCount }}</span>
+      <span class="article-comment-count">（{{ visibleCommentCount }}）</span>
     </div>
     <div ref="panelBody" :class="mode === 'anchor' ? 'comment-module-body' : 'article-comment-list'"
          :style="mode === 'anchor' ? { height: `${trackHeight}px` } : undefined">
-      <div v-for="position in commentPositions" :key="position.comment.id" class="comment-module-card" :data-comment-id="position.comment.id" :class="{ 'article-comment-card': mode === 'section', 'comment-active': activeCardKey === `comment:${position.comment.id}` }" :style="mode === 'anchor' ? { top: `${position.top}px` } : undefined"
+      <div v-for="position in commentPositions" :key="position.comment.id" class="comment-module-card" :data-comment-id="position.comment.id" :class="{ 'article-comment-card': mode === 'section', 'comment-active': activeCardKey === `comment:${position.comment.id}`, 'has-likes': position.comment.likedByMe || !!position.comment.likeCount, 'comment-menu-open': cardMenuOpen(position.comment) }" :style="mode === 'anchor' ? { top: `${position.top}px` } : undefined"
            @click="activateCommentCard($event, position.comment.id)">
+        <button v-if="position.comment.anchorStart != null && position.comment.anchorEnd != null && position.comment.quote"
+                class="comment-quote" :class="{ 'comment-image-quote': position.comment.anchorScope === 'image' }"
+                type="button" @click.stop="emit('selectAnchor', commentTextAnchor(position.comment))">
+          <img v-if="position.comment.anchorScope === 'image'" :src="position.comment.quote" alt="被评论的图片" />
+          <template v-else>{{ position.comment.quote }}</template>
+        </button>
         <div class="comment-head">
           <span class="avatar small">{{ position.comment.author.slice(0, 1) }}</span>
           <strong>{{ position.comment.author }}</strong>
           <span class="muted tiny" :title="fullTime(position.comment.createdAt)">{{ relativeTime(position.comment.createdAt) }}</span>
-          <span v-if="position.comment.userId === auth.user?.id || canModerate || mode === 'anchor'" class="comment-actions">
-            <button v-if="editingId !== position.comment.id && (position.comment.userId === auth.user?.id || canModerate)" class="link-btn tiny" @click="beginEdit(position.comment)">编辑</button>
-            <button v-if="position.comment.userId === auth.user?.id || canModerate" class="link-btn tiny" @click="remove(position.comment)">删除</button>
-            <button v-if="mode === 'anchor'" class="link-btn tiny" @click="beginReply(position.comment)">回复</button>
+          <span class="comment-head-tools">
+            <button class="comment-like-btn" :class="{ liked: position.comment.likedByMe }" type="button"
+                    :disabled="likeBusy[position.comment.id]" :aria-pressed="position.comment.likedByMe ? 'true' : 'false'"
+                    :aria-label="position.comment.likedByMe ? '取消点赞' : '点赞'"
+                    :title="position.comment.likedByMe ? '取消点赞' : '点赞'" @click.stop="toggleCommentLike(position.comment)">
+              <AppIcon name="like" :size="14" :class="{ filled: position.comment.likedByMe }" />
+            </button>
+            <button class="comment-reply-btn" type="button" aria-label="回复" title="回复"
+                    @click.stop="replyToComment(position.comment.id, position.comment)">
+              <AppIcon name="reply" :size="14" />
+            </button>
+            <span v-if="canManageComment(position.comment)" class="comment-more-wrap">
+              <button class="comment-more-trigger" type="button" aria-label="更多操作"
+                      :aria-expanded="openMenuId === position.comment.id" aria-haspopup="menu"
+                      @click.stop="toggleCommentMenu(position.comment.id)">
+                <span class="comment-more-dots" aria-hidden="true">
+                  <span></span><span></span><span></span>
+                </span>
+              </button>
+              <div v-if="openMenuId === position.comment.id" class="comment-more-menu" role="menu">
+                <button v-if="editingId !== position.comment.id" type="button" role="menuitem"
+                        @click.stop="beginEdit(position.comment)">编辑</button>
+                <button type="button" role="menuitem" @click.stop="remove(position.comment)">删除</button>
+              </div>
+            </span>
           </span>
         </div>
-        <button v-if="position.comment.anchorStart != null && position.comment.anchorEnd != null && position.comment.quote" class="comment-quote" @click="emit('selectAnchor', commentTextAnchor(position.comment))">{{ position.comment.quote }}</button>
         <form v-if="editingId === position.comment.id" class="comment-edit-form" @submit.prevent="saveEdit(position.comment)">
           <div class="mention-input-wrap">
             <MentionTextarea v-model="editBody" :mentions="editMentions" :current-user-id="auth.user?.id" :rows="3"
@@ -779,19 +950,56 @@ defineExpose({
               </button>
             </div>
           </div>
-          <div><button class="btn primary small" type="submit" :disabled="!editBody.trim()">保存</button><button class="btn small ghost" type="button" @click="cancelEdit">取消</button></div>
+          <CommentImageEditor v-model="editImages" :disabled="busy" @uploading="editImagesUploading = $event" />
+          <div><button class="btn primary small" type="submit"
+                      :disabled="busy || editImagesUploading || (!editBody.trim() && !editImages.length)">保存</button><button class="btn small ghost" type="button" @click="cancelEdit">取消</button></div>
         </form>
-        <p v-else class="comment-body"><template v-for="(part, index) in commentParts(position.comment)" :key="index"><span :class="{ 'comment-mention': part.userId != null, 'comment-mention-self': part.userId === auth.user?.id }">{{ part.text }}</span></template></p>
-        <div v-if="position.comment.mentions?.length" class="comment-mentions">提及 {{ position.comment.mentions.map((user) => `@${user.name}`).join('、') }}</div>
+        <p v-else-if="position.comment.body.trim()" class="comment-body"><template v-for="(part, index) in commentParts(position.comment)" :key="index"><span :data-mention-id="part.userId ?? undefined" :class="{ 'comment-mention': part.userId != null, 'comment-mention-self': part.userId === auth.user?.id }" @click="openCommentMention($event, part.userId)">{{ part.text }}</span></template></p>
+        <CommentImageGallery v-if="editingId !== position.comment.id" :images="position.comment.images" />
+        <div v-if="position.comment.mentions?.length" class="comment-mentions">
+          提及
+          <template v-for="(user, index) in position.comment.mentions" :key="user.id">
+            <button class="comment-mention comment-mention-link" type="button" :data-mention-id="user.id"
+                    @click="openCommentMention($event, user.id)">@{{ user.name }}</button><span v-if="index < position.comment.mentions.length - 1">、</span>
+          </template>
+        </div>
+        <button v-if="position.comment.likers?.length" class="comment-likers" :class="{ clickable: position.comment.likedByMe }"
+                type="button" :disabled="!position.comment.likedByMe" :title="position.comment.likedByMe ? '取消点赞' : '点赞用户'"
+                @click.stop="toggleCommentLike(position.comment)">
+          <img class="comment-likers-emoji" :src="COMMENT_LIKE_EMOJI" alt="赞" draggable="false">
+          <span class="comment-likers-divider" aria-hidden="true"></span>
+          <span class="comment-likers-names">{{ position.comment.likers.map((liker) => liker.name).join('、') }}</span>
+        </button>
         <div v-if="position.comment.replies?.length" class="comment-replies">
-          <div v-for="item in flattenReplies(position.comment)" :key="item.comment.id" class="comment-reply" :data-comment-id="item.comment.id" :style="{ marginLeft: `${Math.min(item.depth - 1, 4) * 12}px` }">
+          <div v-for="item in flattenReplies(position.comment)" :key="item.comment.id" class="comment-reply" :data-comment-id="item.comment.id" :class="{ 'comment-menu-open': openMenuId === item.comment.id }" :style="{ marginLeft: `${Math.min(item.depth - 1, 4) * 12}px` }">
             <div class="comment-head">
               <strong>{{ item.comment.author }}</strong>
               <span class="muted tiny" :title="fullTime(item.comment.createdAt)">{{ relativeTime(item.comment.createdAt) }}</span>
-              <span class="comment-actions">
-                <button v-if="editingId !== item.comment.id && (item.comment.userId === auth.user?.id || canModerate)" class="link-btn tiny" @click="beginEdit(item.comment)">编辑</button>
-                <button v-if="item.comment.userId === auth.user?.id || canModerate" class="link-btn tiny" @click="remove(item.comment)">删除</button>
-                <button v-if="mode === 'anchor'" class="link-btn tiny" @click="beginReply(item.comment)">回复</button>
+              <span class="comment-head-tools">
+                <button class="comment-like-btn" :class="{ liked: item.comment.likedByMe }" type="button"
+                        :disabled="likeBusy[item.comment.id]" :aria-pressed="item.comment.likedByMe ? 'true' : 'false'"
+                        :aria-label="item.comment.likedByMe ? '取消点赞' : '点赞'"
+                        :title="item.comment.likedByMe ? '取消点赞' : '点赞'" @click.stop="toggleCommentLike(item.comment)">
+                  <AppIcon name="like" :size="13" :class="{ filled: item.comment.likedByMe }" />
+                </button>
+                <button class="comment-reply-btn" type="button" aria-label="回复" title="回复"
+                        @click.stop="replyToComment(position.comment.id, item.comment)">
+                  <AppIcon name="reply" :size="13" />
+                </button>
+                <span v-if="canManageComment(item.comment)" class="comment-more-wrap">
+                  <button class="comment-more-trigger" type="button" aria-label="更多操作"
+                          :aria-expanded="openMenuId === item.comment.id" aria-haspopup="menu"
+                          @click.stop="toggleCommentMenu(item.comment.id)">
+                    <span class="comment-more-dots" aria-hidden="true">
+                      <span></span><span></span><span></span>
+                    </span>
+                  </button>
+                  <div v-if="openMenuId === item.comment.id" class="comment-more-menu" role="menu">
+                    <button v-if="editingId !== item.comment.id" type="button" role="menuitem"
+                            @click.stop="beginEdit(item.comment)">编辑</button>
+                    <button type="button" role="menuitem" @click.stop="remove(item.comment)">删除</button>
+                  </div>
+                </span>
               </span>
             </div>
             <form v-if="editingId === item.comment.id" class="comment-edit-form" @submit.prevent="saveEdit(item.comment)">
@@ -805,24 +1013,36 @@ defineExpose({
                   </button>
                 </div>
               </div>
-              <div><button class="btn primary small" type="submit" :disabled="!editBody.trim()">保存</button><button class="btn small ghost" type="button" @click="cancelEdit">取消</button></div>
+              <CommentImageEditor v-model="editImages" :disabled="busy" @uploading="editImagesUploading = $event" />
+              <div><button class="btn primary small" type="submit"
+                          :disabled="busy || editImagesUploading || (!editBody.trim() && !editImages.length)">保存</button><button class="btn small ghost" type="button" @click="cancelEdit">取消</button></div>
             </form>
-            <p v-else class="comment-body"><template v-for="(part, index) in commentParts(item.comment)" :key="index"><span :class="{ 'comment-mention': part.userId != null, 'comment-mention-self': part.userId === auth.user?.id }">{{ part.text }}</span></template></p>
+            <p v-else-if="item.comment.body.trim()" class="comment-body"><template v-for="(part, index) in commentParts(item.comment)" :key="index"><span :data-mention-id="part.userId ?? undefined" :class="{ 'comment-mention': part.userId != null, 'comment-mention-self': part.userId === auth.user?.id }" @click="openCommentMention($event, part.userId)">{{ part.text }}</span></template></p>
+            <CommentImageGallery v-if="editingId !== item.comment.id" :images="item.comment.images" />
+            <button v-if="item.comment.likers?.length" class="comment-likers" :class="{ clickable: item.comment.likedByMe }"
+                    type="button" :disabled="!item.comment.likedByMe" :title="item.comment.likedByMe ? '取消点赞' : '点赞用户'"
+                    @click.stop="toggleCommentLike(item.comment)">
+              <img class="comment-likers-emoji" :src="COMMENT_LIKE_EMOJI" alt="赞" draggable="false">
+              <span class="comment-likers-divider" aria-hidden="true"></span>
+              <span class="comment-likers-names">{{ item.comment.likers.map((liker) => liker.name).join('、') }}</span>
+            </button>
           </div>
         </div>
-        <form v-if="mode === 'anchor' && replyingToId != null && threadContains(position.comment, replyingToId)" class="comment-form comment-reply-form" @submit.prevent="submit">
+        <form v-if="replyingToId != null && threadContains(position.comment, replyingToId)" class="comment-form comment-reply-form" @submit.prevent="submitReply">
           <div class="mention-input-wrap">
-          <MentionTextarea v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="2"
+          <MentionTextarea v-model="replyBody" :mentions="replyMentions" :current-user-id="auth.user?.id" :rows="2"
                              :placeholder="`回复 ${replyingTo?.author ?? '评论'}，输入 @ 提及用户`"
                              @focus="activateCommentCardById(position.comment.id)"
-                             @input="onNewCommentInput" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
-            <div v-if="showMentionMenu && mentionTarget === 'new'" class="mention-menu">
+                             @input="updateReplyMentionSearch" @click="updateReplyMentionSearch" @keydown="onBodyKeydown" />
+            <div v-if="showMentionMenu && mentionTarget === 'reply'" class="mention-menu">
               <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
                 <span class="avatar small">{{ user.name.slice(0, 1) }}</span><span><strong>{{ user.name }}</strong><small>{{ user.username }}<template v-if="user.department"> · {{ user.department }}</template></small></span>
               </button>
             </div>
           </div>
-          <div class="comment-reply-actions"><button class="btn primary small" :disabled="busy || !body.trim()">发送</button><button class="btn small ghost" type="button" @click="cancelReply">取消</button></div>
+          <CommentImageEditor v-model="replyImages" :disabled="busy" @uploading="replyImagesUploading = $event" />
+          <div class="comment-reply-actions"><button class="btn primary small"
+                                                     :disabled="busy || replyImagesUploading || (!replyBody.trim() && !replyImages.length)">发送</button><button class="btn small ghost" type="button" @click="cancelReply">取消</button></div>
         </form>
       </div>
       <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
@@ -838,7 +1058,7 @@ defineExpose({
     <form v-if="mode === 'section'" class="comment-form article-comment-form" @submit.prevent="submit">
       <div class="article-comment-composer">
         <div class="mention-input-wrap">
-          <MentionTextarea ref="textarea" v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="2"
+          <MentionTextarea ref="textarea" v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="1"
                            placeholder="写下评论，输入 @ 提及成员" @input="onNewCommentInput" @click="updateNewMentionSearch" @keydown="onBodyKeydown" />
           <div v-if="showMentionMenu && mentionTarget === 'new'" class="mention-menu">
             <button v-for="(user, index) in mentionUsers" :key="user.id" type="button" :class="{ selected: index === mentionIndex }" @mousedown.prevent="insertMention(user)">
@@ -846,9 +1066,10 @@ defineExpose({
             </button>
           </div>
         </div>
+        <CommentImageEditor v-model="bodyImages" :disabled="busy" @uploading="bodyImagesUploading = $event" />
         <div class="article-comment-compose-foot">
-          <span class="composer-hint">支持 @ 提及成员</span>
-          <button class="btn primary small" :disabled="busy || !body.trim()">{{ busy ? '发送中…' : '发送' }}</button>
+          <button class="btn primary small"
+                  :disabled="busy || bodyImagesUploading || (!body.trim() && !bodyImages.length)">{{ busy ? '发送中…' : '发送' }}</button>
         </div>
       </div>
     </form>

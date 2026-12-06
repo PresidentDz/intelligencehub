@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, errorMessage } from '../api'
+import { anchorScope } from '../commentAnchors'
 import {
   commentDraftKey,
   readCommentDraft,
@@ -12,6 +13,7 @@ import type { DirectoryUser, TextAnchor } from '../types'
 import { toast } from '../utils'
 import MentionTextarea from './MentionTextarea.vue'
 import AppIcon from './AppIcon.vue'
+import CommentImageEditor from './CommentImageEditor.vue'
 
 const props = defineProps<{
   pageId: number
@@ -32,6 +34,8 @@ const key = commentDraftKey(props.pageId, props.anchor)
 const stored = readCommentDraft(props.pageId, props.anchor)
 const body = ref(stored?.body ?? '')
 const mentions = ref<DirectoryUser[]>(stored?.mentions ?? [])
+const images = ref<string[]>(stored?.images ?? [])
+const imagesUploading = ref(false)
 const busy = ref(false)
 const textarea = ref<InstanceType<typeof MentionTextarea>>()
 const mentionUsers = ref<DirectoryUser[]>([])
@@ -45,7 +49,7 @@ let mentionRequest = 0
 
 function save(): void {
   const text = body.value
-  if (!text.trim()) {
+  if (!text.trim() && !images.value.length) {
     removeCommentDraft(props.pageId, props.anchor)
     emit('stateChange', props.anchor, true)
     return
@@ -54,6 +58,7 @@ function save(): void {
     body: text,
     quote: props.anchor.quote,
     mentions: mentions.value.filter((user) => text.includes(`@${user.name}`)),
+    images: [...images.value],
   })
   emit('stateChange', props.anchor, false)
 }
@@ -131,17 +136,19 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 async function submit(): Promise<void> {
-  if (!body.value.trim() || busy.value) return
+  if ((!body.value.trim() && !images.value.length) || imagesUploading.value || busy.value) return
   busy.value = true
   try {
     await api.post(`/pages/${props.pageId}/comments`, {
       body: body.value,
       anchor: props.anchor,
       mentions: mentions.value.filter((user) => body.value.includes(`@${user.name}`)).map((user) => user.id),
+      images: images.value,
     })
     removeCommentDraft(props.pageId, props.anchor)
     body.value = ''
     mentions.value = []
+    images.value = []
     emit('created', props.anchor)
   } catch (e) {
     toast(errorMessage(e), 'error')
@@ -151,10 +158,11 @@ async function submit(): Promise<void> {
 }
 
 function discard(): void {
-  if (body.value.trim() && !confirm('移除这条未发送的评论？')) return
+  if ((body.value.trim() || images.value.length) && !confirm('移除这条未发送的评论？')) return
   removeCommentDraft(props.pageId, props.anchor)
   body.value = ''
   mentions.value = []
+  images.value = []
   emit('removed', props.anchor)
 }
 
@@ -162,9 +170,11 @@ function saveOnPageHide(): void {
   save()
 }
 
+watch(images, save, { deep: true })
+
 onMounted(() => {
   window.addEventListener('pagehide', saveOnPageHide)
-  emit('stateChange', props.anchor, !body.value.trim())
+  emit('stateChange', props.anchor, !body.value.trim() && !images.value.length)
   if (props.autoFocus) {
     void nextTick().then(() => {
       const input = textarea.value?.getElement()
@@ -186,17 +196,21 @@ onBeforeUnmount(() => {
         :data-draft-key="key" @pointerdown="emit('activate')" @submit.prevent="submit">
     <div class="comment-draft-head">
       <div class="comment-draft-quote">
-        <span class="comment-draft-label">评论选中内容</span>
-        <button class="comment-quote active" type="button" title="定位到被评论内容"
-                aria-label="定位到被评论内容" @click="emit('selectAnchor', anchor)">“{{ anchor.quote }}”</button>
+        <button class="comment-quote active" :class="{ 'comment-image-quote': anchorScope(anchor) === 'image' }"
+                type="button" :title="anchorScope(anchor) === 'image' ? '定位到被评论图片' : '定位到被评论内容'"
+                :aria-label="anchorScope(anchor) === 'image' ? '定位到被评论图片' : '定位到被评论内容'"
+                @click="emit('selectAnchor', anchor)">
+          <img v-if="anchorScope(anchor) === 'image'" :src="anchor.quote" alt="被评论的图片" />
+          <template v-else>“{{ anchor.quote }}”</template>
+        </button>
       </div>
       <button class="icon-btn comment-draft-remove" type="button" title="移除未发送评论" aria-label="移除未发送评论" @click="discard">
         <AppIcon name="close" :size="14" />
       </button>
     </div>
     <div class="mention-input-wrap">
-      <MentionTextarea ref="textarea" v-model="body" :mentions="mentions" :current-user-id="auth.user?.id" :rows="3"
-                       placeholder="发表评论，输入 @ 提及用户" aria-label="选区评论"
+      <MentionTextarea ref="textarea" v-model="body" :mentions="mentions" :current-user-id="auth.user?.id" :rows="2"
+                       placeholder="输入评论，@ 提及成员" aria-label="选区评论"
                        @input="onInput" @click="emit('activate'); updateMentionSearch()"
                        @focus="emit('activate')" @keydown="onKeydown" />
       <div v-if="showMentionMenu" class="mention-menu">
@@ -205,8 +219,10 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+    <CommentImageEditor v-model="images" :disabled="busy" @uploading="imagesUploading = $event" />
     <div class="comment-draft-actions">
-      <button class="btn primary small" type="submit" :disabled="busy || !body.trim()">发送</button>
+      <button class="btn primary small" type="submit"
+              :disabled="busy || imagesUploading || (!body.trim() && !images.length)">发送</button>
     </div>
   </form>
 </template>
