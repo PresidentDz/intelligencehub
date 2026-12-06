@@ -2325,115 +2325,104 @@ const articleLikeCenterParticles = ref<Record<string, string>[]>([])
 let articleLikeAnimationTimer: ReturnType<typeof setTimeout> | undefined
 
 const ARTICLE_LIKE_BURST_COLORS = [
-  '#14e1c6',
-  '#f76964',
-  '#50cefb',
-  '#fad355',
-  '#50cefb',
-  '#62d256',
-  '#ffa53d',
-  '#4e83fd',
+  '#f39a8d',
+  '#f5bc63',
+  '#7fd3b5',
+  '#80c9f4',
+  '#f3a0ad',
+  '#f0d064',
+  '#8dd5a3',
+  '#91aaf2',
 ]
 
-const ARTICLE_LIKE_PARTICLE_SHAPES = [
-  {
-    width: '4px',
-    height: '17px',
-    radius: '999px',
-    clip: 'none',
-  },
-  {
-    width: '7px',
-    height: '7px',
-    radius: '50%',
-    clip: 'none',
-  },
-  {
-    width: '10px',
-    height: '14px',
-    radius: '72% 28% 62% 38%',
-    clip: 'none',
-  },
-  {
-    width: '4px',
-    height: '14px',
-    radius: '999px',
-    clip: 'none',
-  },
-  {
-    width: '11px',
-    height: '11px',
-    radius: '0',
-    clip: 'polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%)',
-  },
-  {
-    width: '8px',
-    height: '11px',
-    radius: '58% 42% 66% 34%',
-    clip: 'none',
-  },
-]
+const ARTICLE_LIKE_FAN_HALF_ANGLE = 50
+const ARTICLE_LIKE_FAN_ANGLE = ARTICLE_LIKE_FAN_HALF_ANGLE * 2
+const ARTICLE_LIKE_FALL_RATE = 0.7
+const ARTICLE_LIKE_FLIP_END_SCALE = 0.09 + (0.91 / ARTICLE_LIKE_FALL_RATE)
 
-/** Generates a fresh triangular firework path inside the Feishu burst palette. */
+const ARTICLE_LIKE_PETAL_SIZE = '10px'
+
+function articleLikeFanPosition(distance: number, angle: number): { x: number; y: number } {
+  const radians = (angle * Math.PI) / 180
+  return {
+    x: Math.sin(radians) * distance,
+    y: -Math.cos(radians) * distance,
+  }
+}
+
+/** Generates a fresh firework path inside one 100-degree fan above the like button. */
 function createArticleLikeParticles(): Record<string, string>[] {
   const colorOffset = Math.floor(Math.random() * ARTICLE_LIKE_BURST_COLORS.length)
-  return Array.from({ length: 56 }, (_, index) => {
-    const shape = ARTICLE_LIKE_PARTICLE_SHAPES[Math.floor(Math.random() * ARTICLE_LIKE_PARTICLE_SHAPES.length)]
+  return Array.from({ length: 112 }, (_, index) => {
     const color = ARTICLE_LIKE_BURST_COLORS[(index + colorOffset) % ARTICLE_LIKE_BURST_COLORS.length]
-    const vertical = 112 + Math.random() * 270
-    const halfWidth = vertical * 1.19175
-    const x = (Math.random() * 2 - 1) * halfWidth
-    const y = -vertical
+    const angle = (Math.random() * 2 - 1) * ARTICLE_LIKE_FAN_HALF_ANGLE
+    const distance = 140 + Math.random() * 330
+    const { x, y } = articleLikeFanPosition(distance, angle)
     const fallRatio = 0.78 + Math.random() * 0.42
-    const fallDrift = (Math.random() * 2 - 1) * 54
-    const spin = (Math.random() * 2 - 1) * (90 + Math.random() * 190)
+    const fallDrift = (Math.random() * 2 - 1) * 26
+    const spin = (Math.random() * 2 - 1) * (180 + Math.random() * 540)
+    const spinDirection = Math.random() < 0.5 ? -1 : 1
+    const flipXStart = (Math.random() * 2 - 1) * 24
+    const flipYStart = (Math.random() * 2 - 1) * 24
+    const primaryFlip = (Math.random() < 0.5 ? -1 : 1) * (1080 + Math.random() * 1080)
+    const secondaryFlip = (Math.random() < 0.5 ? -1 : 1) * (360 + Math.random() * 540)
+    const flipXMovesMost = Math.random() < 0.5
+    const flipXTravel = flipXMovesMost ? primaryFlip : secondaryFlip
+    const flipYTravel = flipXMovesMost ? secondaryFlip : primaryFlip
+    const petalDuration = (3200 + Math.random() * 96) * 1.39
     return {
-      '--petal-width': shape.width,
-      '--petal-height': shape.height,
-      '--petal-radius': shape.radius,
+      '--petal-width': ARTICLE_LIKE_PETAL_SIZE,
+      '--petal-height': ARTICLE_LIKE_PETAL_SIZE,
+      '--petal-radius': '50%',
       '--petal-fill': color,
-      '--petal-shadow': `0 0 0 1px rgba(255, 255, 255, 0.32), 0 0 8px ${color}`,
-      '--petal-clip': shape.clip,
       '--petal-x': `${x.toFixed(1)}px`,
       '--petal-y': `${y.toFixed(1)}px`,
       '--petal-fall-x': `${(x * fallRatio + fallDrift).toFixed(1)}px`,
       '--petal-fall-y': `${(108 + Math.random() * 180).toFixed(1)}px`,
       '--petal-spin': `${spin.toFixed(1)}deg`,
-      '--petal-fall-spin': `${(spin + (Math.random() * 2 - 1) * 360).toFixed(1)}deg`,
-      '--petal-delay': `${(Math.random() * 110).toFixed(0)}ms`,
-      '--petal-duration': `${(1380 + Math.random() * 260).toFixed(0)}ms`,
+      '--petal-fall-spin': `${(spin + (spinDirection * (540 + Math.random() * 1080)) / ARTICLE_LIKE_FALL_RATE).toFixed(1)}deg`,
+      '--petal-flip-x-start': `${flipXStart.toFixed(1)}deg`,
+      '--petal-flip-x-burst': `${(flipXStart + flipXTravel * 0.09).toFixed(1)}deg`,
+      '--petal-flip-x-end': `${(flipXStart + flipXTravel * ARTICLE_LIKE_FLIP_END_SCALE).toFixed(1)}deg`,
+      '--petal-flip-y-start': `${flipYStart.toFixed(1)}deg`,
+      '--petal-flip-y-burst': `${(flipYStart + flipYTravel * 0.09).toFixed(1)}deg`,
+      '--petal-flip-y-end': `${(flipYStart + flipYTravel * ARTICLE_LIKE_FLIP_END_SCALE).toFixed(1)}deg`,
+      '--petal-delay': `${(Math.random() * 20).toFixed(0)}ms`,
+      '--petal-duration': `${petalDuration.toFixed(0)}ms`,
     }
   })
 }
 
-/** Restores the dense radial centre burst, with independently randomised spokes. */
+/** Fills the same fan with the dense centre burst. */
 function createArticleLikeCenterParticles(): Record<string, string>[] {
   const colorOffset = Math.floor(Math.random() * ARTICLE_LIKE_BURST_COLORS.length)
   return Array.from({ length: 30 }, (_, index) => {
-    const shape = ARTICLE_LIKE_PARTICLE_SHAPES[Math.floor(Math.random() * ARTICLE_LIKE_PARTICLE_SHAPES.length)]
     const color = ARTICLE_LIKE_BURST_COLORS[(index + colorOffset) % ARTICLE_LIKE_BURST_COLORS.length]
-    const angle = index * 12 + (Math.random() * 2 - 1) * 5
+    const angle =
+      -ARTICLE_LIKE_FAN_HALF_ANGLE + (index / 29) * ARTICLE_LIKE_FAN_ANGLE + (Math.random() * 2 - 1) * 2.2
+    const distance = 42 + Math.random() * 88
+    const tumbleDirection = Math.random() < 0.5 ? -1 : 1
     return {
-      '--spark-width': shape.width,
-      '--spark-height': shape.height,
-      '--spark-radius': shape.radius,
+      '--spark-width': ARTICLE_LIKE_PETAL_SIZE,
+      '--spark-height': ARTICLE_LIKE_PETAL_SIZE,
+      '--spark-radius': '50%',
       '--spark-fill': color,
-      '--spark-shadow': `0 0 0 1px rgba(255, 255, 255, 0.32), 0 0 8px ${color}`,
-      '--spark-clip': shape.clip,
       '--spark-angle': `${angle.toFixed(1)}deg`,
-      '--spark-distance': `${(-(42 + Math.random() * 88)).toFixed(1)}px`,
-      '--spark-delay': `${(Math.random() * 90).toFixed(0)}ms`,
-      '--spark-duration': `${(680 + Math.random() * 220).toFixed(0)}ms`,
+      '--spark-distance': `${(-distance).toFixed(1)}px`,
+      '--spark-spin': `${(tumbleDirection * (180 + Math.random() * 180)).toFixed(1)}deg`,
+      '--spark-delay': `${(Math.random() * 30).toFixed(0)}ms`,
+      '--spark-duration': `${(400 + Math.random() * 80).toFixed(0)}ms`,
     }
   })
 }
 
 function articleLikeHaloStyle(index: number): Record<string, string> {
   const color = ARTICLE_LIKE_BURST_COLORS[index - 1]
+  const angle = -ARTICLE_LIKE_FAN_HALF_ANGLE + ((index - 1) / 7) * ARTICLE_LIKE_FAN_ANGLE
   return {
-    '--halo-angle': `${(index - 1) * 45}deg`,
+    '--halo-angle': `${angle.toFixed(1)}deg`,
     '--halo-color': color,
-    '--halo-delay': `${(index - 1) * 32}ms`,
+    '--halo-delay': `${(index - 1) * 12}ms`,
   }
 }
 
@@ -2446,7 +2435,7 @@ function playArticleLikeAnimation(liked: boolean): void {
     articleLikeAnimation.value = null
     articleLikeParticles.value = []
     articleLikeCenterParticles.value = []
-  }, liked ? 1850 : 320)
+  }, liked ? 4900 : 320)
 }
 
 async function togglePageLike() {
