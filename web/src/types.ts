@@ -199,4 +199,27 @@ export interface ApiToken {
   expiresAt: string | null
 }
 
+/** 'ok' = the target can be opened, 'deleted' = trashed, 'forbidden' = no access any more. */
+export type ShortcutStatus = 'ok' | 'deleted' | 'forbidden'
+
+export type ShortcutTargetType = 'page' | 'space'
+
+/** One entry of the sidebar "快捷方式" section. Carries display data only, never a body. */
+export interface Shortcut {
+  id: number
+  targetType: ShortcutTargetType
+  targetId: number
+  /** Opaque key of the target article; empty for space targets. */
+  targetKey: string
+  title: string
+  icon: string
+  /** Owning space of an article target; the space itself for space targets. */
+  spaceId: number | null
+  spaceName: string
+  spaceIcon: string
+  position: number
+  status: ShortcutStatus
+  createdAt: string
+}
+
 export const SPACE_ROLE_LABEL: Record<SpaceRole, string> = { admin: '管理员', editor: '可编辑', reader: '可阅读' }
