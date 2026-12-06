@@ -62,6 +62,11 @@ export async function uploadImage(file: File): Promise<string> {
   return BASE + url
 }
 
+/** Resolve a stored same-origin API resource for display from a cross-origin frontend. */
+export function apiResourceUrl(url: string): string {
+  return /^(?:https?:|data:|blob:)/i.test(url) ? url : `${BASE}${url}`
+}
+
 /** Matches the URL of an image uploaded to this knowledge base; group 1 is the stored file name. */
 export const UPLOADED_FILE = /\/api\/files\/([a-f0-9]{32}\.[a-z]{3,4})$/
 

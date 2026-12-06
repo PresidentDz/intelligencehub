@@ -120,6 +120,26 @@ CREATE TABLE IF NOT EXISTS comment_mentions(
   CONSTRAINT comment_mentions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS page_likes(
+  page_id INT NOT NULL,
+  user_id INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (page_id, user_id),
+  KEY page_likes_recent (page_id, created_at),
+  CONSTRAINT page_likes_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT page_likes_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS comment_likes(
+  comment_id INT NOT NULL,
+  user_id INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (comment_id, user_id),
+  KEY comment_likes_recent (comment_id, created_at),
+  CONSTRAINT comment_likes_comment FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
+  CONSTRAINT comment_likes_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Inbox notifications. "occurrence" is the 0-based index of this recipient's mention among
 -- the mentions in the page body, so the client can scroll to the right passage.
 CREATE TABLE IF NOT EXISTS notifications(
@@ -183,6 +203,16 @@ CREATE TABLE IF NOT EXISTS files(
   uploader_id INT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT files_uploader FOREIGN KEY (uploader_id) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS comment_images(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  comment_id INT NOT NULL,
+  file_name VARCHAR(64) NOT NULL,
+  position INT NOT NULL DEFAULT 0,
+  KEY comment_images_comment (comment_id, position),
+  CONSTRAINT comment_images_comment FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
+  CONSTRAINT comment_images_file FOREIGN KEY (file_name) REFERENCES files(name) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Personal access tokens for non-browser clients (the local Markdown sync client).
