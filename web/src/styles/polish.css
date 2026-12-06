@@ -450,7 +450,7 @@ input:focus, select:focus, textarea:focus {
   border-radius: 50%;
   box-shadow: 0 0 14px rgba(255, 199, 51, 0.24);
   transform: translate(-50%, -50%) scale(0.35);
-  animation: article-like-center-ring 760ms cubic-bezier(0.2, 0.58, 0.24, 1) forwards;
+  animation: article-like-center-ring 580ms cubic-bezier(0.2, 0.58, 0.24, 1) forwards;
 }
 .article-like-halo {
   position: absolute;
@@ -460,10 +460,9 @@ input:focus, select:focus, textarea:focus {
   height: 6px;
   border-radius: 50%;
   background: var(--halo-color);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.5), 0 0 8px color-mix(in srgb, var(--halo-color) 64%, transparent);
   opacity: 0;
   transform: translate3d(-50%, -50%, 0) rotate(var(--halo-angle)) translate3d(0, 0, 0) scale(0.2);
-  animation: article-like-halo-burst 900ms cubic-bezier(0.34, 0.04, 0.24, 1) var(--halo-delay) forwards;
+  animation: article-like-halo-burst 620ms cubic-bezier(0.2, 0.72, 0.28, 1) var(--halo-delay) forwards;
   backface-visibility: hidden;
   will-change: transform, opacity;
 }
@@ -475,14 +474,12 @@ input:focus, select:focus, textarea:focus {
   height: var(--spark-height);
   border-radius: var(--spark-radius);
   background: var(--spark-fill);
-  box-shadow: var(--spark-shadow);
-  clip-path: var(--spark-clip);
   opacity: 0;
   transform-origin: 50% 50%;
-  transform: translate3d(-50%, -50%, 0) rotate(var(--spark-angle)) translate3d(0, 0, 0) scale(0.2);
-  animation: article-like-center-burst var(--spark-duration) cubic-bezier(0.24, 0.04, 0.24, 1)
+  transform: translate3d(-50%, -50%, 0) rotate(var(--spark-angle)) translate3d(0, 0, 0) rotate(0deg) scale(0.2);
+  animation: article-like-center-burst var(--spark-duration) cubic-bezier(0.18, 0.72, 0.26, 1)
     var(--spark-delay) forwards;
-  backface-visibility: hidden;
+  backface-visibility: visible;
   will-change: transform, opacity;
 }
 .article-like-particle {
@@ -493,13 +490,12 @@ input:focus, select:focus, textarea:focus {
   height: var(--petal-height);
   border-radius: var(--petal-radius);
   background: var(--petal-fill);
-  box-shadow: var(--petal-shadow);
-  clip-path: var(--petal-clip);
   opacity: 0;
   transform-origin: 50% 50%;
   animation: article-like-petal-flight var(--petal-duration) linear forwards;
   animation-delay: var(--petal-delay);
-  backface-visibility: hidden;
+  backface-visibility: visible;
+  transform-style: preserve-3d;
   will-change: transform, opacity;
 }
 .article-like-caption {
@@ -616,13 +612,14 @@ input:focus, select:focus, textarea:focus {
 @keyframes article-like-center-burst {
   0% {
     opacity: 0;
-    transform: translate3d(-50%, -50%, 0) rotate(var(--spark-angle)) translate3d(0, 0, 0) scale(0.18);
+    transform: translate3d(-50%, -50%, 0) rotate(var(--spark-angle)) translate3d(0, 0, 0)
+      rotate(0deg) scale(0.18);
   }
-  12% { opacity: 1; }
+  10% { opacity: 1; }
   100% {
     opacity: 0;
     transform: translate3d(-50%, -50%, 0) rotate(var(--spark-angle))
-      translate3d(0, var(--spark-distance), 0) scale(0.72);
+      translate3d(0, var(--spark-distance), 0) rotate(var(--spark-spin)) scale(0.72);
   }
 }
 @keyframes article-like-halo-burst {
@@ -639,20 +636,24 @@ input:focus, select:focus, textarea:focus {
 @keyframes article-like-petal-flight {
   0% {
     opacity: 0;
-    transform: translate3d(-50%, -50%, 0) translate3d(0, 8px, 0) rotate(0deg) scale(0.08);
-    animation-timing-function: cubic-bezier(0.34, 0.04, 0.24, 1);
+    transform: translate3d(-50%, -50%, 0) translate3d(0, 6px, 0) rotate(0deg)
+      perspective(320px) rotateX(var(--petal-flip-x-start)) rotateY(var(--petal-flip-y-start)) scale(0.06);
+    animation-timing-function: cubic-bezier(0.18, 0.72, 0.26, 1);
   }
-  8% { opacity: 1; }
-  42% {
+  6% { opacity: 1; }
+  6.5% {
     opacity: 1;
     transform: translate3d(-50%, -50%, 0) translate3d(var(--petal-x), var(--petal-y), 0)
-      rotate(var(--petal-spin)) scale(1.06);
-    animation-timing-function: cubic-bezier(0.4, 0, 0.72, 0.65);
+      rotate(var(--petal-spin)) perspective(320px) rotateX(var(--petal-flip-x-burst))
+      rotateY(var(--petal-flip-y-burst)) scale(1.04);
+    animation-timing-function: linear;
   }
+  76% { opacity: 0.72; }
   100% {
     opacity: 0;
     transform: translate3d(-50%, -50%, 0) translate3d(var(--petal-fall-x), var(--petal-fall-y), 0)
-      rotate(var(--petal-fall-spin)) scale(0.52);
+      rotate(var(--petal-fall-spin)) perspective(320px) rotateX(var(--petal-flip-x-end))
+      rotateY(var(--petal-flip-y-end)) scale(0.72);
   }
 }
 @keyframes article-like-avatar-in {
