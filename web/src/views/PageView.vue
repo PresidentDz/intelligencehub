@@ -2041,7 +2041,7 @@ async function onCommentAlignActive(
     const box = scroll.getBoundingClientRect()
     if (isLast) {
       setPageScroll(scroll, scroll.scrollHeight - scroll.clientHeight)
-      revealActiveCommentCard(scroll, false)
+      revealActiveCommentCard(scroll)
       schedulePageScrollbarUpdate()
       return
     }
@@ -2065,7 +2065,13 @@ function revealActiveCommentCard(scroll: HTMLElement, center = true): void {
   if (!card) return
   const box = scroll.getBoundingClientRect()
   const head = scroll.querySelector<HTMLElement>('.page-comment-rail .comment-module-head')
-  const top = Math.max(box.top + 16, head?.getBoundingClientRect().bottom ?? 0) + 12
+  // The header sticks below the page header. When revealing the final card, the rail may
+  // first be entirely above the viewport, so its current bottom is not the sticky boundary
+  // the card will sit under once the page scrolls back. Reserve the header's actual height.
+  const headBottom = head
+    ? Math.max(box.top + head.offsetHeight, head.getBoundingClientRect().bottom)
+    : box.top
+  const top = Math.max(box.top + 16, headBottom) + 12
   const bottom = box.bottom - 16
   const rect = card.getBoundingClientRect()
   const available = Math.max(0, bottom - top)
