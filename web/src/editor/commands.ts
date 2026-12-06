@@ -1,12 +1,21 @@
 import type { Editor, Range } from '@tiptap/vue-3'
 
+export interface TableSize {
+  rows: number
+  cols: number
+}
+
 export interface BlockCommand {
   title: string
   hint: string
   icon: string
   /** Extra search terms, e.g. markdown shortcuts and pinyin initials. */
   keywords: string[]
-  run: (editor: Editor, range: Range) => void
+  /** Render an inline size picker before running the command. */
+  picker?: 'table'
+  /** Filled in by the picker when the command is confirmed. */
+  tableSize?: TableSize
+  run: (editor: Editor, range: Range, tableSize?: TableSize) => void
 }
 
 /** Opens a file picker and resolves with the chosen image, or null if cancelled. */
@@ -35,8 +44,9 @@ export function blockCommands(insertImage: (editor: Editor) => void): BlockComma
     { title: '代码块', hint: '```', icon: '</>', keywords: ['code', 'pre', 'dm'], run: (e, r) => chain(e, r).toggleCodeBlock().run() },
     { title: '分割线', hint: '---', icon: '—', keywords: ['hr', 'divider', 'line', 'fgx'], run: (e, r) => chain(e, r).setHorizontalRule().run() },
     {
-      title: '表格', hint: '3 × 3', icon: '▦', keywords: ['table', 'bg'],
-      run: (e, r) => chain(e, r).insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
+      title: '表格', hint: '选择行列', icon: '▦', keywords: ['table', 'bg'], picker: 'table',
+      run: (e, r, size = { rows: 3, cols: 3 }) =>
+        chain(e, r).insertTable({ rows: size.rows, cols: size.cols, withHeaderRow: true }).run(),
     },
     {
       title: '图片', hint: '上传图片', icon: '🖼', keywords: ['image', 'img', 'picture', 'tp'],

@@ -108,11 +108,36 @@
 .doc-body ul[data-type='taskList'] li > div { flex: 1; min-width: 0; }
 .doc-body ul[data-type='taskList'] li[data-checked='true'] > div { color: var(--text-3); text-decoration: line-through; }
 
-.doc-body table { border-collapse: collapse; width: 100%; margin: 0.8em 0; table-layout: fixed; overflow: hidden; }
-.doc-body th, .doc-body td { border: 1px solid var(--line); padding: 6px 10px; vertical-align: top; position: relative; min-width: 60px; }
-.doc-body th { background: #f5f6f7; font-weight: 600; text-align: left; }
+.doc-body table {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  table-layout: fixed;
+  overflow: hidden;
+}
+.doc-body .tableWrapper {
+  margin: 32px 0;
+  max-height: min(70vh, 640px);
+  overflow: auto;
+}
+.doc-body th, .doc-body td {
+  width: auto;
+  min-width: 48px;
+  height: 48px;
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  vertical-align: top;
+  position: relative;
+}
+.doc-body th:not([colwidth]), .doc-body td:not([colwidth]) { width: 120px; }
+.doc-body th p, .doc-body td p { margin: 0; line-height: 22px; }
+.doc-body th { font-weight: 600; text-align: left; }
 .doc-body .selectedCell::after { content: ''; position: absolute; inset: 0; background: rgba(51, 112, 255, 0.12); pointer-events: none; }
-.doc-body .tableWrapper { overflow-x: auto; }
+.doc-body.row-resize-cursor,
+.doc-body.row-resize-cursor *,
+.doc-body.row-resize-dragging,
+.doc-body.row-resize-dragging * { cursor: row-resize !important; }
+.doc-body.row-resize-dragging { user-select: none; }
 
 .doc-body p.is-empty::before, .doc-body h1.is-empty::before, .doc-body h2.is-empty::before, .doc-body h3.is-empty::before {
   content: attr(data-placeholder); color: #c9cdd4; float: left; height: 0; pointer-events: none;
@@ -214,6 +239,154 @@
 .slash-title { flex: 1; }
 .slash-hint { font-size: 12px; color: var(--text-3); }
 .slash-empty { padding: 10px; color: var(--text-3); font-size: 13px; }
+.table-picker-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 5px 8px 9px; font-size: 13px; font-weight: 600; color: var(--text);
+}
+.table-picker-size { color: var(--primary); font-size: 12px; font-weight: 600; }
+.table-picker-grid {
+  display: grid; grid-template-columns: repeat(10, 20px); gap: 3px;
+  padding: 2px 8px 10px; user-select: none;
+}
+.table-picker-cell {
+  width: 20px; height: 20px; padding: 0; border: 1px solid #d7dbe1;
+  border-radius: 3px; background: #fff; cursor: pointer;
+  transition: background 0.08s ease, border-color 0.08s ease;
+}
+.table-picker-cell.active { background: #e8f0ff; border-color: #3370ff; }
+.table-picker-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 8px 4px; border-top: 1px solid #eff0f2;
+  color: var(--text-3); font-size: 12px;
+}
+.table-picker-back {
+  flex: none; padding: 2px 4px; border: 0; border-radius: 4px;
+  background: none; color: var(--text-3); font-size: 12px;
+}
+.table-picker-back:hover { background: var(--hover); color: var(--text); }
+
+/* Table rails: add rows/columns from the dots, or select a whole row/column from the rail. */
+.table-insert-shadow-clip {
+  position: absolute;
+  z-index: 61;
+  overflow: hidden;
+  pointer-events: none;
+}
+.table-insert-track-band {
+  position: absolute;
+  z-index: 0;
+  background: rgba(31, 35, 41, 0.055);
+  pointer-events: none;
+}
+.table-insert-left-shadow {
+  position: absolute;
+  z-index: 1;
+  top: 10px;
+  bottom: 0;
+  left: 0;
+  width: 10px;
+  border-radius: 5px;
+  background: #eff0f2;
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+.table-insert-top-shadow {
+  position: absolute;
+  z-index: 0;
+  background: #eff0f2;
+  border-radius: 5px;
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+.table-insert-rail-highlight {
+  position: absolute;
+  z-index: 3;
+  border-radius: 3px;
+  background: #dfe2e7;
+  pointer-events: none;
+}
+.table-insert-guide {
+  position: absolute;
+  z-index: 61;
+  border-radius: 999px;
+  background: #3370ff;
+  pointer-events: none;
+}
+.table-insert-dot {
+  position: absolute;
+  z-index: 62;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  transform: translate(-50%, -50%);
+}
+.table-insert-dot::after {
+  content: '';
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+.table-insert-dot--column::after {
+  top: calc(50% + 8px);
+  left: 50%;
+  width: 0;
+  height: 0;
+  border-top: 7px solid #3370ff;
+  border-right: 4px solid transparent;
+  border-left: 4px solid transparent;
+  transform: translateX(-50%);
+}
+.table-insert-dot--row::after {
+  top: 50%;
+  left: calc(50% + 8px);
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 7px solid #3370ff;
+  transform: translateY(-50%);
+}
+.table-insert-dot::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #b6bbc3;
+  transform: translate(-50%, -50%) scale(1);
+  transition: width 0.12s ease, height 0.12s ease, background 0.12s ease, transform 0.12s ease;
+}
+.table-insert-dot:hover,
+.table-insert-dot:focus-visible {
+  outline: none;
+}
+.table-insert-dot:hover::before,
+.table-insert-dot.is-active::before,
+.table-insert-dot:focus-visible::before {
+  width: 18px;
+  height: 18px;
+  background:
+    linear-gradient(#fff, #fff) center / 8px 1.5px no-repeat,
+    linear-gradient(#fff, #fff) center / 1.5px 8px no-repeat,
+    #3370ff;
+  box-shadow: 0 2px 6px rgba(51, 112, 255, 0.32);
+  transform: translate(-50%, -50%) scale(1);
+}
+.table-insert-dot:hover::after,
+.table-insert-dot.is-active::after,
+.table-insert-dot:focus-visible::after {
+  opacity: 1;
+}
 
 /* Mouse entry to the same block menu used by the slash command. */
 .block-insert-trigger {
