@@ -2320,14 +2320,133 @@ async function toggleFavorite() {
 
 const articleLikeBusy = ref(false)
 const articleLikeAnimation = ref<'like' | 'unlike' | null>(null)
+const articleLikeParticles = ref<Record<string, string>[]>([])
+const articleLikeCenterParticles = ref<Record<string, string>[]>([])
 let articleLikeAnimationTimer: ReturnType<typeof setTimeout> | undefined
+
+const ARTICLE_LIKE_BURST_COLORS = [
+  '#14e1c6',
+  '#f76964',
+  '#50cefb',
+  '#fad355',
+  '#50cefb',
+  '#62d256',
+  '#ffa53d',
+  '#4e83fd',
+]
+
+const ARTICLE_LIKE_PARTICLE_SHAPES = [
+  {
+    width: '4px',
+    height: '17px',
+    radius: '999px',
+    clip: 'none',
+  },
+  {
+    width: '7px',
+    height: '7px',
+    radius: '50%',
+    clip: 'none',
+  },
+  {
+    width: '10px',
+    height: '14px',
+    radius: '72% 28% 62% 38%',
+    clip: 'none',
+  },
+  {
+    width: '4px',
+    height: '14px',
+    radius: '999px',
+    clip: 'none',
+  },
+  {
+    width: '11px',
+    height: '11px',
+    radius: '0',
+    clip: 'polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%)',
+  },
+  {
+    width: '8px',
+    height: '11px',
+    radius: '58% 42% 66% 34%',
+    clip: 'none',
+  },
+]
+
+/** Generates a fresh triangular firework path inside the Feishu burst palette. */
+function createArticleLikeParticles(): Record<string, string>[] {
+  const colorOffset = Math.floor(Math.random() * ARTICLE_LIKE_BURST_COLORS.length)
+  return Array.from({ length: 56 }, (_, index) => {
+    const shape = ARTICLE_LIKE_PARTICLE_SHAPES[Math.floor(Math.random() * ARTICLE_LIKE_PARTICLE_SHAPES.length)]
+    const color = ARTICLE_LIKE_BURST_COLORS[(index + colorOffset) % ARTICLE_LIKE_BURST_COLORS.length]
+    const vertical = 112 + Math.random() * 270
+    const halfWidth = vertical * 1.19175
+    const x = (Math.random() * 2 - 1) * halfWidth
+    const y = -vertical
+    const fallRatio = 0.78 + Math.random() * 0.42
+    const fallDrift = (Math.random() * 2 - 1) * 54
+    const spin = (Math.random() * 2 - 1) * (90 + Math.random() * 190)
+    return {
+      '--petal-width': shape.width,
+      '--petal-height': shape.height,
+      '--petal-radius': shape.radius,
+      '--petal-fill': color,
+      '--petal-shadow': `0 0 0 1px rgba(255, 255, 255, 0.32), 0 0 8px ${color}`,
+      '--petal-clip': shape.clip,
+      '--petal-x': `${x.toFixed(1)}px`,
+      '--petal-y': `${y.toFixed(1)}px`,
+      '--petal-fall-x': `${(x * fallRatio + fallDrift).toFixed(1)}px`,
+      '--petal-fall-y': `${(108 + Math.random() * 180).toFixed(1)}px`,
+      '--petal-spin': `${spin.toFixed(1)}deg`,
+      '--petal-fall-spin': `${(spin + (Math.random() * 2 - 1) * 360).toFixed(1)}deg`,
+      '--petal-delay': `${(Math.random() * 110).toFixed(0)}ms`,
+      '--petal-duration': `${(1380 + Math.random() * 260).toFixed(0)}ms`,
+    }
+  })
+}
+
+/** Restores the dense radial centre burst, with independently randomised spokes. */
+function createArticleLikeCenterParticles(): Record<string, string>[] {
+  const colorOffset = Math.floor(Math.random() * ARTICLE_LIKE_BURST_COLORS.length)
+  return Array.from({ length: 30 }, (_, index) => {
+    const shape = ARTICLE_LIKE_PARTICLE_SHAPES[Math.floor(Math.random() * ARTICLE_LIKE_PARTICLE_SHAPES.length)]
+    const color = ARTICLE_LIKE_BURST_COLORS[(index + colorOffset) % ARTICLE_LIKE_BURST_COLORS.length]
+    const angle = index * 12 + (Math.random() * 2 - 1) * 5
+    return {
+      '--spark-width': shape.width,
+      '--spark-height': shape.height,
+      '--spark-radius': shape.radius,
+      '--spark-fill': color,
+      '--spark-shadow': `0 0 0 1px rgba(255, 255, 255, 0.32), 0 0 8px ${color}`,
+      '--spark-clip': shape.clip,
+      '--spark-angle': `${angle.toFixed(1)}deg`,
+      '--spark-distance': `${(-(42 + Math.random() * 88)).toFixed(1)}px`,
+      '--spark-delay': `${(Math.random() * 90).toFixed(0)}ms`,
+      '--spark-duration': `${(680 + Math.random() * 220).toFixed(0)}ms`,
+    }
+  })
+}
+
+function articleLikeHaloStyle(index: number): Record<string, string> {
+  const color = ARTICLE_LIKE_BURST_COLORS[index - 1]
+  return {
+    '--halo-angle': `${(index - 1) * 45}deg`,
+    '--halo-color': color,
+    '--halo-delay': `${(index - 1) * 32}ms`,
+  }
+}
 
 function playArticleLikeAnimation(liked: boolean): void {
   clearTimeout(articleLikeAnimationTimer)
   articleLikeAnimation.value = liked ? 'like' : 'unlike'
+  articleLikeParticles.value = liked ? createArticleLikeParticles() : []
+  articleLikeCenterParticles.value = liked ? createArticleLikeCenterParticles() : []
   articleLikeAnimationTimer = setTimeout(() => {
     articleLikeAnimation.value = null
-  }, liked ? 960 : 320)
+    articleLikeParticles.value = []
+    articleLikeCenterParticles.value = []
+  }, liked ? 1850 : 320)
 }
 
 async function togglePageLike() {
@@ -2642,8 +2761,12 @@ onBeforeRouteLeave(async () => {
                     :aria-label="page.likedByMe ? '取消点赞' : '点赞'"
                     :title="page.likedByMe ? '取消点赞' : '点赞'" @click="togglePageLike">
               <span v-if="articleLikeAnimation === 'like'" class="article-like-burst" aria-hidden="true">
-                <i v-for="index in 24" :key="index" class="article-like-particle"
-                   :style="{ '--particle-index': index }"></i>
+                <i v-for="index in 8" :key="`halo-${index}`" class="article-like-halo"
+                   :style="articleLikeHaloStyle(index)"></i>
+                <i v-for="(particle, index) in articleLikeCenterParticles" :key="`center-${index}`"
+                   class="article-like-center-particle" :style="particle"></i>
+                <i v-for="(particle, index) in articleLikeParticles" :key="index" class="article-like-particle"
+                   :style="particle"></i>
               </span>
               <AppIcon name="like" :size="34" />
             </button>
