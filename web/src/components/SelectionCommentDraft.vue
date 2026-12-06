@@ -13,6 +13,7 @@ import type { DirectoryUser, TextAnchor } from '../types'
 import { toast } from '../utils'
 import MentionTextarea from './MentionTextarea.vue'
 import AppIcon from './AppIcon.vue'
+import CommentImageButton from './CommentImageButton.vue'
 import CommentImageEditor from './CommentImageEditor.vue'
 
 const props = defineProps<{
@@ -219,8 +220,9 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <CommentImageEditor v-model="images" :disabled="busy" @uploading="imagesUploading = $event" />
+    <CommentImageEditor v-if="images.length" v-model="images" :disabled="busy" :show-picker="false" />
     <div class="comment-draft-actions">
+      <CommentImageButton v-model="images" :disabled="busy" @uploading="imagesUploading = $event" />
       <button class="btn primary small" type="submit"
               :disabled="busy || imagesUploading || (!body.trim() && !images.length)">发送</button>
     </div>
