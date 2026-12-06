@@ -18,7 +18,7 @@ public final class HtmlSanitizer {
             .addAttributes("li", "data-type", "data-checked")
             .addAttributes("code", "class")
             .addAttributes("pre", "class")
-            .addAttributes("div", "data-type")
+            .addAttributes("div", "data-type", "data-board-id")
             .addAttributes("span", "data-mention-id", "data-mention-name")
             .addAttributes("tr", "height")
             .addAttributes("th", "colspan", "rowspan", "colwidth")

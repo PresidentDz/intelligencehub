@@ -12,6 +12,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -333,6 +334,15 @@ public class PageService {
         if (ids.isEmpty()) return;
         String in = String.join(",", Collections.nCopies(ids.size(), "?"));
         jdbc.update("UPDATE pages SET deleted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id IN (" + in + ")", ids.toArray());
+        // A board is a block of a page: it goes to the trash with its page (PRD §6.5). It
+        // carries the page's timestamp so that a later page restore can tell it apart from
+        // a board that was deleted on its own.
+        Timestamp deletedAt = jdbc.queryForObject("SELECT deleted_at FROM pages WHERE id=?", Timestamp.class, pageId);
+        List<Object> boardArgs = new ArrayList<>();
+        boardArgs.add(deletedAt);
+        boardArgs.addAll(ids);
+        jdbc.update("UPDATE boards SET deleted_at=?,updated_at=CURRENT_TIMESTAMP" +
+                " WHERE deleted_at IS NULL AND page_id IN (" + in + ")", boardArgs.toArray());
     }
 
     /** Lists the caller's trashed pages across spaces they can see, newest first. */
@@ -350,12 +360,16 @@ public class PageService {
     public void restore(int pageId, User user) {
         PageRef page = refTrashed(pageId);
         access.require(page.spaceId(), user, Role.editor);
+        Timestamp deletedAt = jdbc.queryForObject("SELECT deleted_at FROM pages WHERE id=?", Timestamp.class, pageId);
         Integer parentId = page.parentId();
         if (parentId != null) {
             List<Integer> alive = jdbc.queryForList("SELECT id FROM pages WHERE id=? AND deleted_at IS NULL", Integer.class, parentId);
             if (alive.isEmpty()) parentId = null;
         }
         jdbc.update("UPDATE pages SET deleted_at=NULL,parent_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", parentId, pageId);
+        // The board comes back with its page, but only if it was trashed together with it.
+        jdbc.update("UPDATE boards SET deleted_at=NULL,updated_at=CURRENT_TIMESTAMP" +
+                " WHERE deleted_at IS NOT NULL AND deleted_at=? AND page_id=?", deletedAt, pageId);
     }
 
     /** Permanently deletes the page and its descendants. This cannot be undone. */
