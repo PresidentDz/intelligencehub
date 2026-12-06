@@ -18,7 +18,11 @@ const props = defineProps<{
   anchorTop?: number | null
   resolveAnchorTop?: (anchor: TextAnchor) => number | null
   comments: Comment[]
-  activeComment?: { id: number; request: number } | null
+  activeComment?: {
+    id: number
+    request: number
+    preserve?: 'card' | 'anchor'
+  } | null
 }>()
 const emit = defineEmits<{
   close: []
@@ -29,9 +33,8 @@ const emit = defineEmits<{
   deactivateComment: []
   draftsChanged: [anchors: TextAnchor[]]
   activeDraftChanged: [anchor: TextAnchor | null]
-  scrollExtent: [bottom: number | null]
-  revealCard: [delta: number]
-  requestScrollAlignment: []
+  alignActive: [anchor: TextAnchor, viewportTop: number | null, isLast: boolean]
+  layoutChanged: []
 }>()
 const auth = useAuth()
 const comments = ref<Comment[]>(props.comments)
@@ -79,7 +82,6 @@ const replyingTo = computed(() => replyingToId.value == null ? null : findCommen
 const ANCHORED_GAP = 16
 const SAME_LINE_TOLERANCE = 4
 const TRACK_BOTTOM_PADDING = 52
-const LAYOUT_EPSILON = 1e-6
 const draftHasContent = new Map<string, boolean>()
 let mentionTimer: ReturnType<typeof setTimeout> | undefined
 let mentionRequest = 0
@@ -91,10 +93,7 @@ let layoutRequest = 0
 let activeLayoutPinned = false
 let layoutRestoreTarget: number | null = null
 let layoutRestoreOffset = 0
-/** A click asks PageView to keep the clicked card at its on-screen position as it pins. */
-let revealActiveCard = false
-/** Viewport top of the clicked card before it is pinned to its anchor line. */
-let revealCardTop = 0
+let pendingAlignment: { anchor: TextAnchor; cardTop: number | null } | null = null
 const observedLayouts = new Set<Element>()
 
 function sameAnchor(left: TextAnchor | null, right: TextAnchor | null): boolean {
@@ -147,11 +146,13 @@ function activateCommentCardById(commentId: number): void {
 
 function requestCommentCard(commentId: number, cardTop?: number): void {
   activeDraftKey.value = null
-  // Rebuild the alignment on every explicit click. Reusing a previous "already aligned"
-  // flag can leave the card at its natural track position after the page has been
-  // scrolled to the article end and back.
-  if (cardTop != null) revealCardTop = cardTop
-  revealActiveCard = true
+  const comment = findComment(comments.value, commentId)
+  if (comment) {
+    pendingAlignment = {
+      anchor: commentTextAnchor(comment),
+      cardTop: cardTop ?? null,
+    }
+  }
   pinActiveLayout()
   schedulePositionUpdate()
   emit('activateComment', commentId)
@@ -188,15 +189,14 @@ function ensureDraftAnchor(anchor: TextAnchor): void {
 
 function activateDraft(anchor: TextAnchor, reveal = false): void {
   const key = draftKey(anchor)
-  const alreadyAligned = activeDraftKey.value === key
-    && activeLayoutPinned
-    && layoutRestoreOffset <= LAYOUT_EPSILON
-  if (reveal && !alreadyAligned) {
+  if (reveal) {
     const element = moduleRoot.value?.querySelector<HTMLElement>(
       `.comment-draft-form[data-draft-key="${CSS.escape(key)}"]`,
     )
-    if (element) revealCardTop = element.getBoundingClientRect().top
-    revealActiveCard = true
+    pendingAlignment = {
+      anchor: { ...anchor },
+      cardTop: element?.getBoundingClientRect().top ?? null,
+    }
   }
   if (props.activeComment) emit('deactivateComment')
   const previousKey = activeDraftKey.value
@@ -205,9 +205,7 @@ function activateDraft(anchor: TextAnchor, reveal = false): void {
     if (previous) removeDraftAnchor(previous)
   }
   activeDraftKey.value = key
-  if (!alreadyAligned) pinActiveLayout()
-  // Re-clicking the same draft keeps activeDraftKey unchanged, so relying on the
-  // watcher would leave revealActiveCard unconsumed and the page would not move.
+  pinActiveLayout()
   schedulePositionUpdate()
 }
 
@@ -343,27 +341,21 @@ async function updatePositions() {
     ? blocks.find((block) => block.key === activeKey && Number.isFinite(block.desiredTop))
     : undefined
   if (activeBlock) {
-    if (layoutRestoreTarget == null) {
-      layoutRestoreTarget = activeBlock.top - activeBlock.desiredTop
+    const nextTarget = Math.max(0, activeBlock.top - activeBlock.desiredTop)
+    if (layoutRestoreTarget == null || layoutRestoreOffset <= 0.01) {
+      layoutRestoreTarget = nextTarget
     }
-    if (layoutRestoreTarget > 0) {
-      layoutRestoreOffset = Math.min(layoutRestoreTarget, Math.max(0, layoutRestoreOffset))
-      if (Math.abs(layoutRestoreTarget - layoutRestoreOffset) < LAYOUT_EPSILON) {
-        layoutRestoreOffset = layoutRestoreTarget
-      }
-    }
+    layoutRestoreOffset = Math.min(
+      layoutRestoreTarget,
+      Math.max(0, layoutRestoreOffset),
+    )
     const shift = activeBlock.desiredTop - activeBlock.top + layoutRestoreOffset
     for (const block of blocks) block.top += shift
-    // Keep the natural track height while the active card is lifted. The displaced range
-    // is driven by the page's single scrollbar, so changing the track here would resize
-    // the page under the pointer and make the article jump during reset.
   }
-  const naturalBottom = blocks.length
-    ? bodyRect.top + naturalCursor - ANCHORED_GAP
+  const contentBottom = blocks.length
+    ? Math.max(...blocks.map((block) => block.top + block.height))
     : 0
-  trackHeight.value = Math.max(80, Number.isFinite(naturalCursor)
-    ? naturalCursor - ANCHORED_GAP + TRACK_BOTTOM_PADDING
-    : 80)
+  trackHeight.value = Math.max(80, contentBottom + TRACK_BOTTOM_PADDING)
   if (request !== layoutRequest) return
   commentPositions.value = blocks.flatMap((block) => block.comment
     ? [{ comment: block.comment, top: block.top }]
@@ -373,26 +365,24 @@ async function updatePositions() {
     : []))
   await nextTick()
   if (request === layoutRequest) {
-    if (revealActiveCard) {
-      revealActiveCard = false
+    const alignment = pendingAlignment
+    pendingAlignment = null
+    if (alignment) {
+      const activeIndex = blocks.findIndex((block) => block.key === activeKey)
+      const isLast = activeIndex >= 0 && activeIndex === blocks.length - 1
       const card = bodyElement.querySelector<HTMLElement>(
         '.comment-module-card.comment-active, .comment-draft-form.active',
       )
-      if (card) {
-        // The pin lifts the clicked card onto its anchor line. Move the page by the
-        // same displacement so the card stays where the user clicked and the article
-        // line slides to it; PageView applies this through its virtual scroll path.
-        const delta = card.getBoundingClientRect().top - revealCardTop
-        if (Math.abs(delta) >= 1) emit('revealCard', delta)
-      }
+      emit(
+        'alignActive',
+        alignment.anchor,
+        alignment.cardTop ?? card?.getBoundingClientRect().top ?? null,
+        isLast,
+      )
     }
     observeLayout()
-    reportScrollExtent(naturalBottom)
+    emit('layoutChanged')
   }
-}
-
-function reportScrollExtent(floorBottom: number): void {
-  emit('scrollExtent', props.mode === 'anchor' && trackHeight.value > 0 ? floorBottom : null)
 }
 
 function schedulePositionUpdate() {
@@ -407,29 +397,19 @@ function pinActiveLayout(): void {
   activeLayoutPinned = true
   layoutRestoreTarget = null
   layoutRestoreOffset = 0
-  emit('requestScrollAlignment')
+  emit('layoutChanged')
 }
 
-function clearPinnedLayout(): void {
-  if (!activeLayoutPinned) return
+function clearActiveLayout(): void {
+  if (!activeLayoutPinned && layoutRestoreTarget == null) return
   activeLayoutPinned = false
   layoutRestoreTarget = null
   layoutRestoreOffset = 0
+  emit('layoutChanged')
 }
 
-/** Last-resort recovery when the page cannot initialize its virtual scroll range. */
-function resetPinnedLayout(): void {
-  clearPinnedLayout()
-  schedulePositionUpdate()
-}
-
-function isLayoutRestorePending(): boolean {
-  if (!activeLayoutPinned) return false
-  return layoutRestoreTarget == null || layoutRestoreOffset < layoutRestoreTarget
-}
-
-function hasLayoutRestoreTarget(): boolean {
-  return layoutRestoreTarget != null
+function hasActiveLayout(): boolean {
+  return activeLayoutPinned
 }
 
 function getLayoutRestoreDistance(): number {
@@ -440,23 +420,15 @@ function getLayoutRestoreOffset(): number {
   return layoutRestoreOffset
 }
 
-/**
- * Sets how much of the stacked card offset has been reset. Zero keeps the active card on
- * its anchor line; the target restores the natural, non-overlapping card order.
- */
 function setLayoutRestoreOffset(value: number): void {
-  if (layoutRestoreTarget == null) return
-  layoutRestoreOffset = Math.max(0, Math.min(layoutRestoreTarget, value))
-  // Scrollbar coordinates are pixel based. Snap sub-pixel leftovers to the target;
-  // otherwise the page and the card rail can disagree about whether the reset finished.
-  if (layoutRestoreTarget - layoutRestoreOffset <= 0.5) {
-    layoutRestoreOffset = layoutRestoreTarget
-    activeLayoutPinned = false
-    layoutRestoreTarget = null
-    layoutRestoreOffset = 0
-  } else if (layoutRestoreOffset < LAYOUT_EPSILON) {
-    layoutRestoreOffset = 0
+  if (!activeLayoutPinned || layoutRestoreTarget == null) return
+  const target = layoutRestoreTarget
+  if (value >= target - 0.5) {
+    clearActiveLayout()
+    schedulePositionUpdate()
+    return
   }
+  layoutRestoreOffset = Math.max(0, Math.min(target, value))
   schedulePositionUpdate()
 }
 
@@ -487,19 +459,22 @@ watch(() => props.anchorTop, () => schedulePositionUpdate())
 watch(() => props.activeComment, () => {
   if (props.activeComment) {
     activeDraftKey.value = null
-    // The parent assigns a new request object even when the same card is clicked again.
-    // Re-capture its on-screen position here so a stale click setup cannot suppress the
-    // jump after the rail has been scrolled back to the same card.
-    const card = moduleRoot.value?.querySelector<HTMLElement>(
-      `.comment-module-card[data-comment-id="${props.activeComment.id}"]`,
-    )
-    if (card) {
-      revealCardTop = card.getBoundingClientRect().top
-      revealActiveCard = true
+    const comment = findComment(comments.value, props.activeComment.id)
+    if (comment && props.activeComment.preserve !== 'anchor') {
+      pendingAlignment = {
+        anchor: commentTextAnchor(comment),
+        cardTop: moduleRoot.value
+          ?.querySelector<HTMLElement>(
+            `.comment-module-card[data-comment-id="${props.activeComment.id}"]`,
+          )
+          ?.getBoundingClientRect().top ?? null,
+      }
+    } else {
+      pendingAlignment = null
     }
     pinActiveLayout()
   } else if (!props.anchor && !activeDraftKey.value) {
-    clearPinnedLayout()
+    clearActiveLayout()
   }
   schedulePositionUpdate()
 }, { immediate: true })
@@ -510,13 +485,13 @@ watch(() => props.anchor, (anchor) => {
   if (anchor) {
     const isNewDraft = !draftAnchors.value.some((item) => sameAnchor(item, anchor))
     pinActiveLayout()
-    activateDraft(anchor)
+    activateDraft(anchor, true)
     ensureDraftAnchor(anchor)
     activeDraftKey.value = draftKey(anchor)
     if (isNewDraft) autoFocusDraftKey.value = activeDraftKey.value
   } else {
     activeDraftKey.value = null
-    if (!props.activeComment) clearPinnedLayout()
+    if (!props.activeComment) clearActiveLayout()
     removeEmptyDrafts()
   }
   schedulePositionUpdate()
@@ -728,7 +703,7 @@ async function remove(c: Comment) {
     await api.del(`/comments/${c.id}`)
     await load()
     if (removingActive) {
-      clearPinnedLayout()
+      clearActiveLayout()
       emit('deactivateComment')
     }
   } catch (e) {
@@ -756,13 +731,12 @@ async function saveEdit(c: Comment) {
 }
 
 defineExpose({
-  isLayoutRestorePending,
-  hasLayoutRestoreTarget,
+  refreshPositions: schedulePositionUpdate,
+  hasActiveLayout,
   getLayoutRestoreDistance,
   getLayoutRestoreOffset,
   setLayoutRestoreOffset,
-  resetPinnedLayout,
-  refreshPositions: schedulePositionUpdate,
+  clearActiveLayout,
 })
 </script>
 

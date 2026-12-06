@@ -61,8 +61,7 @@ const scrollRef = ref<HTMLElement | null>(null)
 const commentRailRef = ref<InstanceType<typeof CommentPanel> | null>(null)
 const pageScrollbar = ref<HTMLElement | null>(null)
 const pageScrollMetrics = ref({ visible: false, top: 0, height: 32 })
-const pageScrollbarVirtualTop = ref<number | null>(null)
-const pageScrollbarTop = computed(() => pageScrollbarVirtualTop.value ?? pageScrollMetrics.value.top)
+const pageScrollbarTop = computed(() => pageScrollMetrics.value.top)
 const pageScrollbarActive = ref(false)
 const flashRect = ref<{ top: number; left: number; width: number; height: number } | null>(null)
 const flashTick = ref(0)
@@ -70,12 +69,9 @@ let scrollFrame = 0
 let scrollbarFrame = 0
 let scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined
 let scrollbarObserver: ResizeObserver | undefined
-let virtualModeFrame = 0
-let pendingVirtualWheel = 0
-let virtualModeRequested = false
 type ScrollbarDrag =
   | { mode: 'page'; startY: number; startScroll: number }
-  | { mode: 'virtual'; startY: number; startThumbTop: number }
+  | { mode: 'comments'; startY: number; startPosition: number }
 let scrollbarDrag: ScrollbarDrag | null = null
 let flashTimer: ReturnType<typeof setTimeout> | undefined
 const commentAnchors = ref<CommentAnchor[]>([])
@@ -91,7 +87,11 @@ const draftCommentMarks = computed<CommentAnchor[]>(() =>
 )
 const selectionAnchor = ref<TextAnchor | null>(null)
 const selectionTop = ref<number | null>(null)
-const activeComment = ref<{ id: number; request: number } | null>(null)
+const activeComment = ref<{
+  id: number
+  request: number
+  preserve?: 'card' | 'anchor'
+} | null>(null)
 const activeDraftAnchor = ref<TextAnchor | null>(null)
 const activeDraftMarkId = computed(() => {
   if (!activeDraftAnchor.value) return null
@@ -1396,18 +1396,15 @@ function refreshDraftCommentAnchors() {
 }
 
 function onCommentSelection(anchor: TextAnchor) {
-  resetPageScrollbarVirtualMode()
   activeComment.value = null
   activeDraftAnchor.value = { ...anchor }
   rememberDraftComment(anchor)
   selectionAnchor.value = anchor
   panel.value = 'comments'
   void updateSelectionTop()
-  schedulePageScrollbarVirtualMode()
 }
 
 function onCommentClick(commentId: number) {
-  resetPageScrollbarVirtualMode()
   if (commentId < 0) {
     const draft = draftCommentAnchors.value[-commentId - 1]
     if (draft) onCommentSelection(draft)
@@ -1415,16 +1412,37 @@ function onCommentClick(commentId: number) {
   }
   const comment = comments.value.find((item) => item.id === commentId)
   if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
-  activeComment.value = { id: commentId, request: ++commentFocusRequest }
+  activeComment.value = {
+    id: commentId,
+    request: ++commentFocusRequest,
+    preserve: 'anchor',
+  }
   activeDraftAnchor.value = null
   selectionAnchor.value = null
   selectionTop.value = null
   panel.value = 'comments'
-  schedulePageScrollbarVirtualMode()
+}
+
+function onCommentCardActivate(commentId: number) {
+  if (commentId < 0) {
+    const draft = draftCommentAnchors.value[-commentId - 1]
+    if (draft) onCommentSelection(draft)
+    return
+  }
+  const comment = comments.value.find((item) => item.id === commentId)
+  if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
+  activeComment.value = {
+    id: commentId,
+    request: ++commentFocusRequest,
+    preserve: 'card',
+  }
+  activeDraftAnchor.value = null
+  selectionAnchor.value = null
+  selectionTop.value = null
+  panel.value = 'comments'
 }
 
 function onDeactivateComment() {
-  resetPageScrollbarVirtualMode()
   activeComment.value = null
   activeDraftAnchor.value = null
 }
@@ -1487,13 +1505,15 @@ function selectCommentAnchor(anchor: TextAnchor) {
 }
 
 function closeComments() {
-  resetPageScrollbarVirtualMode()
   panel.value = null
   activeComment.value = null
   activeDraftAnchor.value = null
   selectionAnchor.value = null
   selectionTop.value = null
-  void nextTick(refreshDraftCommentAnchors)
+  void nextTick(() => {
+    refreshDraftCommentAnchors()
+    schedulePageScrollbarUpdate()
+  })
 }
 
 function toggleComments() {
@@ -1895,6 +1915,33 @@ function updateScrollState() {
   activeHeading.value = current
 }
 
+interface CommentScrollGeometry {
+  position: number
+  total: number
+  maxScroll: number
+  restoreDistance: number
+}
+
+function commentScrollGeometry(): CommentScrollGeometry | null {
+  const scroll = scrollRef.value
+  const panel = commentRailRef.value
+  if (!scroll || !panel?.hasActiveLayout()) return null
+  const restoreDistance = panel.getLayoutRestoreDistance()
+  if (restoreDistance <= 0.5) return null
+  const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+  const restoreOffset = panel.getLayoutRestoreOffset()
+  let position = restoreDistance + scroll.scrollTop
+  if (restoreOffset > 0.01 && scroll.scrollTop <= 0.5) {
+    position = restoreDistance - restoreOffset
+  }
+  return {
+    position: Math.max(0, Math.min(maxScroll + restoreDistance, position)),
+    total: maxScroll + restoreDistance,
+    maxScroll,
+    restoreDistance,
+  }
+}
+
 function updatePageScrollbar() {
   const scroll = scrollRef.value
   if (!scroll) {
@@ -1902,209 +1949,27 @@ function updatePageScrollbar() {
     return
   }
   const maxScroll = scroll.scrollHeight - scroll.clientHeight
-  if (maxScroll <= 1) {
+  const geometry = commentScrollGeometry()
+  if (maxScroll <= 1 && !geometry) {
     pageScrollMetrics.value = { visible: false, top: 0, height: 32 }
     return
   }
+  const extra = geometry ? geometry.restoreDistance : 0
+  const quantity = geometry?.total ?? maxScroll
+  const position = geometry?.position ?? scroll.scrollTop
   const trackHeight = Math.max(1, scroll.clientHeight)
-  const restoreDistance = commentRailRef.value?.getLayoutRestoreDistance() ?? 0
-  const height = pageScrollbarThumbHeight(scroll, restoreDistance)
-  const top = (scroll.scrollTop / maxScroll) * Math.max(0, trackHeight - height)
-  pageScrollMetrics.value = { visible: true, top, height }
-  if (pageScrollbarVirtualTop.value != null) {
-    const geometry = pageScrollbarVirtualGeometry()
-    if (geometry) pageScrollbarVirtualTop.value = geometry.top
-  }
-}
-
-function isCommentRestorePending(): boolean {
-  return commentRailRef.value?.isLayoutRestorePending() ?? false
-}
-
-function pageScrollbarThumbHeight(scroll: HTMLElement, restoreDistance: number): number {
-  const trackHeight = Math.max(1, scroll.clientHeight)
-  const virtualScrollHeight = scroll.scrollHeight + restoreDistance * 2
-  return Math.max(32, Math.min(
+  const height = Math.max(32, Math.min(
     trackHeight,
-    trackHeight * scroll.clientHeight / Math.max(scroll.clientHeight, virtualScrollHeight),
+    trackHeight * scroll.clientHeight / Math.max(scroll.clientHeight, scroll.scrollHeight + extra),
   ))
-}
-
-interface PageScrollbarVirtualGeometry {
-  travel: number
-  scale: number
-  top: number
-  maxScroll: number
-  restoreDistance: number
-}
-
-/**
- * While a comment is pinned to its anchor, the scrollbar gets one comment-reset range at
- * each end of the article. Moving toward either end therefore scrolls the article first;
- * once it cannot move, the remaining wheel distance restores the comment stack. The two
- * symmetric ranges make the gesture reversible from both directions and put the active
- * card in the middle of the virtual track.
- */
-function pageScrollbarVirtualGeometry(): PageScrollbarVirtualGeometry | null {
-  const scroll = scrollRef.value
-  const track = pageScrollbar.value
-  const panel = commentRailRef.value
-  if (!scroll || !track || !panel) return null
-  const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
-  const restoreDistance = panel.getLayoutRestoreDistance()
-  const totalDistance = maxScroll + restoreDistance * 2
-  if (totalDistance <= 0) return null
-  const height = pageScrollbarThumbHeight(scroll, restoreDistance)
-  const travel = Math.max(1, track.clientHeight - height)
-  const scale = travel / totalDistance
-  const restoreOffset = panel.getLayoutRestoreOffset()
-  let virtualScroll = restoreDistance + scroll.scrollTop
-  if (restoreOffset > 0) {
-    if (scroll.scrollTop <= 0.5) virtualScroll = restoreDistance - restoreOffset
-    else if (scroll.scrollTop >= maxScroll - 0.5) {
-      virtualScroll = restoreDistance + maxScroll + restoreOffset
-    }
-  }
-  const top = Math.max(
-    0,
-    Math.min(travel, virtualScroll * scale),
-  )
-  return { travel, scale, top, maxScroll, restoreDistance }
-}
-
-function ensurePageScrollbarVirtualMode(): boolean {
-  if (pageScrollbarVirtualTop.value != null) return true
-  const panel = commentRailRef.value
-  if (!panel) return false
-  if (panel.isLayoutRestorePending() && !panel.hasLayoutRestoreTarget()) return false
-  if (panel.getLayoutRestoreDistance() <= 0) return false
-  const geometry = pageScrollbarVirtualGeometry()
-  if (!geometry) return false
-  pageScrollbarVirtualTop.value = geometry.top
-  return true
-}
-
-function schedulePageScrollbarVirtualMode(): void {
-  virtualModeRequested = true
-  if (virtualModeFrame) cancelAnimationFrame(virtualModeFrame)
-  let attempts = 0
-  const tick = () => {
-    virtualModeFrame = 0
-    if (pageScrollbarVirtualTop.value != null) return
-    if (!virtualModeRequested) return
-    const panel = commentRailRef.value
-    if (panel?.hasLayoutRestoreTarget() && panel.getLayoutRestoreDistance() <= 0) {
-      virtualModeRequested = false
-      if (pendingVirtualWheel) {
-        const delta = pendingVirtualWheel
-        pendingVirtualWheel = 0
-        movePageScroll(delta)
-      }
-      return
-    }
-    if (ensurePageScrollbarVirtualMode()) {
-      virtualModeRequested = false
-      if (pendingVirtualWheel) {
-        const delta = pendingVirtualWheel
-        pendingVirtualWheel = 0
-        scrollPageVirtualBy(delta)
-      }
-      return
-    }
-    if (attempts++ < 20) {
-      virtualModeFrame = requestAnimationFrame(tick)
-      return
-    }
-    // The card layout may be waiting on a stale pin measurement. Do not keep swallowing
-    // wheel input: restore the rail to its natural order and let the page scroll again.
-    const delta = pendingVirtualWheel
-    pendingVirtualWheel = 0
-    virtualModeRequested = false
-    panel?.resetPinnedLayout()
-    resetPageScrollbarVirtualMode()
-    const scroll = scrollRef.value
-    if (scroll && delta) setPageScroll(scroll, scroll.scrollTop + delta)
-    schedulePageScrollbarUpdate()
-  }
-  virtualModeFrame = requestAnimationFrame(tick)
-}
-
-function resetPageScrollbarVirtualMode(): void {
-  if (virtualModeFrame) cancelAnimationFrame(virtualModeFrame)
-  virtualModeFrame = 0
-  pendingVirtualWheel = 0
-  virtualModeRequested = false
-  pageScrollbarVirtualTop.value = null
-}
-
-function movePageScroll(delta: number): number {
-  const scroll = scrollRef.value
-  if (!scroll) return 0
-  const before = scroll.scrollTop
-  setPageScroll(scroll, before + delta)
-  return scroll.scrollTop - before
+  const top = (position / quantity) * Math.max(0, trackHeight - height)
+  pageScrollMetrics.value = { visible: true, top, height }
 }
 
 function setPageScroll(scroll: HTMLElement, top: number): void {
   const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
   const next = Math.max(0, Math.min(maxScroll, top))
   if (Math.abs(scroll.scrollTop - next) >= 0.01) scroll.scrollTop = next
-}
-
-function applyPageScrollbarVirtualTop(target: number): void {
-  const scroll = scrollRef.value
-  const track = pageScrollbar.value
-  if (!scroll || !track || !ensurePageScrollbarVirtualMode()) return
-  const geometry = pageScrollbarVirtualGeometry()
-  if (!geometry) return
-  const current = pageScrollbarVirtualTop.value ?? geometry.top
-  const next = Math.max(0, Math.min(geometry.travel, target))
-  const distance = Math.max(0, Math.min(
-    geometry.maxScroll + geometry.restoreDistance * 2,
-    next / geometry.scale,
-  ))
-  if (Math.abs(next - current) < 0.01) return
-  const panel = commentRailRef.value
-  let nextScroll = scroll.scrollTop
-  let nextOffset = panel?.getLayoutRestoreOffset() ?? 0
-  if (distance <= geometry.restoreDistance) {
-    nextScroll = 0
-    nextOffset = geometry.restoreDistance - distance
-  } else if (distance <= geometry.restoreDistance + geometry.maxScroll) {
-    nextScroll = distance - geometry.restoreDistance
-    nextOffset = 0
-  } else {
-    nextScroll = geometry.maxScroll
-    nextOffset = distance - geometry.restoreDistance - geometry.maxScroll
-  }
-  const finishesRestore = geometry.restoreDistance > 0
-    && nextOffset >= geometry.restoreDistance - 0.5
-  panel?.setLayoutRestoreOffset(finishesRestore ? geometry.restoreDistance : nextOffset)
-  setPageScroll(scroll, nextScroll)
-  if (finishesRestore) {
-    resetPageScrollbarVirtualMode()
-  } else {
-    pageScrollbarVirtualTop.value = pageScrollbarVirtualGeometry()?.top ?? next
-  }
-  schedulePageScrollbarUpdate()
-}
-
-function scrollPageVirtualBy(delta: number): boolean {
-  if (!ensurePageScrollbarVirtualMode()) {
-    pendingVirtualWheel += delta
-    schedulePageScrollbarVirtualMode()
-    return false
-  }
-  if (pendingVirtualWheel) {
-    delta += pendingVirtualWheel
-    pendingVirtualWheel = 0
-  }
-  const geometry = pageScrollbarVirtualGeometry()
-  if (!geometry) return false
-  applyPageScrollbarVirtualTop(
-    (pageScrollbarVirtualTop.value ?? geometry.top) + delta * geometry.scale,
-  )
-  return true
 }
 
 function wheelDeltaPixels(event: WheelEvent): number {
@@ -2114,28 +1979,91 @@ function wheelDeltaPixels(event: WheelEvent): number {
   return event.deltaY
 }
 
-function onCommentScrollExtent(): void {
+function applyCommentScrollPosition(value: number): void {
+  const scroll = scrollRef.value
+  const panel = commentRailRef.value
+  const geometry = commentScrollGeometry()
+  if (!scroll || !panel || !geometry) return
+  const position = Math.max(0, Math.min(geometry.total, value))
+  const { restoreDistance, maxScroll } = geometry
+  let scrollTop = 0
+  let restoreOffset = 0
+  if (position < restoreDistance) {
+    restoreOffset = restoreDistance - position
+  } else {
+    scrollTop = Math.min(maxScroll, position - restoreDistance)
+  }
+  setPageScroll(scroll, scrollTop)
+  panel.setLayoutRestoreOffset(restoreOffset)
   schedulePageScrollbarUpdate()
 }
 
-function onCommentScrollAlignment(): void {
-  showPageScrollbar()
-  schedulePageScrollbarVirtualMode()
-}
-
-/**
- * Pinning a clicked card onto its anchor line moves it inside the rail. Move the article
- * by the same displacement so the card stays where the user clicked. The virtual range
- * is initialized afterwards from the resulting article position.
- */
-function onCommentReveal(delta: number): void {
-  if (!delta) return
-  showPageScrollbar()
+function scrollByWheel(delta: number): void {
   const scroll = scrollRef.value
   if (!scroll) return
-  // Preserve the clicked card's viewport position by moving the article to the pinned
-  // card's anchor. If that would leave the document, clamp to its nearest boundary.
-  setPageScroll(scroll, scroll.scrollTop + delta)
+  const geometry = commentScrollGeometry()
+  if (geometry) {
+    applyCommentScrollPosition(geometry.position + delta)
+    return
+  }
+  const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+  if (delta > 0 && commentRailRef.value?.hasActiveLayout() && scroll.scrollTop >= maxScroll - 0.5) {
+    return
+  }
+  scroll.scrollTop += delta
+}
+
+async function onCommentAlignActive(
+  anchor: TextAnchor,
+  viewportTop: number | null,
+  isLast: boolean,
+): Promise<void> {
+  showPageScrollbar()
+  await nextTick()
+  requestAnimationFrame(() => {
+    const scroll = scrollRef.value
+    if (!scroll) return
+    const anchorTop = commentAnchorTop(anchor)
+    if (anchorTop == null) return
+    const box = scroll.getBoundingClientRect()
+    if (isLast) {
+      setPageScroll(scroll, scroll.scrollHeight - scroll.clientHeight)
+      revealActiveCommentCard(scroll, false)
+      schedulePageScrollbarUpdate()
+      return
+    }
+    const preferred = Math.min(
+      box.top + scroll.clientHeight * 0.45,
+      viewportTop == null
+        ? box.top + scroll.clientHeight * 0.35
+        : Math.max(box.top + 32, Math.min(box.bottom - 120, viewportTop)),
+    )
+    setPageScroll(scroll, scroll.scrollTop + anchorTop - preferred)
+    revealActiveCommentCard(scroll)
+    schedulePageScrollbarUpdate()
+  })
+}
+
+function revealActiveCommentCard(scroll: HTMLElement, center = true): void {
+  const card = scroll.querySelector<HTMLElement>(
+    '.page-comment-rail .comment-module-card.comment-active, ' +
+    '.page-comment-rail .comment-draft-form.active',
+  )
+  if (!card) return
+  const box = scroll.getBoundingClientRect()
+  const head = scroll.querySelector<HTMLElement>('.page-comment-rail .comment-module-head')
+  const top = Math.max(box.top + 16, head?.getBoundingClientRect().bottom ?? 0) + 12
+  const bottom = box.bottom - 16
+  const rect = card.getBoundingClientRect()
+  const available = Math.max(0, bottom - top)
+  const target = center && rect.height <= available
+    ? top + (available - rect.height) / 2
+    : top
+  const delta = rect.top - target
+  if (Math.abs(delta) >= 0.5) setPageScroll(scroll, scroll.scrollTop + delta)
+}
+
+function onCommentLayoutChanged(): void {
   schedulePageScrollbarUpdate()
 }
 
@@ -2153,19 +2081,19 @@ function onPageScrollbarPointerMove(event: PointerEvent) {
   if (!scrollbarDrag || !scroll || !track) return
   showPageScrollbar()
   const travel = Math.max(1, track.clientHeight - pageScrollMetrics.value.height)
-  const maxScroll = scroll.scrollHeight - scroll.clientHeight
-  if (scrollbarDrag.mode === 'virtual') {
-    applyPageScrollbarVirtualTop(
-      scrollbarDrag.startThumbTop + event.clientY - scrollbarDrag.startY,
-    )
-    if (pageScrollbarVirtualTop.value == null && !isCommentRestorePending()) {
-      // The comment reset just reached its natural end. Continue the same drag as a
-      // normal page scrollbar so reversing the pointer immediately stays responsive.
+  if (scrollbarDrag.mode === 'comments') {
+    const geometry = commentScrollGeometry()
+    if (!geometry) {
       scrollbarDrag = { mode: 'page', startY: event.clientY, startScroll: scroll.scrollTop }
-      updatePageScrollbar()
+      return
     }
+    applyCommentScrollPosition(
+      scrollbarDrag.startPosition
+        + ((event.clientY - scrollbarDrag.startY) / travel) * geometry.total,
+    )
     return
   }
+  const maxScroll = scroll.scrollHeight - scroll.clientHeight
   scroll.scrollTop = scrollbarDrag.startScroll + ((event.clientY - scrollbarDrag.startY) / travel) * maxScroll
 }
 
@@ -2184,29 +2112,27 @@ function onPageScrollbarPointerDown(event: PointerEvent) {
   showPageScrollbar()
   const isThumb = event.target instanceof Element && !!event.target.closest('.page-scrollbar-thumb')
   const travel = Math.max(1, track.clientHeight - pageScrollMetrics.value.height)
-  const maxScroll = scroll.scrollHeight - scroll.clientHeight
-  if (isCommentRestorePending() || pageScrollbarVirtualTop.value != null) {
-    if (!ensurePageScrollbarVirtualMode()) {
-      schedulePageScrollbarVirtualMode()
-      event.preventDefault()
-      return
-    }
-    let startThumbTop = pageScrollbarVirtualTop.value ?? pageScrollMetrics.value.top
+  const commentGeometry = commentScrollGeometry()
+  if (commentGeometry) {
+    let position = commentGeometry.position
     if (!isThumb) {
       const rect = track.getBoundingClientRect()
-      startThumbTop = Math.max(
+      const thumbTop = Math.max(
         0,
         Math.min(travel, event.clientY - rect.top - pageScrollMetrics.value.height / 2),
       )
-      applyPageScrollbarVirtualTop(startThumbTop)
-      startThumbTop = pageScrollbarVirtualTop.value ?? startThumbTop
+      position = (thumbTop / travel) * commentGeometry.total
+      applyCommentScrollPosition(position)
+      const nextGeometry = commentScrollGeometry()
+      if (nextGeometry) position = nextGeometry.position
     }
-    scrollbarDrag = { mode: 'virtual', startY: event.clientY, startThumbTop }
+    scrollbarDrag = { mode: 'comments', startY: event.clientY, startPosition: position }
     window.addEventListener('pointermove', onPageScrollbarPointerMove)
     window.addEventListener('pointerup', onPageScrollbarPointerUp)
     event.preventDefault()
     return
   }
+  const maxScroll = scroll.scrollHeight - scroll.clientHeight
   if (!isThumb) {
     const rect = track.getBoundingClientRect()
     const thumbTop = Math.max(0, Math.min(travel, event.clientY - rect.top - pageScrollMetrics.value.height / 2))
@@ -2223,21 +2149,17 @@ function onPageScrollbarWheel(event: WheelEvent) {
   if (!scroll || event.ctrlKey) return
   showPageScrollbar()
   const delta = wheelDeltaPixels(event)
-  if (isCommentRestorePending() || pageScrollbarVirtualTop.value != null) {
-    scrollPageVirtualBy(delta)
-  } else {
-    scroll.scrollTop += delta
-  }
+  scrollByWheel(delta)
   event.preventDefault()
 }
 
 function onPageWheel(event: WheelEvent) {
-  if (event.ctrlKey || (!isCommentRestorePending() && pageScrollbarVirtualTop.value == null)) return
+  if (event.ctrlKey || !commentScrollGeometry()) return
   const delta = wheelDeltaPixels(event)
   if (!delta) return
   event.preventDefault()
   showPageScrollbar()
-  scrollPageVirtualBy(delta)
+  scrollByWheel(delta)
 }
 
 function onPageScroll() {
@@ -2459,7 +2381,6 @@ onBeforeUnmount(() => {
   onPageScrollbarPointerUp()
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
   if (scrollbarFrame) cancelAnimationFrame(scrollbarFrame)
-  if (virtualModeFrame) cancelAnimationFrame(virtualModeFrame)
   if (cursorFrame) cancelAnimationFrame(cursorFrame)
   if (titleVisualFrame) cancelAnimationFrame(titleVisualFrame)
   titleMirrorEl?.remove()
@@ -2666,10 +2587,9 @@ onBeforeRouteLeave(async () => {
                       :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
                       @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
                       @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
-                      @select-anchor="selectCommentAnchor" @activate-comment="onCommentClick"
+                      @select-anchor="selectCommentAnchor" @activate-comment="onCommentCardActivate"
                       @deactivate-comment="onDeactivateComment"
-                      @scroll-extent="onCommentScrollExtent" @reveal-card="onCommentReveal"
-                      @request-scroll-alignment="onCommentScrollAlignment" />
+                      @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged" />
         </div>
         </div>
       </div>
