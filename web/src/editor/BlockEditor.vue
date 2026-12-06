@@ -20,6 +20,7 @@ import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import { flatOffsetWithin, flatSize, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
+import { documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
 import type { CommentAnchor, TextAnchor } from '../types'
 
 const props = withDefaults(defineProps<{
@@ -577,6 +578,139 @@ async function chooseImage(editor: Editor) {
   if (file) await insertFiles(editor, [file])
 }
 
+/**
+ * Creates a board in the page and puts the placeholder of the board into the document
+ * (PRD F-1). The canvas itself is stored apart from the document, so the document only
+ * knows the id of the board.
+ */
+async function insertBoard(editor: Editor) {
+  const pageId = props.pageId
+  if (pageId == null) {
+    toast('画板需要先保存页面', 'error')
+    return
+  }
+  const position = editor.state.selection.from
+  try {
+    const board = await api.post<{ id: number }>(`/pages/${pageId}/boards`, { title: '画板' })
+    editor
+      .chain()
+      // The selection is not updated by the insert: the board is an atom block, so the
+      // selection that ProseMirror computes for it ends up on the document node and is
+      // reported with a warning. The board is selected below instead.
+      .insertContentAt(position, { type: 'board', attrs: { boardId: board.id } }, { updateSelection: false })
+      .run()
+    selectBoardNode(editor, board.id)
+  } catch (e) {
+    toast(`画板创建失败：${errorMessage(e)}`, 'error')
+  }
+}
+
+/**
+ * Selects the board that was just inserted, so that the new block is marked right away
+ * (the same way a new image is).
+ */
+function selectBoardNode(editor: Editor, boardId: number) {
+  let boardPos = -1
+  editor.state.doc.descendants((node, pos) => {
+    if (boardPos < 0 && node.type.name === 'board' && node.attrs.boardId === boardId) {
+      boardPos = pos
+    }
+    return boardPos < 0
+  })
+  if (boardPos < 0) return
+  try {
+    editor.commands.setNodeSelection(boardPos)
+  } catch {
+    // The document changed while the board was created; the selection stays where it is.
+  }
+}
+
+/**
+ * Whether the body of the document may be edited. This only follows the permission of the
+ * page: whether a board is open right now is handled by {@link enterBoard} and
+ * {@link exitBoard}, because a change of this value re-renders the editor, and the Tiptap
+ * bubble menus detach their DOM element while they are hidden. Patching the editor while
+ * that element is detached fails with "Cannot read properties of null".
+ */
+const bodyEditable = computed(() => props.editable)
+
+/**
+ * The place of the caret in the text before the board was opened. A double click on the
+ * board moves the selection onto the board block, so the position of the text has to be
+ * remembered to be able to restore it when the board is closed (PRD AC-3).
+ */
+let lastTextSelection: { from: number; to: number } | null = null
+
+function rememberTextSelection(current: { state: { selection: Selection } }): void {
+  const selection = current.state.selection
+  // Only a place inside a text block is worth remembering. A double click on the board
+  // block moves the selection onto the block itself, and ProseMirror reports such a
+  // position as a selection without any inline content. The caret has to come back to the
+  // text, so such a position must not overwrite the remembered one (PRD AC-3).
+  if (!selection.$from.parent.inlineContent) return
+  lastTextSelection = { from: selection.from, to: selection.to }
+}
+
+/**
+ * Opens a board in the full screen editor (PRD F-2, PRD §6.8).
+ *
+ * The document stops being editable while the board is open, so the two never fight over
+ * the keyboard. The place of the caret is remembered before, because the double click on
+ * the board moved the selection onto the board block.
+ */
+function enterBoard(boardId: number): void {
+  const current = editor.value
+  if (!current || !props.editable) return
+  rememberTextSelection(current)
+  setBodyEditable(false)
+  openBoardId.value = boardId
+}
+
+/**
+ * Closes the full screen editor and puts the caret back into the paragraph it was in
+ * before the board was opened (PRD AC-3).
+ */
+function exitBoard(): void {
+  openBoardId.value = null
+  const current = editor.value
+  if (!current) return
+  setBodyEditable(props.editable)
+  const saved = lastTextSelection
+  if (saved) {
+    try {
+      const size = current.state.doc.content.size
+      const from = Math.min(saved.from, size)
+      const to = Math.min(Math.max(saved.to, from), size)
+      current.view.dispatch(current.state.tr.setSelection(TextSelection.create(current.state.doc, from, to)))
+    } catch {
+      // The paragraph may have been removed while the board was open.
+    }
+  }
+  current.commands.focus()
+}
+
+/**
+ * Turns the editing of the document on or off without re-rendering the editor: the
+ * ProseMirror view is told directly and the board block learns about it through
+ * {@link documentEditable}.
+ */
+function setBodyEditable(editable: boolean): void {
+  const current = editor.value
+  if (current) {
+    // `false` for the second argument: switching the edit mode is not a change of the
+    // document and must not trigger a save of the page.
+    current.setEditable(editable, false)
+    // The room above a table is only needed while editing; a page that is read keeps the
+    // rhythm of the document (see `.doc-body.is-editing` in editor.css).
+    current.view.dom.classList.toggle('is-editing', editable)
+  }
+  documentEditable.value = editable
+}
+
+/** Removes the listeners that let a board block ask for the full screen editor. */
+let stopBoardEnter: () => void = () => {}
+let stopBoardExit: () => void = () => {}
+
 interface BlockInsertTarget {
   top: number
   left: number
@@ -591,7 +725,7 @@ interface BlockInsertTarget {
   safeRight: number
 }
 
-const insertCommands = blockCommands(chooseImage)
+const insertCommands = blockCommands(chooseImage, insertBoard)
 const insertTarget = ref<BlockInsertTarget | null>(null)
 const insertMenuOpen = ref(false)
 const insertMenuPanel = ref<HTMLElement>()
@@ -1590,7 +1724,7 @@ const editor = useEditor({
     Placeholder.configure({
       placeholder: ({ node }) => (node.type.name === 'heading' ? '标题' : '输入 / 插入内容块'),
     }),
-    SlashCommands.configure({ insertImage: chooseImage }),
+    SlashCommands.configure({ insertImage: chooseImage, insertBoard }),
     MentionCommands.configure({ spaceId: props.spaceId }),
   ],
   editorProps: {
@@ -1647,7 +1781,10 @@ const editor = useEditor({
     markMyMentions()
     emitCursor()
   },
-  onSelectionUpdate: () => emitCursor(),
+  onSelectionUpdate: ({ editor: current }) => {
+    rememberTextSelection(current)
+    emitCursor()
+  },
   onFocus: () => emitCursor(),
   onBlur: () => emit('cursor', null),
   onCreate: ({ editor }) => {
@@ -1749,8 +1886,9 @@ function tableVirtualElement() {
   }
 }
 
-watch(() => props.editable, (value) => {
-  editor.value?.setEditable(value)
+watch(bodyEditable, (value) => {
+  // A board that is open keeps the document read-only until it is closed.
+  setBodyEditable(value && openBoardId.value == null)
   if (!value) emit('cursor', null)
   else emitCursor()
 })
@@ -1789,10 +1927,18 @@ onBeforeUnmount(() => {
   clearTimeout(collabSnapshotTimer)
   mentionObserver?.disconnect()
   if (mentionFrame) cancelAnimationFrame(mentionFrame)
+  stopBoardEnter()
+  stopBoardExit()
+  // The page still renders the overlay for the board that was open; close it.
+  openBoardId.value = null
   editor.value?.destroy()
 })
 
 onMounted(() => {
+  stopBoardEnter = onBoardEnter(enterBoard)
+  stopBoardExit = onBoardExit(exitBoard)
+  documentEditable.value = bodyEditable.value
+  editor.value?.view.dom.classList.toggle('is-editing', bodyEditable.value)
   tableControlScope = editorRoot.value?.closest<HTMLElement>('.page-scroll')
     ?? editorRoot.value?.closest<HTMLElement>('.doc')
     ?? null
@@ -1942,14 +2088,14 @@ defineExpose({
 <template>
   <div ref="editorRoot" class="block-editor"
        @pointermove="onEditorPointerMove" @pointerleave="onEditorPointerLeave">
-    <button v-if="editable && insertTarget" class="block-insert-trigger" type="button"
+    <button v-if="bodyEditable && insertTarget" class="block-insert-trigger" type="button"
             :style="{ top: `${insertTarget.top}px`, left: `${insertTarget.left}px` }"
             title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
             :aria-expanded="insertMenuOpen" @pointerenter="cancelHideInsertTarget"
             @pointerleave="scheduleHideInsertTarget" @pointerdown.prevent.stop @click.stop="openInsertMenu">
       <AppIcon name="plus" :size="15" />
     </button>
-    <div v-if="editable && insertTarget && insertMenuOpen" ref="insertMenuPanel"
+    <div v-if="bodyEditable && insertTarget && insertMenuOpen" ref="insertMenuPanel"
          class="block-insert-panel" tabindex="-1"
          :style="{ top: `${insertTarget.menuTop}px`, left: `${insertTarget.menuLeft}px` }"
          @pointerdown.stop @keydown="onInsertMenuKeyDown">
@@ -1986,7 +2132,7 @@ defineExpose({
             @pointerleave="onTableInsertDotLeave($event, handle)"
             @focus="activateTableInsertHandle(handle)" @blur="deactivateTableInsertHandle(handle)"
             @mousedown.prevent.stop @click.stop="insertTableRowOrColumn(handle)" />
-    <BubbleMenu v-if="editor && editable" :editor="editor" class="bubble-menu"
+    <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="bubble-menu"
                 :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
       <button :class="{ on: editor.isActive('heading', { level: 1 }) }" title="一级标题" @click="editor.chain().focus().toggleHeading({ level: 1 }).run()">H1</button>
       <button :class="{ on: editor.isActive('heading', { level: 2 }) }" title="二级标题" @click="editor.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
@@ -2015,7 +2161,7 @@ defineExpose({
       <AppIcon name="comment" :size="14" />评论图片
     </button>
 
-    <BubbleMenu v-if="editor && editable" :editor="editor" class="table-tools" plugin-key="tableTools"
+    <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="table-tools" plugin-key="tableTools"
                 :should-show="({ editor: ed, state }) => ed.isActive('table') && (state.selection.empty || state.selection instanceof CellSelection)" :options="tableMenuOptions"
                 :get-referenced-virtual-element="tableVirtualElement">
       <button @click="editor.chain().focus().addRowAfter().run()">＋行</button>

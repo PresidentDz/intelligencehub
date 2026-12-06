@@ -1,3 +1,4 @@
+import { mergeAttributes, Node } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import Image from '@tiptap/extension-image'
 import { TaskItem, TaskList } from '@tiptap/extension-list'
@@ -10,6 +11,60 @@ import {
 import { Markdown } from '@tiptap/markdown'
 import { MermaidCodeBlock } from './mermaid'
 import { MentionNode } from './MentionNode'
+import { VueNodeViewRenderer } from '@tiptap/vue-3'
+import BoardBlock from '../components/BoardBlock.vue'
+
+/**
+ * A board inside the document (PRD F-1).
+ *
+ * The document only stores the placeholder `<div data-type="board" data-board-id="…">`; the
+ * canvas objects live in their own tables, because they cannot be part of the linear
+ * document the collaboration of the text is based on (PRD §2.3).
+ */
+export const BoardNode = Node.create({
+  name: 'board',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  draggable: false,
+
+  addAttributes() {
+    return {
+      boardId: {
+        default: null,
+        parseHTML: (element: HTMLElement) => {
+          const value = Number(element.getAttribute('data-board-id'))
+          return Number.isFinite(value) && value > 0 ? value : null
+        },
+        renderHTML: (attributes: Record<string, any>) =>
+          attributes.boardId == null ? {} : { 'data-board-id': String(attributes.boardId) },
+      },
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: 'div[data-type="board"]' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['div', mergeAttributes(HTMLAttributes, { 'data-type': 'board' })]
+  },
+
+  // The plain text of a page shows that there is a board on it.
+  renderText() {
+    return '画板'
+  },
+
+  // Markdown keeps the placeholder, so an export and an import round trip (PRD §6.9).
+  renderMarkdown: (node) => {
+    const id = node.attrs?.boardId
+    return id == null ? '<div data-type="board"></div>' : `<div data-type="board" data-board-id="${Number(id)}"></div>`
+  },
+
+  addNodeView() {
+    return VueNodeViewRenderer(BoardBlock)
+  },
+})
 
 /** 表格单元格额外属性：背景色 + 文字对齐（继承原 colspan/rowspan/colwidth）。 */
 const cellExtraAttrs = () => ({
@@ -78,6 +133,7 @@ export const schemaExtensions = [
   }),
   MermaidCodeBlock,
   MentionNode,
+  BoardNode,
   Image.configure({ inline: true, resize: { enabled: true, alwaysPreserveAspectRatio: true } }),
   TaskList,
   TaskItem.configure({ nested: true }),
