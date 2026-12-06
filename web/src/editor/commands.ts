@@ -30,7 +30,10 @@ export function pickImage(): Promise<File | null> {
   })
 }
 
-export function blockCommands(insertImage: (editor: Editor) => void): BlockCommand[] {
+export function blockCommands(
+  insertImage: (editor: Editor) => void,
+  insertBoard: (editor: Editor) => void,
+): BlockCommand[] {
   const chain = (editor: Editor, range: Range) => editor.chain().focus().deleteRange(range)
   return [
     { title: '正文', hint: '普通段落', icon: 'T', keywords: ['text', 'p', 'zw'], run: (e, r) => chain(e, r).setParagraph().run() },
@@ -53,6 +56,13 @@ export function blockCommands(insertImage: (editor: Editor) => void): BlockComma
       run: (e, r) => {
         chain(e, r).run()
         insertImage(e)
+      },
+    },
+    {
+      title: '画板', hint: '插入画布', icon: '▦', keywords: ['board', 'huaban', 'hb', 'canvas', 'huabu'],
+      run: (e, r) => {
+        chain(e, r).run()
+        insertBoard(e)
       },
     },
   ]

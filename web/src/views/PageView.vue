@@ -8,10 +8,13 @@ import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
 import { useShortcuts } from '../stores/shortcuts'
+import { useBoardStore } from '../stores/board'
 import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
+import BoardEditor from '../board/BoardEditor.vue'
+import { emitBoardExit, openBoardId } from '../board/boardEvents'
 import { flatPointAt } from '../editor/cursorPosition'
 import { mergeArticle, mergeTitle } from '../editor/mergeContent'
 import CommentPanel from '../components/CommentPanel.vue'
@@ -25,6 +28,7 @@ import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '..
 const props = defineProps<{ pageKey: string }>()
 const spaces = useSpaces()
 const shortcuts = useShortcuts()
+const boardStore = useBoardStore()
 const router = useRouter()
 const route = useRoute()
 const auth = useAuth()
@@ -1060,7 +1064,7 @@ let draftTimer: ReturnType<typeof setTimeout> | undefined
 let lastDraftAt = 0
 
 interface LiveMessage {
-  type: 'hello' | 'draft' | 'saved' | 'readers' | 'collab-steps' | 'collab-snapshot' | 'collab-meta'
+  type: 'hello' | 'draft' | 'saved' | 'readers' | 'collab-steps' | 'collab-snapshot' | 'collab-meta' | 'board-ops'
   clientId?: string
   content?: string
   title?: string
@@ -1077,6 +1081,9 @@ interface LiveMessage {
   steps?: unknown[]
   clientIds?: string[]
   reset?: boolean
+  /** Board operations of the canvas (PRD §6.4). */
+  boardId?: number
+  seq?: number
 }
 
 function markLiveEditor(name: string) {
@@ -1146,6 +1153,15 @@ async function onLiveMessage(message: LiveMessage) {
       clientIds: message.clientIds ?? [],
       reset: message.reset === true,
     })
+    return
+  }
+  if (message.type === 'board-ops') {
+    // Somebody else changed a board of this page (PRD §6.4). The server broadcasts the
+    // operations with their sequence number; until the attribute level merge of iteration 3
+    // exists, the board is read again as a whole. The operations that are still waiting
+    // to be sent are kept and sent again afterwards.
+    if (message.boardId == null) return
+    void boardStore.reloadBoard(message.boardId)
     return
   }
   if (message.type === 'collab-snapshot' || message.type === 'collab-meta') {
@@ -1594,6 +1610,15 @@ async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
 const canModify = computed(() => !!page.value && page.value.myRole !== 'reader' && status.value !== 'conflict')
 /** Whether the editor is actually in edit mode for this tab (read mode disables autosave). */
 const canEdit = computed(() => canModify.value && !readMode.value)
+
+/**
+ * Closes the full screen board editor (PRD F-2). The document gets the caret back, so the
+ * user continues where they left off (PRD AC-3).
+ */
+function closeBoard(): void {
+  openBoardId.value = null
+  emitBoardExit()
+}
 /** Documents with a step version are edited through Operational Transformation, not autosave. */
 const collabMode = computed(() => !!page.value && page.value.collabVersion != null)
 const statusText = computed(() => ({
@@ -2820,5 +2845,8 @@ onBeforeRouteLeave(async () => {
       <div class="page-scrollbar-thumb" :style="{ top: `${pageScrollbarTop}px`, height: `${pageScrollMetrics.height}px` }" />
     </div>
     <ImportDialog v-if="importOpen" :space-id="page.spaceId" :parent="{ id: page.id, title }" @close="importOpen = false" />
+    <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
+         does not re-render the document editor. -->
+    <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :editable="canEdit" @exit="closeBoard" />
   </div>
 </template>

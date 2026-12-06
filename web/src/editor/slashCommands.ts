@@ -6,6 +6,7 @@ import SlashMenu from './SlashMenu.vue'
 
 interface SlashOptions {
   insertImage: (editor: Editor) => void
+  insertBoard: (editor: Editor) => void
 }
 
 /** Typing "/" opens a menu of block types, like Feishu Docs. */
@@ -13,11 +14,11 @@ export const SlashCommands = Extension.create<SlashOptions>({
   name: 'slashCommands',
 
   addOptions() {
-    return { insertImage: () => {} }
+    return { insertImage: () => {}, insertBoard: () => {} }
   },
 
   addProseMirrorPlugins() {
-    const commands = blockCommands(this.options.insertImage)
+    const commands = blockCommands(this.options.insertImage, this.options.insertBoard)
     return [
       Suggestion<BlockCommand, BlockCommand>({
         editor: this.editor,

@@ -32,6 +32,185 @@ textarea { resize: vertical; }
 kbd { font: 11px/1 ui-monospace, monospace; padding: 3px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--text-3); background: #fff; }
 mark { background: #fff3b0; color: inherit; border-radius: 2px; }
 
+/* Board editor: the full screen overlay that holds the canvas (PRD F-2, F-3). */
+.board-editor {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.board-editor-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line-soft);
+  flex: none;
+}
+.board-editor-title { font-weight: 600; }
+.board-editor-status { font-size: 12px; color: var(--text-3); }
+.board-editor-status.is-error { color: var(--danger); }
+.board-editor-close {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 20px;
+  line-height: 1;
+}
+.board-editor-close:hover { background: var(--hover); }
+.board-editor-body { flex: 1; display: flex; min-height: 0; }
+.board-editor-canvas { flex: 1; min-width: 0; position: relative; }
+
+.board-toolbar {
+  width: 58px;
+  flex: none;
+  border-right: 1px solid var(--line-soft);
+  padding: 8px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  overflow-y: auto;
+}
+.board-tool {
+  width: 46px;
+  padding: 5px 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.board-tool:hover { background: var(--hover); }
+.board-tool.is-active { background: var(--primary-soft); color: var(--primary); }
+.board-tool svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; }
+.board-tool:first-child svg { fill: currentColor; stroke: none; }
+.board-tool-label { font-size: 10px; line-height: 1.1; white-space: nowrap; }
+
+/* The canvas. The grid is the background of the element, so it stays behind the shapes. */
+.board-stage {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background-color: #fff;
+  --board-grid: #ebedf0;
+}
+
+.board-editor-controls {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 5;
+}
+.board-control {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.board-control.is-on { color: var(--primary); border-color: var(--primary); background: var(--primary-soft); }
+.board-zoom {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+}
+.board-zoom-step {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+}
+.board-zoom-step:hover { background: var(--hover); }
+.board-zoom-value {
+  min-width: 52px;
+  height: 28px;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  color: var(--text);
+}
+.board-zoom-value:hover { background: var(--hover); }
+.board-zoom-menu {
+  position: absolute;
+  right: 0;
+  bottom: 34px;
+  min-width: 120px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+}
+.board-zoom-menu button {
+  border: 0;
+  background: transparent;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 4px;
+  font-size: 13px;
+}
+.board-zoom-menu button:hover { background: var(--hover); }
+
+/* The text editor of a canvas object. It is a native textarea on top of the canvas, which
+   is what makes the Chinese input method work (PRD F-13). */
+.board-text-overlay {
+  position: absolute;
+  transform-origin: center center;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  z-index: 4;
+}
+.board-text-overlay.is-shape { align-items: center; justify-content: center; }
+.board-text-area {
+  width: 100%;
+  min-height: 1em;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.board-text-area:focus { box-shadow: none; border: 0; }
+.board-text-limit {
+  position: absolute;
+  left: 50%;
+  bottom: -26px;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: rgba(245, 74, 69, 0.92);
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .muted { color: var(--text-2); }
 .small { font-size: 13px; }
 .tiny { font-size: 12px; }
