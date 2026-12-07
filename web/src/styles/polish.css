@@ -147,9 +147,9 @@ input:focus, select:focus, textarea:focus {
   font-size: 10px;
   line-height: 17px;
 }
-.sidebar-section { padding: 4px 12px 14px; }
+.sidebar-section { padding: 0 12px 14px; }
 .section-head {
-  padding: 12px 8px 6px;
+  padding: 16px 8px 6px;
   color: #8f959e;
   font-size: 12px;
   font-weight: 500;
