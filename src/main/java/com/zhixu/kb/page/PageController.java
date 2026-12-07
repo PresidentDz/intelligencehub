@@ -13,6 +13,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -54,6 +56,30 @@ public class PageController {
         this.liveEvents = liveEvents;
         this.collab = collab;
         this.notifications = notifications;
+    }
+
+    /** Live events must not reach readers before the surrounding transaction commits. */
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
+    }
+
+    /**
+     * Engagement events are ordered like OT steps: one page-level version per accepted
+     * mutation. The row update both locks the page and gives concurrent requests a total order.
+     */
+    private long nextEngagementVersion(int pageId) {
+        jdbc.update("UPDATE pages SET engagement_version=engagement_version+1 WHERE id=?", pageId);
+        Long version = jdbc.queryForObject("SELECT engagement_version FROM pages WHERE id=?", Long.class, pageId);
+        return version == null ? 0 : version;
     }
 
     @PostMapping("/spaces/{spaceId}/pages")
@@ -126,6 +152,7 @@ public class PageController {
         Role role = access.require(ref.spaceId(), user, Role.reader);
         Map<String, Object> page = jdbc.queryForMap(
                 "SELECT p.id,p.public_id publicId,p.space_id spaceId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
+                        "p.engagement_version engagementVersion," +
                         "p.created_at createdAt,p.updated_at updatedAt," +
                         " c.name createdBy,u.name updatedBy,s.name spaceName,s.icon spaceIcon," +
                         " EXISTS(SELECT 1 FROM favorites f WHERE f.page_id=p.id AND f.user_id=?) favorite," +
@@ -136,6 +163,7 @@ public class PageController {
         page.put("favorite", ((Number) page.get("favorite")).intValue() == 1);
         page.put("likeCount", ((Number) page.get("likeCount")).intValue());
         page.put("likedByMe", ((Number) page.get("likedByMe")).intValue() == 1);
+        page.put("engagementVersion", ((Number) page.get("engagementVersion")).longValue());
         page.put("likers", pageLikers(id));
         page.put("ancestors", pages.ancestors(id));
         page.put("myRole", role.name());
@@ -408,8 +436,11 @@ public class PageController {
     }
 
     @GetMapping("/pages/{id}/comments")
+    @Transactional(readOnly = true)
     Map<String, Object> comments(@PathVariable int id, User user) {
         pages.require(id, user, Role.reader);
+        Long storedVersion = jdbc.queryForObject("SELECT engagement_version FROM pages WHERE id=?", Long.class, id);
+        long engagementVersion = storedVersion == null ? 0 : storedVersion;
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT c.id,c.parent_id parentId,c.body,c.created_at createdAt,c.user_id userId,u.name author," +
                         "a.anchor_scope anchorScope,a.anchor_start anchorStart,a.anchor_end anchorEnd,a.quote," +
@@ -481,7 +512,11 @@ public class PageController {
                 if (parent != null) ((List<Map<String, Object>>) parent.get("replies")).add(comment);
             }
         }
-        return Map.of("comments", roots);
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("comments", roots);
+        response.put("engagementVersion", engagementVersion);
+        response.putAll(pageLikeState(id, user));
+        return response;
     }
 
     /** Readers can comment, like in the previous version. */
@@ -504,6 +539,7 @@ public class PageController {
         for (int index = 0; index < images.size(); index++)
             jdbc.update("INSERT INTO comment_images(comment_id,file_name,position) VALUES(?,?,?)",
                     commentId, images.get(index), index);
+        String anchorQuote = "";
         Object anchorValue = body.get("anchor");
         if (anchorValue instanceof Map<?, ?> anchor) {
             Map<String, Object> anchorBody = new java.util.HashMap<>();
@@ -522,6 +558,7 @@ public class PageController {
             int minimumStart = "title".equals(scope) ? 0 : 1;
             if (start == null || end == null || start < minimumStart || end <= start || quote.isBlank() || quote.length() > 5000)
                 throw ApiException.badRequest("选中内容无效或过长");
+            anchorQuote = quote;
             jdbc.update("INSERT INTO comment_anchors(comment_id,anchor_scope,anchor_start,anchor_end,quote) VALUES(?,?,?,?,?)",
                     commentId, scope, start, end, quote);
         } else if (anchorValue != null) {
@@ -548,6 +585,11 @@ public class PageController {
         }
         notifications.notifyComment(id, ref.spaceId(), commentId,
                 text.isEmpty() ? "发送了一张图片" : text, user, mentionIds);
+        int createdCommentId = commentId;
+        String createdQuote = anchorQuote;
+        long engagementVersion = nextEngagementVersion(id);
+        afterCommit(() -> liveEvents.publishComment(id, engagementVersion, "comment-created", createdCommentId, parentId,
+                createdQuote, user.id(), user.name()));
         return Map.of("ok", true);
     }
 
@@ -598,6 +640,9 @@ public class PageController {
             notifications.notifyComment(pageId, ref.spaceId(), commentId,
                     text.isEmpty() ? "发送了一张图片" : text, user, added);
         }
+        long engagementVersion = nextEngagementVersion(pageId);
+        afterCommit(() -> liveEvents.publishComment(pageId, engagementVersion, "comment-updated", commentId, null,
+                "", user.id(), user.name()));
         return Map.of("ok", true);
     }
 
@@ -634,6 +679,7 @@ public class PageController {
     }
 
     @DeleteMapping("/comments/{commentId}")
+    @Transactional
     Map<String, Object> deleteComment(@PathVariable int commentId, User user) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT page_id,user_id FROM comments WHERE id=?", commentId);
         if (rows.isEmpty()) throw ApiException.notFound("评论不存在");
@@ -641,21 +687,42 @@ public class PageController {
         boolean own = ((Number) rows.get(0).get("user_id")).intValue() == user.id();
         pages.require(pageId, user, own ? Role.reader : Role.admin);
         jdbc.update("DELETE FROM comments WHERE id=?", commentId);
+        long engagementVersion = nextEngagementVersion(pageId);
+        afterCommit(() -> liveEvents.publishComment(pageId, engagementVersion, "comment-deleted", commentId, null,
+                "", user.id(), user.name()));
         return Map.of("ok", true);
     }
 
     @PutMapping("/pages/{id}/like")
+    @Transactional
     Map<String, Object> likePage(@PathVariable int id, User user) {
         pages.require(id, user, Role.reader);
-        jdbc.update("INSERT IGNORE INTO page_likes(page_id,user_id) VALUES(?,?)", id, user.id());
-        return pageLikeState(id, user);
+        int changed = jdbc.update("INSERT IGNORE INTO page_likes(page_id,user_id) VALUES(?,?)", id, user.id());
+        Map<String, Object> state = pageLikeState(id, user);
+        if (changed > 0) {
+            long engagementVersion = nextEngagementVersion(id);
+            int likeCount = (Integer) state.get("likeCount");
+            List<?> likers = (List<?>) state.get("likers");
+            afterCommit(() -> liveEvents.publishPageLike(id, engagementVersion, likeCount, likers,
+                    user.id(), user.name(), true));
+        }
+        return state;
     }
 
     @DeleteMapping("/pages/{id}/like")
+    @Transactional
     Map<String, Object> unlikePage(@PathVariable int id, User user) {
         pages.require(id, user, Role.reader);
-        jdbc.update("DELETE FROM page_likes WHERE page_id=? AND user_id=?", id, user.id());
-        return pageLikeState(id, user);
+        int changed = jdbc.update("DELETE FROM page_likes WHERE page_id=? AND user_id=?", id, user.id());
+        Map<String, Object> state = pageLikeState(id, user);
+        if (changed > 0) {
+            long engagementVersion = nextEngagementVersion(id);
+            int likeCount = (Integer) state.get("likeCount");
+            List<?> likers = (List<?>) state.get("likers");
+            afterCommit(() -> liveEvents.publishPageLike(id, engagementVersion, likeCount, likers,
+                    user.id(), user.name(), false));
+        }
+        return state;
     }
 
     private Map<String, Object> pageLikeState(int pageId, User user) {
@@ -677,19 +744,37 @@ public class PageController {
     }
 
     @PutMapping("/comments/{commentId}/like")
+    @Transactional
     Map<String, Object> likeComment(@PathVariable int commentId, User user) {
         int pageId = commentPageId(commentId);
         pages.require(pageId, user, Role.reader);
-        jdbc.update("INSERT IGNORE INTO comment_likes(comment_id,user_id) VALUES(?,?)", commentId, user.id());
-        return commentLikeState(commentId, user);
+        int changed = jdbc.update("INSERT IGNORE INTO comment_likes(comment_id,user_id) VALUES(?,?)", commentId, user.id());
+        Map<String, Object> state = commentLikeState(commentId, user);
+        if (changed > 0) {
+            long engagementVersion = nextEngagementVersion(pageId);
+            int likeCount = (Integer) state.get("likeCount");
+            List<?> likers = (List<?>) state.get("likers");
+            afterCommit(() -> liveEvents.publishCommentLike(pageId, engagementVersion, commentId, likeCount,
+                    likers, user.id(), user.name(), true));
+        }
+        return state;
     }
 
     @DeleteMapping("/comments/{commentId}/like")
+    @Transactional
     Map<String, Object> unlikeComment(@PathVariable int commentId, User user) {
         int pageId = commentPageId(commentId);
         pages.require(pageId, user, Role.reader);
-        jdbc.update("DELETE FROM comment_likes WHERE comment_id=? AND user_id=?", commentId, user.id());
-        return commentLikeState(commentId, user);
+        int changed = jdbc.update("DELETE FROM comment_likes WHERE comment_id=? AND user_id=?", commentId, user.id());
+        Map<String, Object> state = commentLikeState(commentId, user);
+        if (changed > 0) {
+            long engagementVersion = nextEngagementVersion(pageId);
+            int likeCount = (Integer) state.get("likeCount");
+            List<?> likers = (List<?>) state.get("likers");
+            afterCommit(() -> liveEvents.publishCommentLike(pageId, engagementVersion, commentId, likeCount,
+                    likers, user.id(), user.name(), false));
+        }
+        return state;
     }
 
     private int commentPageId(int commentId) {
