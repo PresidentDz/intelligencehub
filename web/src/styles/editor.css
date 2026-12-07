@@ -89,7 +89,7 @@
 .doc-body [data-resize-handle='top-right'], .doc-body [data-resize-handle='bottom-left'] { cursor: nesw-resize; }
 /* 图片被点击选中时才显示手柄（ProseMirror-selectednode 加在 NodeView 容器上） */
 .doc-body .ProseMirror-selectednode [data-resize-handle] { opacity: 1; pointer-events: auto; }
-.doc-body .comment-anchor { background: rgba(255, 214, 10, 0.28); box-shadow: inset 0 -2px 0 rgba(224, 151, 0, 0.7); border-radius: 2px; }
+.doc-body .comment-anchor { background: transparent; box-shadow: inset 0 -2px 0 rgba(224, 151, 0, 0.7); border-radius: 2px; }
 
 /* Mermaid diagrams: the fence is drawn as a picture, the source stays part of the document. */
 .kb-mermaid-preview { background: #f5f6f7; border-radius: 8px; padding: 16px; overflow-x: auto; text-align: center; }

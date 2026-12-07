@@ -26,6 +26,7 @@ const props = defineProps<{
     id: number
     request: number
     preserve?: 'card' | 'anchor'
+    highlight?: boolean
   } | null
 }>()
 const emit = defineEmits<{
@@ -33,7 +34,7 @@ const emit = defineEmits<{
   commentsLoaded: [comments: Comment[]]
   anchorCreated: [anchor: TextAnchor]
   selectAnchor: [anchor: TextAnchor]
-  activateComment: [commentId: number]
+  activateComment: [commentId: number, highlight?: boolean]
   deactivateComment: []
   draftsChanged: [anchors: TextAnchor[]]
   activeDraftChanged: [anchor: TextAnchor | null]
@@ -151,7 +152,10 @@ function draftKey(anchor: TextAnchor): string {
 function activateCommentCard(event: MouseEvent, commentId: number): void {
   if (props.mode !== 'anchor') return
   const target = event.target
-  if (target instanceof Element && target.closest('.comment-actions, .comment-engagement, .comment-head-tools')) return
+  // The quote is the explicit "jump to the commented text" control. Clicking the
+  // rest of the card should not turn the article anchor into a yellow highlight.
+  if (!(target instanceof Element) || !target.closest('.comment-quote')) return
+  if (target.closest('.comment-actions, .comment-engagement, .comment-head-tools')) return
   const cardTop = event.currentTarget instanceof HTMLElement
     ? event.currentTarget.getBoundingClientRect().top
     : undefined
@@ -176,10 +180,10 @@ function activateCommentCardById(commentId: number): void {
   const card = moduleRoot.value?.querySelector<HTMLElement>(
     `.comment-module-card[data-comment-id="${commentId}"]`,
   )
-  requestCommentCard(commentId, card?.getBoundingClientRect().top)
+  requestCommentCard(commentId, card?.getBoundingClientRect().top, false)
 }
 
-function requestCommentCard(commentId: number, cardTop?: number): void {
+function requestCommentCard(commentId: number, cardTop?: number, highlight = true): void {
   openMenuId.value = null
   activeDraftKey.value = null
   const comment = findComment(comments.value, commentId)
@@ -191,7 +195,7 @@ function requestCommentCard(commentId: number, cardTop?: number): void {
   }
   pinActiveLayout()
   schedulePositionUpdate()
-  emit('activateComment', commentId)
+  emit('activateComment', commentId, highlight)
 }
 
 function removeDraftAnchor(anchor: TextAnchor): void {
