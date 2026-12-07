@@ -262,6 +262,7 @@ CREATE TABLE IF NOT EXISTS boards(
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   deleted_at DATETIME NULL,
+  deleted_with_page TINYINT NOT NULL DEFAULT 0,  -- 1 = 随所在页面一起被回收（用于恢复时区分「单独删除」）
   KEY boards_page (page_id, deleted_at),
   CONSTRAINT boards_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
   CONSTRAINT boards_creator FOREIGN KEY (created_by) REFERENCES users(id),
