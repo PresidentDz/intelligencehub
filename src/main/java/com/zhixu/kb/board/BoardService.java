@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -141,7 +142,9 @@ public class BoardService {
     /** Soft deletes a board. The board leaves the page but keeps its rows for an undelete. */
     public void delete(int boardId, User user) {
         require(boardId, user, Role.editor);
-        jdbc.update("UPDATE boards SET deleted_at=CURRENT_TIMESTAMP,updated_by=?,updated_at=CURRENT_TIMESTAMP"
+        // A board deleted on its own is not part of the page's trash, so it is never brought
+        // back when the page is restored.
+        jdbc.update("UPDATE boards SET deleted_at=CURRENT_TIMESTAMP,deleted_with_page=0,updated_by=?,updated_at=CURRENT_TIMESTAMP"
                 + " WHERE id=? AND deleted_at IS NULL", user.id(), boardId);
     }
 
@@ -193,7 +196,7 @@ public class BoardService {
         }
         int zIndex = node.containsKey("zIndex") ? integer(node.get("zIndex")) : 0;
         String content = text(node.get("text"));
-        if ("text".equals(type) && content.length() > MAX_TEXT_LENGTH) {
+        if (content.length() > MAX_TEXT_LENGTH) {
             throw ApiException.badRequest("单个文本框最多 " + MAX_TEXT_LENGTH + " 个字符");
         }
         return Db.insert(jdbc,
@@ -224,10 +227,8 @@ public class BoardService {
 
     /** Replaces the text of an object. */
     public boolean updateText(int boardId, int nodeId, String value) {
-        List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT type FROM board_nodes WHERE board_id=? AND id=?", boardId, nodeId);
-        if (rows.isEmpty()) return false;
-        if ("text".equals(rows.get(0).get("type")) && value.length() > MAX_TEXT_LENGTH) {
+        if (!exists(boardId, nodeId)) return false;
+        if (value.length() > MAX_TEXT_LENGTH) {
             throw ApiException.badRequest("单个文本框最多 " + MAX_TEXT_LENGTH + " 个字符");
         }
         return jdbc.update("UPDATE board_nodes SET text=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
@@ -254,22 +255,33 @@ public class BoardService {
     /** Removes objects and everything below them. */
     public void remove(int boardId, List<Integer> nodeIds) {
         if (nodeIds.isEmpty()) return;
-        List<Integer> ids = new ArrayList<>(nodeIds);
-        List<Object> lookup = new ArrayList<>();
-        lookup.add(boardId);
-        lookup.addAll(nodeIds);
-        lookup.add(boardId);
-        List<Integer> descendants = jdbc.queryForList(
-                "WITH RECURSIVE t(id) AS (SELECT id FROM board_nodes WHERE board_id=? AND id IN ("
-                        + placeholders(ids.size()) + ")"
-                        + " UNION ALL SELECT n.id FROM board_nodes n JOIN t ON n.parent_id=t.id WHERE n.board_id=?)"
-                        + " SELECT id FROM t",
-                Integer.class, lookup.toArray());
-        ids.addAll(descendants);
-        List<Object> args = new ArrayList<>(ids.size());
-        for (Integer id : ids) args.add(id);
-        jdbc.update("DELETE FROM board_nodes WHERE id IN (" + placeholders(ids.size()) + ") ORDER BY id DESC",
+        List<Integer> roots = new ArrayList<>(new LinkedHashSet<>(nodeIds));
+        List<Object> args = new ArrayList<>();
+        args.add(boardId);
+        args.addAll(roots);
+        args.add(boardId);
+        // Depth of every removed node below its removed root, roots at level 0. A node that is
+        // both a root and the descendant of another root keeps its deepest level, so members are
+        // always deleted before their group no matter which ids were created first (PRD §6.1
+        // design note 2: no cascade, the service walks the tree bottom-up).
+        List<Map<String, Object>> nodes = jdbc.queryForList(
+                "WITH RECURSIVE t(id, depth) AS ("
+                        + "SELECT id, 0 FROM board_nodes WHERE board_id=? AND id IN ("
+                        + placeholders(roots.size()) + ")"
+                        + " UNION ALL SELECT n.id, t.depth + 1 FROM board_nodes n JOIN t ON n.parent_id = t.id"
+                        + " WHERE n.board_id=?)"
+                        + " SELECT id, MAX(depth) AS depth FROM t GROUP BY id ORDER BY depth DESC, id DESC",
                 args.toArray());
+        Map<Integer, List<Integer>> levels = new LinkedHashMap<>();
+        for (Map<String, Object> node : nodes) {
+            int depth = ((Number) node.get("depth")).intValue();
+            levels.computeIfAbsent(depth, key -> new ArrayList<>())
+                    .add(((Number) node.get("id")).intValue());
+        }
+        for (List<Integer> level : levels.values()) {
+            jdbc.update("DELETE FROM board_nodes WHERE id IN (" + placeholders(level.size()) + ")",
+                    level.toArray());
+        }
     }
 
     /** Moves objects into a group, or out of it when {@code parentId} is null. */

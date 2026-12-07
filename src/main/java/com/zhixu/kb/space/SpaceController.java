@@ -1,6 +1,7 @@
 package com.zhixu.kb.space;
 
 import com.zhixu.kb.auth.User;
+import com.zhixu.kb.board.BoardCleanupService;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Db;
 import com.zhixu.kb.common.Input;
@@ -20,10 +21,12 @@ public class SpaceController {
 
     private final JdbcTemplate jdbc;
     private final SpaceAccess access;
+    private final BoardCleanupService boards;
 
-    public SpaceController(JdbcTemplate jdbc, SpaceAccess access) {
+    public SpaceController(JdbcTemplate jdbc, SpaceAccess access, BoardCleanupService boards) {
         this.jdbc = jdbc;
         this.access = access;
+        this.boards = boards;
     }
 
     @GetMapping
@@ -71,6 +74,11 @@ public class SpaceController {
         access.require(id, user, Role.admin);
         // Flatten the tree first so the space→pages cascade stays one level deep.
         jdbc.update("UPDATE pages SET parent_id=NULL WHERE space_id=?", id);
+        // A board is a block of a page, and its objects form a tree. The database refuses to
+        // delete a group before its members, so the objects are removed here, the members
+        // first, and only then are the boards deleted. This is the same cleanup a page purge
+        // does (PRD §6.1).
+        boards.purgePages(jdbc.queryForList("SELECT id FROM pages WHERE space_id=?", Integer.class, id));
         jdbc.update("DELETE FROM spaces WHERE id=?", id);
         return Map.of("ok", true);
     }
