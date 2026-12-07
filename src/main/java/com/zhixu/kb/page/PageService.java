@@ -1,6 +1,7 @@
 package com.zhixu.kb.page;
 
 import com.zhixu.kb.auth.User;
+import com.zhixu.kb.board.BoardCleanupService;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Db;
 import com.zhixu.kb.common.HtmlSanitizer;
@@ -42,11 +43,14 @@ public class PageService {
     private final JdbcTemplate jdbc;
     private final SpaceAccess access;
     private final NotificationService notifications;
+    private final BoardCleanupService boards;
 
-    public PageService(JdbcTemplate jdbc, SpaceAccess access, NotificationService notifications) {
+    public PageService(JdbcTemplate jdbc, SpaceAccess access, NotificationService notifications,
+                       BoardCleanupService boards) {
         this.jdbc = jdbc;
         this.access = access;
         this.notifications = notifications;
+        this.boards = boards;
     }
 
     public record PageRef(int id, String publicId, int spaceId, Integer parentId) {}
@@ -334,15 +338,11 @@ public class PageService {
         if (ids.isEmpty()) return;
         String in = String.join(",", Collections.nCopies(ids.size(), "?"));
         jdbc.update("UPDATE pages SET deleted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id IN (" + in + ")", ids.toArray());
-        // A board is a block of a page: it goes to the trash with its page (PRD §6.5). It
-        // carries the page's timestamp so that a later page restore can tell it apart from
-        // a board that was deleted on its own.
+        // A board is a block of a page: it goes to the trash with its page (PRD §6.5). The
+        // boards remember that they were trashed with the page, so that a later restore can
+        // tell them apart from a board that was deleted on its own.
         Timestamp deletedAt = jdbc.queryForObject("SELECT deleted_at FROM pages WHERE id=?", Timestamp.class, pageId);
-        List<Object> boardArgs = new ArrayList<>();
-        boardArgs.add(deletedAt);
-        boardArgs.addAll(ids);
-        jdbc.update("UPDATE boards SET deleted_at=?,updated_at=CURRENT_TIMESTAMP" +
-                " WHERE deleted_at IS NULL AND page_id IN (" + in + ")", boardArgs.toArray());
+        boards.trashWithPages(ids, deletedAt);
     }
 
     /** Lists the caller's trashed pages across spaces they can see, newest first. */
@@ -360,7 +360,6 @@ public class PageService {
     public void restore(int pageId, User user) {
         PageRef page = refTrashed(pageId);
         access.require(page.spaceId(), user, Role.editor);
-        Timestamp deletedAt = jdbc.queryForObject("SELECT deleted_at FROM pages WHERE id=?", Timestamp.class, pageId);
         Integer parentId = page.parentId();
         if (parentId != null) {
             List<Integer> alive = jdbc.queryForList("SELECT id FROM pages WHERE id=? AND deleted_at IS NULL", Integer.class, parentId);
@@ -368,8 +367,7 @@ public class PageService {
         }
         jdbc.update("UPDATE pages SET deleted_at=NULL,parent_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", parentId, pageId);
         // The board comes back with its page, but only if it was trashed together with it.
-        jdbc.update("UPDATE boards SET deleted_at=NULL,updated_at=CURRENT_TIMESTAMP" +
-                " WHERE deleted_at IS NOT NULL AND deleted_at=? AND page_id=?", deletedAt, pageId);
+        boards.restoreWithPage(pageId);
     }
 
     /** Permanently deletes the page and its descendants. This cannot be undone. */
@@ -382,6 +380,10 @@ public class PageService {
                 Integer.class, pageId);
         String in = String.join(",", Collections.nCopies(ids.size(), "?"));
         jdbc.update("UPDATE pages SET parent_id=NULL WHERE id IN (" + in + ")", ids.toArray());
+        // A board is a block of a page, and its objects form a tree. The database refuses to
+        // delete a group before its members, so the objects are removed here, the members
+        // first, and only then are the boards and the pages deleted (PRD §6.1).
+        boards.purgePages(ids);
         jdbc.update("DELETE FROM pages WHERE id IN (" + in + ")", ids.toArray());
     }
 
