@@ -4,6 +4,7 @@ import Image from '@tiptap/extension-image'
 import { TaskItem, TaskList } from '@tiptap/extension-list'
 import {
   TableKit,
+  Table as BaseTable,
   TableCell as BaseTableCell,
   TableHeader as BaseTableHeader,
   TableRow as BaseTableRow,
@@ -94,6 +95,26 @@ const TableHeader = BaseTableHeader.extend({
   },
 })
 
+/** Per-table display settings; sticky headers stay off unless the author opts in. */
+const Table = BaseTable.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      stickyHeader: {
+        default: 'none',
+        parseHTML: (element: HTMLElement) => {
+          const value = element.getAttribute('data-sticky-header')
+          return value === 'row' || value === 'column' || value === 'both' ? value : 'none'
+        },
+        renderHTML: (attributes: Record<string, any>) =>
+          attributes.stickyHeader === 'row' || attributes.stickyHeader === 'column' || attributes.stickyHeader === 'both'
+            ? { 'data-sticky-header': attributes.stickyHeader }
+            : {},
+      },
+    }
+  },
+})
+
 const TableRow = BaseTableRow.extend({
   addAttributes() {
     return {
@@ -138,11 +159,12 @@ export const schemaExtensions = [
   TaskList,
   TaskItem.configure({ nested: true }),
   TableKit.configure({
-    table: { resizable: true, handleWidth: 6, cellMinWidth: 48 },
+    table: false,
     tableCell: false,
     tableHeader: false,
     tableRow: false,
   }),
+  Table.configure({ resizable: true, handleWidth: 6, cellMinWidth: 48 }),
   TableCell,
   TableHeader,
   TableRow,

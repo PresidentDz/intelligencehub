@@ -20,6 +20,7 @@ public final class HtmlSanitizer {
             .addAttributes("pre", "class")
             .addAttributes("div", "data-type", "data-board-id")
             .addAttributes("span", "data-mention-id", "data-mention-name")
+            .addAttributes("table", "data-sticky-header")
             .addAttributes("tr", "height")
             .addAttributes("th", "colspan", "rowspan", "colwidth")
             .addAttributes("td", "colspan", "rowspan", "colwidth")
