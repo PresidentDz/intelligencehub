@@ -186,8 +186,8 @@ public class PageController {
     Map<String, Object> save(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
         Integer revision = Input.integerOrNull(body, "revision");
         if (revision == null) throw ApiException.badRequest("缺少 revision");
-        String title = Input.text(body, "title", 240).trim();
-        String icon = Input.text(body, "icon", 16).trim();
+        String title = body.containsKey("title") ? Input.text(body, "title", 240).trim() : null;
+        String icon = body.containsKey("icon") ? Input.text(body, "icon", 16).trim() : null;
         String content = Input.text(body, "content", MAX_CONTENT);
         Map<String, Object> result = pages.save(id, title, icon, content, revision, user);
         // A non-collaborative write makes every open editor's step base invalid.
@@ -195,7 +195,7 @@ public class PageController {
         // Open tabs receive the committed, sanitized body right away; the polling endpoint
         // below remains as a fallback for clients without EventSource.
         liveEvents.publishSaved(id, ((Number) result.get("revision")).intValue(), (String) result.get("content"),
-                title, icon, result.get("updatedAt"), user.name());
+                (String) result.get("title"), (String) result.get("icon"), result.get("updatedAt"), user.name());
         // Sync clients ask for the sanitized body so they can re-serialize their local Markdown
         // and avoid a diff on every pull. Ordinary editor autosaves do not need it.
         Object echo = body.get("echoContent");
@@ -259,8 +259,8 @@ public class PageController {
     Map<String, Object> collabSnapshot(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
         String clientId = Input.text(body, "clientId", 120);
         long version = longValue(body, "version");
-        String title = Input.text(body, "title", 240).trim();
-        String icon = Input.text(body, "icon", 16).trim();
+        String title = body.containsKey("title") ? Input.text(body, "title", 240).trim() : null;
+        String icon = body.containsKey("icon") ? Input.text(body, "icon", 16).trim() : null;
         String content = Input.text(body, "content", MAX_CONTENT);
         Map<String, Object> saved = collab.snapshot(id, version, content, title, icon, clientId, user);
         saved.remove("content");
@@ -270,10 +270,11 @@ public class PageController {
     /** Title/icon edits do not touch the document, so they stay outside the step stream. */
     @PostMapping("/pages/{id}/collab/meta")
     Map<String, Object> collabMeta(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
-        String title = Input.text(body, "title", 240).trim();
-        String icon = Input.text(body, "icon", 16).trim();
+        String title = body.containsKey("title") ? Input.text(body, "title", 240).trim() : null;
+        String icon = body.containsKey("icon") ? Input.text(body, "icon", 16).trim() : null;
         Map<String, Object> saved = pages.saveCollabMeta(id, title, icon, user);
-        liveEvents.publishCollabMeta(id, ((Number) saved.get("revision")).intValue(), title, icon,
+        liveEvents.publishCollabMeta(id, ((Number) saved.get("revision")).intValue(),
+                (String) saved.get("title"), (String) saved.get("icon"),
                 Input.text(body, "clientId", 120), saved.get("updatedAt"), user.name());
         return saved;
     }
