@@ -15,7 +15,7 @@ export function pageSlug(title: string | null | undefined): string {
 }
 
 /**
- * Canonical article location: `/pages/<publicKey>/<readable-slug?>`. The key is an opaque
+ * Canonical article location: `/wiki/pages/<publicKey>/<readable-slug?>`. The key is an opaque
  * token (or a legacy numeric id) and the slug is cosmetic, so renaming never breaks a link.
  */
 export function pageLocation(

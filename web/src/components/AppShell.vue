@@ -175,21 +175,21 @@ async function pinSpace(space: { id: number }) {
   <div class="shell">
     <aside class="sidebar">
       <div class="sidebar-top">
-        <RouterLink to="/" class="brand small"><span class="brand-mark">知</span>知序</RouterLink>
+        <RouterLink :to="{ name: 'home' }" class="brand small"><span class="brand-mark">知</span>知序</RouterLink>
         <button class="search-trigger" @click="searchOpen = true">
           <span class="search-trigger-label"><AppIcon name="search" :size="17" />搜索</span><kbd>Ctrl K</kbd>
         </button>
-        <RouterLink to="/" class="nav-item" exact-active-class="active">
+        <RouterLink :to="{ name: 'home' }" class="nav-item" exact-active-class="active">
           <AppIcon name="home" /><span>首页</span>
         </RouterLink>
         <button class="nav-item notif-nav" @click="notificationsOpen = true">
           <AppIcon name="bell" /><span>通知</span>
           <span v-if="notifications.unread" class="nav-badge">{{ notifications.unread > 99 ? '99+' : notifications.unread }}</span>
         </button>
-        <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">
+        <RouterLink v-if="auth.isAdmin" :to="{ name: 'admin' }" class="nav-item" active-class="active">
           <AppIcon name="users" /><span>成员管理</span>
         </RouterLink>
-        <RouterLink to="/profile" class="nav-item" active-class="active">
+        <RouterLink :to="{ name: 'profile' }" class="nav-item" active-class="active">
           <AppIcon name="user" /><span>个人中心</span>
         </RouterLink>
         <button class="nav-item" @click="trashOpen = true">
@@ -228,7 +228,7 @@ async function pinSpace(space: { id: number }) {
       </div>
 
       <div class="sidebar-user">
-        <RouterLink to="/profile" class="user-identity" title="个人中心">
+        <RouterLink :to="{ name: 'profile' }" class="user-identity" title="个人中心">
           <span class="avatar">{{ auth.user?.name.slice(0, 1) }}</span>
           <div class="user-meta">
             <strong>{{ auth.user?.name }}</strong>
