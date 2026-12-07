@@ -156,13 +156,20 @@ function draftKey(anchor: TextAnchor): string {
 function activateCommentCard(event: MouseEvent, commentId: number): void {
   if (props.mode !== 'anchor') return
   const target = event.target
-  // The quote is the explicit "jump to the commented text" control. Clicking the
-  // rest of the card should not turn the article anchor into a yellow highlight.
-  if (!(target instanceof Element) || !target.closest('.comment-quote')) return
-  if (target.closest('.comment-actions, .comment-engagement, .comment-head-tools')) return
+  if (!(target instanceof Element)) return
   const cardTop = event.currentTarget instanceof HTMLElement
     ? event.currentTarget.getBoundingClientRect().top
     : undefined
+  // Any click on the card activates its article anchor. The quote and the card body
+  // use the same highlight path; only embedded controls keep their own behavior.
+  if (target.closest('.comment-quote')) {
+    requestCommentCard(commentId, cardTop)
+    return
+  }
+  if (target.closest(
+    'button, a, input, textarea, select, label, form, [role="button"], [contenteditable="true"], ' +
+    '.comment-actions, .comment-engagement, .comment-head-tools, .comment-menu',
+  )) return
   requestCommentCard(commentId, cardTop)
 }
 

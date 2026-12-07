@@ -104,6 +104,14 @@ function onInput(): void {
   updateMentionSearch()
 }
 
+function onDraftPointerDown(event: PointerEvent): void {
+  const target = event.target
+  // The quote handles its own activation on click. Activating on pointerdown here as
+  // well would pin the layout twice and can leave the click without a stable target.
+  if (target instanceof Element && target.closest('.comment-quote')) return
+  emit('activate')
+}
+
 async function insertMention(user: DirectoryUser): Promise<void> {
   const input = textarea.value?.getElement()
   if (!input || mentionStart.value < 0) return
@@ -194,13 +202,13 @@ onBeforeUnmount(() => {
 
 <template>
   <form class="comment-form comment-anchor-form comment-draft-form" :class="{ active }"
-        :data-draft-key="key" @pointerdown="emit('activate')" @submit.prevent="submit">
+        :data-draft-key="key" @pointerdown="onDraftPointerDown" @submit.prevent="submit">
     <div class="comment-draft-head">
       <div class="comment-draft-quote">
         <button class="comment-quote active" :class="{ 'comment-image-quote': anchorScope(anchor) === 'image' }"
                 type="button" :title="anchorScope(anchor) === 'image' ? '定位到被评论图片' : '定位到被评论内容'"
                 :aria-label="anchorScope(anchor) === 'image' ? '定位到被评论图片' : '定位到被评论内容'"
-                @click="emit('selectAnchor', anchor)">
+                @click="emit('activate')">
           <img v-if="anchorScope(anchor) === 'image'" :src="anchor.quote" alt="被评论的图片" />
           <template v-else>“{{ anchor.quote }}”</template>
         </button>
