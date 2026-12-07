@@ -141,7 +141,9 @@ public class BoardService {
     /** Soft deletes a board. The board leaves the page but keeps its rows for an undelete. */
     public void delete(int boardId, User user) {
         require(boardId, user, Role.editor);
-        jdbc.update("UPDATE boards SET deleted_at=CURRENT_TIMESTAMP,updated_by=?,updated_at=CURRENT_TIMESTAMP"
+        // A board deleted on its own is not part of the page's trash, so it is never brought
+        // back when the page is restored.
+        jdbc.update("UPDATE boards SET deleted_at=CURRENT_TIMESTAMP,deleted_with_page=0,updated_by=?,updated_at=CURRENT_TIMESTAMP"
                 + " WHERE id=? AND deleted_at IS NULL", user.id(), boardId);
     }
 
@@ -193,7 +195,7 @@ public class BoardService {
         }
         int zIndex = node.containsKey("zIndex") ? integer(node.get("zIndex")) : 0;
         String content = text(node.get("text"));
-        if ("text".equals(type) && content.length() > MAX_TEXT_LENGTH) {
+        if (content.length() > MAX_TEXT_LENGTH) {
             throw ApiException.badRequest("单个文本框最多 " + MAX_TEXT_LENGTH + " 个字符");
         }
         return Db.insert(jdbc,
@@ -224,10 +226,8 @@ public class BoardService {
 
     /** Replaces the text of an object. */
     public boolean updateText(int boardId, int nodeId, String value) {
-        List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT type FROM board_nodes WHERE board_id=? AND id=?", boardId, nodeId);
-        if (rows.isEmpty()) return false;
-        if ("text".equals(rows.get(0).get("type")) && value.length() > MAX_TEXT_LENGTH) {
+        if (!exists(boardId, nodeId)) return false;
+        if (value.length() > MAX_TEXT_LENGTH) {
             throw ApiException.badRequest("单个文本框最多 " + MAX_TEXT_LENGTH + " 个字符");
         }
         return jdbc.update("UPDATE board_nodes SET text=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",

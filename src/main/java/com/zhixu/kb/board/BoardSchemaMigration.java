@@ -25,6 +25,11 @@ public class BoardSchemaMigration implements ApplicationRunner {
         if (missing("boards")) createBoards();
         if (missing("board_nodes")) createNodes();
         if (missing("board_snapshots")) createSnapshots();
+        // An installation that already has the board tables still needs the marker that tells
+        // a board trashed with its page apart from a board deleted on its own.
+        if (!missing("boards") && !hasColumn("boards", "deleted_with_page")) {
+            jdbc.execute("ALTER TABLE boards ADD COLUMN deleted_with_page TINYINT NOT NULL DEFAULT 0");
+        }
     }
 
     private boolean missing(String table) {
@@ -32,6 +37,14 @@ public class BoardSchemaMigration implements ApplicationRunner {
                 "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",
                 Integer.class, table);
         return count == null || count == 0;
+    }
+
+    private boolean hasColumn(String table, String column) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()"
+                        + " AND TABLE_NAME=? AND COLUMN_NAME=?",
+                Integer.class, table, column);
+        return count != null && count > 0;
     }
 
     private void createBoards() {
@@ -46,6 +59,7 @@ public class BoardSchemaMigration implements ApplicationRunner {
                 + "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,"
                 + "updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,"
                 + "deleted_at DATETIME NULL,"
+                + "deleted_with_page TINYINT NOT NULL DEFAULT 0,"
                 + "KEY boards_page (page_id, deleted_at),"
                 + "CONSTRAINT boards_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,"
                 + "CONSTRAINT boards_creator FOREIGN KEY (created_by) REFERENCES users(id),"
