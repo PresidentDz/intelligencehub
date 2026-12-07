@@ -25,7 +25,9 @@ export function zoneFor(e: DragEvent): DropZone {
 export async function createPage(router: Router, spaceId: number, parentId: number | null) {
   const spaces = useSpaces()
   try {
-    const { publicId } = await api.post<{ id: number; publicId: string }>(`/spaces/${spaceId}/pages`, { parentId, title: '' })
+    const spaceKey = spaces.keyOf(spaceId)
+    const { publicId } = await api.post<{ id: number; publicId: string }>(
+      `/spaces/${encodeURIComponent(spaceKey)}/pages`, { parentId, title: '' })
     if (parentId != null) spaces.expanded.add(parentId)
     await spaces.loadTree(spaceId)
     router.push(pageLocation(publicId))
@@ -66,7 +68,8 @@ export async function dropOn(spaceId: number, targetId: number | null, zone: Dro
     return
   }
   try {
-    await api.post(`/pages/${id}/move`, { parentId, index: Math.min(index, 1_000_000) })
+    const pageKey = spaces.pages.find((p) => p.id === id)?.publicId ?? String(id)
+    await api.post(`/pages/${encodeURIComponent(pageKey)}/move`, { parentId, index: Math.min(index, 1_000_000) })
     if (parentId != null) spaces.expanded.add(parentId)
     await spaces.loadTree(spaceId)
   } catch (e) {

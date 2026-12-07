@@ -64,13 +64,13 @@ async function remove() {
   const hasChildren = props.node.children.length > 0
   if (!confirm(`删除「${props.node.title || '无标题'}」${hasChildren ? '及其所有子页面' : ''}？删除后可在回收站恢复。`)) return
   try {
-    await api.del(`/pages/${props.node.id}`)
+    await api.del(`/pages/${encodeURIComponent(props.node.publicId)}`)
     const key = route.params.key
     const currentId = spaces.pages.find((p) => p.publicId === key)?.id
       ?? (typeof key === 'string' && /^\d+$/.test(key) ? Number(key) : 0)
     const affected = currentId > 0 && spaces.isAncestor(props.node.id, currentId)
     await spaces.loadTree(props.spaceId)
-    if (affected) router.replace({ name: 'space', params: { spaceId: props.spaceId } })
+    if (affected) router.replace({ name: 'space', params: { spaceId: spaces.keyOf(props.spaceId) } })
     toast('已移入回收站')
   } catch (e) {
     toast(errorMessage(e), 'error')

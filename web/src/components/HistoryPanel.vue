@@ -9,7 +9,7 @@ import Modal from './Modal.vue'
 import VersionDiff from './VersionDiff.vue'
 
 const props = defineProps<{
-  pageId: number
+  pageKey: string
   canRestore: boolean
   /** Flushes pending editor changes and returns the revision the snapshot should be based on. */
   savePending: () => Promise<number>
@@ -57,7 +57,8 @@ async function load(reset = true) {
     const cursor = !reset && versions.value.length
       ? `?beforeId=${versions.value[versions.value.length - 1].id}`
       : ''
-    const data = await api.get<{ versions: Version[]; hasMore: boolean }>(`/pages/${props.pageId}/versions${cursor}`)
+    const data = await api.get<{ versions: Version[]; hasMore: boolean }>(
+      `/pages/${encodeURIComponent(props.pageKey)}/versions${cursor}`)
     versions.value = reset ? data.versions : [...versions.value, ...data.versions]
     hasMore.value = data.hasMore
   } catch (e) {
@@ -174,7 +175,8 @@ function versionStamp(version: Version): string {
 }
 
 async function fetchVersion(id: number): Promise<Version> {
-  return (await api.get<{ version: Version }>(`/pages/${props.pageId}/versions/${id}`)).version
+  return (await api.get<{ version: Version }>(
+    `/pages/${encodeURIComponent(props.pageKey)}/versions/${id}`)).version
 }
 
 async function loadBaseline(version: Version, token: number) {
@@ -197,7 +199,8 @@ async function loadBaseline(version: Version, token: number) {
       label = `上一版本 · ${versionStamp(previous)}`
       title = previous.title
     } else {
-      const page = (await api.get<{ page: PageDetail }>(`/pages/${props.pageId}?sync=true`)).page
+      const page = (await api.get<{ page: PageDetail }>(
+        `/pages/${encodeURIComponent(props.pageKey)}?sync=true`)).page
       html = page.content
       label = '当前版本'
       title = page.title
@@ -334,7 +337,7 @@ async function submitName() {
   savingName.value = true
   try {
     const revision = await props.savePending()
-    await api.post(`/pages/${props.pageId}/versions`, { name, revision })
+    await api.post(`/pages/${encodeURIComponent(props.pageKey)}/versions`, { name, revision })
     naming.value = false
     await load()
     toast('已另存为版本')
@@ -360,7 +363,7 @@ async function submitRename() {
   }
   savingRename.value = true
   try {
-    await api.put(`/pages/${props.pageId}/versions/${preview.value.id}`, { name })
+    await api.put(`/pages/${encodeURIComponent(props.pageKey)}/versions/${preview.value.id}`, { name })
     preview.value.name = name
     const item = versions.value.find((version) => version.id === preview.value?.id)
     if (item) item.name = name
@@ -378,7 +381,7 @@ async function restore() {
   restoring.value = true
   try {
     const revision = await props.savePending()
-    await api.post(`/pages/${props.pageId}/versions/${preview.value.id}/restore`, { revision })
+    await api.post(`/pages/${encodeURIComponent(props.pageKey)}/versions/${preview.value.id}/restore`, { revision })
     preview.value = null
     emit('restored')
   } catch (e) {

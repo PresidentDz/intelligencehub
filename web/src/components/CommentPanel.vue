@@ -17,6 +17,7 @@ import CommentImageGallery from './CommentImageGallery.vue'
 const props = defineProps<{
   mode: 'anchor' | 'section'
   pageId: number
+  pageKey: string
   canModerate: boolean
   anchor: TextAnchor | null
   anchorTop?: number | null
@@ -776,7 +777,8 @@ function commentParts(comment: Comment) {
 }
 
 async function load() {
-  const data = await api.get<{ comments: Comment[]; engagementVersion?: number }>(`/pages/${props.pageId}/comments`)
+  const data = await api.get<{ comments: Comment[]; engagementVersion?: number }>(
+    `/pages/${encodeURIComponent(props.pageKey)}/comments`)
   comments.value = data.comments
   emit('commentsLoaded', comments.value, data.engagementVersion)
   requestAnimationFrame(() => void updatePositions())
@@ -798,7 +800,7 @@ async function submit() {
   if ((!body.value.trim() && !bodyImages.value.length) || bodyImagesUploading.value) return
   busy.value = true
   try {
-    await api.post(`/pages/${props.pageId}/comments`, {
+    await api.post(`/pages/${encodeURIComponent(props.pageKey)}/comments`, {
       body: body.value,
       mentions: selectedMentions.value.filter((user) => body.value.includes(`@${user.name}`)).map((user) => user.id),
       images: bodyImages.value,
@@ -816,15 +818,15 @@ async function submit() {
 }
 
 async function submitReply() {
-  const parentId = replyingToId.value
-  if (parentId == null
+  const parent = replyingTo.value
+  if (parent == null
     || (!replyBody.value.trim() && !replyImages.value.length)
     || replyImagesUploading.value) return
   busy.value = true
   try {
-    await api.post(`/pages/${props.pageId}/comments`, {
+    await api.post(`/pages/${encodeURIComponent(props.pageKey)}/comments`, {
       body: replyBody.value,
-      parentId,
+      parentPublicId: parent.publicId,
       mentions: replyMentions.value
         .filter((user) => replyBody.value.includes(`@${user.name}`))
         .map((user) => user.id),
@@ -859,7 +861,7 @@ async function remove(c: Comment) {
   if (!confirm('删除这条评论？')) return
   const removingActive = props.activeComment?.id === c.id
   try {
-    await api.del(`/comments/${c.id}`)
+    await api.del(`/comments/${encodeURIComponent(c.publicId)}`)
     await load()
     if (removingActive) {
       clearActiveLayout()
@@ -875,7 +877,7 @@ async function saveEdit(c: Comment) {
   const text = editBody.value.trim()
   if ((!text && !editImages.value.length) || editImagesUploading.value) return
   try {
-    await api.put(`/comments/${c.id}`, {
+    await api.put(`/comments/${encodeURIComponent(c.publicId)}`, {
       body: text,
       mentions: editMentions.value.filter((user) => text.includes(`@${user.name}`)).map((user) => user.id),
       images: editImages.value,
@@ -898,8 +900,10 @@ async function toggleCommentLike(comment: Comment): Promise<void> {
   likeBusy.value = { ...likeBusy.value, [comment.id]: true }
   try {
     const result = comment.likedByMe
-      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(`/comments/${comment.id}/like`)
-      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(`/comments/${comment.id}/like`)
+      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(
+          `/comments/${encodeURIComponent(comment.publicId)}/like`)
+      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(
+          `/comments/${encodeURIComponent(comment.publicId)}/like`)
     comment.likeCount = result.likeCount
     comment.likedByMe = result.likedByMe
     comment.likers = result.likers
@@ -1118,7 +1122,7 @@ defineExpose({
         </form>
       </div>
       <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
-                             :page-id="pageId" :anchor="draft" :active="activeCardKey === draftKey(draft)"
+                             :page-id="pageId" :page-key="pageKey" :anchor="draft" :active="activeCardKey === draftKey(draft)"
                              :auto-focus="autoFocusDraftKey === draftKey(draft)"
                              :style="{ top: `${draftPositions[draftKey(draft)] ?? 0}px` }"
                              @activate="activateDraft(draft, true)" @state-change="onDraftStateChange"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { api, errorMessage } from '../api'
 import { useAuth } from '../stores/auth'
 import { useSpaces } from '../stores/spaces'
@@ -12,9 +12,9 @@ import SpaceDialog from '../components/SpaceDialog.vue'
 const props = defineProps<{ spaceId: string }>()
 const auth = useAuth()
 const spaces = useSpaces()
+const route = useRoute()
 const router = useRouter()
-const id = computed(() => Number(props.spaceId))
-const space = computed(() => spaces.list.find((s) => s.id === id.value))
+const space = computed(() => spaces.list.find((item) => item.publicId === props.spaceId || String(item.id) === props.spaceId))
 const isAdmin = computed(() => space.value?.myRole === 'admin')
 
 const members = ref<Member[]>([])
@@ -25,9 +25,20 @@ const newRole = ref<SpaceRole>('reader')
 const roles: SpaceRole[] = ['admin', 'editor', 'reader']
 
 async function load() {
-  members.value = (await api.get<{ members: Member[] }>(`/spaces/${id.value}/members`)).members
+  members.value = (await api.get<{ members: Member[] }>(`/spaces/${encodeURIComponent(props.spaceId)}/members`)).members
 }
-onMounted(() => load().catch((e) => toast(errorMessage(e), 'error')))
+let membersLoaded = false
+watch(space, (value) => {
+  if (!value) return
+  if (props.spaceId !== value.publicId) {
+    void router.replace({ name: 'space-settings', params: { spaceId: value.publicId }, query: route.query, hash: route.hash })
+    return
+  }
+  if (!membersLoaded) {
+    membersLoaded = true
+    load().catch((e) => toast(errorMessage(e), 'error'))
+  }
+}, { immediate: true })
 
 let timer: ReturnType<typeof setTimeout> | undefined
 watch(q, (value) => {
@@ -45,7 +56,7 @@ watch(q, (value) => {
 
 async function setRole(userId: number, role: SpaceRole) {
   try {
-    await api.put(`/spaces/${id.value}/members/${userId}`, { role })
+    await api.put(`/spaces/${encodeURIComponent(props.spaceId)}/members/${userId}`, { role })
     await load()
     if (userId === auth.user?.id) await spaces.loadList()
   } catch (e) {
@@ -64,7 +75,7 @@ async function remove(m: Member) {
   const self = m.id === auth.user?.id
   if (!confirm(self ? '退出这个知识空间？' : `将 ${m.name} 移出空间？`)) return
   try {
-    await api.del(`/spaces/${id.value}/members/${m.id}`)
+    await api.del(`/spaces/${encodeURIComponent(props.spaceId)}/members/${m.id}`)
     if (self) {
       await spaces.loadList()
       router.replace({ name: 'home' })
@@ -81,7 +92,7 @@ async function removeSpace() {
   const typed = prompt(`删除空间会同时删除其中所有页面、评论和历史版本，且无法恢复。\n请输入空间名称「${space.value.name}」确认：`)
   if (typed !== space.value.name) return
   try {
-    await api.del(`/spaces/${id.value}`)
+    await api.del(`/spaces/${encodeURIComponent(props.spaceId)}`)
     await spaces.loadList()
     router.replace({ name: 'home' })
     toast('空间已删除')
@@ -101,7 +112,7 @@ async function onSaved() {
   <div class="page-scroll">
     <div v-if="space" class="settings">
       <header class="settings-head">
-        <RouterLink :to="{ name: 'space', params: { spaceId: id } }" class="muted small">← 返回 {{ space.name }}</RouterLink>
+        <RouterLink :to="{ name: 'space', params: { spaceId: space.publicId } }" class="muted small">← 返回 {{ space.name }}</RouterLink>
         <h1>{{ space.icon }} {{ space.name }} · 成员与设置</h1>
         <p class="muted small">{{ space.visibility === 'public' ? '🌐 所有登录用户都可阅读，成员按角色编辑和管理' : '🔒 仅下列成员可以访问' }}</p>
         <div v-if="isAdmin" class="hero-actions">

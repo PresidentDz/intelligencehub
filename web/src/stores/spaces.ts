@@ -23,10 +23,19 @@ export const useSpaces = defineStore('spaces', () => {
     list.value = (await api.get<{ spaces: Space[] }>('/spaces')).spaces
   }
 
-  async function loadTree(spaceId: number) {
-    const data = await api.get<{ pages: TreePage[] }>(`/spaces/${spaceId}/pages`)
-    treeSpaceId.value = spaceId
+  async function loadTree(idOrKey: number | string) {
+    const space = list.value.find((item) => typeof idOrKey === 'string'
+      ? item.publicId === idOrKey || String(item.id) === idOrKey
+      : item.id === idOrKey)
+    const key = space?.publicId ?? String(idOrKey)
+    const data = await api.get<{ pages: TreePage[] }>(`/spaces/${encodeURIComponent(key)}/pages`)
+    treeSpaceId.value = space?.id ?? (typeof idOrKey === 'number' ? idOrKey : null)
     pages.value = data.pages
+  }
+
+  /** The public key used in URLs for a space the caller already has by numeric id. */
+  function keyOf(spaceId: number): string {
+    return list.value.find((item) => item.id === spaceId)?.publicId ?? String(spaceId)
   }
 
   function tree(): TreeNode[] {
@@ -68,5 +77,5 @@ export const useSpaces = defineStore('spaces', () => {
     return false
   }
 
-  return { list, treeSpaceId, pages, pageSpaceId, pageEpoch, expanded, loadList, loadTree, tree, patchPage, expandTo, isAncestor }
+  return { list, treeSpaceId, pages, pageSpaceId, pageEpoch, expanded, loadList, loadTree, keyOf, tree, patchPage, expandTo, isAncestor }
 })

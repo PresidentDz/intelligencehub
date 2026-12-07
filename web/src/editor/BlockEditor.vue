@@ -27,14 +27,14 @@ const props = withDefaults(defineProps<{
   content: string
   editable: boolean
   /** Lets the @ picker offer only people who can open this space. */
-  spaceId?: number
+  spaceKey?: string
   /** The signed-in user, so their own @mentions can be emphasised. */
   currentUserId?: number
   commentAnchors?: CommentAnchor[]
   /** Read-only previews (version history) should not offer the comment action. */
   commentable?: boolean
   /** Collaborative mode: the page whose step stream this editor follows. */
-  pageId?: number
+  pageKey?: string
   /** One id per tab, so the server can confirm this editor's own steps. */
   clientId?: string
   /** Version of the stored body this editor starts from. */
@@ -93,7 +93,7 @@ let collabSnapshotting = false
 let collabReset = false
 
 function collabOn(): boolean {
-  return props.pageId != null
+  return props.pageKey != null
 }
 
 function scheduleCollabSend() {
@@ -115,7 +115,7 @@ async function sendCollabSteps(): Promise<void> {
   }
   collabSending = true
   try {
-    const result = await api.post<CollabPayload>(`/pages/${props.pageId}/collab/steps`, {
+    const result = await api.post<CollabPayload>(`/pages/${encodeURIComponent(props.pageKey!)}/collab/steps`, {
       clientId: collabClientId,
       version: payload.version,
       steps: payload.steps.map((step) => step.toJSON()),
@@ -215,7 +215,8 @@ async function saveCollabSnapshot(): Promise<boolean> {
   }
   collabSnapshotting = true
   try {
-    const saved = await api.post<{ revision: number; updatedAt?: string }>(`/pages/${props.pageId}/collab/snapshot`, {
+    const saved = await api.post<{ revision: number; updatedAt?: string }>(
+      `/pages/${encodeURIComponent(props.pageKey!)}/collab/snapshot`, {
       clientId: collabClientId,
       version: getVersion(current.state),
       content: current.getHTML(),
@@ -630,14 +631,15 @@ async function chooseImage(editor: Editor) {
  * knows the id of the board.
  */
 async function insertBoard(editor: Editor) {
-  const pageId = props.pageId
-  if (pageId == null) {
+  const pageKey = props.pageKey
+  if (pageKey == null) {
     toast('画板需要先保存页面', 'error')
     return
   }
   const position = editor.state.selection.from
   try {
-    const board = await api.post<{ id: number }>(`/pages/${pageId}/boards`, { title: '画板' })
+    const board = await api.post<{ id: number }>(
+      `/pages/${encodeURIComponent(pageKey)}/boards`, { title: '画板' })
     editor
       .chain()
       // The selection is not updated by the insert: the board is an atom block, so the
@@ -1771,7 +1773,7 @@ const editor = useEditor({
       placeholder: ({ node }) => (node.type.name === 'heading' ? '标题' : '输入 / 插入内容块'),
     }),
     SlashCommands.configure({ insertImage: chooseImage, insertBoard }),
-    MentionCommands.configure({ spaceId: props.spaceId }),
+    MentionCommands.configure({ spaceKey: props.spaceKey }),
   ],
   editorProps: {
     attributes: { class: 'doc-body', spellcheck: 'false' },

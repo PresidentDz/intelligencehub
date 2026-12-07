@@ -3,6 +3,7 @@ package com.zhixu.kb.board;
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
+import com.zhixu.kb.page.PageService;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -30,24 +31,28 @@ import java.util.Map;
 public class BoardController {
     private final BoardService boards;
     private final BoardCollabService collab;
+    private final PageService pages;
 
-    public BoardController(BoardService boards, BoardCollabService collab) {
+    public BoardController(BoardService boards, BoardCollabService collab, PageService pages) {
         this.boards = boards;
         this.collab = collab;
+        this.pages = pages;
     }
 
     /** Creates an empty board in a page. */
-    @PostMapping("/pages/{pageId}/boards")
+    @PostMapping("/pages/{pageKey}/boards")
     @ResponseStatus(HttpStatus.CREATED)
-    Map<String, Object> create(@PathVariable int pageId, @RequestBody(required = false) Map<String, Object> body,
+    Map<String, Object> create(@PathVariable String pageKey, @RequestBody(required = false) Map<String, Object> body,
                                User user) {
+        int pageId = pages.refByKey(pageKey).id();
         String title = body == null ? "" : Input.text(body, "title", BoardService.MAX_TITLE);
         return boards.create(pageId, title, user);
     }
 
     /** The boards of a page, without their canvas content. */
-    @GetMapping("/pages/{pageId}/boards")
-    Map<String, Object> list(@PathVariable int pageId, User user) {
+    @GetMapping("/pages/{pageKey}/boards")
+    Map<String, Object> list(@PathVariable String pageKey, User user) {
+        int pageId = pages.refByKey(pageKey).id();
         return Map.of("boards", boards.list(pageId, user));
     }
 

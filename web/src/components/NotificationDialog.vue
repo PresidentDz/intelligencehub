@@ -35,8 +35,8 @@ async function readAll() {
 async function open(item: NotificationItem) {
   void store.markRead(item.id)
   emit('close')
-  const query: Record<string, string> = item.type === 'comment' && item.commentId
-    ? { comment: String(item.commentId) }
+  const query: Record<string, string> = item.type === 'comment' && (item.commentPublicId || item.commentId)
+    ? { comment: String(item.commentPublicId ?? item.commentId) }
     : { mention: String(item.occurrence) }
   // Keep the marker in the URL so it can be shared/reloaded, and change the nonce so the
   // same notification reveals again even when its article is already open.

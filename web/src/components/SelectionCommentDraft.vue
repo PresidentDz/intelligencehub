@@ -18,6 +18,7 @@ import CommentImageEditor from './CommentImageEditor.vue'
 
 const props = defineProps<{
   pageId: number
+  pageKey: string
   anchor: TextAnchor
   active: boolean
   autoFocus?: boolean
@@ -148,7 +149,7 @@ async function submit(): Promise<void> {
   if ((!body.value.trim() && !images.value.length) || imagesUploading.value || busy.value) return
   busy.value = true
   try {
-    await api.post(`/pages/${props.pageId}/comments`, {
+    await api.post(`/pages/${encodeURIComponent(props.pageKey)}/comments`, {
       body: body.value,
       anchor: props.anchor,
       mentions: mentions.value.filter((user) => body.value.includes(`@${user.name}`)).map((user) => user.id),

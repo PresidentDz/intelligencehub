@@ -1,5 +1,6 @@
 package com.zhixu.kb.page;
 
+import com.zhixu.kb.common.PublicId;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.dao.DuplicateKeyException;

@@ -13,6 +13,8 @@ export interface User {
 
 export interface Space {
   id: number
+  /** Opaque token used in space URLs and space-scoped APIs. */
+  publicId: string
   name: string
   description: string
   icon: string
@@ -36,6 +38,7 @@ export interface PageDetail {
   id: number
   publicId: string
   spaceId: number
+  spacePublicId: string
   parentId: number | null
   title: string
   icon: string
@@ -101,6 +104,7 @@ export interface NotificationItem {
   type: 'mention' | 'comment' | string
   occurrence: number
   commentId?: number | null
+  commentPublicId?: string | null
   excerpt: string
   read: boolean
   createdAt: string
@@ -148,6 +152,8 @@ export interface Version {
 
 export interface Comment {
   id: number
+  /** Opaque token used in comment links and comment-scoped APIs. */
+  publicId: string
   parentId: number | null
   body: string
   createdAt: string
@@ -211,7 +217,7 @@ export interface Shortcut {
   id: number
   targetType: ShortcutTargetType
   targetId: number
-  /** Opaque key of the target article; empty for space targets. */
+  /** Opaque key of the target article or space. */
   targetKey: string
   title: string
   icon: string

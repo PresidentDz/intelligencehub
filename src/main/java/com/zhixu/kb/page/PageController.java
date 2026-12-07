@@ -3,6 +3,7 @@ package com.zhixu.kb.page;
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
+import com.zhixu.kb.common.PublicId;
 import com.zhixu.kb.notification.NotificationService;
 import com.zhixu.kb.page.PageService.ImportNode;
 import com.zhixu.kb.page.PageService.PageRef;
@@ -82,18 +83,20 @@ public class PageController {
         return version == null ? 0 : version;
     }
 
-    @PostMapping("/spaces/{spaceId}/pages")
+    @PostMapping("/spaces/{spaceKey}/pages")
     @ResponseStatus(HttpStatus.CREATED)
-    Map<String, Object> create(@PathVariable int spaceId, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> create(@PathVariable String spaceKey, @RequestBody Map<String, Object> body, User user) {
+        int spaceId = access.idByKey(spaceKey);
         int id = pages.create(spaceId, Input.integerOrNull(body, "parentId"), Input.text(body, "title", 240).trim(),
                 Input.text(body, "content", MAX_CONTENT), user);
         return Map.of("id", id, "publicId", pages.publicId(id));
     }
 
     /** Body: {parentId, pages: [{title, content, children: [...]}]}, content already converted to HTML. */
-    @PostMapping("/spaces/{spaceId}/import")
+    @PostMapping("/spaces/{spaceKey}/import")
     @ResponseStatus(HttpStatus.CREATED)
-    Map<String, Object> importPages(@PathVariable int spaceId, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> importPages(@PathVariable String spaceKey, @RequestBody Map<String, Object> body, User user) {
+        int spaceId = access.idByKey(spaceKey);
         int[] budget = {MAX_IMPORT_PAGES};
         List<ImportNode> nodes = importNodes(body.get("pages"), budget, 0);
         if (nodes.isEmpty()) throw ApiException.badRequest("没有可导入的页面");
@@ -105,8 +108,11 @@ public class PageController {
         return result;
     }
 
-    @GetMapping("/spaces/{spaceId}/export")
-    Map<String, Object> exportPages(@PathVariable int spaceId, @RequestParam(required = false) Integer pageId, User user) {
+    @GetMapping("/spaces/{spaceKey}/export")
+    Map<String, Object> exportPages(@PathVariable String spaceKey,
+                                    @RequestParam(required = false) String pageKey, User user) {
+        int spaceId = access.idByKey(spaceKey);
+        Integer pageId = pageKey == null || pageKey.isBlank() ? null : pages.refByKey(pageKey).id();
         return Map.of("pages", pages.exportTree(spaceId, pageId, user));
     }
 
@@ -138,20 +144,20 @@ public class PageController {
     }
 
     @GetMapping("/pages/{id}")
-    Map<String, Object> detail(@PathVariable int id, @RequestParam(name = "sync", defaultValue = "false") boolean sync, User user) {
-        return detailBody(pages.ref(id), sync, user);
+    Map<String, Object> detail(@PathVariable String id, @RequestParam(name = "sync", defaultValue = "false") boolean sync, User user) {
+        return detailBody(pages.refByKey(id), sync, user);
     }
 
     /** Accepts legacy numeric ids as well as the opaque tokens that article URLs use. */
     private PageRef resolveKey(String key) {
-        return PublicId.isNumeric(key) ? pages.ref(Integer.parseInt(key)) : pages.refByPublicId(key);
+        return pages.refByKey(key);
     }
 
     private Map<String, Object> detailBody(PageRef ref, boolean sync, User user) {
         int id = ref.id();
         Role role = access.require(ref.spaceId(), user, Role.reader);
         Map<String, Object> page = jdbc.queryForMap(
-                "SELECT p.id,p.public_id publicId,p.space_id spaceId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
+                "SELECT p.id,p.public_id publicId,p.space_id spaceId,s.public_id spacePublicId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
                         "p.engagement_version engagementVersion," +
                         "p.created_at createdAt,p.updated_at updatedAt," +
                         " c.name createdBy,u.name updatedBy,s.name spaceName,s.icon spaceIcon," +
@@ -180,49 +186,52 @@ public class PageController {
      * on the same poll, which keeps "who is reading" fresh without extra requests.
      */
     @GetMapping("/pages/{id}/state")
-    Map<String, Object> state(@PathVariable int id, @RequestParam(defaultValue = "0") int revision,
+    Map<String, Object> state(@PathVariable String id, @RequestParam(defaultValue = "0") int revision,
                               User user, HttpServletResponse response) {
-        PageRef ref = pages.ref(id);
+        PageRef ref = pages.refByKey(id);
+        int pageId = ref.id();
         access.require(ref.spaceId(), user, Role.reader);
         // Polls must never be answered from the browser cache: a cached "unchanged" would
         // hide later edits until something else changed the URL.
         response.setHeader("Cache-Control", "no-store");
-        Integer storedRevision = jdbc.queryForObject("SELECT revision FROM pages WHERE id=?", Integer.class, id);
+        Integer storedRevision = jdbc.queryForObject("SELECT revision FROM pages WHERE id=?", Integer.class, pageId);
         int current = storedRevision == null ? 0 : storedRevision;
         if (current == revision) {
-            return Map.of("changed", false, "revision", current, "readers", presence.readers(id));
+            return Map.of("changed", false, "revision", current, "readers", presence.readers(pageId));
         }
         Map<String, Object> row = jdbc.queryForMap(
                 "SELECT p.revision,p.title,p.icon,p.content,p.updated_at updatedAt,u.name updatedBy" +
-                        " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", id);
+                        " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", pageId);
         return Map.of("changed", true, "revision", current, "title", row.get("title"), "icon", row.get("icon"),
                 "content", row.get("content"), "updatedAt", row.get("updatedAt"), "updatedBy", row.get("updatedBy"),
-                "readers", presence.readers(id));
+                "readers", presence.readers(pageId));
     }
 
     /** Metadata for the local sync client; deliberately excludes page bodies. */
-    @GetMapping("/spaces/{spaceId}/manifest")
-    Map<String, Object> manifest(@PathVariable int spaceId, User user) {
+    @GetMapping("/spaces/{spaceKey}/manifest")
+    Map<String, Object> manifest(@PathVariable String spaceKey, User user) {
+        int spaceId = access.idByKey(spaceKey);
         access.require(spaceId, user, Role.reader);
         List<Map<String, Object>> pages = jdbc.queryForList(
                 "SELECT id,public_id publicId,parent_id parentId,title,icon,position,revision,updated_at updatedAt" +
                         " FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
-        return Map.of("spaceId", spaceId, "pages", pages);
+        return Map.of("spaceId", spaceId, "spacePublicId", access.publicId(spaceId), "pages", pages);
     }
 
     @PutMapping("/pages/{id}")
-    Map<String, Object> save(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> save(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
+        int pageId = pages.refByKey(id).id();
         Integer revision = Input.integerOrNull(body, "revision");
         if (revision == null) throw ApiException.badRequest("缺少 revision");
         String title = body.containsKey("title") ? Input.text(body, "title", 240).trim() : null;
         String icon = body.containsKey("icon") ? Input.text(body, "icon", 16).trim() : null;
         String content = Input.text(body, "content", MAX_CONTENT);
-        Map<String, Object> result = pages.save(id, title, icon, content, revision, user);
+        Map<String, Object> result = pages.save(pageId, title, icon, content, revision, user);
         // A non-collaborative write makes every open editor's step base invalid.
-        collab.invalidate(id);
+        collab.invalidate(pageId);
         // Open tabs receive the committed, sanitized body right away; the polling endpoint
         // below remains as a fallback for clients without EventSource.
-        liveEvents.publishSaved(id, ((Number) result.get("revision")).intValue(), (String) result.get("content"),
+        liveEvents.publishSaved(pageId, ((Number) result.get("revision")).intValue(), (String) result.get("content"),
                 (String) result.get("title"), (String) result.get("icon"), result.get("updatedAt"), user.name());
         // Sync clients ask for the sanitized body so they can re-serialize their local Markdown
         // and avoid a diff on every pull. Ordinary editor autosaves do not need it.
@@ -238,13 +247,14 @@ public class PageController {
      * clientId identifies one browser tab so an editor never receives its own draft back.
      */
     @GetMapping("/pages/{id}/live")
-    SseEmitter live(@PathVariable int id, @RequestParam(defaultValue = "") String clientId,
+    SseEmitter live(@PathVariable String id, @RequestParam(defaultValue = "") String clientId,
                     User user, HttpServletResponse response) {
-        PageRef ref = pages.ref(id);
+        PageRef ref = pages.refByKey(id);
+        int pageId = ref.id();
         access.require(ref.spaceId(), user, Role.reader);
         response.setHeader("Cache-Control", "no-store");
         response.setHeader("X-Accel-Buffering", "no");
-        return liveEvents.subscribe(id, user.id(), clientId);
+        return liveEvents.subscribe(pageId, user.id(), clientId);
     }
 
     /**
@@ -252,17 +262,17 @@ public class PageController {
      * stored: autosave remains the only writer, so a crash never leaves a half-saved draft.
      */
     @PostMapping("/pages/{id}/draft")
-    Map<String, Object> draft(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
-        pages.require(id, user, Role.editor);
-        liveEvents.publishDraft(id, Input.text(body, "clientId", 120), Input.text(body, "content", MAX_CONTENT),
+    Map<String, Object> draft(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
+        int pageId = pages.requireByKey(id, user, Role.editor).id();
+        liveEvents.publishDraft(pageId, Input.text(body, "clientId", 120), Input.text(body, "content", MAX_CONTENT),
                 Input.text(body, "title", 240).trim(), Input.text(body, "icon", 16).trim(), user.name());
         return Map.of("ok", true);
     }
 
     /** Steps a client produced since {@code version}; a reset tells it to reload the body. */
     @GetMapping("/pages/{id}/collab/state")
-    Map<String, Object> collabState(@PathVariable int id, @RequestParam(defaultValue = "0") long version, User user) {
-        PageCollabService.State state = collab.state(id, version, user);
+    Map<String, Object> collabState(@PathVariable String id, @RequestParam(defaultValue = "0") long version, User user) {
+        PageCollabService.State state = collab.state(pages.refByKey(id).id(), version, user);
         return collabStateBody(state);
     }
 
@@ -271,11 +281,11 @@ public class PageController {
      * the client can rebase its own unconfirmed steps and retry.
      */
     @PostMapping("/pages/{id}/collab/steps")
-    Map<String, Object> collabSteps(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> collabSteps(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
         String clientId = Input.text(body, "clientId", 120);
         long version = longValue(body, "version");
         List<Object> steps = stepList(body);
-        PageCollabService.State state = collab.accept(id, clientId, version, steps, user);
+        PageCollabService.State state = collab.accept(pages.refByKey(id).id(), clientId, version, steps, user);
         return collabStateBody(state);
     }
 
@@ -284,24 +294,25 @@ public class PageController {
      * confirmed all of its steps, so {@code content} is exactly the body at {@code version}.
      */
     @PostMapping("/pages/{id}/collab/snapshot")
-    Map<String, Object> collabSnapshot(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> collabSnapshot(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
         String clientId = Input.text(body, "clientId", 120);
         long version = longValue(body, "version");
         String title = body.containsKey("title") ? Input.text(body, "title", 240).trim() : null;
         String icon = body.containsKey("icon") ? Input.text(body, "icon", 16).trim() : null;
         String content = Input.text(body, "content", MAX_CONTENT);
-        Map<String, Object> saved = collab.snapshot(id, version, content, title, icon, clientId, user);
+        Map<String, Object> saved = collab.snapshot(pages.refByKey(id).id(), version, content, title, icon, clientId, user);
         saved.remove("content");
         return saved;
     }
 
     /** Title/icon edits do not touch the document, so they stay outside the step stream. */
     @PostMapping("/pages/{id}/collab/meta")
-    Map<String, Object> collabMeta(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> collabMeta(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
+        int pageId = pages.refByKey(id).id();
         String title = body.containsKey("title") ? Input.text(body, "title", 240).trim() : null;
         String icon = body.containsKey("icon") ? Input.text(body, "icon", 16).trim() : null;
-        Map<String, Object> saved = pages.saveCollabMeta(id, title, icon, user);
-        liveEvents.publishCollabMeta(id, ((Number) saved.get("revision")).intValue(),
+        Map<String, Object> saved = pages.saveCollabMeta(pageId, title, icon, user);
+        liveEvents.publishCollabMeta(pageId, ((Number) saved.get("revision")).intValue(),
                 (String) saved.get("title"), (String) saved.get("icon"),
                 Input.text(body, "clientId", 120), saved.get("updatedAt"), user.name());
         return saved;
@@ -336,16 +347,17 @@ public class PageController {
     }
 
     @PostMapping("/pages/{id}/move")
-    Map<String, Object> move(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> move(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
+        int pageId = pages.refByKey(id).id();
         Integer index = Input.integerOrNull(body, "index");
-        pages.move(id, Input.integerOrNull(body, "parentId"), index == null ? Integer.MAX_VALUE : index,
+        pages.move(pageId, Input.integerOrNull(body, "parentId"), index == null ? Integer.MAX_VALUE : index,
                 Input.integerOrNull(body, "targetSpaceId"), user);
         return Map.of("ok", true);
     }
 
     @DeleteMapping("/pages/{id}")
-    Map<String, Object> delete(@PathVariable int id, User user) {
-        pages.delete(id, user);
+    Map<String, Object> delete(@PathVariable String id, User user) {
+        pages.delete(pages.refByKey(id).id(), user);
         return Map.of("ok", true);
     }
 
@@ -356,14 +368,14 @@ public class PageController {
     }
 
     @PostMapping("/pages/{id}/restore")
-    Map<String, Object> restore(@PathVariable int id, User user) {
-        pages.restore(id, user);
+    Map<String, Object> restore(@PathVariable String id, User user) {
+        pages.restore(pages.refTrashedByKey(id).id(), user);
         return Map.of("ok", true);
     }
 
     @DeleteMapping("/pages/{id}/purge")
-    Map<String, Object> purge(@PathVariable int id, User user) {
-        pages.purge(id, user);
+    Map<String, Object> purge(@PathVariable String id, User user) {
+        pages.purge(pages.refTrashedByKey(id).id(), user);
         return Map.of("ok", true);
     }
 
@@ -372,11 +384,11 @@ public class PageController {
      * Cursor pagination: pass the id of the last loaded version as {@code beforeId}.
      */
     @GetMapping("/pages/{id}/versions")
-    Map<String, Object> versions(@PathVariable int id,
+    Map<String, Object> versions(@PathVariable String id,
                                  @RequestParam(required = false) Integer beforeId,
                                  @RequestParam(defaultValue = "50") int limit,
                                  User user) {
-        pages.require(id, user, Role.editor);
+        int pageId = pages.requireByKey(id, user, Role.editor).id();
         int size = Math.max(1, Math.min(limit, 100));
         String sql = "SELECT v.id,v.title,v.kind,v.name,v.source_version_id sourceVersionId," +
                 " v.collab_version collabVersion,v.created_at createdAt,v.updated_at updatedAt,u.name editor" +
@@ -384,22 +396,22 @@ public class PageController {
                 (beforeId == null ? "" : " AND v.id<?") +
                 " ORDER BY v.id DESC LIMIT ?";
         List<Map<String, Object>> rows = beforeId == null
-                ? jdbc.queryForList(sql, id, size + 1)
-                : jdbc.queryForList(sql, id, beforeId, size + 1);
+                ? jdbc.queryForList(sql, pageId, size + 1)
+                : jdbc.queryForList(sql, pageId, beforeId, size + 1);
         boolean hasMore = rows.size() > size;
         if (hasMore) rows = new ArrayList<>(rows.subList(0, size));
         return Map.of("versions", rows, "hasMore", hasMore);
     }
 
     @GetMapping("/pages/{id}/versions/{versionId}")
-    Map<String, Object> version(@PathVariable int id, @PathVariable int versionId, User user) {
-        pages.require(id, user, Role.editor);
+    Map<String, Object> version(@PathVariable String id, @PathVariable int versionId, User user) {
+        int pageId = pages.requireByKey(id, user, Role.editor).id();
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT v.id,v.title,v.content,v.kind,v.name,v.source_version_id sourceVersionId," +
                         " v.collab_version collabVersion,v.updated_at updatedAt,u.name editor" +
                         " FROM page_versions v JOIN users u ON u.id=v.editor_id" +
                         " WHERE v.id=? AND v.page_id=?",
-                versionId, id);
+                versionId, pageId);
         if (rows.isEmpty()) throw ApiException.notFound("版本不存在");
         return Map.of("version", rows.get(0));
     }
@@ -407,42 +419,43 @@ public class PageController {
     /** Snapshots the current document as a named version, e.g. before a big rewrite. */
     @PostMapping("/pages/{id}/versions")
     @ResponseStatus(HttpStatus.CREATED)
-    Map<String, Object> saveVersion(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> saveVersion(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
         Integer revision = Input.integerOrNull(body, "revision");
-        return pages.saveNamedVersion(id, Input.text(body, "name", 120), revision, user);
+        return pages.saveNamedVersion(pages.refByKey(id).id(), Input.text(body, "name", 120), revision, user);
     }
 
     @PutMapping("/pages/{id}/versions/{versionId}")
-    Map<String, Object> renameVersion(@PathVariable int id, @PathVariable int versionId,
+    Map<String, Object> renameVersion(@PathVariable String id, @PathVariable int versionId,
                                       @RequestBody Map<String, Object> body, User user) {
-        pages.renameVersion(id, versionId, Input.text(body, "name", 120), user);
+        pages.renameVersion(pages.refByKey(id).id(), versionId, Input.text(body, "name", 120), user);
         return Map.of("ok", true);
     }
 
     @PostMapping("/pages/{id}/versions/{versionId}/restore")
-    Map<String, Object> restore(@PathVariable int id, @PathVariable int versionId,
+    Map<String, Object> restore(@PathVariable String id, @PathVariable int versionId,
                                 @RequestBody Map<String, Object> body, User user) {
+        int pageId = pages.refByKey(id).id();
         Integer revision = Input.integerOrNull(body, "revision");
         if (revision == null) throw ApiException.badRequest("缺少 revision");
-        pages.restore(id, versionId, revision, user);
-        collab.invalidate(id);
+        pages.restore(pageId, versionId, revision, user);
+        collab.invalidate(pageId);
         Map<String, Object> row = jdbc.queryForMap(
                 "SELECT p.revision,p.title,p.icon,p.content,p.updated_at updatedAt,u.name updatedBy" +
-                        " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", id);
-        liveEvents.publishSaved(id, ((Number) row.get("revision")).intValue(), (String) row.get("content"),
+                        " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", pageId);
+        liveEvents.publishSaved(pageId, ((Number) row.get("revision")).intValue(), (String) row.get("content"),
                 (String) row.get("title"), (String) row.get("icon"), row.get("updatedAt"),
                 String.valueOf(row.get("updatedBy")));
         return Map.of("ok", true);
     }
 
-    @GetMapping("/pages/{id}/comments")
+    @GetMapping("/pages/{key}/comments")
     @Transactional(readOnly = true)
-    Map<String, Object> comments(@PathVariable int id, User user) {
-        pages.require(id, user, Role.reader);
+    Map<String, Object> comments(@PathVariable String key, User user) {
+        int id = pages.requireByKey(key, user, Role.reader).id();
         Long storedVersion = jdbc.queryForObject("SELECT engagement_version FROM pages WHERE id=?", Long.class, id);
         long engagementVersion = storedVersion == null ? 0 : storedVersion;
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT c.id,c.parent_id parentId,c.body,c.created_at createdAt,c.user_id userId,u.name author," +
+                "SELECT c.id,c.public_id publicId,c.parent_id parentId,c.body,c.created_at createdAt,c.user_id userId,u.name author," +
                         "a.anchor_scope anchorScope,a.anchor_start anchorStart,a.anchor_end anchorEnd,a.quote," +
                         " (SELECT COUNT(*) FROM comment_likes cl WHERE cl.comment_id=c.id) likeCount," +
                         " EXISTS(SELECT 1 FROM comment_likes cl WHERE cl.comment_id=c.id AND cl.user_id=?) likedByMe" +
@@ -520,21 +533,24 @@ public class PageController {
     }
 
     /** Readers can comment, like in the previous version. */
-    @PostMapping("/pages/{id}/comments")
+    @PostMapping("/pages/{key}/comments")
     @ResponseStatus(HttpStatus.CREATED)
     @Transactional
-    Map<String, Object> addComment(@PathVariable int id, @RequestBody Map<String, Object> body, User user) {
-        PageRef ref = pages.require(id, user, Role.reader);
+    Map<String, Object> addComment(@PathVariable String key, @RequestBody Map<String, Object> body, User user) {
+        PageRef ref = pages.requireByKey(key, user, Role.reader);
+        int id = ref.id();
         String text = Input.text(body, "body", 3000).trim();
         List<String> images = commentImages(body.get("images"));
         if (text.isEmpty() && images.isEmpty()) throw ApiException.badRequest("评论内容和图片不能同时为空");
-        Integer parentId = Input.integerOrNull(body, "parentId");
+        Integer parentId = commentParentId(body);
         if (parentId != null) {
             Integer validParent = jdbc.query("SELECT id FROM comments WHERE id=? AND page_id=?",
                     rs -> rs.next() ? rs.getInt(1) : null, parentId, id);
             if (validParent == null) throw ApiException.badRequest("回复的评论不存在");
         }
-        jdbc.update("INSERT INTO comments(page_id,user_id,parent_id,body) VALUES(?,?,?,?)", id, user.id(), parentId, text);
+        String commentPublicId = PublicId.generate();
+        jdbc.update("INSERT INTO comments(public_id,page_id,user_id,parent_id,body) VALUES(?,?,?,?,?)",
+                commentPublicId, id, user.id(), parentId, text);
         Integer commentId = jdbc.queryForObject("SELECT LAST_INSERT_ID()", Integer.class);
         for (int index = 0; index < images.size(); index++)
             jdbc.update("INSERT INTO comment_images(comment_id,file_name,position) VALUES(?,?,?)",
@@ -543,8 +559,8 @@ public class PageController {
         Object anchorValue = body.get("anchor");
         if (anchorValue instanceof Map<?, ?> anchor) {
             Map<String, Object> anchorBody = new java.util.HashMap<>();
-            anchor.forEach((key, value) -> {
-                if (key instanceof String name) anchorBody.put(name, value);
+            anchor.forEach((anchorKey, value) -> {
+                if (anchorKey instanceof String name) anchorBody.put(name, value);
             });
             Integer start = Input.integerOrNull(anchorBody, "start");
             Integer end = Input.integerOrNull(anchorBody, "end");
@@ -590,12 +606,13 @@ public class PageController {
         long engagementVersion = nextEngagementVersion(id);
         afterCommit(() -> liveEvents.publishComment(id, engagementVersion, "comment-created", createdCommentId, parentId,
                 createdQuote, user.id(), user.name()));
-        return Map.of("ok", true);
+        return Map.of("ok", true, "publicId", commentPublicId);
     }
 
-    @PutMapping("/comments/{commentId}")
+    @PutMapping("/comments/{commentKey}")
     @Transactional
-    Map<String, Object> updateComment(@PathVariable int commentId, @RequestBody Map<String, Object> body, User user) {
+    Map<String, Object> updateComment(@PathVariable String commentKey, @RequestBody Map<String, Object> body, User user) {
+        int commentId = commentIdByKey(commentKey);
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT page_id,user_id FROM comments WHERE id=?", commentId);
         if (rows.isEmpty()) throw ApiException.notFound("璇勮涓嶅瓨鍦?");
         int pageId = ((Number) rows.get(0).get("page_id")).intValue();
@@ -678,9 +695,10 @@ public class PageController {
         }
     }
 
-    @DeleteMapping("/comments/{commentId}")
+    @DeleteMapping("/comments/{commentKey}")
     @Transactional
-    Map<String, Object> deleteComment(@PathVariable int commentId, User user) {
+    Map<String, Object> deleteComment(@PathVariable String commentKey, User user) {
+        int commentId = commentIdByKey(commentKey);
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT page_id,user_id FROM comments WHERE id=?", commentId);
         if (rows.isEmpty()) throw ApiException.notFound("评论不存在");
         int pageId = ((Number) rows.get(0).get("page_id")).intValue();
@@ -693,10 +711,10 @@ public class PageController {
         return Map.of("ok", true);
     }
 
-    @PutMapping("/pages/{id}/like")
+    @PutMapping("/pages/{key}/like")
     @Transactional
-    Map<String, Object> likePage(@PathVariable int id, User user) {
-        pages.require(id, user, Role.reader);
+    Map<String, Object> likePage(@PathVariable String key, User user) {
+        int id = pages.requireByKey(key, user, Role.reader).id();
         int changed = jdbc.update("INSERT IGNORE INTO page_likes(page_id,user_id) VALUES(?,?)", id, user.id());
         Map<String, Object> state = pageLikeState(id, user);
         if (changed > 0) {
@@ -709,10 +727,10 @@ public class PageController {
         return state;
     }
 
-    @DeleteMapping("/pages/{id}/like")
+    @DeleteMapping("/pages/{key}/like")
     @Transactional
-    Map<String, Object> unlikePage(@PathVariable int id, User user) {
-        pages.require(id, user, Role.reader);
+    Map<String, Object> unlikePage(@PathVariable String key, User user) {
+        int id = pages.requireByKey(key, user, Role.reader).id();
         int changed = jdbc.update("DELETE FROM page_likes WHERE page_id=? AND user_id=?", id, user.id());
         Map<String, Object> state = pageLikeState(id, user);
         if (changed > 0) {
@@ -743,9 +761,10 @@ public class PageController {
                 pageId);
     }
 
-    @PutMapping("/comments/{commentId}/like")
+    @PutMapping("/comments/{commentKey}/like")
     @Transactional
-    Map<String, Object> likeComment(@PathVariable int commentId, User user) {
+    Map<String, Object> likeComment(@PathVariable String commentKey, User user) {
+        int commentId = commentIdByKey(commentKey);
         int pageId = commentPageId(commentId);
         pages.require(pageId, user, Role.reader);
         int changed = jdbc.update("INSERT IGNORE INTO comment_likes(comment_id,user_id) VALUES(?,?)", commentId, user.id());
@@ -760,9 +779,10 @@ public class PageController {
         return state;
     }
 
-    @DeleteMapping("/comments/{commentId}/like")
+    @DeleteMapping("/comments/{commentKey}/like")
     @Transactional
-    Map<String, Object> unlikeComment(@PathVariable int commentId, User user) {
+    Map<String, Object> unlikeComment(@PathVariable String commentKey, User user) {
+        int commentId = commentIdByKey(commentKey);
         int pageId = commentPageId(commentId);
         pages.require(pageId, user, Role.reader);
         int changed = jdbc.update("DELETE FROM comment_likes WHERE comment_id=? AND user_id=?", commentId, user.id());
@@ -775,6 +795,22 @@ public class PageController {
                     likers, user.id(), user.name(), false));
         }
         return state;
+    }
+
+    /** Reply targets accept the opaque comment key; the legacy numeric id still works. */
+    private Integer commentParentId(Map<String, Object> body) {
+        Object publicId = body.get("parentPublicId");
+        if (publicId instanceof String value && !value.isBlank()) return commentIdByKey(value);
+        if (publicId != null) throw ApiException.badRequest("回复的评论不存在");
+        return Input.integerOrNull(body, "parentId");
+    }
+
+    private int commentIdByKey(String key) {
+        List<Integer> ids = PublicId.isNumeric(key)
+                ? jdbc.queryForList("SELECT id FROM comments WHERE id=?", Integer.class, Integer.parseInt(key))
+                : jdbc.queryForList("SELECT id FROM comments WHERE public_id=?", Integer.class, key);
+        if (ids.isEmpty()) throw ApiException.notFound("评论不存在");
+        return ids.get(0);
     }
 
     private int commentPageId(int commentId) {
@@ -797,15 +833,16 @@ public class PageController {
                         commentId));
     }
 
-    @PutMapping("/pages/{id}/favorite")
-    Map<String, Object> favorite(@PathVariable int id, User user) {
-        pages.require(id, user, Role.reader);
+    @PutMapping("/pages/{key}/favorite")
+    Map<String, Object> favorite(@PathVariable String key, User user) {
+        int id = pages.requireByKey(key, user, Role.reader).id();
         jdbc.update("INSERT IGNORE INTO favorites(user_id,page_id) VALUES(?,?)", user.id(), id);
         return Map.of("favorite", true);
     }
 
-    @DeleteMapping("/pages/{id}/favorite")
-    Map<String, Object> unfavorite(@PathVariable int id, User user) {
+    @DeleteMapping("/pages/{key}/favorite")
+    Map<String, Object> unfavorite(@PathVariable String key, User user) {
+        int id = pages.requireByKey(key, user, Role.reader).id();
         jdbc.update("DELETE FROM favorites WHERE user_id=? AND page_id=?", user.id(), id);
         return Map.of("favorite", false);
     }
