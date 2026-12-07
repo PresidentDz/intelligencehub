@@ -3,8 +3,9 @@
 > 验证对象：分支 `feature/board` 提交 `d8ad737`「feat: 画板编辑器骨架与画布交互（画板 V1 迭代 1 前端）」（T9 执行者：zhang-xiaolong）
 > 验证依据：`docs/PRD/board.md` §4.1 F-1·F-2·F-3·F-4·F-5·F-8·F-9·F-13·F-14·F-18、§5.1 AC-1~AC-10 / AC-14 / AC-15 / AC-19 / AC-20、§6.7 依赖选型与包体积风险①
 > 验证人：T10 独立验证（非 T9 执行者）；验证日期：2026-12-07
-> **总体判定：approved（迭代 1 范围内的 14 条 AC 全部达成，无阻断项）**
-> 另有 2 项遗留：① AC-19 的「系统候选框外观与真机输入手感」需人工补测（环境依赖）；② 阅读/编辑态切换的 Vue patch 报错为既有缺陷、非本轮引入（已在不含画板的普通页面上独立复现）
+> **本轮重验：2026-12-07 对修复提交 `1aa1086`（HEAD `e091879`）独立复验，补上「正文画板块是否真的渲染画布对象」这一上轮遗漏项；14 条 AC 重跑结果见 §9。**
+> **总体判定：approved（修复后 14 条 AC 全部达成，正文画板块渲染正常，无阻断项）**
+> 遗留：① AC-19 的「系统候选框外观与真机输入手感」需人工补测（环境依赖）；② 阅读/编辑态切换的 Vue patch 报错为既有缺陷、非本轮引入（本轮在无画板与含画板两页均复现，含画板页无新增错误类型）
 > 知识库发布：知序空间 4「画板 · 验收记录（迭代 1）· 前端」
 
 ---
@@ -433,6 +434,8 @@ const [konvaModule, vueKonva] = await Promise.all([import('konva'), import('vue-
 2. **E-1**（阅读/编辑态切换的 Vue patch 报错）——既有缺陷、非本轮引入，建议单独排期；
 3. **N-1 / N-2** —— 两处低优先级改进建议，可择机处理。
 
+> **本轮（2026-12-07）对 `1aa1086` 的独立重验结论同为 approved，详见 §9。**
+
 ---
 
 ## 7. 复现方式
@@ -471,3 +474,78 @@ node /tmp/t10/t10-patch.mjs    # E-1 的「与画板无关」取证
 - 没有触碰知识库 page 12「更新计划」/ page 13「更新日志」。
 - 后端 `http://localhost:8766` 全程由负责人常驻会话提供，**未 kill、未重启**。
 - 临时测试页已全部清理（最终全空间扫描残留 = 0）。
+
+---
+
+## 9. 修复后重验（2026-12-07，对 `1aa1086`；HEAD `e091879`）
+
+### 9.1 重验说明
+
+上一轮（`d8ad737`）判定 approved，但漏掉了「正文画板块是否真的画出图形」这一关键观察点：只核对了画板块里有 canvas 元素，没有核对 canvas 上是否有墨点。负责人随后复现该缺陷并提交 `1aa1086`（只改 `web/src/stores/board.ts`；根因是 `ensureDoc()` 首次创建画板文档时返回原始对象而非响应式代理，导致正文画板块 `nodes` computed 永不失效、画布对象不渲染）。本轮由独立验证在真实 Chrome 中对修复后的 HEAD `e091879` 重跑迭代 1 全部 14 条 AC，并单列正文画板块渲染证据。
+
+- 环境：前端 `http://localhost:5174`（Vite dev server，代理到 `http://localhost:8766` 后端实例）；后端 `http://localhost:8766`；真实 Chrome（Playwright `chromium.launch({ channel: 'chrome', headless: true })`，视口 1440×900）。
+- 账号：`admin/admin123`（可编辑）、`reader/reader123`（空间 2 只读）。
+- 脚本：`/tmp/t10c/`（本轮新建，`a1.mjs` / `b.mjs` / `a4.mjs` / `a19.mjs` / `misc.mjs`，共用 `libc.mjs`），复用 `/tmp/boardtest/lib2.mjs` 的取证手法；脚本按 `BOARD_WEB` 指向 5174。
+- 测试数据清理：本轮 T10c 脚本新建 9 个临时页（`T10c ` 开头），另复用 `/tmp/boardtest` 的 3 个脚本（`fix-preview` / `reg-board` / `shots-final`）产生 3 个临时页，全部 `DELETE` + `purge`，残留 = 0。
+- 构建：`npm run typecheck`（`vue-tsc --noEmit`）退出码 0。
+
+### 9.2 14 条 AC 重跑结果
+
+| AC | 判定 | 核对方式 | 实测数值 |
+| --- | --- | --- | --- |
+| AC-1 | 达成 | 空行输入 `/` 选「画板」→ 快照 `.doc-body` 子节点与段落 top | 插入前 `[P"第一段内容"(257), P"第二段内容"(292), P空(327)]` → 插入后 `[P(257), P(292), DIV.board-block(334), P空(711)]`；标题「画板」；两段 top 257/292 → 257/292 不变 |
+| AC-2 | 达成 | 同页插两块画板，板 1 画 roundRect，读后端 nodes 与像素 | boardId=320/321；板 1 nodes=1、编辑器墨点 18386；板 2 nodes=0、墨点 0 |
+| AC-3 | 达成 | 双击进全屏编辑器，Esc 退出读选区 | editor/toolbar 各 1、editor canvas 2；退出后选区 `paraIndex=0, offset=5, text="第一段内容"` 与进入前逐字段相同 |
+| AC-4 | 达成 | reader 登录打开含画板页 | 块数 1、提示「只读」、预览墨点 16728；双击后 editor/toolbar/editor-canvas 均为 0 |
+| AC-5 | 达成 | 读 Konva stage x/y/scale + 缩放标签 | 空格平移 (0,0)→(100,60)；Ctrl 滚轮 scale=1.210；「缩放至 100%」后 scale=1、标签 100% |
+| AC-6 | 达成 | 读 `.board-stage` 计算样式 backgroundImage | 开=linear-gradient、关=none、再开=linear-gradient（aria-pressed true→false→true） |
+| AC-7 | 达成 | R 后读工具激活项、节点 subtype、选择层手柄 | subtype=roundRect、工具=圆角矩形、选择层 groups=1、手柄 8 个 |
+| AC-8 | 达成 | O/D/直线工具落图读节点宽高 | 圆形 140×140（宽高相等）、菱形 160×110、直线 200×0 |
+| AC-9 | 达成 | 双击矩形→textarea 输中文→读 node.text 与 Konva Text→Delete | node.text=整串中文；Konva Text `w=150 h=76 fs=14`（随宽换行成多行）；Delete 后该节点消失、无残留 |
+| AC-10 | 达成 | 文本工具灌 1500 字符再灌第 1501 个 | 1500 后 value.length=1500；再灌 1 个后仍 1500；提示「单个文本框最多 1500 个字符」 |
+| AC-14 | 达成 | 拖 SE 手柄读宽高；Shift 拖读宽高比 | 170×96 → 260×96（宽 +90、高不变）；Shift 拖后 368.3×136，宽高比 2.708→2.708 |
+| AC-15 | 达成 | 拖旋转手柄读 rotation 与宽高 | rotation 0→52.4°；368.3×136 尺寸不变 |
+| AC-19 | 达成 | CDP `Input.imeSetComposition`/`insertText` 驱动真实 IME 管线 | compositionstart→update(zhongwen)→…→update(中文)→compositionend；组合中 value="zhongwen" 而 node.text=""；选词后 value/node.text="中文"；组合态 Enter keydown `isComposing=true`，画板未关闭、文本未提交 |
+| AC-20 | 达成 | 新建 roundRect→记录节点与像素外接盒→reload→再读 | 节点 `{x:175, y:152, w:170, h:96, rot:0}` 刷新前后逐字段相同；预览像素外接盒 `{174,151,345,248}` 前后一致 |
+
+### 9.3 正文画板块渲染（本轮新增，单列证据）
+
+修复前该块只显示空网格（canvas 存在但无墨点）；修复后四项证据：
+
+1. **canvas 像素墨点数 > 0**：编辑器内 18386，退出编辑器后正文预览 16728，刷新后 16728（`getImageData` 统计 alpha>0 像素）。
+2. **三层计数一致**：预览 `BoardStage props.nodes.length` = 1 = store `nodesOf(boardId).length` = 1 = `GET /api/boards/{id}` 的 `nodes.length` = 1。
+3. **退出编辑器不刷新正文立刻可见**：关编辑器后约 600ms 内正文预览墨点 16728（无需刷新）。
+4. **刷新后仍可见**：`page.reload()` 后正文预览墨点 16728，三层计数仍一致。
+
+### 9.4 其它指定核对
+
+- **表格上方留白**：编辑态 `.tableWrapper` margin-top=54px；阅读态 32px；再切回编辑态 54px。
+- **阅读/编辑模式切换控制台错误**：无画板基线页 17 条、含画板页 13 条，含画板页无新增错误类型（`boardOnly=[]`）；错误均为既有 E-1（`insertBefore`/`emitsOptions`/`nextSibling`/`subTree`）。
+- **全屏编辑器交互回归**：8 向手柄、Shift 等比、旋转不改宽高、中文文字覆盖层、AC-20 刷新落库保持 6/6 通过（`/tmp/boardtest/reg-board.mjs`）。
+
+### 9.5 既有功能回归（8 项全过）
+
+| 功能 | 核对方式 | 结果 |
+| --- | --- | --- |
+| 正文编辑 | 输入标记→等自动保存→reload→读正文 | 保存状态「已保存 · 刚刚」，刷新后标记仍在 |
+| 评论 | 评论框 Ctrl+Enter 发表→读面板+API | 面板出现、`GET /api/pages/{id}/comments` 计数 1 |
+| 收藏 | 更多→收藏→GET 页面 | favorite=true |
+| 快捷方式 | 更多→添加到快捷方式→GET /api/shortcuts | 条数 0→1 |
+| 版本历史 | 「历史版本」→读面板 | 面板打开、标题「版本历史」 |
+| 通知中心 | 侧栏「通知」→读面板 | 面板打开、标题「通知」 |
+| 回收站 | 侧栏「回收站」→读面板 | 面板打开、标题「回收站」 |
+| 全局搜索 | Ctrl+K 输入「回归」→读结果 | 命中 7 条 |
+
+### 9.6 问题清单（分级）
+
+- **阻断**：无。
+- **中**：无。
+- **低**：沿用上轮 N-1（`BoardTextOverlay` 组合态分支只 `stopPropagation`、未 `preventDefault`）、N-2（构建产物引擎 chunk 命名为 `lib-*.js`，建议显式命名 `konva-*.js`）——本轮未改动、未复测这两处代码级建议。
+- **既有缺陷**：E-1（阅读/编辑态切换 Vue patch 报错 `insertBefore`/`emitsOptions` 等）——本轮在无画板与含画板两页均复现，含画板页无新增错误类型，确认与画板/本轮修复无关。
+- **遗留**：R-1（AC-19 系统候选框外观与真机输入手感）——仍为环境依赖（headless Chrome 不渲染系统候选窗格、本机输入法为 ABC），本轮用 CDP 真实 IME 管线给出组合事件链与行为证据，真机人工手感仍待 SC-5 归档时补测。
+
+### 9.7 总体判定（本轮）
+
+> ## **approved**
+
+修复 `1aa1086` 有效：正文画板块确实渲染画布对象（§9.3 四项证据齐全），14 条 AC 在修复后 HEAD `e091879` 上重跑全部达成，8 项既有功能回归未被破坏，未发现新增阻断/中等级问题。
