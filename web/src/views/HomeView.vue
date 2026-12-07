@@ -64,7 +64,7 @@ function greeting() {
       <section>
         <h2 class="section-title">知识空间</h2>
         <div class="space-grid">
-          <RouterLink v-for="s in spaces.list" :key="s.id" class="space-card" :to="{ name: 'space', params: { spaceId: s.id } }">
+          <RouterLink v-for="s in spaces.list" :key="s.id" class="space-card" :to="{ name: 'space', params: { spaceId: s.publicId } }">
             <span class="space-card-icon">{{ s.icon }}</span>
             <strong>{{ s.name }}</strong>
             <span class="muted small two-lines">{{ s.description || '暂无简介' }}</span>

@@ -5,6 +5,7 @@ import com.zhixu.kb.board.BoardCleanupService;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Db;
 import com.zhixu.kb.common.HtmlSanitizer;
+import com.zhixu.kb.common.PublicId;
 import com.zhixu.kb.notification.NotificationService;
 import com.zhixu.kb.space.SpaceAccess;
 import com.zhixu.kb.space.SpaceAccess.Role;
@@ -72,6 +73,11 @@ public class PageService {
         return rows.get(0);
     }
 
+    /** Resolves an opaque public key or a legacy numeric id. */
+    public PageRef refByKey(String key) {
+        return PublicId.isNumeric(key) ? ref(Integer.parseInt(key)) : refByPublicId(key);
+    }
+
     /** Like {@link #ref} but also matches soft-deleted pages, for restore/purge. */
     public PageRef refTrashed(int pageId) {
         List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE id=?",
@@ -81,9 +87,26 @@ public class PageService {
         return rows.get(0);
     }
 
+    /** Like {@link #refByKey} but also matches soft-deleted pages, for restore/purge. */
+    public PageRef refTrashedByKey(String key) {
+        if (PublicId.isNumeric(key)) return refTrashed(Integer.parseInt(key));
+        List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE public_id=?",
+                (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
+                        rs.getObject("parent_id", Integer.class)), key);
+        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        return rows.get(0);
+    }
+
     /** Loads the page and checks the caller has at least {@code minimum} in its space. */
     public PageRef require(int pageId, User user, Role minimum) {
         PageRef page = ref(pageId);
+        access.require(page.spaceId(), user, minimum);
+        return page;
+    }
+
+    /** Loads the page by public key or legacy id and checks the caller's role. */
+    public PageRef requireByKey(String key, User user, Role minimum) {
+        PageRef page = refByKey(key);
         access.require(page.spaceId(), user, minimum);
         return page;
     }

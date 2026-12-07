@@ -123,7 +123,7 @@ public class NotificationService {
     /** Newest first. Notifications for trashed pages stay hidden until the page is restored. */
     public Map<String, Object> list(int userId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT n.id,n.type,n.occurrence,n.comment_id commentId,n.excerpt,n.read_at readAt,n.created_at createdAt," +
+                "SELECT n.id,n.type,n.occurrence,n.comment_id commentId,c.public_id commentPublicId,n.excerpt,n.read_at readAt,n.created_at createdAt," +
                         " a.id actorId,a.name actorName,a.department actorDepartment," +
                         " p.id pageId,p.public_id pagePublicId,p.title pageTitle,p.space_id spaceId,s.name spaceName,s.icon spaceIcon" +
                         " FROM notifications n JOIN users a ON a.id=n.actor_id JOIN pages p ON p.id=n.page_id" +

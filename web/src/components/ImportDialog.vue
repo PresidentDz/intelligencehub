@@ -10,7 +10,7 @@ import { planImport, runImport, type ImportPlan, type PlanNode } from '../transf
 import Modal from './Modal.vue'
 
 /** Imports Markdown files or a folder of them into a space, optionally under a page. */
-const props = defineProps<{ spaceId: number; parent?: { id: number; title: string } }>()
+const props = defineProps<{ spaceKey: string; parent?: { id: number; title: string } }>()
 const emit = defineEmits<{ close: [] }>()
 const spaces = useSpaces()
 const router = useRouter()
@@ -55,9 +55,9 @@ async function submit() {
   busy.value = true
   error.value = ''
   try {
-    const result = await runImport(props.spaceId, props.parent?.id ?? null, plan.value, (t) => (progress.value = t))
+    const result = await runImport(props.spaceKey, props.parent?.id ?? null, plan.value, (t) => (progress.value = t))
     if (props.parent) spaces.expanded.add(props.parent.id)
-    await spaces.loadTree(props.spaceId)
+    await spaces.loadTree(props.spaceKey)
     await spaces.loadList()
     toast(`已导入 ${result.count} 个页面`)
     if (result.missingImages.length) {

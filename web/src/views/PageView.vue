@@ -45,6 +45,7 @@ const LIVE_SYNC_MS = 1500
 const page = ref<PageDetail | null>(null)
 /** Numeric primary key used by the APIs; article URLs only carry {@link props.pageKey}. */
 const pageId = computed(() => page.value?.id ?? null)
+const pageKey = computed(() => page.value?.publicId ?? (typeof props.pageKey === 'string' ? props.pageKey : null))
 const loadError = ref('')
 const title = ref('')
 const icon = ref('')
@@ -295,10 +296,11 @@ function cursorKey(cursor: CursorPosition | null): string {
  */
 async function heartbeat() {
   if (document.visibilityState !== 'visible') return
-  const id = pageId.value
-  if (id == null) return
+  const key = pageKey.value
+  if (!key) return
   try {
-    const data = await api.post<{ readers: PageReader[] }>(`/pages/${id}/presence`, { cursor: currentCursor })
+    const data = await api.post<{ readers: PageReader[] }>(
+      `/pages/${encodeURIComponent(key)}/presence`, { cursor: currentCursor })
     readers.value = data.readers
   } catch {
     // Ignore: the next beat retries.
@@ -329,12 +331,13 @@ function onCursor(cursor: CursorPosition | null) {
 async function sendCursor(cursor: CursorPosition | null) {
   const key = cursorKey(cursor)
   if (key === lastCursorKey) return
-  const id = pageId.value
-  if (id == null) return
+  const page = pageKey.value
+  if (!page) return
   lastCursorKey = key
   lastCursorAt = Date.now()
   try {
-    const data = await api.post<{ readers: PageReader[] }>(`/pages/${id}/presence`, { cursor })
+    const data = await api.post<{ readers: PageReader[] }>(
+      `/pages/${encodeURIComponent(page)}/presence`, { cursor })
     if (data.readers) readers.value = data.readers
   } catch {
     lastCursorKey = '' // retry with the next selection change or heartbeat
@@ -463,8 +466,8 @@ function onVisibilityChange() {
 function stopPresence() {
   clearInterval(presenceTimer)
   presenceTimer = undefined
-  const id = pageId.value
-  if (id != null) void api.del<{ ok: boolean }>(`/pages/${id}/presence`).catch(() => {})
+  const key = pageKey.value
+  if (key) void api.del<{ ok: boolean }>(`/pages/${encodeURIComponent(key)}/presence`).catch(() => {})
 }
 
 interface PageState {
@@ -1122,7 +1125,10 @@ function markLiveEditor(name: string) {
 /** One SSE connection per open article; EventSource reconnects on its own after a drop. */
 function connectLive() {
   liveSource?.close()
-  const source = new EventSource(apiPath(`/pages/${pageId.value}/live?clientId=${encodeURIComponent(liveClientId)}`))
+  const key = pageKey.value
+  if (!key) return
+  const source = new EventSource(apiPath(
+    `/pages/${encodeURIComponent(key)}/live?clientId=${encodeURIComponent(liveClientId)}`))
   liveSource = source
   source.onopen = () => {
     liveConnected = true
@@ -1308,9 +1314,11 @@ function queueDraft() {
 
 async function sendDraft() {
   if (!canEdit.value || !page.value) return
+  const key = pageKey.value
+  if (!key) return
   lastDraftAt = Date.now()
   try {
-    await api.post(`/pages/${pageId.value}/draft`, {
+    await api.post(`/pages/${encodeURIComponent(key)}/draft`, {
       clientId: liveClientId,
       content: content.value,
       title: title.value.trim(),
@@ -1345,7 +1353,8 @@ async function syncFromServer(force = false) {
   }
   syncing = true
   try {
-    const state = await api.get<PageState>(`/pages/${pageId.value}/state?revision=${page.value.revision}`)
+    const state = await api.get<PageState>(
+      `/pages/${encodeURIComponent(pageKey.value!)}/state?revision=${page.value.revision}`)
     if (state.readers) readers.value = state.readers
     if (!state.changed || !page.value || state.revision <= page.value.revision) return
     if (status.value !== 'saved') return
@@ -1412,7 +1421,7 @@ async function syncCollab(attempt = 0): Promise<void> {
       steps: unknown[]
       clientIds: string[]
       reset: boolean
-    }>(`/pages/${pageId.value}/collab/state?version=${editor.collabVersionNow()}`)
+    }>(`/pages/${encodeURIComponent(pageKey.value!)}/collab/state?version=${editor.collabVersionNow()}`)
     if (state.reset) {
       await resetCollab()
       return
@@ -1459,7 +1468,8 @@ async function saveMetaNow(): Promise<void> {
   if (!page.value || !canEdit.value) return
   const value = title.value.trim()
   try {
-    const saved = await api.post<{ revision: number; updatedAt?: string }>(`/pages/${pageId.value}/collab/meta`, {
+    const saved = await api.post<{ revision: number; updatedAt?: string }>(
+      `/pages/${encodeURIComponent(pageKey.value!)}/collab/meta`, {
       clientId: liveClientId,
       title: value,
       icon: icon.value,
@@ -1598,8 +1608,10 @@ async function syncEngagement(): Promise<void> {
   engagementSyncInFlight = true
   engagementSyncQueued = false
   const id = page.value.id
+  const key = pageKey.value
+  if (!key) return
   try {
-    const data = await api.get<EngagementSnapshot>(`/pages/${id}/comments`)
+    const data = await api.get<EngagementSnapshot>(`/pages/${encodeURIComponent(key)}/comments`)
     if (page.value?.id === id) applyEngagementSnapshot(data)
   } catch {
     // The next live event or reconnect retries.
@@ -1725,14 +1737,14 @@ async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
   try {
     await save()
     if (kind === 'zip') {
-      const n = await exportZip(page.value.spaceId, page.value.id, title.value.trim() || '无标题', () => {})
+      const n = await exportZip(page.value.spacePublicId, page.value.publicId, title.value.trim() || '无标题', () => {})
       toast(`已导出 ${n} 个页面`)
     } else if (kind === 'md') {
-      await exportPageMarkdown(page.value.spaceId, page.value.id)
+      await exportPageMarkdown(page.value.spacePublicId, page.value.publicId)
     } else if (kind === 'pdf') {
-      await exportPagePdf(page.value.spaceId, page.value.id)
+      await exportPagePdf(page.value.spacePublicId, page.value.publicId)
     } else {
-      await exportPageDocx(page.value.spaceId, page.value.id)
+      await exportPageDocx(page.value.spacePublicId, page.value.publicId)
     }
   } catch (e) {
     toast(errorMessage(e), 'error')
@@ -1793,7 +1805,8 @@ async function load() {
     commentAnchors.value = []
     refreshDraftCommentAnchors()
     try {
-      const commentsData = await api.get<EngagementSnapshot>(`/pages/${data.page.id}/comments`)
+      const commentsData = await api.get<EngagementSnapshot>(
+        `/pages/${encodeURIComponent(data.page.publicId)}/comments`)
       applyEngagementSnapshot(commentsData)
     } catch (e) {
       toast(errorMessage(e), 'error')
@@ -1880,6 +1893,15 @@ function findComment(items: Comment[], id: number): Comment | null {
   return null
 }
 
+function findCommentByKey(items: Comment[], key: string): Comment | null {
+  for (const comment of items) {
+    if (comment.publicId === key || String(comment.id) === key) return comment
+    const reply = findCommentByKey(comment.replies ?? [], key)
+    if (reply) return reply
+  }
+  return null
+}
+
 /**
  * A comment notification lands here with ?comment=<id>. Comments are loaded with the page,
  * so wait for the target card to render (the anchored panel opens first when needed), then
@@ -1888,18 +1910,18 @@ function findComment(items: Comment[], id: number): Comment | null {
 async function revealCommentFromRoute() {
   const raw = route.query.comment
   if (typeof raw !== 'string') return
-  const commentId = Number(raw)
   stripRevealQuery()
-  if (!Number.isInteger(commentId) || commentId < 1) return
-  const target = findComment(comments.value, commentId)
+  if (!raw) return
+  const target = findCommentByKey(comments.value, raw)
   if (target && target.anchorStart != null && target.anchorEnd != null && target.quote) panel.value = 'comments'
   for (let attempt = 0; attempt < 30; attempt++) {
     await nextTick()
     // The article itself also carries data-comment-id on its highlight decoration; prefer
     // the rendered comment card/reply so the flash lands on the comment.
-    const card = document.querySelector<HTMLElement>(
-      `.comment-module-card[data-comment-id="${commentId}"], .comment-reply[data-comment-id="${commentId}"]`,
-    )
+    const current = findCommentByKey(comments.value, raw)
+    const commentId = current?.id ?? (/^\d+$/.test(raw) ? Number(raw) : null)
+    const card = commentId == null ? null : document.querySelector<HTMLElement>(
+      `.comment-module-card[data-comment-id="${commentId}"], .comment-reply[data-comment-id="${commentId}"]`)
     if (card) {
       card.scrollIntoView({ behavior: 'smooth', block: 'center' })
       card.classList.add('comment-flash')
@@ -1969,7 +1991,8 @@ async function performSave(): Promise<void> {
         revision: page.value!.revision,
       }
       try {
-        const res = await api.put<{ revision: number; updatedAt: string }>(`/pages/${pageId.value}`, body)
+        const res = await api.put<{ revision: number; updatedAt: string }>(
+          `/pages/${encodeURIComponent(pageKey.value!)}`, body)
         page.value!.revision = res.revision
         page.value!.updatedAt = res.updatedAt
         baseTitle = body.title
@@ -2003,7 +2026,7 @@ async function performSave(): Promise<void> {
  */
 async function rebaseOntoLatest(): Promise<boolean> {
   try {
-    const data = await api.get<{ page: PageDetail }>(`/pages/${pageId.value}`)
+    const data = await api.get<{ page: PageDetail }>(`/pages/${encodeURIComponent(pageKey.value!)}`)
     const localContent = content.value
     const localTitle = title.value.trim()
     const merged = mergeArticle(baseContent, localContent, data.page.content)
@@ -2546,8 +2569,8 @@ async function toggleFavorite() {
   if (!page.value) return
   try {
     const res = page.value.favorite
-      ? await api.del<{ favorite: boolean }>(`/pages/${pageId.value}/favorite`)
-      : await api.put<{ favorite: boolean }>(`/pages/${pageId.value}/favorite`)
+      ? await api.del<{ favorite: boolean }>(`/pages/${encodeURIComponent(pageKey.value!)}/favorite`)
+      : await api.put<{ favorite: boolean }>(`/pages/${encodeURIComponent(pageKey.value!)}/favorite`)
     page.value.favorite = res.favorite
     toast(res.favorite ? '已收藏' : '已取消收藏')
   } catch (e) {
@@ -2683,8 +2706,10 @@ async function togglePageLike() {
   articleLikeBusy.value = true
   try {
     const res = page.value.likedByMe
-      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(`/pages/${pageId.value}/like`)
-      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(`/pages/${pageId.value}/like`)
+      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(
+          `/pages/${encodeURIComponent(pageKey.value!)}/like`)
+      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(
+          `/pages/${encodeURIComponent(pageKey.value!)}/like`)
     page.value.likeCount = res.likeCount
     page.value.likedByMe = res.likedByMe
     page.value.likers = res.likers
@@ -2724,9 +2749,9 @@ function beforeUnload(e: BeforeUnloadEvent) {
 function onPageHide() {
   if (collabMode.value) void editorRef.value?.flushCollab()
   else if (status.value === 'dirty' || status.value === 'error') void save()
-  const id = pageId.value
-  if (id == null) return
-  fetch(apiPath(`/pages/${id}/presence`), {
+  const key = pageKey.value
+  if (!key) return
+  fetch(apiPath(`/pages/${encodeURIComponent(key)}/presence`), {
     method: 'DELETE',
     credentials: 'include',
     keepalive: true,
@@ -2799,7 +2824,7 @@ onBeforeRouteLeave(async () => {
     <div class="page-main">
       <header class="page-header">
         <nav class="breadcrumb" aria-label="面包屑">
-          <RouterLink class="crumb" :to="{ name: 'space', params: { spaceId: page.spaceId } }">
+          <RouterLink class="crumb" :to="{ name: 'space', params: { spaceId: page.spacePublicId } }">
             <span class="crumb-space" aria-hidden="true">{{ page.spaceIcon }}</span>
             <span class="ellipsis">{{ page.spaceName }}</span>
           </RouterLink>
@@ -2982,7 +3007,7 @@ onBeforeRouteLeave(async () => {
           <p class="doc-meta tiny" :title="`${page.createdBy} 创建于 ${fullTime(page.createdAt)}`">
             {{ page.updatedBy }} 修改于 {{ relativeTime(page.updatedAt) }}
           </p>
-          <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="bodyCommentAnchors"
+        <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-key="page.spacePublicId" :page-key="page.publicId" :current-user-id="auth.user?.id" :comment-anchors="bodyCommentAnchors"
                        :page-id="page.id" :client-id="liveClientId" :collab-version="page.collabVersion" :title="title" :icon="icon"
                        @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection"
                        @image-comment="onImageComment" @comment-click="onCommentClick"
@@ -3028,11 +3053,11 @@ onBeforeRouteLeave(async () => {
               </div>
             </div>
           </div>
-          <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
+          <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" @mention-click="onMentionClick" />
         </article>
         </div>
-        <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
+        <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
                       :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
                       @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
                       @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
@@ -3044,13 +3069,13 @@ onBeforeRouteLeave(async () => {
         </div>
       </div>
     </div>
-    <HistoryPanel v-if="panel === 'history'" :page-id="page.id" :can-restore="canEdit" :save-pending="savePendingVersion"
+    <HistoryPanel v-if="panel === 'history'" :page-key="page.publicId" :can-restore="canEdit" :save-pending="savePendingVersion"
                   @close="panel = null" @restored="onRestored" @conflict="onVersionConflict" />
     <div v-show="pageScrollMetrics.visible" ref="pageScrollbar" class="page-scrollbar" :class="{ active: pageScrollbarActive }" aria-hidden="true"
          @pointerdown="onPageScrollbarPointerDown" @wheel="onPageScrollbarWheel">
       <div class="page-scrollbar-thumb" :style="{ top: `${pageScrollbarTop}px`, height: `${pageScrollMetrics.height}px` }" />
     </div>
-    <ImportDialog v-if="importOpen" :space-id="page.spaceId" :parent="{ id: page.id, title }" @close="importOpen = false" />
+    <ImportDialog v-if="importOpen" :space-key="page.spacePublicId" :parent="{ id: page.id, title }" @close="importOpen = false" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
          does not re-render the document editor. -->
     <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :editable="canEdit" @exit="closeBoard" />

@@ -15,13 +15,14 @@ interface ExportNode extends ExportPage {
   children: ExportNode[]
 }
 
-async function fetchTree(spaceId: number, pageId: number | null): Promise<ExportNode[]> {
-  const query = pageId == null ? '' : `?pageId=${pageId}`
-  const { pages } = await api.get<{ pages: ExportPage[] }>(`/spaces/${spaceId}/export${query}`)
+async function fetchTree(spaceKey: string, pageKey: string | null): Promise<ExportNode[]> {
+  const query = pageKey == null ? '' : `?pageKey=${encodeURIComponent(pageKey)}`
+  const { pages } = await api.get<{ pages: ExportPage[] }>(
+    `/spaces/${encodeURIComponent(spaceKey)}/export${query}`)
   const nodes = new Map<number, ExportNode>(pages.map((p) => [p.id, { ...p, children: [] }]))
   const roots: ExportNode[] = []
   for (const node of nodes.values()) {
-    const parent = node.parentId == null || node.id === pageId ? undefined : nodes.get(node.parentId)
+    const parent = node.parentId == null ? undefined : nodes.get(node.parentId)
     ;(parent ? parent.children : roots).push(node)
   }
   const sort = (list: ExportNode[]) => {
@@ -33,8 +34,8 @@ async function fetchTree(spaceId: number, pageId: number | null): Promise<Export
 }
 
 /** Exports one page as a .md file. Uploaded images are linked by absolute URL. */
-export async function exportPageMarkdown(spaceId: number, pageId: number) {
-  const [page] = await fetchTree(spaceId, pageId)
+export async function exportPageMarkdown(spaceKey: string, pageKey: string) {
+  const [page] = await fetchTree(spaceKey, pageKey)
   if (!page) throw new Error('页面不存在')
   const doc = htmlToDoc(page.content)
   await mapImages(doc, async (src) => (src.startsWith('/') ? new URL(src, location.origin).href : src))
@@ -42,8 +43,8 @@ export async function exportPageMarkdown(spaceId: number, pageId: number) {
 }
 
 /** Exports one page as a PDF. Rendering runs in the browser so Chinese fonts and styles survive. */
-export async function exportPagePdf(spaceId: number, pageId: number) {
-  const [page] = await fetchTree(spaceId, pageId)
+export async function exportPagePdf(spaceKey: string, pageKey: string) {
+  const [page] = await fetchTree(spaceKey, pageKey)
   if (!page) throw new Error('页面不存在')
   const { pdfFromHtml } = await import('./pdf')
   const blob = await pdfFromHtml(page.title, page.content)
@@ -51,8 +52,8 @@ export async function exportPagePdf(spaceId: number, pageId: number) {
 }
 
 /** Exports one page as an editable Word document. */
-export async function exportPageDocx(spaceId: number, pageId: number) {
-  const [page] = await fetchTree(spaceId, pageId)
+export async function exportPageDocx(spaceKey: string, pageKey: string) {
+  const [page] = await fetchTree(spaceKey, pageKey)
   if (!page) throw new Error('页面不存在')
   const { docxFromHtml } = await import('./docx')
   const blob = await docxFromHtml(page.title, page.content)
@@ -64,9 +65,9 @@ export async function exportPageDocx(spaceId: number, pageId: number) {
  * A page with subpages becomes "标题.md" plus a "标题/" folder, which is the layout the folder
  * import reads back. Uploaded images are bundled under assets/ and linked relatively.
  */
-export async function exportZip(spaceId: number, pageId: number | null, zipName: string,
+export async function exportZip(spaceKey: string, pageKey: string | null, zipName: string,
                                 onProgress: (text: string) => void): Promise<number> {
-  const roots = await fetchTree(spaceId, pageId)
+  const roots = await fetchTree(spaceKey, pageKey)
   if (!roots.length) throw new Error('没有可导出的页面')
   const zip: Zippable = {}
   const assets: Zippable = {}

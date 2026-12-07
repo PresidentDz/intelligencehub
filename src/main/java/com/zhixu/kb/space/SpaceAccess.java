@@ -2,6 +2,7 @@ package com.zhixu.kb.space;
 
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
+import com.zhixu.kb.common.PublicId;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -15,6 +16,8 @@ import java.util.List;
 public class SpaceAccess {
     public enum Role { reader, editor, admin }
 
+    public record SpaceRef(int id, String publicId) {}
+
     /** SQL predicate over alias {@code s}; bind {@link #params(User)} after it. */
     public static final String VISIBLE = "(?=1 OR s.visibility='public' OR EXISTS(SELECT 1 FROM space_members m WHERE m.space_id=s.id AND m.user_id=?))";
 
@@ -26,6 +29,29 @@ public class SpaceAccess {
 
     public static Object[] params(User user) {
         return new Object[]{user.isAdmin() ? 1 : 0, user.id()};
+    }
+
+    /** Resolves a public key or a legacy numeric id. */
+    public SpaceRef refByKey(String key) {
+        if (PublicId.isNumeric(key)) {
+            List<SpaceRef> rows = jdbc.query("SELECT id,public_id FROM spaces WHERE id=?",
+                    (rs, n) -> new SpaceRef(rs.getInt("id"), rs.getString("public_id")),
+                    Integer.parseInt(key));
+            if (rows.isEmpty()) throw ApiException.notFound("知识空间不存在");
+            return rows.get(0);
+        }
+        List<SpaceRef> rows = jdbc.query("SELECT id,public_id FROM spaces WHERE public_id=?",
+                (rs, n) -> new SpaceRef(rs.getInt("id"), rs.getString("public_id")), key);
+        if (rows.isEmpty()) throw ApiException.notFound("知识空间不存在");
+        return rows.get(0);
+    }
+
+    public int idByKey(String key) {
+        return refByKey(key).id();
+    }
+
+    public String publicId(int spaceId) {
+        return jdbc.queryForObject("SELECT public_id FROM spaces WHERE id=?", String.class, spaceId);
     }
 
     /** Returns null when the user cannot see the space. Throws 404 if the space does not exist. */

@@ -25,7 +25,7 @@ async function load() {
 
 async function restore(item: TrashItem) {
   try {
-    await api.post('/pages/' + item.id + '/restore')
+    await api.post('/pages/' + encodeURIComponent(item.publicId) + '/restore')
     toast('已恢复「' + (item.title || '无标题') + '」')
     await load()
   } catch (e) {
@@ -36,7 +36,7 @@ async function restore(item: TrashItem) {
 async function purge(item: TrashItem) {
   if (!confirm('彻底删除「' + (item.title || '无标题') + '」？此操作不可恢复。')) return
   try {
-    await api.del('/pages/' + item.id + '/purge')
+    await api.del('/pages/' + encodeURIComponent(item.publicId) + '/purge')
     toast('已彻底删除')
     await load()
   } catch (e) {

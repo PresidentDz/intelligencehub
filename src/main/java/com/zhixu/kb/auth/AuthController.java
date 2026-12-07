@@ -2,6 +2,7 @@ package com.zhixu.kb.auth;
 
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
+import com.zhixu.kb.common.PublicId;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -70,11 +71,21 @@ public class AuthController {
      */
     @GetMapping("/users")
     Map<String, Object> directory(@RequestParam(defaultValue = "") String q,
-                                  @RequestParam(required = false) Integer spaceId) {
+                                  @RequestParam(required = false) String spaceKey,
+                                  @RequestParam(required = false) String spaceId) {
         String like = Input.like(q.trim());
         String match = " AND (u.username LIKE ?" + Input.ESCAPE + " OR u.name LIKE ?" + Input.ESCAPE + ")";
+        String key = spaceKey != null ? spaceKey : spaceId;
+        Integer spacePk = null;
+        if (key != null && !key.isBlank()) {
+            spacePk = PublicId.isNumeric(key)
+                    ? Integer.parseInt(key)
+                    : jdbc.query("SELECT id FROM spaces WHERE public_id=?",
+                            rs -> rs.next() ? rs.getInt(1) : null, key);
+            if (spacePk == null) throw ApiException.notFound("知识空间不存在");
+        }
         List<Map<String, Object>> users;
-        if (spaceId == null) {
+        if (spacePk == null) {
             users = jdbc.queryForList(
                     "SELECT u.id,u.username,u.name,u.department FROM users u WHERE u.active=1" + match + " ORDER BY u.name LIMIT 20",
                     like, like);
@@ -84,7 +95,7 @@ public class AuthController {
                             " LEFT JOIN space_members m ON m.space_id=s.id AND m.user_id=u.id WHERE u.active=1" +
                             " AND (u.role='admin' OR s.visibility='public' OR m.user_id IS NOT NULL)" + match +
                             " ORDER BY u.name LIMIT 20",
-                    spaceId, like, like);
+                    spacePk, like, like);
         }
         return Map.of("users", users);
     }

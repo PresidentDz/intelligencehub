@@ -7,7 +7,7 @@ import Modal from './Modal.vue'
 const SPACE_ICONS = ['📘', '📗', '📙', '📕', '🎨', '🛠️', '🧪', '📊', '🚀', '🏢', '💼', '🧭']
 
 const props = defineProps<{ space?: Space }>()
-const emit = defineEmits<{ close: []; saved: [id: number] }>()
+const emit = defineEmits<{ close: []; saved: [space: Space] }>()
 const form = reactive({
   name: props.space?.name ?? '',
   description: props.space?.description ?? '',
@@ -22,9 +22,9 @@ async function submit() {
   error.value = ''
   try {
     const data = props.space
-      ? await api.put<{ space: Space }>(`/spaces/${props.space.id}`, form)
+      ? await api.put<{ space: Space }>(`/spaces/${encodeURIComponent(props.space.publicId)}`, form)
       : await api.post<{ space: Space }>('/spaces', form)
-    emit('saved', data.space.id)
+    emit('saved', data.space)
   } catch (e) {
     error.value = errorMessage(e)
   } finally {
