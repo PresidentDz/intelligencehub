@@ -10,7 +10,7 @@
  * the database before it answers, so the board survives a reload.
  */
 
-import { computed, reactive, ref } from 'vue'
+import { computed, isReactive, reactive, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { ApiError, api, errorMessage } from '../api'
 import { nodeFromServer, type BoardNode } from '../board/boardModel'
@@ -71,6 +71,24 @@ function newClientId(): string {
   return `board-${Math.random().toString(36).slice(2, 10)}`
 }
 
+/** A new, empty document of a board. */
+function createBoardDoc(boardId: number): BoardDoc {
+  return {
+    id: boardId,
+    title: '',
+    opSeq: 0,
+    nodes: new Map(),
+    serverIds: new Map(),
+    loaded: false,
+    loading: false,
+    error: null,
+    pending: [],
+    sending: false,
+    flushTimer: undefined,
+    clientId: newClientId(),
+  }
+}
+
 export const useBoardStore = defineStore('board', () => {
   const docs = reactive(new Map<number, BoardDoc>())
   /** The board that is currently open in the full screen editor. */
@@ -83,23 +101,19 @@ export const useBoardStore = defineStore('board', () => {
   const saveError = ref<string | null>(null)
 
   function ensureDoc(boardId: number): BoardDoc {
-    let doc = docs.get(boardId)
-    if (!doc) {
-      doc = {
-        id: boardId,
-        title: '',
-        opSeq: 0,
-        nodes: new Map(),
-        serverIds: new Map(),
-        loaded: false,
-        loading: false,
-        error: null,
-        pending: [],
-        sending: false,
-        flushTimer: undefined,
-        clientId: newClientId(),
-      }
-      docs.set(boardId, doc)
+    const existing = docs.get(boardId)
+    if (existing) return existing
+    docs.set(boardId, createBoardDoc(boardId))
+    // `docs` is a reactive map: reading the document back hands out the reactive proxy
+    // of it. The raw object must never leave this function - a write to the raw object
+    // bypasses the proxy, and then no view that reads the document is ever notified.
+    // The document preview in the page was empty because of exactly that: the first
+    // load wrote into the raw document, so the preview never saw the canvas objects.
+    const doc = docs.get(boardId)!
+    if (import.meta.env.DEV && !isReactive(doc)) {
+      // A document that is not reactive fails silently: the data arrives, but no view
+      // that reads it is ever updated. A loud error beats an empty preview.
+      throw new Error(`画板 ${boardId} 的文档没有经过响应式代理`)
     }
     return doc
   }
