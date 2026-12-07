@@ -105,6 +105,12 @@ const activeComment = ref<{
   highlight?: boolean
 } | null>(null)
 const activeDraftAnchor = ref<TextAnchor | null>(null)
+/**
+ * The draft composer this tab is writing. Unlike activeDraftAnchor (which follows the
+ * highlighted card in the rail), this is kept until the draft is submitted, removed or the
+ * panel closes, so focusing the composer never clears the "commenting" presence.
+ */
+const composingAnchor = ref<TextAnchor | null>(null)
 const activeDraftMarkId = computed(() => {
   if (!activeDraftAnchor.value) return null
   const index = draftCommentAnchors.value.findIndex((anchor) =>
@@ -376,7 +382,7 @@ function commentCursorForAnchor(anchor: TextAnchor): CursorPosition | null {
 
 /** Announce (or clear) the quoted range when the composer opens, closes or the body moves. */
 function updateCommentPresence() {
-  const anchor = activeDraftAnchor.value
+  const anchor = composingAnchor.value
   const next = anchor ? commentCursorForAnchor(anchor) : null
   const changed = cursorKey(next) !== cursorKey(currentCommentCursor)
   currentCommentCursor = next
@@ -389,9 +395,9 @@ function scheduleCommentPresence() {
   commentPresenceTimer = setTimeout(updateCommentPresence, 200)
 }
 
-watch(activeDraftAnchor, () => { void nextTick().then(updateCommentPresence) }, { immediate: true })
+watch(composingAnchor, () => { void nextTick().then(updateCommentPresence) }, { immediate: true })
 watch(content, () => {
-  if (activeDraftAnchor.value) scheduleCommentPresence()
+  if (composingAnchor.value) scheduleCommentPresence()
 })
 
 /**
@@ -503,7 +509,7 @@ function onVisibilityChange() {
     void syncFromServer(true)
     // The cursor was cleared when the tab went to the background; announce it again.
     if (document.activeElement === titleRef.value) emitTitleCursor()
-    if (activeDraftAnchor.value) void nextTick().then(updateCommentPresence)
+    if (composingAnchor.value) void nextTick().then(updateCommentPresence)
     return
   }
   if (status.value === 'dirty' || status.value === 'error') void save()
@@ -1632,6 +1638,7 @@ function refreshDraftCommentAnchors() {
 function onCommentSelection(anchor: TextAnchor) {
   activeComment.value = null
   activeDraftAnchor.value = { ...anchor }
+  composingAnchor.value = { ...anchor }
   rememberDraftComment(anchor)
   selectionAnchor.value = anchor
   panel.value = 'comments'
@@ -1684,7 +1691,6 @@ function onCommentCardActivate(commentId: number, highlight = true) {
 
 function onDeactivateComment() {
   activeComment.value = null
-  activeDraftAnchor.value = null
 }
 
 function commentAnchorTop(anchor: TextAnchor): number | null {
@@ -1711,6 +1717,7 @@ function onAnchorCreated(anchor: TextAnchor) {
   if (sameTextAnchor(selectionAnchor.value, anchor)) {
     activeComment.value = null
     activeDraftAnchor.value = null
+    composingAnchor.value = null
     selectionAnchor.value = null
     selectionTop.value = null
   }
@@ -1798,11 +1805,22 @@ function onDraftsChanged(anchors: TextAnchor[]) {
     && !draftCommentAnchors.value.some((anchor) => sameTextAnchor(anchor, activeDraftAnchor.value))) {
     activeDraftAnchor.value = null
   }
+  if (composingAnchor.value
+    && !draftCommentAnchors.value.some((anchor) => sameTextAnchor(anchor, composingAnchor.value))) {
+    composingAnchor.value = null
+  }
   scheduleTitleVisuals()
 }
 
 function onActiveDraftChanged(anchor: TextAnchor | null) {
-  activeDraftAnchor.value = anchor ? { ...anchor } : null
+  if (anchor) {
+    activeDraftAnchor.value = { ...anchor }
+    composingAnchor.value = { ...anchor }
+  } else {
+    // The rail may clear its active card when a published comment is selected; the draft
+    // composer is still open, so its presence stays until the draft itself disappears.
+    activeDraftAnchor.value = null
+  }
 }
 
 function selectCommentAnchor(anchor: TextAnchor) {
@@ -1814,6 +1832,7 @@ function closeComments() {
   panel.value = null
   activeComment.value = null
   activeDraftAnchor.value = null
+  composingAnchor.value = null
   selectionAnchor.value = null
   selectionTop.value = null
   void nextTick(() => {
@@ -2850,6 +2869,11 @@ async function togglePageLike() {
 
 async function onRestored() {
   panel.value = null
+  activeComment.value = null
+  activeDraftAnchor.value = null
+  composingAnchor.value = null
+  selectionAnchor.value = null
+  selectionTop.value = null
   await load()
   // Restoring bumps the server-side collaboration version, so the editor must remount.
   editorKey.value++

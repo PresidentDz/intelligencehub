@@ -210,24 +210,26 @@ async function pinSpace(space: { id: number }) {
           <button class="icon-btn" title="新建知识空间" @click="createOpen = true">＋</button>
         </div>
         <template v-for="s in spaces.list" :key="s.id">
-          <div class="space-entry">
-            <RouterLink :to="{ name: 'space', params: { spaceId: s.publicId } }" class="nav-item space-item"
-                        :class="{ active: s.id === spaceId, 'space-drop-target': spaceDropOverId === s.id }" :aria-expanded="expandedSpaceId === s.id"
-                        @dragover="onSpaceDragOver(s, $event)" @dragleave="onSpaceDragLeave(s.id, $event)" @drop="onSpaceDrop(s.id, $event)"
-                        @click.prevent="toggleSpace(s)">
-              <span class="space-icon">{{ s.icon }}</span><span class="ellipsis">{{ s.name }}</span>
-              <AppIcon v-if="s.visibility === 'private'" class="lock" name="lock" :size="13" title="仅成员可见" />
-            </RouterLink>
-            <span class="space-actions">
-              <button class="icon-btn" title="添加到快捷方式" aria-label="添加到快捷方式" @click="pinSpace(s)">
-                <svg class="app-icon" width="14" height="14" viewBox="0 0 20 20" fill-rule="evenodd" aria-hidden="true">
-                  <path d="M10 2.2c-3 0-5.4 2.4-5.4 5.4 0 4 5.4 9.2 5.4 9.2s5.4-5.2 5.4-9.2c0-3-2.4-5.4-5.4-5.4Z" />
-                  <path d="M10 6.2a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z" />
-                </svg>
-              </button>
-            </span>
+          <div class="space-group">
+            <div class="space-entry">
+              <RouterLink :to="{ name: 'space', params: { spaceId: s.publicId } }" class="nav-item space-item"
+                          :class="{ active: s.id === spaceId, 'space-drop-target': spaceDropOverId === s.id }" :aria-expanded="expandedSpaceId === s.id"
+                          @dragover="onSpaceDragOver(s, $event)" @dragleave="onSpaceDragLeave(s.id, $event)" @drop="onSpaceDrop(s.id, $event)"
+                          @click.prevent="toggleSpace(s)">
+                <span class="space-icon">{{ s.icon }}</span><span class="ellipsis">{{ s.name }}</span>
+                <AppIcon v-if="s.visibility === 'private'" class="lock" name="lock" :size="13" title="仅成员可见" />
+              </RouterLink>
+              <span class="space-actions">
+                <button class="icon-btn" title="添加到快捷方式" aria-label="添加到快捷方式" @click="pinSpace(s)">
+                  <svg class="app-icon" width="14" height="14" viewBox="0 0 20 20" fill-rule="evenodd" aria-hidden="true">
+                    <path d="M10 2.2c-3 0-5.4 2.4-5.4 5.4 0 4 5.4 9.2 5.4 9.2s5.4-5.2 5.4-9.2c0-3-2.4-5.4-5.4-5.4Z" />
+                    <path d="M10 6.2a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z" />
+                  </svg>
+                </button>
+              </span>
+            </div>
+            <PageTree v-if="expandedSpaceId === s.id && currentSpace" :space="currentSpace" />
           </div>
-          <PageTree v-if="expandedSpaceId === s.id && currentSpace" :space="currentSpace" />
         </template>
         <p v-if="!spaces.list.length" class="muted tiny pad">还没有可访问的空间</p>
       </div>
