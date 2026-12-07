@@ -73,6 +73,7 @@ const flashRect = ref<{ top: number; left: number; width: number; height: number
 const flashTick = ref(0)
 let scrollFrame = 0
 let scrollbarFrame = 0
+let pageScrollAnimationFrame = 0
 let scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined
 let scrollbarObserver: ResizeObserver | undefined
 type ScrollbarDrag =
@@ -2023,7 +2024,45 @@ function updatePageScrollbar() {
   pageScrollMetrics.value = { visible: true, top, height }
 }
 
+const PAGE_SCROLL_MIN_MS = 620
+const PAGE_SCROLL_MAX_MS = 900
+
+function easePageScroll(progress: number): number {
+  return progress < 0.5
+    ? 4 * progress ** 3
+    : 1 - (-2 * progress + 2) ** 3 / 2
+}
+
+function cancelPageScrollAnimation(): void {
+  if (!pageScrollAnimationFrame) return
+  cancelAnimationFrame(pageScrollAnimationFrame)
+  pageScrollAnimationFrame = 0
+}
+
+/** Eased page scroll used when a comment is selected, so the rail glides into place. */
+function animatePageScroll(scroll: HTMLElement, top: number): void {
+  cancelPageScrollAnimation()
+  const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+  const from = scroll.scrollTop
+  const to = Math.max(0, Math.min(maxScroll, top))
+  const distance = to - from
+  if (Math.abs(distance) < 0.5) return
+  const duration = Math.min(
+    PAGE_SCROLL_MAX_MS,
+    Math.max(PAGE_SCROLL_MIN_MS, 520 + Math.abs(distance) * 0.55),
+  )
+  const started = performance.now()
+  const step = (now: number): void => {
+    const progress = Math.min(1, (now - started) / duration)
+    const eased = easePageScroll(progress)
+    scroll.scrollTop = progress >= 1 ? to : from + distance * eased
+    pageScrollAnimationFrame = progress >= 1 ? 0 : requestAnimationFrame(step)
+  }
+  pageScrollAnimationFrame = requestAnimationFrame(step)
+}
+
 function setPageScroll(scroll: HTMLElement, top: number): void {
+  cancelPageScrollAnimation()
   const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
   const next = Math.max(0, Math.min(maxScroll, top))
   if (Math.abs(scroll.scrollTop - next) >= 0.01) scroll.scrollTop = next
@@ -2083,9 +2122,14 @@ async function onCommentAlignActive(
     const anchorTop = commentAnchorTop(anchor)
     if (anchorTop == null) return
     const box = scroll.getBoundingClientRect()
+    const cardTarget = activeCommentCardScrollTop(scroll, viewportTop)
+    if (cardTarget != null) {
+      animatePageScroll(scroll, cardTarget)
+      schedulePageScrollbarUpdate()
+      return
+    }
     if (isLast) {
-      setPageScroll(scroll, scroll.scrollHeight - scroll.clientHeight)
-      revealActiveCommentCard(scroll)
+      animatePageScroll(scroll, scroll.scrollHeight - scroll.clientHeight)
       schedulePageScrollbarUpdate()
       return
     }
@@ -2095,35 +2139,51 @@ async function onCommentAlignActive(
         ? box.top + scroll.clientHeight * 0.35
         : Math.max(box.top + 32, Math.min(box.bottom - 120, viewportTop)),
     )
-    setPageScroll(scroll, scroll.scrollTop + anchorTop - preferred)
-    revealActiveCommentCard(scroll)
+    animatePageScroll(scroll, scroll.scrollTop + anchorTop - preferred)
     schedulePageScrollbarUpdate()
   })
 }
 
-function revealActiveCommentCard(scroll: HTMLElement, center = true): void {
+/**
+ * Final scrollTop that centers the active comment card under the sticky rail header.
+ * Card and rail positions are converted to content coordinates first, then the sticky
+ * header position is predicted per scroll candidate, so the whole move can be animated
+ * in one pass instead of snapping to the anchor and then snapping again.
+ */
+function activeCommentCardScrollTop(
+  scroll: HTMLElement,
+  cardViewportTop?: number | null,
+): number | null {
   const card = scroll.querySelector<HTMLElement>(
     '.page-comment-rail .comment-module-card.comment-active, ' +
     '.page-comment-rail .comment-draft-form.active',
   )
-  if (!card) return
+  if (!card) return null
   const box = scroll.getBoundingClientRect()
   const head = scroll.querySelector<HTMLElement>('.page-comment-rail .comment-module-head')
-  // The header sticks below the page header. When revealing the final card, the rail may
-  // first be entirely above the viewport, so its current bottom is not the sticky boundary
-  // the card will sit under once the page scrolls back. Reserve the header's actual height.
-  const headBottom = head
-    ? Math.max(box.top + head.offsetHeight, head.getBoundingClientRect().bottom)
-    : box.top
-  const top = Math.max(box.top + 16, headBottom) + 12
-  const bottom = box.bottom - 16
+  const rail = scroll.querySelector<HTMLElement>('.page-comment-rail')
+  const headHeight = head?.offsetHeight ?? 0
+  const railTop = rail ? rail.getBoundingClientRect().top - box.top + scroll.scrollTop : 0
   const rect = card.getBoundingClientRect()
-  const available = Math.max(0, bottom - top)
-  const target = center && rect.height <= available
-    ? top + (available - rect.height) / 2
-    : top
-  const delta = rect.top - target
-  if (Math.abs(delta) >= 0.5) setPageScroll(scroll, scroll.scrollTop + delta)
+  const cardTop = cardViewportTop != null
+    ? cardViewportTop - box.top + scroll.scrollTop
+    : rect.top - box.top + scroll.scrollTop
+  let target = scroll.scrollTop
+  for (let pass = 0; pass < 3; pass++) {
+    // The header sticks to the top of the page viewport once the rail scrolls past it.
+    const headBottom = Math.max(
+      box.top + headHeight,
+      box.top + railTop + headHeight - target,
+    )
+    const top = Math.max(box.top + 16, headBottom) + 12
+    const bottom = box.bottom - 16
+    const available = Math.max(0, bottom - top)
+    const targetViewportTop = rect.height <= available
+      ? top + (available - rect.height) / 2
+      : top
+    target = cardTop + box.top - targetViewportTop
+  }
+  return target
 }
 
 function onCommentLayoutChanged(): void {
@@ -2169,6 +2229,7 @@ function onPageScrollbarPointerUp() {
 
 function onPageScrollbarPointerDown(event: PointerEvent) {
   if (event.button !== 0) return
+  cancelPageScrollAnimation()
   const scroll = scrollRef.value
   const track = pageScrollbar.value
   if (!scroll || !track || !pageScrollMetrics.value.visible) return
@@ -2208,6 +2269,7 @@ function onPageScrollbarPointerDown(event: PointerEvent) {
 }
 
 function onPageScrollbarWheel(event: WheelEvent) {
+  cancelPageScrollAnimation()
   const scroll = scrollRef.value
   if (!scroll || event.ctrlKey) return
   showPageScrollbar()
@@ -2217,6 +2279,7 @@ function onPageScrollbarWheel(event: WheelEvent) {
 }
 
 function onPageWheel(event: WheelEvent) {
+  cancelPageScrollAnimation()
   if (event.ctrlKey || !commentScrollGeometry()) return
   const delta = wheelDeltaPixels(event)
   if (!delta) return
@@ -2585,6 +2648,7 @@ onBeforeUnmount(() => {
   onPageScrollbarPointerUp()
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
   if (scrollbarFrame) cancelAnimationFrame(scrollbarFrame)
+  cancelPageScrollAnimation()
   if (cursorFrame) cancelAnimationFrame(cursorFrame)
   if (titleVisualFrame) cancelAnimationFrame(titleVisualFrame)
   titleMirrorEl?.remove()
@@ -2730,7 +2794,8 @@ onBeforeRouteLeave(async () => {
 
       <div class="page-body">
         <TocPanel :headings="headings" :active-index="activeHeading" @jump="jumpToHeading" />
-        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll" @wheel="onPageWheel">
+        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll" @wheel="onPageWheel"
+             @pointerdown="cancelPageScrollAnimation">
         <div v-if="flashRect" :key="flashTick" class="toc-flash-overlay"
              :style="{ top: flashRect.top + 'px', left: flashRect.left + 'px', width: flashRect.width + 'px', height: flashRect.height + 'px' }" />
         <button v-if="titleCommentBubble" class="title-comment-bubble" type="button"
