@@ -279,16 +279,62 @@ function resolveAnchor(doc: Parameters<typeof DecorationSet.create>[0], anchor: 
   if (anchor.start >= 1 && anchor.end > anchor.start && anchor.end <= doc.content.size &&
       doc.textBetween(anchor.start, anchor.end, '\n', '\n') === anchor.quote) return anchor
 
-  const matches: TextAnchor[] = []
+  if (!anchor.quote) return null
+
+  const blocks: { start: number; text: string }[] = []
   doc.descendants((node, pos) => {
-    if (!node.isTextblock || !anchor.quote) return
-    const text = node.textBetween(0, node.content.size, '\n', '\n')
-    let index = text.indexOf(anchor.quote)
-    while (index >= 0) {
-      matches.push({ start: pos + 1 + index, end: pos + 1 + index + anchor.quote.length, quote: anchor.quote })
-      index = text.indexOf(anchor.quote, index + 1)
-    }
+    if (!node.isTextblock) return
+    blocks.push({ start: pos + 1, text: node.textBetween(0, node.content.size, '\n', '\n') })
   })
+  const matches: TextAnchor[] = []
+  for (const block of blocks) {
+    let index = block.text.indexOf(anchor.quote)
+    while (index >= 0) {
+      matches.push({
+        start: block.start + index,
+        end: block.start + index + anchor.quote.length,
+        quote: anchor.quote,
+      })
+      index = block.text.indexOf(anchor.quote, index + 1)
+    }
+  }
+  if (!matches.length && anchor.quote.includes('\n') && blocks.length) {
+    const offsets: number[] = []
+    let flat = ''
+    for (const block of blocks) {
+      offsets.push(flat.length)
+      flat += `${block.text}\n`
+    }
+    const blockAt = (index: number): number => {
+      let low = 0
+      let high = blocks.length - 1
+      let found = 0
+      while (low <= high) {
+        const middle = (low + high) >> 1
+        if (offsets[middle] <= index) {
+          found = middle
+          low = middle + 1
+        } else {
+          high = middle - 1
+        }
+      }
+      return found
+    }
+    let index = flat.indexOf(anchor.quote)
+    while (index >= 0) {
+      const first = blockAt(index)
+      const last = blockAt(index + anchor.quote.length - 1)
+      const start = blocks[first].start + index - offsets[first]
+      const end = index + anchor.quote.length - 1 < offsets[last] + blocks[last].text.length
+        ? blocks[last].start + index + anchor.quote.length - 1 - offsets[last] + 1
+        : blocks[last].start + blocks[last].text.length
+      if (start >= 1 && end > start && end <= doc.content.size &&
+          doc.textBetween(start, end, '\n', '\n') === anchor.quote) {
+        matches.push({ start, end, quote: anchor.quote })
+      }
+      index = flat.indexOf(anchor.quote, index + 1)
+    }
+  }
   return matches.sort((a, b) => Math.abs(a.start - anchor.start) - Math.abs(b.start - anchor.start))[0] ?? null
 }
 

@@ -477,6 +477,8 @@ function observeLayout() {
   if (!body) return
   layoutObserver ??= new ResizeObserver(() => schedulePositionUpdate())
   const next = new Set<Element>(body.querySelectorAll('.comment-module-card, .comment-anchor-form'))
+  const editorBody = scrollContainer?.querySelector('.doc-body')
+  if (editorBody) next.add(editorBody)
   for (const element of observedLayouts) {
     if (!next.has(element)) {
       layoutObserver.unobserve(element)
