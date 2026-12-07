@@ -157,6 +157,9 @@ public class PageService {
     @Transactional
     public Map<String, Object> save(int pageId, String title, String icon, String content, int baseRevision, User user) {
         PageRef page = require(pageId, user, Role.editor);
+        String[] meta = resolveMeta(pageId, title, icon);
+        title = meta[0];
+        icon = meta[1];
         String html = HtmlSanitizer.clean(content);
         // Only read the previous body when this save could actually add a mention.
         String previous = html.contains("data-mention-id")
@@ -174,6 +177,8 @@ public class PageService {
         // what was stored. The controller strips it for ordinary editor autosaves.
         Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
         result.put("content", html);
+        result.put("title", title);
+        result.put("icon", icon);
         return result;
     }
 
@@ -187,6 +192,9 @@ public class PageService {
     public Map<String, Object> saveCollabSnapshot(int pageId, String title, String icon, String content,
                                                   long collabVersion, long expectedVersion, User user) {
         PageRef page = require(pageId, user, Role.editor);
+        String[] meta = resolveMeta(pageId, title, icon);
+        title = meta[0];
+        icon = meta[1];
         String html = HtmlSanitizer.clean(content);
         String previous = html.contains("data-mention-id")
                 ? jdbc.queryForObject("SELECT content FROM pages WHERE id=?", String.class, pageId)
@@ -199,6 +207,8 @@ public class PageService {
         notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
         Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
         result.put("content", html);
+        result.put("title", title);
+        result.put("icon", icon);
         return result;
     }
 
@@ -209,13 +219,32 @@ public class PageService {
     @Transactional
     public Map<String, Object> saveCollabMeta(int pageId, String title, String icon, User user) {
         require(pageId, user, Role.editor);
+        String[] meta = resolveMeta(pageId, title, icon);
+        title = meta[0];
+        icon = meta[1];
         jdbc.update("UPDATE pages SET title=?,icon=?,revision=revision+1,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 title, icon, user.id(), pageId);
         Map<String, Object> current = jdbc.queryForMap(
                 "SELECT content,collab_version FROM pages WHERE id=?", pageId);
         recordVersion(pageId, title, (String) current.get("content"), user.id(),
                 ((Number) current.get("collab_version")).longValue());
-        return new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
+        Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
+        result.put("title", title);
+        result.put("icon", icon);
+        return result;
+    }
+
+    /**
+     * Partial updates may omit title/icon. A missing field keeps the stored value; an explicit
+     * empty string still clears it, because the editor lets users remove a page title.
+     */
+    private String[] resolveMeta(int pageId, String title, String icon) {
+        if (title != null && icon != null) return new String[]{title, icon};
+        Map<String, Object> current = jdbc.queryForMap("SELECT title,icon FROM pages WHERE id=?", pageId);
+        return new String[]{
+                title != null ? title : (String) current.get("title"),
+                icon != null ? icon : (String) current.get("icon")
+        };
     }
 
     /**
