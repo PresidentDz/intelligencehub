@@ -97,6 +97,8 @@ const activeComment = ref<{
   id: number
   request: number
   preserve?: 'card' | 'anchor'
+  /** Article anchors only turn yellow when the quote in the comment box is clicked. */
+  highlight?: boolean
 } | null>(null)
 const activeDraftAnchor = ref<TextAnchor | null>(null)
 const activeDraftMarkId = computed(() => {
@@ -107,8 +109,9 @@ const activeDraftMarkId = computed(() => {
 })
 const bodyCommentAnchors = computed(() => {
   const activeId = activeComment.value?.id ?? activeDraftMarkId.value
+  const highlight = activeComment.value?.highlight !== false
   return [...commentAnchors.value, ...draftCommentMarks.value]
-    .map((anchor) => anchor.id === activeId ? { ...anchor, active: true } : anchor)
+    .map((anchor) => anchor.id === activeId && highlight ? { ...anchor, active: true } : anchor)
 })
 let commentFocusRequest = 0
 const hasFullTextComments = computed(() => comments.value.some((comment) =>
@@ -787,7 +790,7 @@ function updateTitleCommentRects() {
           start: comment.anchorStart,
           end: comment.anchorEnd,
           quote: comment.quote,
-          active: activeComment.value?.id === comment.id,
+          active: activeComment.value?.id === comment.id && activeComment.value?.highlight !== false,
         }]
       : []),
     ...draftCommentAnchors.value.flatMap((anchor, index) => anchorScope(anchor) === 'title'
@@ -1439,6 +1442,7 @@ function onCommentClick(commentId: number) {
     id: commentId,
     request: ++commentFocusRequest,
     preserve: 'anchor',
+    highlight: false,
   }
   activeDraftAnchor.value = null
   selectionAnchor.value = null
@@ -1446,7 +1450,7 @@ function onCommentClick(commentId: number) {
   panel.value = 'comments'
 }
 
-function onCommentCardActivate(commentId: number) {
+function onCommentCardActivate(commentId: number, highlight = true) {
   if (commentId < 0) {
     const draft = draftCommentAnchors.value[-commentId - 1]
     if (draft) onCommentSelection(draft)
@@ -1458,6 +1462,7 @@ function onCommentCardActivate(commentId: number) {
     id: commentId,
     request: ++commentFocusRequest,
     preserve: 'card',
+    highlight,
   }
   activeDraftAnchor.value = null
   selectionAnchor.value = null
@@ -2815,11 +2820,16 @@ onBeforeRouteLeave(async () => {
                 </span>
               </Transition>
             </div>
-            <div v-if="pageLikers.length" class="article-like-avatars" aria-label="点赞成员">
-              <span v-for="(liker, index) in pageLikers" :key="liker.id" class="avatar article-like-avatar"
-                    :style="{ animationDelay: `${Math.min(index, 6) * 35}ms` }"
-                    :title="`${liker.name} 点赞了`">{{ liker.name.slice(0, 1) }}</span>
-              <span v-if="page.likeCount > pageLikers.length" class="article-like-more">+{{ page.likeCount - pageLikers.length }}</span>
+            <div v-if="pageLikers.length" class="article-likers" aria-label="已点赞成员">
+              <span class="article-likers-label">已点赞 {{ page.likeCount }} 人</span>
+              <div class="article-likers-list">
+                <span v-for="(liker, index) in pageLikers" :key="liker.id" class="article-liker"
+                      :style="{ animationDelay: `${Math.min(index, 8) * 30}ms` }"
+                      :title="`${liker.name} 点赞了`">
+                  <span class="avatar article-liker-avatar">{{ liker.name.slice(0, 1) }}</span>
+                  <span class="article-liker-name">{{ liker.name }}</span>
+                </span>
+              </div>
             </div>
           </div>
           <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"

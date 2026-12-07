@@ -672,7 +672,7 @@ public class PageController {
     private List<Map<String, Object>> pageLikers(int pageId) {
         return jdbc.queryForList(
                 "SELECT u.id,u.name,u.username FROM page_likes pl JOIN users u ON u.id=pl.user_id" +
-                        " WHERE pl.page_id=? ORDER BY pl.created_at DESC,u.id LIMIT 5",
+                        " WHERE pl.page_id=? ORDER BY pl.created_at DESC,u.id",
                 pageId);
     }
 

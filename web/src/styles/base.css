@@ -544,7 +544,7 @@ button.nav-item { width: 100%; border: 0; background: transparent; text-align: l
 .doc-title-wrap { position: relative; }
 .doc-title-wrap .doc-title-input { position: relative; z-index: 1; background: transparent; }
 .title-comment-highlights { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
-.title-comment-highlight { position: absolute; border-radius: 2px; background: rgba(255, 214, 10, 0.28); box-shadow: inset 0 -2px 0 rgba(224, 151, 0, 0.7); }
+.title-comment-highlight { position: absolute; border-radius: 2px; background: transparent; box-shadow: inset 0 -2px 0 rgba(224, 151, 0, 0.7); }
 .title-comment-highlight.title-comment-highlight-active { background: rgba(255, 199, 0, 0.42); box-shadow: inset 0 -2px 0 rgba(214, 143, 0, 0.9); }
 .title-comment-bubble { position: absolute; z-index: 40; height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: #fff; box-shadow: var(--shadow); color: var(--text); font-size: 13px; white-space: nowrap; }
 .title-comment-bubble:hover { border-color: var(--primary); color: var(--primary); }
