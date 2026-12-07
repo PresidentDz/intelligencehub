@@ -76,6 +76,8 @@ interface CollabPayload {
   reset?: boolean
 }
 
+type TableStickyMode = 'none' | 'row' | 'column' | 'both'
+
 /**
  * Operational Transformation over ProseMirror steps. Each tab applies its own edits
  * immediately, sends the resulting steps, and rebases any unconfirmed steps when the server
@@ -275,6 +277,7 @@ const CollabBridge = Extension.create({
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
 const editorRoot = ref<HTMLElement>()
 const imageAction = ref<{ anchor: TextAnchor; top: number; left: number } | null>(null)
+const editorRevision = ref(0)
 
 function resolveAnchor(doc: Parameters<typeof DecorationSet.create>[0], anchor: TextAnchor): TextAnchor | null {
   if (anchor.start >= 1 && anchor.end > anchor.start && anchor.end <= doc.content.size &&
@@ -771,6 +774,8 @@ interface BlockInsertTarget {
   safeBottom: number
   safeLeft: number
   safeRight: number
+  /** Row of the hovered table cell, so its row-insert dot can yield to the block button. */
+  cellRow: number | null
 }
 
 const insertCommands = blockCommands(chooseImage, insertBoard)
@@ -851,7 +856,6 @@ function nearTableResizeEdge(event: PointerEvent): boolean {
   if (!cell) return false
   const rect = cell.getBoundingClientRect()
   return (
-    event.clientX - rect.left <= 8 ||
     rect.right - event.clientX <= 8 ||
     rect.bottom - event.clientY <= 8
   )
@@ -868,14 +872,32 @@ function updateInsertTarget(event: PointerEvent): void {
     return
   }
   if (!target?.closest('.doc-body')) {
-    // Keep the button while moving onto itself so it stays clickable, but never leave
-    // it hovering over the table rails, insert dots, or empty corner of that control area.
-    if (!target?.closest('.block-insert-trigger')) insertTarget.value = null
+    // The table button sits outside .doc-body, so crossing the gutter must not drop the
+    // target before the pointer reaches it. Keep it alive inside the button's safe zone.
+    const currentTarget = insertTarget.value
+    const inSafeZone =
+      currentTarget != null &&
+      event.clientX >= currentTarget.safeLeft &&
+      event.clientX <= currentTarget.safeRight &&
+      event.clientY >= currentTarget.safeTop &&
+      event.clientY <= currentTarget.safeBottom
+    if (!target?.closest('.block-insert-trigger') && !inSafeZone) insertTarget.value = null
     return
   }
   const hit = current.view.posAtCoords({ left: event.clientX, top: event.clientY })
   if (hit == null) return
-  const block = insertBlockAt(current.state.doc, hit.pos)
+  const cellDom = target.closest('td, th')
+  let block = insertBlockAt(current.state.doc, hit.pos)
+  if (cellDom && (!block || block.cellStart == null)) {
+    // Empty cells resolve to the table node above, not to the cell's empty paragraph.
+    // Re-resolve from the cell so the menu inserts inside this cell.
+    try {
+      const cellBlock = insertBlockAt(current.state.doc, current.view.posAtDOM(cellDom, 0))
+      if (cellBlock) block = cellBlock
+    } catch {
+      // The table may change underneath the pointer; keep the coordinate-based target.
+    }
+  }
   if (!block) return
   const { start, node, cellStart } = block
   const dom = current.view.nodeDOM(start)
@@ -883,39 +905,56 @@ function updateInsertTarget(event: PointerEvent): void {
   const rootRect = root.getBoundingClientRect()
   const rect = dom.getBoundingClientRect()
   if (rect.height <= 0) return
-  const cellDom = cellStart == null
+  const docRect = root.closest('.doc')?.getBoundingClientRect()
+  // Normal blocks get their gutter from the article's horizontal padding; keeping the
+  // button there leaves the text column completely free for selection and editing.
+  const leftGutter = docRect ? Math.max(0, rootRect.left - docRect.left) : 0
+  const resolvedCell = cellStart == null
     ? null
-    : target.closest('td, th') ?? current.view.nodeDOM(cellStart)
-  const anchorRect = cellDom instanceof HTMLElement ? cellDom.getBoundingClientRect() : rect
+    : cellDom ?? current.view.nodeDOM(cellStart)
+  const anchorRect = resolvedCell instanceof HTMLElement ? resolvedCell.getBoundingClientRect() : rect
   const line = current.view.coordsAtPos(start + 1)
   const lineTop = line.top - rootRect.top
   const lineHeight = Math.max(INSERT_BUTTON_SIZE, line.bottom - line.top)
   let insertLeft =
     anchorRect.left - rootRect.left - INSERT_BUTTON_SIZE - (cellStart == null ? INSERT_BUTTON_GAP : 2)
-  if (cellStart != null && cellDom instanceof HTMLElement) {
-    const table = cellDom.closest('table')
+  let cellRow: number | null = null
+  if (cellStart != null && resolvedCell instanceof HTMLElement) {
+    const table = resolvedCell.closest('table')
     const frame = table?.closest<HTMLElement>('.tableWrapper') ?? table
     if (frame) {
-      // Table rails and insert dots occupy the left gutter. Keep the block menu button
-      // inside the visible table edge so it never covers those controls.
-      insertLeft = Math.max(insertLeft, frame.getBoundingClientRect().left - rootRect.left + 2)
+      // Keep the button in the table's left gutter, aligned with the hovered cell's row,
+      // so it never covers cell content. That row's insert dot is hidden below.
+      const frameRect = frame.getBoundingClientRect()
+      insertLeft = frameRect.left - rootRect.left - INSERT_BUTTON_SIZE - INSERT_BUTTON_GAP
+      const row = resolvedCell.closest('tr')
+      if (table && row) cellRow = Array.from(table.rows).indexOf(row)
     }
   }
+  const buttonLeft = docRect ? Math.max(insertLeft, -leftGutter) : insertLeft
   insertTarget.value = {
     top: Math.max(0, lineTop + (lineHeight - INSERT_BUTTON_SIZE) / 2),
-    left: cellStart == null ? Math.max(2, insertLeft) : insertLeft,
+    left: buttonLeft,
     menuTop: Math.max(0, line.bottom - rootRect.top + 4),
-    menuLeft: Math.max(
-      0,
-      Math.min(rect.left - rootRect.left, rootRect.width - INSERT_MENU_WIDTH - 8),
-    ),
+    menuLeft: cellStart == null
+      ? Math.max(0, Math.min(rect.left - rootRect.left, rootRect.width - INSERT_MENU_WIDTH - 8))
+      : Math.max(
+        0,
+        Math.min(
+          buttonLeft + INSERT_BUTTON_SIZE + 6,
+          rootRect.width - INSERT_MENU_WIDTH - 8,
+        ),
+      ),
     start,
     end: start + node.nodeSize,
     empty: node.content.size === 0,
     safeTop: line.top - 12,
     safeBottom: line.bottom + 12,
-    safeLeft: anchorRect.left - 56,
-    safeRight: anchorRect.left + 4,
+    safeLeft: cellStart == null ? anchorRect.left - 56 : rootRect.left + buttonLeft - 12,
+    safeRight: cellStart == null
+      ? anchorRect.left + 4
+      : rootRect.left + buttonLeft + INSERT_BUTTON_SIZE + 12,
+    cellRow,
   }
 }
 
@@ -975,6 +1014,13 @@ interface TableInsertRailTrack {
 }
 
 const tableInsertHandles = shallowRef<TableInsertHandle[]>([])
+/** The block insert button occupies the same gutter as the hovered row's insert dot. */
+const visibleTableInsertHandles = computed(() => {
+  const row = insertTarget.value?.cellRow
+  return row == null
+    ? tableInsertHandles.value
+    : tableInsertHandles.value.filter((handle) => handle.kind !== 'row' || handle.index !== row)
+})
 const tableInsertHoveredKey = ref<string | null>(null)
 const hoveredTableInsertHandle = computed(() =>
   tableInsertHandles.value.find((handle) => handle.key === tableInsertHoveredKey.value) ?? null,
@@ -989,6 +1035,8 @@ const tableInsertRailTrack = shallowRef<TableInsertRailTrack | null>(null)
 let tableInsertTable: HTMLTableElement | null = null
 let tableHandleHideTimer: ReturnType<typeof setTimeout> | undefined
 let tableHandleFrame = 0
+let tablePointerX = 0
+let tablePointerY = 0
 
 function cancelHideTableInsertHandles(): void {
   clearTimeout(tableHandleHideTimer)
@@ -1056,6 +1104,11 @@ function tableInsertTableAt(event: PointerEvent): HTMLTableElement | null {
     }
   }
   return nearest
+}
+
+/** Re-anchors to the table currently under the last known pointer position. */
+function tableInsertTableUnderPointer(): HTMLTableElement | null {
+  return tableInsertTableAt({ clientX: tablePointerX, clientY: tablePointerY } as PointerEvent)
 }
 
 function onTableInsertDotLeave(event: PointerEvent, handle: TableInsertHandle): void {
@@ -1302,6 +1355,8 @@ function updateTableInsertHandles(event: PointerEvent): void {
     hideTableInsertHandles()
     return
   }
+  tablePointerX = event.clientX
+  tablePointerY = event.clientY
   const target = event.target instanceof Element ? event.target : null
   if (target?.closest('.table-insert-dot')) {
     cancelHideTableInsertHandles()
@@ -1350,8 +1405,21 @@ function applyTableInsert(handle: TableInsertHandle, kind: 'row' | 'column'): bo
 }
 
 function insertTableRowOrColumn(handle: TableInsertHandle): void {
-  applyTableInsert(handle, handle.kind)
-  hideTableInsertHandles()
+  if (!applyTableInsert(handle, handle.kind)) return
+  cancelHideTableInsertHandles()
+  const table = tableInsertTable?.isConnected && tableInsertTable.closest('.doc-body')
+    ? tableInsertTable
+    : tableInsertTableUnderPointer()
+  if (!table) {
+    hideTableInsertHandles()
+    return
+  }
+  tableInsertTable = table
+  // The table keeps its DOM node for row/column inserts. Re-measure in place instead
+  // of tearing the clip and dots down, so the gutter neither blinks nor loses the dot
+  // under the cursor.
+  refreshTableInsertHandles()
+  scheduleRefreshTableInsertHandles()
 }
 
 function onEditorPointerMove(event: PointerEvent): void {
@@ -1853,11 +1921,13 @@ const editor = useEditor({
     },
   },
   onUpdate: ({ editor }) => {
+    editorRevision.value++
     emit('update', editor.getHTML())
     markMyMentions()
     emitCursor()
   },
   onSelectionUpdate: ({ editor: current }) => {
+    editorRevision.value++
     rememberTextSelection(current)
     emitCursor()
   },
@@ -1947,6 +2017,123 @@ function tableDom(): HTMLElement | null {
   if (tablePos == null) return null
   const dom = view.nodeDOM(tablePos)
   return dom instanceof HTMLElement ? dom : null
+}
+
+function currentTableNode(): { node: PMNode; pos: number } | null {
+  const current = editor.value
+  if (!current) return null
+  const { $from } = current.state.selection
+  for (let depth = $from.depth; depth > 0; depth--) {
+    if ($from.node(depth).type.name === 'table') {
+      return { node: $from.node(depth), pos: $from.before(depth) }
+    }
+  }
+  return null
+}
+
+function normalizeTableSticky(value: unknown): TableStickyMode {
+  return value === 'row' || value === 'column' || value === 'both' ? value : 'none'
+}
+
+function tableHeaderFlags(table: PMNode): { row: boolean; column: boolean } {
+  const isHeader = (cell: PMNode | null) => cell?.type.name === 'tableHeader'
+  const firstRow = table.firstChild
+  const row = !!firstRow && firstRow.childCount > 0 &&
+    Array.from({ length: firstRow.childCount }, (_, index) => firstRow.child(index)).every(isHeader)
+  let column = table.childCount > 0
+  table.forEach((rowNode) => {
+    if (!isHeader(rowNode.firstChild)) column = false
+  })
+  return { row, column }
+}
+
+const tableHeaderState = computed(() => {
+  void editorRevision.value
+  const found = currentTableNode()
+  if (!found) return { row: false, column: false, sticky: 'none' as TableStickyMode }
+  return {
+    ...tableHeaderFlags(found.node),
+    sticky: normalizeTableSticky(found.node.attrs.stickyHeader),
+  }
+})
+
+function applyTableHeaderAxis(axis: 'row' | 'column', enabled: boolean): void {
+  const current = editor.value
+  const found = currentTableNode()
+  if (!current || !found) return
+  const flags = tableHeaderFlags(found.node)
+  const next = { row: flags.row, column: flags.column }
+  next[axis] = enabled
+  let sticky = normalizeTableSticky(found.node.attrs.stickyHeader)
+  if (!next.row && (sticky === 'row' || sticky === 'both')) sticky = next.column ? 'column' : 'none'
+  if (!next.column && (sticky === 'column' || sticky === 'both')) sticky = next.row ? 'row' : 'none'
+  const headerType = current.schema.nodes.tableHeader
+  const cellType = current.schema.nodes.tableCell
+  if (!headerType || !cellType) return
+  const tr = current.state.tr
+  let rowIndex = 0
+  found.node.forEach((rowNode, rowOffset) => {
+    let cellIndex = 0
+    rowNode.forEach((cell, cellOffset) => {
+      const inRow = rowIndex === 0
+      const inColumn = cellIndex === 0
+      if ((axis === 'row' && inRow) || (axis === 'column' && inColumn)) {
+        const isCell = cell.type.name === 'tableCell' || cell.type.name === 'tableHeader'
+        if (isCell) {
+          const shouldBeHeader = (next.row && inRow) || (next.column && inColumn)
+          const target = shouldBeHeader ? headerType : cellType
+          if (cell.type !== target) {
+            tr.setNodeMarkup(found.pos + 1 + rowOffset + 1 + cellOffset, target, cell.attrs, cell.marks)
+          }
+        }
+      }
+      cellIndex++
+    })
+    rowIndex++
+  })
+  if (sticky !== normalizeTableSticky(found.node.attrs.stickyHeader)) {
+    tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, stickyHeader: sticky })
+  }
+  if (tr.docChanged) current.view.dispatch(tr)
+  current.commands.focus()
+}
+
+function toggleTableHeaderRow(): void {
+  const found = currentTableNode()
+  if (!found) return
+  applyTableHeaderAxis('row', !tableHeaderFlags(found.node).row)
+}
+
+function toggleTableHeaderColumn(): void {
+  const found = currentTableNode()
+  if (!found) return
+  applyTableHeaderAxis('column', !tableHeaderFlags(found.node).column)
+}
+
+function setTableSticky(mode: TableStickyMode): void {
+  const current = editor.value
+  const found = currentTableNode()
+  if (!current || !found) return
+  const flags = tableHeaderFlags(found.node)
+  if (
+    (mode === 'row' && !flags.row) ||
+    (mode === 'column' && !flags.column) ||
+    (mode === 'both' && (!flags.row || !flags.column))
+  ) {
+    toast('请先设置对应方向的表头')
+    return
+  }
+  const tr = current.state.tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, stickyHeader: mode })
+  current.view.dispatch(tr)
+  current.commands.focus()
+}
+
+function onTableStickyChange(event: Event): void {
+  const select = event.target as HTMLSelectElement
+  const mode = normalizeTableSticky(select.value)
+  const before = tableHeaderState.value.sticky
+  setTableSticky(mode)
+  if (tableHeaderState.value.sticky === before && mode !== before) select.value = before
 }
 
 /**
@@ -2200,7 +2387,7 @@ defineExpose({
     <div v-if="hoveredTableInsertGuide" class="table-insert-guide"
          :class="`table-insert-guide--${hoveredTableInsertGuide.kind}`"
          :style="{ top: `${hoveredTableInsertGuide.line.top}px`, left: `${hoveredTableInsertGuide.line.left}px`, width: `${hoveredTableInsertGuide.line.width}px`, height: `${hoveredTableInsertGuide.line.height}px` }" />
-    <button v-for="handle in tableInsertHandles" :key="`${handle.kind}-${handle.index}`" type="button"
+    <button v-for="handle in visibleTableInsertHandles" :key="`${handle.kind}-${handle.index}`" type="button"
             class="table-insert-dot" :class="[`table-insert-dot--${handle.kind}`, { 'is-active': tableInsertHoveredKey === handle.key }]"
             :style="{ top: `${handle.top}px`, left: `${handle.left}px` }"
             :title="handle.kind === 'row' ? '在上方插入行' : '在左侧插入列'"
@@ -2245,6 +2432,20 @@ defineExpose({
       <button @click="editor.chain().focus().addColumnAfter().run()">＋列</button>
       <button @click="editor.chain().focus().deleteRow().run()">－行</button>
       <button @click="editor.chain().focus().deleteColumn().run()">－列</button>
+      <span class="sep"></span>
+      <button :class="{ on: tableHeaderState.row }" title="把首行设为表头，再点一次取消"
+              @click="toggleTableHeaderRow">表头行</button>
+      <button :class="{ on: tableHeaderState.column }" title="把首列设为表头，再点一次取消"
+              @click="toggleTableHeaderColumn">表头列</button>
+      <label class="table-sticky-mode" title="只对已设置的表头生效，默认不吸顶">
+        <span>吸顶</span>
+        <select :value="tableHeaderState.sticky" @change="onTableStickyChange">
+          <option value="none">不吸顶</option>
+          <option value="row">首行</option>
+          <option value="column">首列</option>
+          <option value="both">行列</option>
+        </select>
+      </label>
       <span class="sep"></span>
       <button title="合并选中单元格" @click="editor.chain().focus().mergeCells().run()">合并</button>
       <button title="拆分单元格" @click="editor.chain().focus().splitCell().run()">拆分</button>

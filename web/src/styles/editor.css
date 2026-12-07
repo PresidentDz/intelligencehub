@@ -133,7 +133,6 @@
   width: max-content;
   min-width: 100%;
   table-layout: fixed;
-  overflow: hidden;
 }
 .doc-body .tableWrapper {
   /* The space above a table hosts the floating table toolbar and the edge insert
@@ -194,6 +193,32 @@
 .doc-body th:not([colwidth]), .doc-body td:not([colwidth]) { width: 120px; }
 .doc-body th p, .doc-body td p { margin: 0; line-height: 22px; }
 .doc-body th { font-weight: 600; text-align: left; }
+
+/* Sticky table headers are opt-in per table: horizontal (top row), vertical (left column),
+   both, or off. Only cells the author marked as headers participate. */
+.doc-body table[data-sticky-header='row'] > tbody > tr:first-child > th,
+.doc-body table[data-sticky-header='column'] > tbody > tr > th:first-child,
+.doc-body table[data-sticky-header='both'] > tbody > tr:first-child > th,
+.doc-body table[data-sticky-header='both'] > tbody > tr > th:first-child {
+  position: sticky;
+  background: var(--bg);
+}
+.doc-body table[data-sticky-header='row'] > tbody > tr:first-child > th,
+.doc-body table[data-sticky-header='both'] > tbody > tr:first-child > th {
+  top: 0;
+  z-index: 2;
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+.doc-body table[data-sticky-header='column'] > tbody > tr > th:first-child,
+.doc-body table[data-sticky-header='both'] > tbody > tr > th:first-child {
+  left: 0;
+  z-index: 3;
+  box-shadow: inset -1px 0 0 var(--line);
+}
+.doc-body table[data-sticky-header='both'] > tbody > tr:first-child > th:first-child {
+  z-index: 4;
+  box-shadow: inset 0 -1px 0 var(--line), inset -1px 0 0 var(--line);
+}
 .doc-body .selectedCell::after { content: ''; position: absolute; inset: 0; background: rgba(51, 112, 255, 0.12); pointer-events: none; }
 .doc-body.row-resize-cursor,
 .doc-body.row-resize-cursor *,
@@ -208,7 +233,7 @@
 .ProseMirror[contenteditable='false'] p.is-empty::before { content: none; }
 
 /* Selection bubble menu */
-.bubble-menu { display: flex; align-items: center; gap: 2px; padding: 4px; background: #fff; border-radius: 8px; box-shadow: var(--shadow); }
+.bubble-menu { position: absolute; z-index: 1200; display: flex; align-items: center; gap: 2px; padding: 4px; background: #fff; border-radius: 8px; box-shadow: var(--shadow); }
 .bubble-menu button { min-width: 30px; height: 28px; border: 0; background: none; border-radius: 5px; font-size: 13px; color: var(--text); }
 .bubble-menu button:hover { background: var(--hover); }
 .bubble-menu button.on { color: var(--primary); background: var(--primary-soft); }
@@ -220,6 +245,9 @@
 .table-tools .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
 .table-tools button { height: 26px; padding: 0 10px; border: 1px solid var(--line); background: #fff; border-radius: 5px; font-size: 12px; }
 .table-tools button:hover { background: #f2f3f5; }
+.table-tools button.on { color: var(--primary); border-color: rgba(51, 112, 255, 0.4); background: var(--primary-soft); }
+.table-tools .table-sticky-mode { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 6px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px; color: var(--text-2); }
+.table-tools .table-sticky-mode select { width: auto; height: 22px; padding: 0 2px; border: 0; background: transparent; font-size: 12px; box-shadow: none; }
 .table-tools .bg-dot { width: 18px; height: 18px; padding: 0; border: 1px solid var(--line); border-radius: 4px; }
 .table-tools .bg-dot[title='背景·黄'] { background: #fff2cc; }
 .table-tools .bg-dot[title='背景·绿'] { background: #d9ead3; }
