@@ -54,6 +54,38 @@ public class PagePresenceService {
         return result(readers(pageId));
     }
 
+    /** Shares the quoted range of an open comment composer; the caret is left untouched. */
+    public Map<String, Object> touchComment(int pageId, int userId, Cursor comment) {
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,comment_block,comment_offset,comment_end_block,comment_end_offset)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,?,?,?,?)" +
+                        " ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
+                        " comment_block=VALUES(comment_block),comment_offset=VALUES(comment_offset)," +
+                        " comment_end_block=VALUES(comment_end_block),comment_end_offset=VALUES(comment_end_offset)",
+                pageId, userId, comment.blockIndex(), comment.offset(),
+                comment.endBlockIndex(), comment.endOffset());
+        jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
+        return result(readers(pageId));
+    }
+
+    /** Updates the caret and the comment anchor in one beat when the client sends both. */
+    public Map<String, Object> touchBoth(int pageId, int userId, Cursor cursor, Cursor comment) {
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,cursor_block,cursor_offset,cursor_end_block,cursor_end_offset," +
+                        " comment_block,comment_offset,comment_end_block,comment_end_offset)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,?,?,?,?,?,?,?,?)" +
+                        " ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
+                        " cursor_block=VALUES(cursor_block),cursor_offset=VALUES(cursor_offset)," +
+                        " cursor_end_block=VALUES(cursor_end_block),cursor_end_offset=VALUES(cursor_end_offset)," +
+                        " comment_block=VALUES(comment_block),comment_offset=VALUES(comment_offset)," +
+                        " comment_end_block=VALUES(comment_end_block),comment_end_offset=VALUES(comment_end_offset)",
+                pageId, userId,
+                cursor == null ? null : cursor.blockIndex(), cursor == null ? null : cursor.offset(),
+                cursor == null ? null : cursor.endBlockIndex(), cursor == null ? null : cursor.endOffset(),
+                comment == null ? null : comment.blockIndex(), comment == null ? null : comment.offset(),
+                comment == null ? null : comment.endBlockIndex(), comment == null ? null : comment.endOffset());
+        jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
+        return result(readers(pageId));
+    }
+
     /** Removes the caret/selection while keeping the person in the reader list (read mode, blur, leave). */
     public Map<String, Object> clearCursor(int pageId, int userId) {
         // Upsert: a reader who has not focused the editor yet still needs a presence row,
@@ -66,11 +98,23 @@ public class PagePresenceService {
         return result(readers(pageId));
     }
 
+    /** Closes the comment composer while keeping the reader (and any caret) in place. */
+    public Map<String, Object> clearComment(int pageId, int userId) {
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,comment_block,comment_offset,comment_end_block,comment_end_offset)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,NULL,NULL,NULL,NULL) ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
+                        " comment_block=NULL,comment_offset=NULL,comment_end_block=NULL,comment_end_offset=NULL",
+                pageId, userId);
+        jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
+        return result(readers(pageId));
+    }
+
     /** Everyone still viewing the page. Read-only; does not refresh the caller's last_seen. */
     public List<Map<String, Object>> readers(int pageId) {
         return jdbc.queryForList(
                 "SELECT u.id,u.name,u.department,p.cursor_block cursorBlock,p.cursor_offset cursorOffset," +
-                        " p.cursor_end_block cursorEndBlock,p.cursor_end_offset cursorEndOffset" +
+                        " p.cursor_end_block cursorEndBlock,p.cursor_end_offset cursorEndOffset," +
+                        " p.comment_block commentBlock,p.comment_offset commentOffset," +
+                        " p.comment_end_block commentEndBlock,p.comment_end_offset commentEndOffset" +
                         " FROM page_presence p JOIN users u ON u.id=p.user_id" +
                         " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
                         " ORDER BY p.last_seen DESC, u.name",

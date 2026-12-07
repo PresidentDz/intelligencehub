@@ -163,6 +163,15 @@ const READER_AVATAR_LIMIT = 5
 const visibleReaders = computed(() => readers.value.slice(0, READER_AVATAR_LIMIT))
 const hiddenReaderCount = computed(() => Math.max(0, readers.value.length - READER_AVATAR_LIMIT))
 const readerNames = computed(() => readers.value.map((reader) => reader.name).join('、'))
+const commentingReaders = computed(() => readers.value.filter((reader) =>
+  reader.id !== auth.user?.id && reader.commentBlock != null))
+const commentPresenceLabel = computed(() => {
+  const list = commentingReaders.value
+  if (!list.length) return ''
+  return list.length === 1
+    ? `${list[0].name} 正在评论…`
+    : `${list[0].name} 等 ${list.length} 人正在评论…`
+})
 const readersOpen = ref(false)
 const readerMenu = ref<HTMLElement | null>(null)
 
@@ -274,9 +283,10 @@ type CursorPosition = {
 }
 /** Caret this tab last announced; null in read mode / after blur. */
 let currentCursor: CursorPosition | null = null
-let pendingCursor: CursorPosition | null = null
+/** Quoted range of the selection-comment composer this tab currently has open. */
+let currentCommentCursor: CursorPosition | null = null
 let cursorTimer: ReturnType<typeof setTimeout> | undefined
-let lastCursorKey = ''
+let lastPresenceKey = ''
 let lastCursorAt = 0
 /** Selection changes can be very frequent; share at most this often. */
 const CURSOR_THROTTLE_MS = 150
@@ -290,6 +300,11 @@ function cursorKey(cursor: CursorPosition | null): string {
   return `${cursor.blockIndex}:${cursor.offset}:${end}`
 }
 
+/** Identity of everything this tab broadcasts; duplicated positions must not re-send. */
+function presenceKey(): string {
+  return `${cursorKey(currentCursor)}|${cursorKey(currentCommentCursor)}`
+}
+
 /**
  * Presence is best-effort: a failed beat must never interrupt reading or editing. Refreshing
  * on every beat also picks up people who just opened or closed the page.
@@ -300,8 +315,10 @@ async function heartbeat() {
   if (!key) return
   try {
     const data = await api.post<{ readers: PageReader[] }>(
-      `/pages/${encodeURIComponent(key)}/presence`, { cursor: currentCursor })
+      `/pages/${encodeURIComponent(key)}/presence`, { cursor: currentCursor, comment: currentCommentCursor })
     readers.value = data.readers
+    lastPresenceKey = presenceKey()
+    lastCursorAt = Date.now()
   } catch {
     // Ignore: the next beat retries.
   }
@@ -310,39 +327,72 @@ async function heartbeat() {
 /** A throttled caret/selection update; readers draw it next to the editor's name. */
 function onCursor(cursor: CursorPosition | null) {
   currentCursor = cursor
-  pendingCursor = cursor
-  const key = cursorKey(cursor)
-  if (key === lastCursorKey) return
+  if (presenceKey() === lastPresenceKey) return
   if (!cursor) {
     clearTimeout(cursorTimer)
     cursorTimer = undefined
-    void sendCursor(null)
+    void sendPresence()
     return
   }
   const delay = Math.max(0, CURSOR_THROTTLE_MS - (Date.now() - lastCursorAt))
   if (!cursorTimer) {
     cursorTimer = setTimeout(() => {
       cursorTimer = undefined
-      void sendCursor(pendingCursor)
+      void sendPresence()
     }, delay)
   }
 }
 
-async function sendCursor(cursor: CursorPosition | null) {
-  const key = cursorKey(cursor)
-  if (key === lastCursorKey) return
+async function sendPresence() {
+  const key = presenceKey()
+  if (key === lastPresenceKey) return
   const page = pageKey.value
   if (!page) return
-  lastCursorKey = key
+  lastPresenceKey = key
   lastCursorAt = Date.now()
   try {
     const data = await api.post<{ readers: PageReader[] }>(
-      `/pages/${encodeURIComponent(page)}/presence`, { cursor })
+      `/pages/${encodeURIComponent(page)}/presence`, { cursor: currentCursor, comment: currentCommentCursor })
     if (data.readers) readers.value = data.readers
   } catch {
-    lastCursorKey = '' // retry with the next selection change or heartbeat
+    lastPresenceKey = '' // retry with the next selection change or heartbeat
   }
 }
+
+/** Presence coordinate of the range a selection-comment composer is quoting. */
+function commentCursorForAnchor(anchor: TextAnchor): CursorPosition | null {
+  if (anchorScope(anchor) === 'title') {
+    const range = resolveTitleAnchor(anchor)
+    if (!range) return null
+    return {
+      blockIndex: TITLE_CURSOR_BLOCK,
+      offset: range.end,
+      endBlockIndex: TITLE_CURSOR_BLOCK,
+      endOffset: range.start,
+    }
+  }
+  return editorRef.value?.cursorForAnchor(anchor) ?? null
+}
+
+/** Announce (or clear) the quoted range when the composer opens, closes or the body moves. */
+function updateCommentPresence() {
+  const anchor = activeDraftAnchor.value
+  const next = anchor ? commentCursorForAnchor(anchor) : null
+  const changed = cursorKey(next) !== cursorKey(currentCommentCursor)
+  currentCommentCursor = next
+  if (changed) void sendPresence()
+}
+
+let commentPresenceTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleCommentPresence() {
+  clearTimeout(commentPresenceTimer)
+  commentPresenceTimer = setTimeout(updateCommentPresence, 200)
+}
+
+watch(activeDraftAnchor, () => { void nextTick().then(updateCommentPresence) }, { immediate: true })
+watch(content, () => {
+  if (activeDraftAnchor.value) scheduleCommentPresence()
+})
 
 /**
  * Chrome reports selectionDirection "none" for selections made with the mouse, so the drag
@@ -453,14 +503,14 @@ function onVisibilityChange() {
     void syncFromServer(true)
     // The cursor was cleared when the tab went to the background; announce it again.
     if (document.activeElement === titleRef.value) emitTitleCursor()
+    if (activeDraftAnchor.value) void nextTick().then(updateCommentPresence)
     return
   }
   if (status.value === 'dirty' || status.value === 'error') void save()
-  // Leaving the tab means the caret is no longer where the other readers think it is.
-  if (currentCursor) {
-    currentCursor = null
-    void sendCursor(null)
-  }
+  // Leaving the tab means the caret and any open composer are no longer live.
+  currentCursor = null
+  currentCommentCursor = null
+  void sendPresence()
 }
 
 function stopPresence() {
@@ -564,8 +614,20 @@ interface CursorMark {
   selections: SelectionRect[]
 }
 
+interface CommentMark {
+  id: number
+  name: string
+  color: string
+  /** Quoted range, one rectangle per visual line. */
+  selections: SelectionRect[]
+  labelTop: number
+  labelLeft: number
+}
+
 /** Other editors' carets, positioned in the article's scrolling coordinate space. */
 const cursorMarks = ref<CursorMark[]>([])
+/** Open selection-comment composers, anchored to the quoted range. */
+const commentMarks = ref<CommentMark[]>([])
 let cursorFrame = 0
 
 function cursorColor(id: number): string {
@@ -961,17 +1023,82 @@ function scheduleCursorMarks() {
   })
 }
 
+/** Line boxes for a block/offset range, sorting the two endpoints like a cursor selection. */
+function rangeSelections(
+  doc: Element,
+  headBlockIndex: number,
+  headOffset: number,
+  anchorBlockIndex: number | null,
+  anchorOffset: number | null,
+  box: DOMRect,
+  scroll: HTMLElement,
+): SelectionRect[] {
+  if (anchorBlockIndex == null || anchorOffset == null) return []
+  const headBlock = doc.children[headBlockIndex]
+  const anchorBlock = doc.children[anchorBlockIndex]
+  if (!headBlock || !anchorBlock) return []
+  const headFirst = headBlockIndex < anchorBlockIndex ||
+    (headBlockIndex === anchorBlockIndex && headOffset <= anchorOffset)
+  const range = selectionRangeAt(
+    headFirst ? headBlock : anchorBlock,
+    headFirst ? headOffset : anchorOffset,
+    headFirst ? anchorBlock : headBlock,
+    headFirst ? anchorOffset : headOffset,
+  )
+  return toSelectionRects(range ? Array.from(range.getClientRects()) : [], box, scroll)
+}
+
+/** A commenter's quoted range plus the position of their "正在评论" flag. */
+function commentMark(reader: PageReader, color: string, selections: SelectionRect[], scroll: HTMLElement): CommentMark {
+  const last = selections[selections.length - 1]
+  return {
+    id: reader.id,
+    name: reader.name,
+    color,
+    selections,
+    labelTop: last.top >= 24 ? last.top - 24 : last.top + last.height + 2,
+    labelLeft: Math.max(4, Math.min(last.left + last.width + 2, Math.max(4, scroll.clientWidth - 148))),
+  }
+}
+
 function updateCursorMarks() {
   const scroll = scrollRef.value
   const doc = scroll?.querySelector('.doc-body')
   if (!scroll || !doc) {
     if (cursorMarks.value.length) cursorMarks.value = []
+    if (commentMarks.value.length) commentMarks.value = []
     return
   }
   const box = scroll.getBoundingClientRect()
   const marks: CursorMark[] = []
+  const comments: CommentMark[] = []
   for (const reader of readers.value) {
     if (reader.id === auth.user?.id) continue
+    const color = cursorColor(reader.id)
+    if (reader.commentBlock != null && reader.commentOffset != null) {
+      if (reader.commentBlock === TITLE_CURSOR_BLOCK) {
+        if (reader.commentEndBlock !== TITLE_CURSOR_BLOCK || reader.commentEndOffset == null) continue
+        const geometry = measureTitle(reader.commentOffset, reader.commentEndOffset)
+        const selections = geometry ? toSelectionRects(geometry.lines, box, scroll) : []
+        if (selections.length) {
+          comments.push(commentMark(reader, color, selections, scroll))
+          continue
+        }
+      } else {
+        let selections = rangeSelections(doc, reader.commentBlock, reader.commentOffset,
+          reader.commentEndBlock ?? null, reader.commentEndOffset ?? null, box, scroll)
+        if (!selections.length) {
+          // An image/embed comment has no text boxes; anchor the flag to its block instead.
+          const block = doc.children[reader.commentBlock]
+          const rect = block?.getBoundingClientRect()
+          if (block && rect && (rect.width || rect.height)) selections = toSelectionRects([rect], box, scroll)
+        }
+        if (selections.length) {
+          comments.push(commentMark(reader, color, selections, scroll))
+          continue
+        }
+      }
+    }
     if (reader.cursorBlock == null || reader.cursorOffset == null) continue
     if (reader.cursorBlock === TITLE_CURSOR_BLOCK) {
       const anchor = reader.cursorEndBlock === TITLE_CURSOR_BLOCK ? reader.cursorEndOffset ?? null : null
@@ -980,7 +1107,7 @@ function updateCursorMarks() {
       marks.push({
         id: reader.id,
         name: reader.name,
-        color: cursorColor(reader.id),
+        color,
         top: geometry.caret.top - box.top + scroll.scrollTop,
         left: geometry.caret.left - box.left + scroll.scrollLeft,
         height: Math.max(geometry.caret.height, 16),
@@ -1020,7 +1147,7 @@ function updateCursorMarks() {
     marks.push({
       id: reader.id,
       name: reader.name,
-      color: cursorColor(reader.id),
+      color,
       top: rect.top - box.top + scroll.scrollTop,
       left: rect.left - box.left + scroll.scrollLeft,
       height: Math.max(caret?.height ?? 0, 16),
@@ -1028,6 +1155,7 @@ function updateCursorMarks() {
     })
   }
   cursorMarks.value = marks
+  commentMarks.value = comments
 }
 
 watch(readers, scheduleCursorMarks, { deep: true })
@@ -2796,6 +2924,7 @@ onBeforeUnmount(() => {
   clearTimeout(draftTimer)
   clearTimeout(liveEditorTimer)
   clearTimeout(engagementSyncTimer)
+  clearTimeout(commentPresenceTimer)
   clearTimeout(flashTimer)
   clearTimeout(cursorTimer)
   clearTimeout(articleLikeAnimationTimer)
@@ -2840,7 +2969,8 @@ onBeforeRouteLeave(async () => {
             <button type="button" class="reader-stack" :title="`${readerNames} 正在阅读这篇文章`"
                     :aria-expanded="readersOpen" @click="readersOpen = !readersOpen">
               <span v-for="reader in visibleReaders" :key="reader.id" class="avatar small reader-avatar"
-                    :title="reader.department ? `${reader.name} · ${reader.department}` : reader.name">{{ reader.name.slice(0, 1) }}</span>
+                    :class="{ commenting: reader.commentBlock != null }"
+                    :title="`${reader.name}${reader.department ? ` · ${reader.department}` : ''}${reader.commentBlock != null ? ' · 正在评论' : ''}`">{{ reader.name.slice(0, 1) }}</span>
               <span v-if="hiddenReaderCount" class="avatar small reader-avatar reader-more"
                     :title="`还有 ${hiddenReaderCount} 人正在阅读，点击查看全部`">+{{ hiddenReaderCount }}</span>
             </button>
@@ -2851,11 +2981,15 @@ onBeforeRouteLeave(async () => {
                 <span class="reader-popover-info">
                   <strong>{{ reader.name }}<em v-if="reader.id === auth.user?.id">（你）</em></strong>
                   <small v-if="reader.department">{{ reader.department }}</small>
+                  <small v-if="reader.commentBlock != null" class="reader-commenting">正在评论…</small>
                 </span>
               </div>
             </div>
           </div>
           <span v-if="liveEditor" class="live-editor"><span class="live-dot" aria-hidden="true" />{{ liveEditor }} 正在输入…</span>
+          <span v-if="commentPresenceLabel" class="live-editor comment-live">
+            <span class="live-dot comment-dot" aria-hidden="true" />{{ commentPresenceLabel }}
+          </span>
           <span class="save-status" :class="status" :title="`最后保存：${fullTime(page.updatedAt)}`">
             <span class="save-dot" aria-hidden="true" />{{ statusText }}
           </span>
@@ -2957,6 +3091,15 @@ onBeforeRouteLeave(async () => {
         <button v-if="titleCommentBubble" class="title-comment-bubble" type="button"
                 :style="{ top: titleCommentBubble.top + 'px', left: titleCommentBubble.left + 'px' }"
                 @mousedown.prevent @click="startTitleComment(true)"><AppIcon name="comment" :size="15" />评论</button>
+        <template v-for="mark in commentMarks" :key="`comment-${mark.id}`">
+          <div v-for="(area, index) in mark.selections" :key="`comment-area-${index}`" class="remote-comment-selection"
+               aria-hidden="true"
+               :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', backgroundColor: mark.color + '1f', borderBottomColor: mark.color }" />
+          <div class="remote-comment-flag" aria-hidden="true"
+               :style="{ top: mark.labelTop + 'px', left: mark.labelLeft + 'px', background: mark.color }">
+            <span class="remote-comment-pulse" />{{ mark.name }} 正在评论…
+          </div>
+        </template>
         <template v-for="mark in cursorMarks" :key="mark.id">
           <div v-for="(area, index) in mark.selections" :key="`selection-${index}`" class="remote-selection" aria-hidden="true"
                :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', background: mark.color }" />

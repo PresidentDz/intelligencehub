@@ -30,6 +30,9 @@ public class PagePresenceController {
      * selected range; blockIndex/offset is the moving caret (selection head) and the end pair
      * is the fixed anchor. A block index of -1 means the page title, where offset is the
      * character position in the title textarea. An explicit {@code cursor: null} removes it.
+     * An optional {@code comment} uses the same shape for the range a selection comment is
+     * being written about, so other readers can show who is commenting where. {@code null}
+     * closes that composer's indicator.
      */
     @PostMapping
     @SuppressWarnings("unchecked")
@@ -37,9 +40,26 @@ public class PagePresenceController {
                                   User user) {
         int key = pages.refByKey(pageId).id();
         pages.require(key, user, Role.reader);
-        if (body == null || !body.containsKey("cursor")) return broadcast(key, presence.touch(key, user.id()));
-        Object value = body.get("cursor");
-        if (value == null) return broadcast(key, presence.clearCursor(key, user.id()));
+        boolean hasCursor = body != null && body.containsKey("cursor");
+        boolean hasComment = body != null && body.containsKey("comment");
+        PagePresenceService.Cursor cursor = hasCursor ? parseCursor(body.get("cursor")) : null;
+        PagePresenceService.Cursor comment = hasComment ? parseCursor(body.get("comment")) : null;
+        if (!hasCursor && !hasComment) return broadcast(key, presence.touch(key, user.id()));
+        if (hasCursor && hasComment) return broadcast(key, presence.touchBoth(key, user.id(), cursor, comment));
+        if (hasCursor) {
+            return broadcast(key, cursor == null
+                    ? presence.clearCursor(key, user.id())
+                    : presence.touchCursor(key, user.id(), cursor));
+        }
+        return broadcast(key, comment == null
+                ? presence.clearComment(key, user.id())
+                : presence.touchComment(key, user.id(), comment));
+    }
+
+    /** Parses and validates one cursor/selection payload; null means "clear this presence". */
+    @SuppressWarnings("unchecked")
+    private PagePresenceService.Cursor parseCursor(Object value) {
+        if (value == null) return null;
         if (value instanceof Map<?, ?> raw) {
             Map<String, Object> cursor = (Map<String, Object>) raw;
             Integer block = Input.integerOrNull(cursor, "blockIndex");
@@ -51,11 +71,10 @@ public class PagePresenceController {
             boolean validRange = collapsed || (validPosition(endBlock, endOffset)
                     && title == (endBlock != null && endBlock == TITLE_CURSOR_BLOCK));
             if (validPosition(block, offset) && validRange) {
-                return broadcast(key, presence.touchCursor(key, user.id(),
-                        new PagePresenceService.Cursor(block, offset, endBlock, endOffset)));
+                return new PagePresenceService.Cursor(block, offset, endBlock, endOffset);
             }
         }
-        throw ApiException.badRequest("cursor 参数无效");
+        throw ApiException.badRequest("光标或评论位置参数无效");
     }
 
     /** Title cursors use a sentinel block index; their offsets are bounded by the title limit. */

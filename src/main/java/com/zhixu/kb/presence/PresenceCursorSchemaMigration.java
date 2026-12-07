@@ -5,7 +5,7 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
-/** Adds the caret/selection columns used to show other people's cursor in the article. */
+/** Adds the caret/selection and comment-anchor columns used to show collaborators' presence. */
 @Component
 public class PresenceCursorSchemaMigration implements ApplicationRunner {
     private final JdbcTemplate jdbc;
@@ -20,6 +20,10 @@ public class PresenceCursorSchemaMigration implements ApplicationRunner {
         addColumn("cursor_offset", "INT NULL");
         addColumn("cursor_end_block", "INT NULL");
         addColumn("cursor_end_offset", "INT NULL");
+        addColumn("comment_block", "INT NULL");
+        addColumn("comment_offset", "INT NULL");
+        addColumn("comment_end_block", "INT NULL");
+        addColumn("comment_end_offset", "INT NULL");
     }
 
     private void addColumn(String name, String definition) {

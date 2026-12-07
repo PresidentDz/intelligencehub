@@ -1760,6 +1760,34 @@ function emitCursor() {
   emit('cursor', cursor)
 }
 
+/**
+ * Converts a saved comment anchor to the same block/offset coordinate other readers use for
+ * carets, so a composer can announce "commenting here" even after the editor loses focus.
+ */
+function cursorForAnchor(anchor: TextAnchor): {
+  blockIndex: number
+  offset: number
+  endBlockIndex?: number
+  endOffset?: number
+} | null {
+  const current = editor.value
+  if (!current) return null
+  const resolved = resolveAnchor(current.state.doc, anchor)
+  if (!resolved) return null
+  const head = cursorPositionAt(resolved.end)
+  const tail = cursorPositionAt(resolved.start)
+  if (!head || !tail) return null
+  const cursor: { blockIndex: number; offset: number; endBlockIndex?: number; endOffset?: number } = {
+    blockIndex: head.blockIndex,
+    offset: head.offset,
+  }
+  if (head.blockIndex !== tail.blockIndex || head.offset !== tail.offset) {
+    cursor.endBlockIndex = tail.blockIndex
+    cursor.endOffset = tail.offset
+  }
+  return cursor
+}
+
 const editor = useEditor({
   content: props.content,
   editable: props.editable,
@@ -2124,6 +2152,7 @@ defineExpose({
   focusEnd,
   focusAnchor,
   anchorTop,
+  cursorForAnchor,
   revealHeading,
   revealMention,
   applyCollabPayload,

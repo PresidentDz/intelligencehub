@@ -96,6 +96,11 @@ export interface PageReader {
   /** Selection anchor, i.e. the fixed other end; null when the caret is collapsed. */
   cursorEndBlock?: number | null
   cursorEndOffset?: number | null
+  /** Quoted range of an open selection-comment composer, using the same block/offset shape. */
+  commentBlock?: number | null
+  commentOffset?: number | null
+  commentEndBlock?: number | null
+  commentEndOffset?: number | null
 }
 
 export interface NotificationItem {
