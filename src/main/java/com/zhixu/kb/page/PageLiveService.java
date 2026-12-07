@@ -147,6 +147,49 @@ public class PageLiveService {
         broadcast(pageId, null, message);
     }
 
+    /** Page like state is article-wide; each viewer keeps their own likedByMe flag. */
+    public void publishPageLike(int pageId, long engagementVersion, int likeCount, List<?> likers,
+                                int actorId, String actorName, boolean liked) {
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "page-like");
+        message.put("engagementVersion", engagementVersion);
+        message.put("likeCount", likeCount);
+        message.put("likers", likers == null ? List.of() : likers);
+        message.put("actorId", actorId);
+        message.put("actorName", actorName == null ? "" : actorName);
+        message.put("liked", liked);
+        broadcast(pageId, null, message);
+    }
+
+    /** A root comment, reply, selection comment or comment edit/delete happened. */
+    public void publishComment(int pageId, long engagementVersion, String type, int commentId, Integer parentId,
+                               String quote, int actorId, String actorName) {
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", type);
+        message.put("engagementVersion", engagementVersion);
+        message.put("commentId", commentId);
+        message.put("parentId", parentId);
+        message.put("quote", quote == null ? "" : quote);
+        message.put("actorId", actorId);
+        message.put("actorName", actorName == null ? "" : actorName);
+        broadcast(pageId, null, message);
+    }
+
+    /** Comment like state is per comment; the viewer's own likedByMe flag is preserved. */
+    public void publishCommentLike(int pageId, long engagementVersion, int commentId, int likeCount, List<?> likers,
+                                   int actorId, String actorName, boolean liked) {
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "comment-like");
+        message.put("engagementVersion", engagementVersion);
+        message.put("commentId", commentId);
+        message.put("likeCount", likeCount);
+        message.put("likers", likers == null ? List.of() : likers);
+        message.put("actorId", actorId);
+        message.put("actorName", actorName == null ? "" : actorName);
+        message.put("liked", liked);
+        broadcast(pageId, null, message);
+    }
+
     private void beat() {
         long now = System.currentTimeMillis();
         drafts.entrySet().removeIf(entry -> now - entry.getValue().at() > DRAFT_TTL_MS);

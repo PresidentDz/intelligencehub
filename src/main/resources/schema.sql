@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS pages(
   position INT NOT NULL DEFAULT 0,
   revision INT NOT NULL DEFAULT 1,
   collab_version BIGINT NOT NULL DEFAULT 0,
+  engagement_version BIGINT NOT NULL DEFAULT 0,
   created_by INT NOT NULL,
   updated_by INT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
