@@ -33,12 +33,13 @@ public class PagePresenceController {
      */
     @PostMapping
     @SuppressWarnings("unchecked")
-    Map<String, Object> heartbeat(@PathVariable int pageId, @RequestBody(required = false) Map<String, Object> body,
+    Map<String, Object> heartbeat(@PathVariable String pageId, @RequestBody(required = false) Map<String, Object> body,
                                   User user) {
-        pages.require(pageId, user, Role.reader);
-        if (body == null || !body.containsKey("cursor")) return broadcast(pageId, presence.touch(pageId, user.id()));
+        int key = pages.refByKey(pageId).id();
+        pages.require(key, user, Role.reader);
+        if (body == null || !body.containsKey("cursor")) return broadcast(key, presence.touch(key, user.id()));
         Object value = body.get("cursor");
-        if (value == null) return broadcast(pageId, presence.clearCursor(pageId, user.id()));
+        if (value == null) return broadcast(key, presence.clearCursor(key, user.id()));
         if (value instanceof Map<?, ?> raw) {
             Map<String, Object> cursor = (Map<String, Object>) raw;
             Integer block = Input.integerOrNull(cursor, "blockIndex");
@@ -50,7 +51,7 @@ public class PagePresenceController {
             boolean validRange = collapsed || (validPosition(endBlock, endOffset)
                     && title == (endBlock != null && endBlock == TITLE_CURSOR_BLOCK));
             if (validPosition(block, offset) && validRange) {
-                return broadcast(pageId, presence.touchCursor(pageId, user.id(),
+                return broadcast(key, presence.touchCursor(key, user.id(),
                         new PagePresenceService.Cursor(block, offset, endBlock, endOffset)));
             }
         }
@@ -69,10 +70,11 @@ public class PagePresenceController {
 
     /** Called when the page is closed or the client navigates away. */
     @DeleteMapping
-    Map<String, Object> leave(@PathVariable int pageId, User user) {
-        pages.require(pageId, user, Role.reader);
-        presence.leave(pageId, user.id());
-        liveEvents.publishReaders(pageId, presence.readers(pageId));
+    Map<String, Object> leave(@PathVariable String pageId, User user) {
+        int key = pages.refByKey(pageId).id();
+        pages.require(key, user, Role.reader);
+        presence.leave(key, user.id());
+        liveEvents.publishReaders(key, presence.readers(key));
         return Map.of("ok", true);
     }
 

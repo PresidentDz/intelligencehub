@@ -38,7 +38,11 @@ let shortcutTimer: ReturnType<typeof setInterval> | undefined
 
 const spaceId = computed(() => {
   const raw = route.params.spaceId
-  if (typeof raw === 'string' && raw) return Number(raw)
+  if (typeof raw === 'string' && raw) {
+    const space = spaces.list.find((item) => item.publicId === raw || String(item.id) === raw)
+    if (space) return space.id
+    return /^\d+$/.test(raw) ? Number(raw) : null
+  }
   // Canonical article URLs omit the space; PageView publishes it once the page loads.
   return route.name === 'page' ? spaces.pageSpaceId : null
 })
@@ -81,13 +85,13 @@ watch(spaceId, (id) => {
   if (id != null && spaces.treeSpaceId !== id) spaces.loadTree(id).catch((e) => toast(errorMessage(e), 'error'))
 }, { immediate: true })
 
-function toggleSpace(id: number) {
-  if (spaceId.value === id && expandedSpaceId.value === id) {
+function toggleSpace(space: typeof spaces.list[number]) {
+  if (spaceId.value === space.id && expandedSpaceId.value === space.id) {
     expandedSpaceId.value = null
     return
   }
-  expandedSpaceId.value = id
-  if (spaceId.value !== id) router.push({ name: 'space', params: { spaceId: id } })
+  expandedSpaceId.value = space.id
+  if (spaceId.value !== space.id) router.push({ name: 'space', params: { spaceId: space.publicId } })
 }
 
 function onSpaceDragOver(space: typeof spaces.list[number], event: DragEvent) {
@@ -122,7 +126,8 @@ async function confirmMove() {
     ?? (typeof key === 'string' && /^\d+$/.test(key) ? Number(key) : 0)
   const moveIncludesCurrentPage = currentPageId > 0 && spaces.isAncestor(move.pageId, currentPageId)
   try {
-    await api.post(`/pages/${move.pageId}/move`, { targetSpaceId: move.targetSpaceId, parentId: null })
+    const pageKey = spaces.pages.find((page) => page.id === move.pageId)?.publicId ?? String(move.pageId)
+    await api.post(`/pages/${encodeURIComponent(pageKey)}/move`, { targetSpaceId: move.targetSpaceId, parentId: null })
     pendingMove.value = null
     if (moveIncludesCurrentPage) {
       // The URL has no space segment now; refresh the sidebar context and remount the
@@ -154,10 +159,10 @@ async function logout() {
   router.replace({ name: 'login' })
 }
 
-function onSpaceCreated(id: number) {
+async function onSpaceCreated(space: typeof spaces.list[number]) {
   createOpen.value = false
-  spaces.loadList()
-  router.push({ name: 'space', params: { spaceId: id } })
+  await spaces.loadList()
+  router.push({ name: 'space', params: { spaceId: space.publicId } })
 }
 
 /** Pins a space to the personal shortcut list (F-3). */
@@ -206,10 +211,10 @@ async function pinSpace(space: { id: number }) {
         </div>
         <template v-for="s in spaces.list" :key="s.id">
           <div class="space-entry">
-            <RouterLink :to="{ name: 'space', params: { spaceId: s.id } }" class="nav-item space-item"
+            <RouterLink :to="{ name: 'space', params: { spaceId: s.publicId } }" class="nav-item space-item"
                         :class="{ active: s.id === spaceId, 'space-drop-target': spaceDropOverId === s.id }" :aria-expanded="expandedSpaceId === s.id"
                         @dragover="onSpaceDragOver(s, $event)" @dragleave="onSpaceDragLeave(s.id, $event)" @drop="onSpaceDrop(s.id, $event)"
-                        @click.prevent="toggleSpace(s.id)">
+                        @click.prevent="toggleSpace(s)">
               <span class="space-icon">{{ s.icon }}</span><span class="ellipsis">{{ s.name }}</span>
               <AppIcon v-if="s.visibility === 'private'" class="lock" name="lock" :size="13" title="仅成员可见" />
             </RouterLink>

@@ -100,7 +100,7 @@ export interface ImportResult {
  * pages under {@code parentId}. Conversion finishes before any page is created, so a bad file
  * aborts the import without leaving half of it behind.
  */
-export async function runImport(spaceId: number, parentId: number | null, plan: ImportPlan,
+export async function runImport(spaceKey: string, parentId: number | null, plan: ImportPlan,
                                 onProgress: (text: string) => void): Promise<ImportResult> {
   const uploads = new Map<string, Promise<string>>()
   const missing = new Set<string>()
@@ -132,7 +132,8 @@ export async function runImport(spaceId: number, parentId: number | null, plan: 
       // A subtree too large for one request is created level by level instead.
       const split = batch.length === 1 && (size(batch[0]) > MAX_REQUEST_BYTES || count(batch[0]) > MAX_REQUEST_PAGES)
       const body = split ? [{ ...batch[0], children: [] }] : batch
-      const res = await api.post<{ ids: number[]; count: number; firstPublicId?: string }>(`/spaces/${spaceId}/import`, { parentId: parent, pages: body })
+      const res = await api.post<{ ids: number[]; count: number; firstPublicId?: string }>(
+        `/spaces/${encodeURIComponent(spaceKey)}/import`, { parentId: parent, pages: body })
       created += res.count
       firstPublicId ??= res.firstPublicId ?? null
       onProgress(`正在创建页面 ${created}/${plan.pageCount}`)

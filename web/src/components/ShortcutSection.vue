@@ -17,7 +17,7 @@ const invalidCount = computed(() => shortcuts.invalid.length)
 
 function targetOf(item: Shortcut) {
   if (item.targetType === 'space') {
-    return { name: 'space', params: { spaceId: item.targetId }, query: { from: 'shortcut' } }
+    return { name: 'space', params: { spaceId: item.targetKey || String(item.targetId) }, query: { from: 'shortcut' } }
   }
   return pageLocation(item.targetKey, item.title, { from: 'shortcut' })
 }
