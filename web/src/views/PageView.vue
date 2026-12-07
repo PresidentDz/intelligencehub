@@ -7,9 +7,10 @@ import { pageLocation, pageSlug, slugify } from '../pageLinks'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
+import { useNotifications } from '../stores/notifications'
 import { useShortcuts } from '../stores/shortcuts'
 import { useBoardStore } from '../stores/board'
-import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
+import type { Comment, CommentAnchor, PageDetail, PageLiker, PageReader, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
@@ -32,6 +33,7 @@ const boardStore = useBoardStore()
 const router = useRouter()
 const route = useRoute()
 const auth = useAuth()
+const notifications = useNotifications()
 const SAVE_DELAY = 800
 /** While the user types without pausing, still persist at least this often. */
 const MAX_SAVE_DELAY = 2000
@@ -1069,6 +1071,8 @@ let lastDraftAt = 0
 
 interface LiveMessage {
   type: 'hello' | 'draft' | 'saved' | 'readers' | 'collab-steps' | 'collab-snapshot' | 'collab-meta' | 'board-ops'
+    | 'page-like' | 'comment-created' | 'comment-updated' | 'comment-deleted' | 'comment-like'
+  engagementVersion?: number
   clientId?: string
   content?: string
   title?: string
@@ -1088,7 +1092,26 @@ interface LiveMessage {
   /** Board operations of the canvas (PRD §6.4). */
   boardId?: number
   seq?: number
+  /** Engagement events: article/comment likes and comment changes. */
+  likeCount?: number
+  likers?: PageLiker[]
+  actorId?: number
+  actorName?: string
+  liked?: boolean
+  commentId?: number
+  parentId?: number | null
+  quote?: string
 }
+
+interface EngagementSnapshot {
+  comments: Comment[]
+  engagementVersion: number
+  likeCount: number
+  likedByMe: boolean
+  likers: PageLiker[]
+}
+
+let lastEngagementVersion = 0
 
 function markLiveEditor(name: string) {
   liveEditor.value = name || '有人'
@@ -1112,6 +1135,7 @@ function connectLive() {
         return
       }
       void syncFromServer(true)
+      void syncEngagement()
     }
     catchUp()
   }
@@ -1127,6 +1151,14 @@ function connectLive() {
     }
     void onLiveMessage(message)
   }
+}
+
+function liveCommentNotice(message: LiveMessage): string {
+  const actor = message.actorName || '有人'
+  if (message.parentId != null) return `${actor} 回复了评论`
+  const quote = (message.quote ?? '').replace(/\s+/g, ' ').trim()
+  if (!quote) return `${actor} 发表了评论`
+  return `${actor} 评论了「${quote.length > 18 ? `${quote.slice(0, 18)}…` : quote}」`
 }
 
 async function onLiveMessage(message: LiveMessage) {
@@ -1146,6 +1178,47 @@ async function onLiveMessage(message: LiveMessage) {
       }
     }
     if (!collabMode.value) void syncFromServer(true)
+    return
+  }
+  if (message.type === 'page-like' || message.type === 'comment-created'
+    || message.type === 'comment-updated' || message.type === 'comment-deleted'
+    || message.type === 'comment-like') {
+    const version = message.engagementVersion
+    if (version != null) {
+      if (version <= lastEngagementVersion) return
+      if (version !== lastEngagementVersion + 1) {
+        scheduleEngagementSync()
+        return
+      }
+      lastEngagementVersion = version
+    }
+  }
+  if (message.type === 'page-like') {
+    if (message.likeCount != null) page.value.likeCount = message.likeCount
+    if (message.likers) page.value.likers = message.likers
+    if (message.actorId === auth.user?.id && message.liked != null) page.value.likedByMe = message.liked
+    if (message.actorId !== auth.user?.id && message.liked) toast(`${message.actorName || '有人'} 点赞了这篇文章`)
+    return
+  }
+  if (message.type === 'comment-created') {
+    if (message.actorId !== auth.user?.id) {
+      toast(liveCommentNotice(message))
+      notifications.load().catch(() => {})
+    }
+    scheduleEngagementSync()
+    return
+  }
+  if (message.type === 'comment-updated' || message.type === 'comment-deleted') {
+    scheduleEngagementSync()
+    return
+  }
+  if (message.type === 'comment-like') {
+    if (message.commentId == null) return
+    const comment = findComment(comments.value, message.commentId)
+    if (!comment) return
+    if (message.likeCount != null) comment.likeCount = message.likeCount
+    if (message.likers) comment.likers = message.likers
+    if (message.actorId === auth.user?.id && message.liked != null) comment.likedByMe = message.liked
     return
   }
   if (message.type === 'collab-steps') {
@@ -1505,8 +1578,64 @@ function onAnchorCreated(anchor: TextAnchor) {
   }
 }
 
-function onCommentsLoaded(loadedComments: Comment[]) {
+let engagementSyncTimer: ReturnType<typeof setTimeout> | undefined
+let engagementSyncInFlight = false
+let engagementSyncQueued = false
+
+function scheduleEngagementSync(): void {
+  if (!page.value) return
+  engagementSyncQueued = true
+  clearTimeout(engagementSyncTimer)
+  engagementSyncTimer = setTimeout(() => void syncEngagement(), 100)
+}
+
+async function syncEngagement(): Promise<void> {
+  if (!page.value) return
+  if (engagementSyncInFlight) {
+    engagementSyncQueued = true
+    return
+  }
+  engagementSyncInFlight = true
+  engagementSyncQueued = false
+  const id = page.value.id
+  try {
+    const data = await api.get<EngagementSnapshot>(`/pages/${id}/comments`)
+    if (page.value?.id === id) applyEngagementSnapshot(data)
+  } catch {
+    // The next live event or reconnect retries.
+  } finally {
+    engagementSyncInFlight = false
+    if (engagementSyncQueued) scheduleEngagementSync()
+  }
+}
+
+function applyEngagementSnapshot(snapshot: EngagementSnapshot): void {
+  if (snapshot.engagementVersion < lastEngagementVersion) return
+  lastEngagementVersion = snapshot.engagementVersion
+  if (page.value) {
+    page.value.engagementVersion = snapshot.engagementVersion
+    page.value.likeCount = snapshot.likeCount
+    page.value.likedByMe = snapshot.likedByMe
+    page.value.likers = snapshot.likers
+  }
+  onCommentsLoaded(snapshot.comments, snapshot.engagementVersion)
+}
+
+function onCommentsLoaded(loadedComments: Comment[], engagementVersion?: number) {
+  if (engagementVersion != null && engagementVersion < lastEngagementVersion) {
+    // A live event landed while this snapshot was in flight; refetch instead of
+    // overwriting newer like/comment state with the older response.
+    scheduleEngagementSync()
+    return
+  }
+  if (engagementVersion != null && engagementVersion > lastEngagementVersion) {
+    lastEngagementVersion = engagementVersion
+    if (page.value) page.value.engagementVersion = engagementVersion
+  }
   comments.value = loadedComments
+  if (activeComment.value && !findComment(loadedComments, activeComment.value.id)) {
+    activeComment.value = null
+  }
   commentAnchors.value = loadedComments.flatMap((comment) => {
     if (comment.anchorScope === 'title'
       || comment.anchorStart == null
@@ -1652,6 +1781,7 @@ async function load() {
       return
     }
     page.value = data.page
+    lastEngagementVersion = data.page.engagementVersion ?? 0
     // The canonical URL has no space segment; the sidebar follows the loaded page.
     spaces.pageSpaceId = data.page.spaceId
     title.value = data.page.title
@@ -1663,8 +1793,8 @@ async function load() {
     commentAnchors.value = []
     refreshDraftCommentAnchors()
     try {
-      const commentsData = await api.get<{ comments: Comment[] }>(`/pages/${data.page.id}/comments`)
-      onCommentsLoaded(commentsData.comments)
+      const commentsData = await api.get<EngagementSnapshot>(`/pages/${data.page.id}/comments`)
+      applyEngagementSnapshot(commentsData)
     } catch (e) {
       toast(errorMessage(e), 'error')
     }
@@ -2640,6 +2770,7 @@ onBeforeUnmount(() => {
   clearTimeout(timer)
   clearTimeout(draftTimer)
   clearTimeout(liveEditorTimer)
+  clearTimeout(engagementSyncTimer)
   clearTimeout(flashTimer)
   clearTimeout(cursorTimer)
   clearTimeout(articleLikeAnimationTimer)

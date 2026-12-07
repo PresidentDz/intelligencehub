@@ -43,6 +43,8 @@ export interface PageDetail {
   revision: number
   /** Version of the collaboration step stream this stored body corresponds to. */
   collabVersion: number
+  /** Ordered version of likes/comments for this page. */
+  engagementVersion: number
   createdAt: string
   updatedAt: string
   createdBy: string

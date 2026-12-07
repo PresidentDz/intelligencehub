@@ -31,7 +31,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   close: []
-  commentsLoaded: [comments: Comment[]]
+  commentsLoaded: [comments: Comment[], engagementVersion?: number]
   anchorCreated: [anchor: TextAnchor]
   selectAnchor: [anchor: TextAnchor]
   activateComment: [commentId: number, highlight?: boolean]
@@ -776,8 +776,9 @@ function commentParts(comment: Comment) {
 }
 
 async function load() {
-  comments.value = (await api.get<{ comments: Comment[] }>(`/pages/${props.pageId}/comments`)).comments
-  emit('commentsLoaded', comments.value)
+  const data = await api.get<{ comments: Comment[]; engagementVersion?: number }>(`/pages/${props.pageId}/comments`)
+  comments.value = data.comments
+  emit('commentsLoaded', comments.value, data.engagementVersion)
   requestAnimationFrame(() => void updatePositions())
 }
 onMounted(() => {
