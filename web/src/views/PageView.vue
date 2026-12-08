@@ -9,6 +9,7 @@ import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
 import { useShortcuts } from '../stores/shortcuts'
 import { useBoardStore } from '../stores/board'
+import { boardIdOfComment, pagePanelComments } from '../board/BoardComment'
 import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
@@ -23,7 +24,7 @@ import HistoryPanel from '../components/HistoryPanel.vue'
 import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
-import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '../transfer/exporter'
+import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip, type PageExportResult } from '../transfer/exporter'
 
 const props = defineProps<{ pageKey: string }>()
 const spaces = useSpaces()
@@ -1500,8 +1501,9 @@ function onAnchorCreated(anchor: TextAnchor) {
 }
 
 function onCommentsLoaded(loadedComments: Comment[]) {
-  comments.value = loadedComments
   commentAnchors.value = loadedComments.flatMap((comment) => {
+    // A whole-board comment (F-20) belongs to a board, not to a text range of the body.
+    if ((comment.anchorScope as string | null | undefined) === 'board') return []
     if (comment.anchorScope === 'title'
       || comment.anchorStart == null
       || comment.anchorEnd == null
@@ -1514,6 +1516,14 @@ function onCommentsLoaded(loadedComments: Comment[]) {
       quote: comment.quote,
     }]
   })
+  // A whole-board comment is listed in the page panel as the board it is attached to (F-20).
+  const boardIds = new Set(loadedComments.map((comment) => boardIdOfComment(comment)).filter((id): id is number => id != null))
+  const boardTitles = new Map<number, string>()
+  for (const id of boardIds) {
+    const known = boardStore.docs.get(id)?.title
+    boardTitles.set(id, known || '画板')
+  }
+  comments.value = pagePanelComments(loadedComments, (boardId) => boardTitles.get(boardId) ?? `#${boardId}`)
   scheduleTitleVisuals()
 }
 
@@ -1595,15 +1605,25 @@ async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
     } else if (kind === 'md') {
       await exportPageMarkdown(page.value.spaceId, page.value.id)
     } else if (kind === 'pdf') {
-      await exportPagePdf(page.value.spaceId, page.value.id)
+      reportPartialExport(await exportPagePdf(page.value.spaceId, page.value.id))
     } else {
-      await exportPageDocx(page.value.spaceId, page.value.id)
+      reportPartialExport(await exportPageDocx(page.value.spaceId, page.value.id))
     }
   } catch (e) {
     toast(errorMessage(e), 'error')
   } finally {
     exporting.value = false
   }
+}
+
+/**
+ * A downloaded file that misses a board is announced, never passed off as a complete export
+ * (PRD §6.6, EXT-1): the board is shown as 「［画板］」 in the file, and the user is told to
+ * open the board once (an empty board has nothing to draw) and export again.
+ */
+function reportPartialExport(result: PageExportResult): void {
+  if (!result.partial) return
+  toast(`导出完成，但有 ${result.fallback} 个画板未能渲染，文件中以「［画板］」占位；请打开该画板确认有内容后重试`, 'error')
 }
 
 /** Whether the user may edit at all (permission and no unresolved conflict). */
@@ -1618,6 +1638,31 @@ const canEdit = computed(() => canModify.value && !readMode.value)
 function closeBoard(): void {
   openBoardId.value = null
   emitBoardExit()
+}
+
+/**
+ * Inserts a board PNG into the document right after the board block it was exported from
+ * (PRD F-24, AC-31). The upload already happened in the editor; this only adds the image.
+ */
+function insertBoardImage(boardId: number, image: { url: string; width: number; height: number; alt: string }): boolean {
+  if (!editorRef.value) return false
+  return editorRef.value.insertImageAfterBoard(boardId, { src: image.url, alt: image.alt || '画板' }) ?? false
+}
+
+/** The board editor asks whether its picture reached the article; only then it says so. */
+function insertOpenBoardImage(image: { url: string; width: number; height: number; alt: string }): boolean {
+  return openBoardId.value != null ? insertBoardImage(openBoardId.value, image) : false
+}
+
+/** A board comment was posted / edited / deleted in the editor; the page's list follows (F-20). */
+async function onBoardCommentsChanged(): Promise<void> {
+  const id = pageId.value
+  if (id == null) return
+  try {
+    onCommentsLoaded((await api.get<{ comments: Comment[] }>(`/pages/${id}/comments`)).comments)
+  } catch {
+    // The page's comment panel loads them again when it is opened.
+  }
 }
 /** Documents with a step version are edited through Operational Transformation, not autosave. */
 const collabMode = computed(() => !!page.value && page.value.collabVersion != null)
@@ -2847,6 +2892,8 @@ onBeforeRouteLeave(async () => {
     <ImportDialog v-if="importOpen" :space-id="page.spaceId" :parent="{ id: page.id, title }" @close="importOpen = false" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
          does not re-render the document editor. -->
-    <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :editable="canEdit" @exit="closeBoard" />
+    <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"
+                 @exit="closeBoard" :insert-image="insertOpenBoardImage"
+                 @comments-changed="onBoardCommentsChanged" />
   </div>
 </template>

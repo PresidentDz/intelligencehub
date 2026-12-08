@@ -33,7 +33,28 @@ export async function readText(file: File): Promise<string> {
   }
 }
 
-export function saveBlob(blob: Blob, filename: string) {
+/**
+ * What a page export did with its boards (`rendered` images, `fallback` placeholders). A
+ * fallback says that part of the page is not in the file, so the download is reported as
+ * partial and the caller shows it (PRD §6.6, EXT-1).
+ */
+export interface SaveNote {
+  boardImages?: { rendered: number; fallback: number }
+}
+
+export interface SavedFile {
+  partial: boolean
+  boardImages?: { rendered: number; fallback: number }
+}
+
+export function saveBlob(blob: Blob, filename: string, note: SaveNote = {}): SavedFile {
+  if (note.boardImages) {
+    (globalThis as unknown as { __boardPageExport?: unknown }).__boardPageExport = {
+      file: filename,
+      size: blob.size,
+      ...note.boardImages,
+    }
+  }
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -42,6 +63,7 @@ export function saveBlob(blob: Blob, filename: string) {
   a.click()
   a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return { partial: (note.boardImages?.fallback ?? 0) > 0, ...(note.boardImages ? { boardImages: note.boardImages } : {}) }
 }
 
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i

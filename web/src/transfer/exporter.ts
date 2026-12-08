@@ -2,6 +2,8 @@ import { strToU8, zipSync, type Zippable } from 'fflate'
 import { api, downloadUploadedFile, UPLOADED_FILE } from '../api'
 import { htmlToDoc, mapImages, pageToMarkdown } from './markdown'
 import { safeName, saveBlob } from './files'
+import { apiPath } from '../api'
+import { replaceBoardPlaceholders } from '../page/boardExportFallback'
 
 interface ExportPage {
   id: number
@@ -13,6 +15,13 @@ interface ExportPage {
 
 interface ExportNode extends ExportPage {
   children: ExportNode[]
+}
+
+/** A page export result: a board that could not be drawn makes the file partial. */
+export interface PageExportResult {
+  partial: boolean
+  rendered: number
+  fallback: number
 }
 
 async function fetchTree(spaceId: number, pageId: number | null): Promise<ExportNode[]> {
@@ -42,21 +51,51 @@ export async function exportPageMarkdown(spaceId: number, pageId: number) {
 }
 
 /** Exports one page as a PDF. Rendering runs in the browser so Chinese fonts and styles survive. */
-export async function exportPagePdf(spaceId: number, pageId: number) {
+export async function exportPagePdf(spaceId: number, pageId: number): Promise<PageExportResult> {
   const [page] = await fetchTree(spaceId, pageId)
   if (!page) throw new Error('页面不存在')
   const { pdfFromHtml } = await import('./pdf')
-  const blob = await pdfFromHtml(page.title, page.content)
-  saveBlob(blob, `${safeName(page.title)}.pdf`)
+  const boardImages = boardRenderer(page.id)
+  let result = { rendered: 0, fallback: 0 }
+  const blob = await pdfFromHtml(page.title, page.content, {
+    boardImages: async (article) => { result = await replaceBoardPlaceholders(article, { render: boardImages }) },
+  })
+  const saved = saveBlob(blob, `${safeName(page.title)}.pdf`, { boardImages: result })
+  return { partial: saved.partial, rendered: result.rendered, fallback: result.fallback }
 }
 
 /** Exports one page as an editable Word document. */
-export async function exportPageDocx(spaceId: number, pageId: number) {
+export async function exportPageDocx(spaceId: number, pageId: number): Promise<PageExportResult> {
   const [page] = await fetchTree(spaceId, pageId)
   if (!page) throw new Error('页面不存在')
   const { docxFromHtml } = await import('./docx')
-  const blob = await docxFromHtml(page.title, page.content)
-  saveBlob(blob, `${safeName(page.title)}.docx`)
+  const boardImages = boardRenderer(page.id)
+  let result = { rendered: 0, fallback: 0 }
+  const blob = await docxFromHtml(page.title, page.content, {
+    prepare: async (root) => { result = await replaceBoardPlaceholders(root, { render: boardImages }) },
+  })
+  const saved = saveBlob(blob, `${safeName(page.title)}.docx`, { boardImages: result })
+  return { partial: saved.partial, rendered: result.rendered, fallback: result.fallback }
+}
+
+/** The PNG of a board for the page export (§6.6); a failed board becomes 「［画板］」. */
+function boardRenderer(pageId: number) {
+  return async (boardId: number): Promise<string | null> => {
+    try {
+      const res = await fetch(apiPath(`/pages/${pageId}/boards/${boardId}/export.png`), { credentials: 'include' })
+      if (!res.ok) return null
+      const blob = await res.blob()
+      if (!blob.size) return null
+      return await new Promise<string | null>((resolve) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null)
+        reader.onerror = () => resolve(null)
+        reader.readAsDataURL(blob)
+      })
+    } catch {
+      return null
+    }
+  }
 }
 
 /**

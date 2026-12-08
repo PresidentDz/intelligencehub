@@ -10,6 +10,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,10 +77,23 @@ public class BoardCollabService {
                             Map.of("seq", current, "reset", true));
                 }
                 long seq = current;
+                // The negative client ids of objects inserted earlier in this batch. A group
+                // names its row and a copied connection line names its ends that way; they
+                // are resolved to the rows the inserts created (PRD F-10, F-22).
+                Map<Integer, Integer> clientRows = new HashMap<>();
                 List<Map<String, Object>> result = new ArrayList<>(rawOps.size());
+                // The member links that wait for a group row whose insert has not been
+                // resolved yet (the client named the group by the client id it also sent
+                // as the row of the group's own insert): attached after the batch.
+                List<PendingGroup> pendingGroups = new ArrayList<>();
                 for (Object raw : rawOps) {
                     seq++;
-                    result.add(applyOp(boardId, raw, user));
+                    result.add(applyOp(boardId, raw, user, clientRows, pendingGroups));
+                }
+                for (PendingGroup pending : pendingGroups) {
+                    Integer row = clientRows.get(pending.clientId());
+                    if (row == null) throw ApiException.badRequest("分组对象不存在");
+                    boards.reparent(boardId, row, pending.members());
                 }
                 jdbc.update("UPDATE boards SET op_seq=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         seq, user.id(), boardId);
@@ -154,7 +168,10 @@ public class BoardCollabService {
 
     /** Applies one operation to the canvas objects and returns the applied form of it. */
     @SuppressWarnings("unchecked")
-    private Map<String, Object> applyOp(int boardId, Object raw, User user) {
+    private record PendingGroup(int clientId, List<Integer> members) {}
+
+    private Map<String, Object> applyOp(int boardId, Object raw, User user, Map<Integer, Integer> clientRows,
+                                        List<PendingGroup> pendingGroups) {
         if (!(raw instanceof Map<?, ?> map)) throw ApiException.badRequest("画板操作格式无效");
         Map<String, Object> op = (Map<String, Object>) map;
         String type = text(op.get("type"));
@@ -173,8 +190,17 @@ public class BoardCollabService {
                 if (!node.containsKey("zIndex") && payload.containsKey("index")) {
                     node.put("zIndex", payload.get("index"));
                 }
+                Map<String, Object> data = new LinkedHashMap<>();
+                Object rawData = node.get("data");
+                if (rawData instanceof Map<?, ?> dataMap) {
+                    for (Map.Entry<?, ?> entry : dataMap.entrySet()) {
+                        data.put(String.valueOf(entry.getKey()), resolveClientId(entry.getValue(), clientRows));
+                    }
+                    node.put("data", data);
+                }
                 int nodeId = boards.insertNode(boardId, node, user);
                 node.put("id", nodeId);
+                if (clientNodeId != null && clientNodeId < 0) clientRows.put(clientNodeId, nodeId);
                 applied.put("nodeId", nodeId);
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("node", node);
@@ -207,6 +233,18 @@ public class BoardCollabService {
                 applied.put("nodeId", nodeId);
                 applied.put("payload", Map.of("style", styleMap));
             }
+            case "updateData" -> {
+                int nodeId = nodeId(op);
+                Object rawData = payload.get("data");
+                if (!(rawData instanceof Map<?, ?> dataMap)) throw ApiException.badRequest("画板操作缺少数据");
+                Map<String, Object> data = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> entry : dataMap.entrySet()) {
+                    data.put(String.valueOf(entry.getKey()), resolveClientId(entry.getValue(), clientRows));
+                }
+                boards.updateData(boardId, nodeId, data);
+                applied.put("nodeId", nodeId);
+                applied.put("payload", Map.of("data", data));
+            }
             case "reorder" -> {
                 int nodeId = nodeId(op);
                 Integer zIndex = integer(payload.get("zIndex"));
@@ -217,7 +255,24 @@ public class BoardCollabService {
             case "group", "ungroup" -> {
                 Integer parentId = "group".equals(type) ? integer(payload.get("parentId")) : null;
                 List<Integer> members = integers(payload.get("memberIds"));
-                boards.reparent(boardId, parentId, members);
+                Integer waiting = null;
+                if (parentId != null && parentId < 0) {
+                    Integer resolved = clientRows.get(parentId);
+                    if (resolved != null) {
+                        parentId = resolved;
+                    } else if ("group".equals(type) && !members.isEmpty()) {
+                        // The group is inserted by the same batch; its row is named once the
+                        // answer knows it. The members are attached after the batch.
+                        waiting = parentId;
+                    } else {
+                        // The group row of this batch was not inserted: nothing to attach to.
+                        throw ApiException.badRequest("分组对象不存在");
+                    }
+                }
+                if (!members.isEmpty()) {
+                    if (waiting != null) pendingGroups.add(new PendingGroup(waiting, members));
+                    else boards.reparent(boardId, parentId, members);
+                }
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("parentId", parentId);
                 out.put("memberIds", members);
@@ -226,6 +281,18 @@ public class BoardCollabService {
             default -> throw ApiException.badRequest("不支持的画板操作：" + type);
         }
         return applied;
+    }
+
+    /**
+     * An object id of this batch: a negative client id names the row the matching insert
+     * created earlier in the batch. A positive id, null, and a client id without an insert
+     * are left as they are, so the service validates them the usual way.
+     */
+    private static Object resolveClientId(Object value, Map<Integer, Integer> clientRows) {
+        Integer id = integer(value);
+        if (id == null || id >= 0) return value;
+        Integer row = clientRows.get(id);
+        return row == null ? value : row;
     }
 
     private static int nodeId(Map<String, Object> op) {

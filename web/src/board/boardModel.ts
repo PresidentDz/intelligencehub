@@ -45,6 +45,12 @@ export interface BoardNode {
   text: string
   style: BoardStyle
   data: Record<string, unknown>
+  /**
+   * The server id of the group that contains the object (the `parent_id` column), or
+   * `null` for a top-level object (PRD F-10). Client-only: the group node itself carries
+   * the server id, so members can point at it as soon as the answer arrives.
+   */
+  parentId: number | null
 }
 
 export interface BoardBox {
@@ -59,10 +65,57 @@ export interface Point {
   y: number
 }
 
+/** An axis-aligned rectangle: the selection frame and the marching-ants selection box. */
+export interface BoardRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
 
-/** The tool the toolbar armed; `select` is the default. */
-export type BoardTool = 'select' | 'text' | BoardShapeKind
+/**
+ * The tool the toolbar armed; `select` is the default.
+ *
+ * `sticky` inserts a note (PRD F-6) and `connector` drags a connection line from one object
+ * to another (PRD F-11). Everything else is a shape of `BoardShapeKind`.
+ */
+export type BoardTool = 'select' | 'text' | 'sticky' | 'connector' | BoardShapeKind
+
+/**
+ * The nine note colours (PRD F-6, acceptance AC-11). The first one is the default of a new
+ * note. The palette and the canvas both read this list, so the toolbar cannot offer a
+ * colour the model does not know about.
+ */
+export const STICKY_COLORS = ['#fff2a8', '#ffe2b8', '#ffd0c4', '#f9c9e6', '#e3d3ff', '#cfe2ff', '#c8efe0', '#dcf0b5', '#e8e9ec']
+
+export const STICKY_COLOR_LABEL: Record<string, string> = {
+  '#fff2a8': '黄色',
+  '#ffe2b8': '橙色',
+  '#ffd0c4': '珊瑚色',
+  '#f9c9e6': '粉色',
+  '#e3d3ff': '紫色',
+  '#cfe2ff': '蓝色',
+  '#c8efe0': '青色',
+  '#dcf0b5': '绿色',
+  '#e8e9ec': '灰色',
+}
+
+export const STICKY_DEFAULT_COLOR = STICKY_COLORS[0]
+
+export const STICKY_DEFAULTS = {
+  width: 170,
+  height: 150,
+  fontSize: 14,
+  stroke: '#e3c74a',
+}
+
+/** The colour a note is drawn with; a missing or unknown colour falls back to the default. */
+export function stickyColorOf(style: BoardStyle): string {
+  const fill = style.fill
+  return typeof fill === 'string' && fill ? fill : STICKY_DEFAULT_COLOR
+}
 
 /** A single text box holds at most this many characters (PRD F-5, matches Feishu). */
 export const MAX_TEXT_LENGTH = 1500
@@ -163,6 +216,7 @@ export function createShapeNode(kind: BoardShapeKind, x: number, y: number, zInd
       color: '#1f2329',
     },
     data: {},
+    parentId: null,
   }
 }
 
@@ -191,7 +245,215 @@ export function createTextNode(x: number, y: number, zIndex: number): BoardNode 
       color: TEXT_NODE_DEFAULTS.color,
     },
     data: {},
+    parentId: null,
   }
+}
+
+/**
+ * A group object (PRD F-10). The group has no shape of its own: it only carries the
+ * position and size of the selection it was made of. Its members keep their own
+ * coordinates and stay attached through `parentId`.
+ */
+export function createGroupNode(box: BoardBox, zIndex: number): BoardNode {
+  return {
+    localId: newLocalId('g'),
+    serverId: null,
+    tempId: newTempId(),
+    type: 'group',
+    subtype: 'group',
+    x: Math.round(box.x),
+    y: Math.round(box.y),
+    width: Math.round(box.width),
+    height: Math.round(box.height),
+    rotation: 0,
+    zIndex,
+    text: '',
+    style: {},
+    data: {},
+    parentId: null,
+  }
+}
+
+export function createStickyNode(x: number, y: number, zIndex: number): BoardNode {
+  return {
+    localId: newLocalId('n'),
+    serverId: null,
+    tempId: newTempId(),
+    type: 'sticky',
+    subtype: 'note',
+    x: Math.round(x),
+    y: Math.round(y),
+    width: STICKY_DEFAULTS.width,
+    height: STICKY_DEFAULTS.height,
+    rotation: 0,
+    zIndex,
+    text: '',
+    style: {
+      fill: STICKY_DEFAULT_COLOR,
+      stroke: STICKY_DEFAULTS.stroke,
+      strokeWidth: 1,
+      opacity: 1,
+      fontSize: STICKY_DEFAULTS.fontSize,
+      textAlign: 'left',
+      bold: false,
+      color: '#1f2329',
+    },
+    data: {},
+    parentId: null,
+  }
+}
+
+/**
+ * A connection line (PRD F-11). Its `data` holds the two ends:
+ *
+ * - `from` / `to` are the endpoints on the canvas, in canvas coordinates. They are what the
+ *   line is drawn from; a free end (not attached to an object) stays where the user dropped it.
+ * - `fromNodeId` / `toNodeId` (optional) are the `board_nodes.id` of the attached objects.
+ *   `null` or missing means the end is free. The endpoints are recomputed from the object
+ *   whenever it moves, so the attachment is a relationship and not a copy of a point.
+ *
+ * The line object's own box (`x`, `y`, `width`, `height`) is the bounding box of the two
+ * endpoints, which keeps the object usable by the selection frame and by the server's
+ * `transform` op without a new node type.
+ */
+export interface ConnectorData {
+  from: Point
+  to: Point
+  fromNodeId: number | null
+  toNodeId: number | null
+}
+
+export const CONNECTOR_DEFAULTS = {
+  stroke: '#5f6b7a',
+  strokeWidth: 2,
+}
+
+export function createConnectorNode(from: Point, to: Point, zIndex: number): BoardNode {
+  const box = rectFromPoints(from, to)
+  return {
+    localId: newLocalId('c'),
+    serverId: null,
+    tempId: newTempId(),
+    type: 'connector',
+    subtype: 'connector',
+    x: box.x,
+    y: box.y,
+    width: box.width,
+    height: box.height,
+    rotation: 0,
+    zIndex,
+    text: '',
+    style: {
+      fill: 'transparent',
+      stroke: CONNECTOR_DEFAULTS.stroke,
+      strokeWidth: CONNECTOR_DEFAULTS.strokeWidth,
+      opacity: 1,
+    },
+    data: {
+      from: { ...from },
+      to: { ...to },
+      fromNodeId: null,
+      toNodeId: null,
+    },
+    parentId: null,
+  }
+}
+
+function pointOf(value: unknown, fallback: Point): Point {
+  if (!value || typeof value !== 'object') return { ...fallback }
+  const raw = value as Record<string, unknown>
+  const x = Number(raw.x)
+  const y = Number(raw.y)
+  return { x: Number.isFinite(x) ? x : fallback.x, y: Number.isFinite(y) ? y : fallback.y }
+}
+
+/** The two ends of a connection line; a row without endpoints gets its box corners. */
+export function connectorEnds(node: BoardBox & { data?: Record<string, unknown> }): { from: Point; to: Point } {
+  const data = node.data ?? {}
+  return {
+    from: pointOf(data.from, { x: node.x, y: node.y }),
+    to: pointOf(data.to, { x: node.x + node.width, y: node.y + node.height }),
+  }
+}
+
+/**
+ * Moves the ends attached to `target` onto its border (PRD F-11, AC-17). An attached end
+ * sits where the line towards the other end crosses the border of the object. The objects
+ * are needed to read the stored ends again, because a line can be attached at both ends.
+ */
+export function connectorEndNodeId(node: { data?: Record<string, unknown> }, end: 'from' | 'to'): number | null {
+  const value = node.data?.[`${end}NodeId`]
+  const id = Number(value)
+  return value != null && Number.isFinite(id) && id > 0 ? id : null
+}
+
+export function boundaryLine(
+  from: Point,
+  to: Point,
+  objects: readonly { box: BoardRect; id: number }[],
+  fromId: number | null,
+  toId: number | null,
+): { from: Point; to: Point } {
+  const center = (box: BoardRect) => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 })
+  const fromBox = fromId == null ? undefined : objects.find((item) => item.id === fromId)?.box
+  const toBox = toId == null ? undefined : objects.find((item) => item.id === toId)?.box
+  let start = from
+  let end = to
+  if (fromBox) start = boxEdgePoint(fromBox, toBox ? center(toBox) : to, center(fromBox))
+  if (toBox) end = boxEdgePoint(toBox, start, center(toBox))
+  return { from: start, to: end }
+}
+
+/**
+ * Where a line between `from` and `to` crosses the border of a box. The intersection of the
+ * segment with each side of the box is computed; the side the line leaves through is the
+ * one whose intersection lies on the segment. A line that starts inside the box leaves
+ * through the first side it crosses. Geometry is in the box's own frame, so a rotated
+ * object is handled by the caller converting the points first.
+ */
+export function boxEdgePoint(box: BoardBox, toward: Point, from: Point): Point {
+  const left = box.x
+  const top = box.y
+  const right = box.x + box.width
+  const bottom = box.y + box.height
+  const dx = toward.x - from.x
+  const dy = toward.y - from.y
+  const candidates: { t: number; point: Point }[] = []
+  const consider = (t: number, point: Point, within: boolean) => {
+    if (!within || t < 0 || t > 1) return
+    if (candidates.some((item) => Math.abs(item.t - t) < 1e-9)) return
+    candidates.push({ t, point })
+  }
+  if (Math.abs(dx) > 1e-9) {
+    for (const x of [left, right]) {
+      const t = (x - from.x) / dx
+      const y = from.y + dy * t
+      consider(t, { x, y }, y >= top - 1e-9 && y <= bottom + 1e-9)
+    }
+  }
+  if (Math.abs(dy) > 1e-9) {
+    for (const y of [top, bottom]) {
+      const t = (y - from.y) / dy
+      const x = from.x + dx * t
+      consider(t, { x, y }, x >= left - 1e-9 && x <= right + 1e-9)
+    }
+  }
+  if (!candidates.length) {
+    // Degenerate (a zero-length line): the centre is the only sensible answer.
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+  }
+  candidates.sort((a, b) => a.t - b.t)
+  return candidates[0].point
+}
+
+/** True when a point lies inside the axis-aligned box (edges included). */
+export function boxContainsPoint(box: BoardRect, point: Point): boolean {
+  return (
+    point.x >= box.x &&
+    point.x <= box.x + box.width &&
+    point.y >= box.y &&
+    point.y <= box.y + box.height
+  )
 }
 
 export function nodeCenter(node: BoardNode): Point {
@@ -215,6 +477,102 @@ export function unrotatePoint(point: Point, center: Point, degree: number): Poin
 }
 
 /**
+ * Corners of an object's box after its rotation, in canvas coordinates. The selection
+ * frame and the "completely inside the selection" rule both use this box (PRD F-7).
+ */
+export function nodeCorners(node: BoardBox & { rotation?: number }): Point[] {
+  const center = { x: node.x + node.width / 2, y: node.y + node.height / 2 }
+  const rotation = node.rotation ?? 0
+  return [
+    { x: node.x, y: node.y },
+    { x: node.x + node.width, y: node.y },
+    { x: node.x + node.width, y: node.y + node.height },
+    { x: node.x, y: node.y + node.height },
+  ].map((corner) => rotatePoint(corner, center, rotation))
+}
+
+/** The axis-aligned bounding box of an object, rotation included. */
+export function nodeBounds(node: BoardBox & { rotation?: number }): BoardBox {
+  // Rotation is around the centre, so the bounding box stays centred on the box.
+  if (node.rotation) {
+    const center = { x: node.x + node.width / 2, y: node.y + node.height / 2 }
+    return {
+      x: center.x - (Math.abs(node.width * Math.cos((node.rotation * Math.PI) / 180)) +
+        Math.abs(node.height * Math.sin((node.rotation * Math.PI) / 180))) / 2,
+      y: center.y - (Math.abs(node.width * Math.sin((node.rotation * Math.PI) / 180)) +
+        Math.abs(node.height * Math.cos((node.rotation * Math.PI) / 180))) / 2,
+      width: Math.abs(node.width * Math.cos((node.rotation * Math.PI) / 180)) +
+        Math.abs(node.height * Math.sin((node.rotation * Math.PI) / 180)),
+      height: Math.abs(node.width * Math.sin((node.rotation * Math.PI) / 180)) +
+        Math.abs(node.height * Math.cos((node.rotation * Math.PI) / 180)),
+    }
+  }
+  const corners = nodeCorners(node)
+  const xs = corners.map((corner) => corner.x)
+  const ys = corners.map((corner) => corner.y)
+  const x = Math.min(...xs)
+  const y = Math.min(...ys)
+  return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y }
+}
+
+/**
+ * The bounding box of several objects, computed from the parts of a group.
+ *
+ * A group row stores the box of its members when it was created, but its members can still
+ * be resized on their own (only dragging is forwarded to the whole group). Reading the
+ * members keeps the selection frame and the selection rectangle right after such a change.
+ */
+export function groupContentBounds(
+  group: BoardNode,
+  nodesById: ReadonlyMap<string, BoardNode> | readonly BoardNode[],
+): BoardBox {
+  const list = Array.isArray(nodesById) ? nodesById : [...(nodesById as ReadonlyMap<string, BoardNode>).values()]
+  const id = group.serverId ?? (group.tempId != null ? -group.tempId : null)
+  if (id == null) return nodeBounds(group)
+  const members = list.filter((node) => node.parentId === id && node.localId !== group.localId)
+  if (!members.length) return nodeBounds(group)
+  return unionBox(members.map((member) => nodeBounds(member)))
+}
+
+/** The box a selection frame is drawn around: a group counts by its members. */
+export function selectionBoxOf(
+  node: BoardNode,
+  nodesById: ReadonlyMap<string, BoardNode> | readonly BoardNode[],
+): BoardBox {
+  return node.type === 'group' ? groupContentBounds(node, nodesById) : nodeBounds(node)
+}
+
+/** The box that encloses all given boxes. */
+export function unionBox(boxes: BoardBox[]): BoardBox {
+  const x = Math.min(...boxes.map((box) => box.x))
+  const y = Math.min(...boxes.map((box) => box.y))
+  const right = Math.max(...boxes.map((box) => box.x + box.width))
+  const bottom = Math.max(...boxes.map((box) => box.y + box.height))
+  return { x, y, width: right - x, height: bottom - y }
+}
+
+/** A rectangle dragged out of two corner points, whichever way the pointer went. */
+export function rectFromPoints(a: Point, b: Point): BoardRect {
+  return {
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    width: Math.abs(a.x - b.x),
+    height: Math.abs(a.y - b.y),
+  }
+}
+
+/** True when `inner` lies completely inside `outer`; touching edges count as inside. */
+export function rectContains(outer: BoardRect, inner: BoardRect): boolean {
+  const EPS = 0.5
+  return (
+    inner.x >= outer.x - EPS &&
+    inner.y >= outer.y - EPS &&
+    inner.x + inner.width <= outer.x + outer.width + EPS &&
+    inner.y + inner.height <= outer.y + outer.height + EPS
+  )
+}
+
+/**
  * Turns a point of the canvas into the frame of an object. The frame of an object has its
  * origin in the top-left corner of its unrotated box, which is the frame the resize handles
  * work in (PRD F-8).
@@ -222,9 +580,15 @@ export function unrotatePoint(point: Point, center: Point, degree: number): Poin
 export function worldToLocal(point: Point, box: BoardBox, rotation: number): Point {
   const center = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
   const rotated = rotatePoint(point, center, -rotation)
+  // Top-left semantics. `resizeBox` and `handlePoints` work in this frame and add the corner
+  // back before comparing with the edges: `box.x/y` is the origin of the local frame. A
+  // non-rotated point therefore maps to `point - box`, and a rotated box is first turned
+  // back around its centre. This used to map to the offset from the centre while
+  // `resizeBox` still added the corner, putting the pointer half an object away from the
+  // handle (regression of AC-14).
   return {
-    x: rotated.x - center.x + box.width / 2,
-    y: rotated.y - center.y + box.height / 2,
+    x: rotated.x - box.x,
+    y: rotated.y - box.y,
   }
 }
 
@@ -242,45 +606,44 @@ export function normalizeAngle(degree: number): number {
  */
 export function resizeBox(box: BoardBox, handle: ResizeHandle, local: Point, keepRatio: boolean): BoardBox {
   const MIN = 8
-  const left = box.x
-  const top = box.y
-  const right = box.x + box.width
-  const bottom = box.y + box.height
-  let newLeft = left
-  let newTop = top
-  let newRight = right
-  let newBottom = bottom
-
-  // The pointer is given in the frame of the object, so it has to be moved into the
-  // frame of the canvas before it is compared with the edges of the object.
-  const pointerX = local.x + left
-  const pointerY = local.y + top
-  if (handle.includes('w')) newLeft = Math.min(pointerX, right - MIN)
-  if (handle.includes('e')) newRight = Math.max(pointerX, left + MIN)
-  if (handle.includes('n')) newTop = Math.min(pointerY, bottom - MIN)
-  if (handle.includes('s')) newBottom = Math.max(pointerY, top + MIN)
-
-  let width = newRight - newLeft
-  let height = newBottom - newTop
+  // `local` is in the top-left frame of (the original) box: (0, 0) is its top-left corner
+  // and (width, height) its bottom-right. Only the edges the handle sits on follow the
+  // pointer; the frame is turned by a rotation but not resized, so this stays true.
+  let width = box.width
+  let height = box.height
+  const lx = local.x
+  const ly = local.y
+  if (handle === 'e' || handle === 'ne' || handle === 'se') width = lx
+  if (handle === 'w' || handle === 'nw' || handle === 'sw') width = box.width - lx
+  if (handle === 's' || handle === 'se' || handle === 'sw') height = ly
+  if (handle === 'n' || handle === 'ne' || handle === 'nw') height = box.height - ly
+  width = Math.max(MIN, width)
+  height = Math.max(MIN, height)
 
   if (keepRatio && box.width > 0 && box.height > 0) {
     const ratio = box.width / box.height
     if (handle === 'n' || handle === 's') {
       width = height * ratio
-      if (handle === 'n') newLeft = newRight - width
     } else if (handle === 'e' || handle === 'w') {
       height = width / ratio
-      if (handle === 'w') newLeft = newRight - width
     } else {
+      // The pointer is in the top-left frame of the box; the edges of the opposite corner
+      // are (width, height). `width` / `height` above is already the distance from that
+      // corner (it grows the other way on a west / north handle), so the larger of the two
+      // keeps the edges the handle does not touch where they were.
       const scale = Math.max(width / box.width, height / box.height)
-      width = box.width * scale
-      height = box.height * scale
-      if (handle.includes('w')) newLeft = newRight - width
-      if (handle.includes('n')) newTop = newBottom - height
+      width = Math.max(MIN, box.width * scale)
+      height = Math.max(MIN, box.height * scale)
     }
   }
 
-  return { x: newLeft, y: newTop, width, height }
+  let x = box.x
+  let y = box.y
+  if (handle === 'w' || handle === 'nw' || handle === 'sw') x = box.x + box.width - width
+  if (handle === 'n' || handle === 'ne' || handle === 'nw') y = box.y + box.height - height
+  if ((handle === 'e' || handle === 'w') && keepRatio) y = box.y + (box.height - height) / 2
+  if ((handle === 'n' || handle === 's') && keepRatio) x = box.x + (box.width - width) / 2
+  return { x, y, width, height }
 }
 
 /**
@@ -321,14 +684,21 @@ export function nodeTextAlign(node: BoardNode): BoardTextAlign {
   return align === 'left' || align === 'right' ? align : 'center'
 }
 
+/** The padding between the border and the text: shapes and notes inset their text. */
+export function nodeTextPadding(node: BoardNode): number {
+  return node.type === 'shape' || node.type === 'sticky' ? TEXT_PADDING : 0
+}
+
 /**
  * The wire shape of a canvas object: the same fields as `board_nodes`, without the
  * client-only ids.
  */
 export function nodeToPayload(node: BoardNode): Record<string, unknown> {
+  // Members of a group whose server id is not known yet are attached later with a `group`
+  // operation; a server would reject a `parentId` it has never seen.
   return {
     id: node.tempId ?? undefined,
-    parentId: null,
+    parentId: node.parentId,
     type: node.type,
     subtype: node.subtype,
     x: node.x,
@@ -365,5 +735,6 @@ export function nodeFromServer(raw: Record<string, unknown>): BoardNode {
     text: String(raw.text ?? ''),
     style: { ...style },
     data: { ...data },
+    parentId: raw.parentId == null ? null : Number(raw.parentId),
   }
 }
