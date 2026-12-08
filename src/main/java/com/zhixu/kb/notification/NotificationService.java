@@ -6,11 +6,12 @@ import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -18,9 +19,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Inbox notifications. At the moment the only kind is "someone mentioned you in a page
- * body". Notifications store the page and the occurrence index of the mention so the client
- * can jump back to the passage even after the document has been edited.
+ * Inbox notifications for page-body and comment mentions. Notifications store the page and
+ * enough context to jump back to the mentioned passage even after the document changes.
  */
 @Service
 public class NotificationService {
@@ -30,9 +30,25 @@ public class NotificationService {
             "p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "td", "th", "div");
 
     private final JdbcTemplate jdbc;
+    private final NotificationLiveService live;
 
-    public NotificationService(JdbcTemplate jdbc) {
+    public NotificationService(JdbcTemplate jdbc, NotificationLiveService live) {
         this.jdbc = jdbc;
+        this.live = live;
+    }
+
+    /** Push only after the notification row is visible to the recipient's next request. */
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     /** One "@name" span in a document; {@code occurrence} is the 0-based index for that user. */
@@ -71,7 +87,8 @@ public class NotificationService {
         if (newHtml == null || !newHtml.contains("data-mention-id")) return;
         Map<Integer, Integer> before = new HashMap<>();
         for (Mention mention : extract(oldHtml)) before.merge(mention.userId(), 1, Integer::sum);
-        Set<Integer> inserted = new HashSet<>();
+        Set<Integer> inserted = new LinkedHashSet<>();
+        Set<Integer> recipients = new LinkedHashSet<>();
         for (Mention mention : extract(newHtml)) {
             if (mention.userId() == actor.id()) continue;
             if (mention.occurrence() < before.getOrDefault(mention.userId(), 0)) continue;
@@ -79,7 +96,9 @@ public class NotificationService {
             if (!canRead(spaceId, mention.userId())) continue;
             jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,occurrence,excerpt) VALUES(?,'mention',?,?,?,?)",
                     mention.userId(), actor.id(), pageId, mention.occurrence(), mention.excerpt());
+            recipients.add(mention.userId());
         }
+        announce(recipients, pageId, "mention", actor);
     }
 
     /** The page's space must be visible to the recipient (member, public space, or admin). */
@@ -103,6 +122,7 @@ public class NotificationService {
         targets.remove(actor.id());
         if (targets.isEmpty()) return;
         String excerpt = excerptOfComment(body);
+        Set<Integer> notified = new LinkedHashSet<>();
         for (Integer userId : targets) {
             if (userId == null || userId < 1) continue;
             if (!canRead(spaceId, userId)) continue;
@@ -112,7 +132,24 @@ public class NotificationService {
             if (existing != null && existing > 0) continue;
             jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,comment_id,excerpt) VALUES(?,'comment',?,?,?,?)",
                     userId, actor.id(), pageId, commentId, excerpt);
+            notified.add(userId);
         }
+        announce(notified, pageId, "comment", actor);
+    }
+
+    /** One push per recipient after commit; the payload feeds the toast without a refetch race. */
+    private void announce(Collection<Integer> userIds, int pageId, String kind, User actor) {
+        if (userIds.isEmpty()) return;
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "notification");
+        message.put("kind", kind);
+        message.put("actorName", actor.name());
+        message.put("pageTitle", jdbc.queryForObject(
+                "SELECT COALESCE(title,'') FROM pages WHERE id=?", String.class, pageId));
+        message.put("at", System.currentTimeMillis());
+        afterCommit(() -> {
+            for (Integer userId : userIds) live.publish(userId, message);
+        });
     }
 
     private static String excerptOfComment(String body) {
@@ -148,10 +185,12 @@ public class NotificationService {
 
     public void markRead(int userId, int id) {
         jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND read_at IS NULL", id, userId);
+        afterCommit(() -> live.publishChanged(userId));
     }
 
     public void markAllRead(int userId) {
         jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE user_id=? AND read_at IS NULL", userId);
+        afterCommit(() -> live.publishChanged(userId));
     }
 
     /** Text of the block containing the mention, trimmed around the mention itself. */

@@ -29,12 +29,29 @@ const createOpen = ref(false)
 const tokensOpen = ref(false)
 const trashOpen = ref(false)
 const notificationsOpen = ref(false)
+const sidebarOpen = ref(storedSidebarOpen())
 const expandedSpaceId = ref<number | null>(null)
 const spaceDropOverId = ref<number | null>(null)
 const pendingMove = ref<{ pageId: number; sourceSpaceId: number; targetSpaceId: number } | null>(null)
 const moving = ref(false)
 let notificationTimer: ReturnType<typeof setInterval> | undefined
 let shortcutTimer: ReturnType<typeof setInterval> | undefined
+
+function storedSidebarOpen(): boolean {
+  try {
+    return localStorage.getItem('zhixu.sidebar.collapsed') !== '1'
+  } catch {
+    return true
+  }
+}
+
+watch(sidebarOpen, (open) => {
+  try {
+    localStorage.setItem('zhixu.sidebar.collapsed', open ? '0' : '1')
+  } catch {
+    /* localStorage may be unavailable in private mode */
+  }
+})
 
 const spaceId = computed(() => {
   const raw = route.params.spaceId
@@ -51,6 +68,7 @@ const currentSpace = computed(() => spaces.list.find((s) => s.id === spaceId.val
 onMounted(() => {
   spaces.loadList().catch((e) => toast(errorMessage(e), 'error'))
   notifications.load().catch(() => {})
+  notifications.connect()
   shortcuts.load().catch(() => {})
   notificationTimer = setInterval(() => {
     if (document.visibilityState === 'visible') notifications.load().catch(() => {})
@@ -67,6 +85,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('focus', onWindowFocus)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  notifications.disconnect()
   clearInterval(notificationTimer)
   clearInterval(shortcutTimer)
 })
@@ -177,10 +196,18 @@ async function pinSpace(space: { id: number }) {
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'sidebar-collapsed': !sidebarOpen }">
     <aside class="sidebar">
       <div class="sidebar-top">
-        <RouterLink :to="{ name: 'home' }" class="brand small"><span class="brand-mark">知</span>知序</RouterLink>
+        <div class="sidebar-brand-row">
+          <RouterLink :to="{ name: 'home' }" class="brand small"><span class="brand-mark">知</span>知序</RouterLink>
+          <button class="icon-btn sidebar-collapse" title="收起侧栏" aria-label="收起侧栏" @click="sidebarOpen = false">
+            <svg class="app-icon" width="17" height="17" viewBox="0 0 20 20" aria-hidden="true">
+              <rect x="3" y="3.5" width="14" height="13" rx="2" />
+              <path d="M8 3.5v13" />
+            </svg>
+          </button>
+        </div>
         <button class="search-trigger" @click="searchOpen = true">
           <span class="search-trigger-label"><AppIcon name="search" :size="17" />搜索</span><kbd>Ctrl K</kbd>
         </button>
@@ -247,6 +274,12 @@ async function pinSpace(space: { id: number }) {
         </button>
         <button class="btn ghost small" @click="logout">退出</button>
       </div>
+      <button v-if="!sidebarOpen" class="sidebar-expand" title="展开侧栏" aria-label="展开侧栏" @click="sidebarOpen = true">
+        <svg class="app-icon" width="17" height="17" viewBox="0 0 20 20" aria-hidden="true">
+          <rect x="3" y="3.5" width="14" height="13" rx="2" />
+          <path d="M8 3.5v13" />
+        </svg>
+      </button>
     </aside>
 
     <main class="main">

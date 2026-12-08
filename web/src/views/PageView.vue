@@ -3224,14 +3224,16 @@ onBeforeRouteLeave(async () => {
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" @mention-click="onMentionClick" />
         </article>
         </div>
-        <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
-                      :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
-                      @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
-                      @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
-                      @select-anchor="selectCommentAnchor" @activate-comment="onCommentCardActivate"
-                      @deactivate-comment="onDeactivateComment"
-                      @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged"
-                      @mention-click="onMentionClick" />
+        <Transition name="comment-drawer">
+          <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
+                        :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
+                        @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
+                        @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
+                        @select-anchor="selectCommentAnchor" @activate-comment="onCommentCardActivate"
+                        @deactivate-comment="onDeactivateComment"
+                        @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged"
+                        @mention-click="onMentionClick" />
+        </Transition>
         </div>
         </div>
       </div>
