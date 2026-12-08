@@ -1886,15 +1886,19 @@ interface CellClick {
   frame: HTMLElement | null
   scrollTop: number
   scrollLeft: number
+  page: HTMLElement | null
+  pageTop: number
 }
 let cellClick: CellClick | null = null
 let cellClickRestoreFrame = 0
 let cellClickCaretFrame = 0
 
 function restoreCellClickScroll(click: CellClick): void {
-  if (!click.frame) return
-  if (click.frame.scrollTop !== click.scrollTop) click.frame.scrollTop = click.scrollTop
-  if (click.frame.scrollLeft !== click.scrollLeft) click.frame.scrollLeft = click.scrollLeft
+  if (click.frame) {
+    if (click.frame.scrollTop !== click.scrollTop) click.frame.scrollTop = click.scrollTop
+    if (click.frame.scrollLeft !== click.scrollLeft) click.frame.scrollLeft = click.scrollLeft
+  }
+  if (click.page && click.page.scrollTop !== click.pageTop) click.page.scrollTop = click.pageTop
 }
 
 function scheduleCellClickScrollRestore(click: CellClick): void {
@@ -2178,6 +2182,7 @@ const cellClickHandlers = {
       cellTextPosition(view.state.doc, targetCell, e.clientY > rect.top + rect.height / 2)
     if (pos == null) return false
     const frame = cell.closest<HTMLElement>('.tableWrapper')
+    const page = view.dom.closest<HTMLElement>('.page-scroll')
     cellClick = {
       targetCell,
       pos,
@@ -2187,16 +2192,19 @@ const cellClickHandlers = {
       frame,
       scrollTop: frame?.scrollTop ?? 0,
       scrollLeft: frame?.scrollLeft ?? 0,
+      page,
+      pageTop: page?.scrollTop ?? 0,
     }
     const cellNode = view.state.doc.nodeAt(targetCell)
     const emptyCell =
       cellNode?.childCount === 1 &&
       cellNode.firstChild?.isTextblock === true &&
       cellNode.firstChild.content.size === 0
-    if (emptyCell) {
-      // There is no glyph for the native caret hit test to land on, so Chrome can pick the
-      // following cell on mousedown. Prevent that default before it paints and set the caret
-      // here instead of correcting it after the user already sees the jump.
+    const clickedTextblock = target.closest('p, pre, code, h1, h2, h3, h4, h5, h6, li, blockquote')
+    if (emptyCell || !clickedTextblock) {
+      // There is no glyph under the pointer for the native caret hit test to land on, so Chrome
+      // can pick the following cell on mousedown. Prevent that default before it paints and set
+      // the caret here instead of correcting it after the user already sees the jump.
       const selection = selectionForCellClick(view, cellClick)
       if (selection) {
         view.dispatch(view.state.tr.setSelection(selection))
@@ -2206,6 +2214,8 @@ const cellClickHandlers = {
         return true
       }
     }
+    // The browser can scroll the page to the native caret on mousedown, before mouseup.
+    scheduleCellClickScrollRestore(cellClick)
     return false
   },
   mousemove: (_view: Editor['view'], event: Event) => {
