@@ -1245,6 +1245,11 @@ function observeTableInsertLayout(table: HTMLTableElement): void {
   tableHandleResizeObserver.observe(table)
   const frame = table.closest<HTMLElement>('.tableWrapper')
   if (frame) tableHandleResizeObserver.observe(frame)
+  // A column can change width while the table keeps its total width. Watching only the
+  // table would leave the dots on the previous cell boundaries in that case.
+  for (const cell of table.querySelectorAll<HTMLTableCellElement>('th, td')) {
+    tableHandleResizeObserver.observe(cell)
+  }
 }
 
 function scheduleHideTableInsertHandles(): void {
@@ -1498,9 +1503,8 @@ function refreshTableInsertHandles(): void {
   const legacySticky = table.getAttribute('data-sticky-header')
   const firstRowSticky = firstRow?.getAttribute('data-sticky-row') === 'true' ||
     legacySticky === 'row' || legacySticky === 'both'
-  // The top rail belongs to the table's shadow bar. Keep the dots on that bar while the
-  // table container scrolls, and pin the bar itself once it reaches the reading viewport.
   const columnRailTop = Math.max(frameRect.top - TABLE_INSERT_SHADOW_SIZE, viewportTop)
+  // The top dots stay on the shadow rail and remain pinned with it while the table scrolls.
   const columnCenter = Math.max(
     columnRailTop + TABLE_INSERT_SHADOW_SIZE - TABLE_INSERT_DOT_OFFSET,
     viewportTop + dotHalf,
@@ -1510,8 +1514,8 @@ function refreshTableInsertHandles(): void {
     visibleTop < viewportBottom &&
     columnCenter >= viewportTop &&
     columnCenter <= viewportBottom
-  const minRowCenter = Math.max(visibleTop, viewportTop)
-  const maxRowCenter = Math.min(visibleBottom, viewportBottom)
+  const minRowBoundary = Math.max(frameRect.top, viewportTop + dotHalf)
+  const maxRowBoundary = Math.min(frameRect.bottom, viewportBottom - dotHalf)
   // Both rails start after the corner square, leaving the top-left intersection empty.
   tableInsertTopShadowStyle.value = {
     top: Math.max(0, columnRailTop - (frameRect.top - TABLE_INSERT_SHADOW_SIZE)),
@@ -1573,17 +1577,18 @@ function refreshTableInsertHandles(): void {
       : row.getBoundingClientRect()
     if (rect.bottom <= frameRect.top || rect.top >= frameRect.bottom) continue
     if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue
-    const center = rect.top + rect.height / 2
-    if (center - dotHalf < minRowCenter || center + dotHalf > maxRowCenter) continue
+    // Left dots mark the horizontal cell boundaries, not the middle of each row.
+    const boundary = rect.top
+    if (boundary < minRowBoundary || boundary > maxRowBoundary) continue
     handles.push({
       key: `row-${index}`,
       kind: 'row',
       index,
-      top: center - rootRect.top,
+      top: boundary - rootRect.top,
       left: frameRect.left - rootRect.left - TABLE_INSERT_DOT_OFFSET,
       cell,
       line: {
-        top: center - rootRect.top - 1,
+        top: boundary - rootRect.top - 1,
         left: visibleLeft - rootRect.left,
         width: Math.max(0, visibleRight - visibleLeft),
         height: 2,
@@ -2951,7 +2956,7 @@ defineExpose({
     <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="table-tools" plugin-key="tableTools"
                 :should-show="({ editor: ed, state }) => ed.isActive('table') && (state.selection.empty || state.selection instanceof CellSelection)" :options="tableMenuOptions"
                 :get-referenced-virtual-element="tableVirtualElement">
-      <button @click="editor.chain().focus().addRowAfter().run()">＋行</button>
+      <button title="在光标所在行上方添加" @click="editor.chain().focus().addRowBefore().run()">＋行</button>
       <button @click="editor.chain().focus().addColumnAfter().run()">＋列</button>
       <button @click="deleteTableRowKeepingPosition">－行</button>
       <button @click="deleteTableColumnKeepingPosition">－列</button>
