@@ -90,7 +90,8 @@ watch(panelOpen, (open) => {
 
 <template>
   <aside v-if="headings.length" class="toc-panel" :class="{ closed: !panelOpen }">
-    <template v-if="panelOpen">
+    <Transition name="toc-drawer">
+      <div v-if="panelOpen" class="toc-surface">
       <header class="toc-head">
         <button class="toc-toggle" title="收起" aria-label="收起" @click="panelOpen = false">
           <svg class="toc-glyph" viewBox="0 0 20 20" aria-hidden="true">
@@ -119,9 +120,10 @@ watch(panelOpen, (open) => {
           </div>
         </section>
       </nav>
-    </template>
+      </div>
+    </Transition>
 
-    <button v-else class="toc-rail" title="展开" aria-label="展开" @click="panelOpen = true">
+    <button class="toc-rail" :class="{ hidden: panelOpen }" title="展开" aria-label="展开" @click="panelOpen = true">
       <span class="toc-rail-icon">
         <svg class="toc-glyph" viewBox="0 0 20 20" aria-hidden="true">
           <path d="M3 5h14M3 10h14M3 15h9" />
@@ -133,16 +135,39 @@ watch(panelOpen, (open) => {
 
 <style scoped>
 .toc-panel {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 60;
   width: 220px;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: transparent;
-  transition: width 0.16s ease;
+  overflow: hidden;
+  pointer-events: none;
   padding: 10px 0 0 10px;
 }
-.toc-panel.closed { width: 38px; padding-left: 6px; }
+.toc-surface {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  pointer-events: auto;
+  background: var(--bg);
+  border-right: 1px solid var(--line-soft);
+}
+.toc-drawer-enter-active,
+.toc-drawer-leave-active {
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.toc-drawer-enter-from,
+.toc-drawer-leave-to { transform: translateX(calc(-100% - 10px)); }
+@media (prefers-reduced-motion: reduce) {
+  .toc-drawer-enter-active,
+  .toc-drawer-leave-active { transition: none; }
+}
+.toc-panel.closed {
+  background: transparent;
+}
 
 .toc-head {
   display: flex;
@@ -224,14 +249,24 @@ watch(panelOpen, (open) => {
 .toc-children .toc-h3 { padding-left: 20px; color: var(--text-3); font-size: 12px; }
 
 .toc-rail {
-  flex: 1;
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  z-index: 2;
   display: flex;
-  justify-content: flex-start;
-  align-items: flex-start;
-  padding: 4px 0 0 4px;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border: 0;
-  background: transparent;
+  border-radius: 7px;
+  background: var(--bg);
+  box-shadow: 0 1px 4px rgba(31, 35, 41, 0.12);
+  pointer-events: auto;
+  transition: opacity 0.12s ease;
 }
+.toc-rail.hidden { opacity: 0; pointer-events: none; }
 .toc-rail-icon {
   display: inline-flex;
   align-items: center;

@@ -21,9 +21,9 @@ public final class HtmlSanitizer {
             .addAttributes("div", "data-type", "data-board-id")
             .addAttributes("span", "data-mention-id", "data-mention-name")
             .addAttributes("table", "data-sticky-header")
-            .addAttributes("tr", "height")
-            .addAttributes("th", "colspan", "rowspan", "colwidth")
-            .addAttributes("td", "colspan", "rowspan", "colwidth")
+            .addAttributes("tr", "height", "data-sticky-row")
+            .addAttributes("th", "colspan", "rowspan", "colwidth", "data-sticky-column")
+            .addAttributes("td", "colspan", "rowspan", "colwidth", "data-sticky-column")
             .addProtocols("a", "href", "http", "https", "mailto")
             .addProtocols("img", "src", "http", "https")
             .preserveRelativeLinks(true);

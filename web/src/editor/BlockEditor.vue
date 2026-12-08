@@ -5,7 +5,9 @@ import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/stat
 import type { Selection, Transaction } from '@tiptap/pm/state'
 import { Step } from '@tiptap/pm/transform'
 import {
+  addColumnAfter,
   addColumnBefore,
+  addRowAfter,
   addRowBefore,
   CellSelection,
   deleteColumn as deleteTableColumns,
@@ -83,8 +85,6 @@ interface CollabPayload {
   clientIds?: string[]
   reset?: boolean
 }
-
-type TableStickyMode = 'none' | 'row' | 'column' | 'both'
 
 /**
  * Operational Transformation over ProseMirror steps. Each tab applies its own edits
@@ -1169,6 +1169,8 @@ interface TableInsertHandle {
   key: string
   kind: 'row' | 'column'
   index: number
+  /** The edge dots insert after the last row/column instead of before the target. */
+  placement?: 'after'
   top: number
   left: number
   cell: HTMLTableCellElement
@@ -1196,7 +1198,9 @@ const visibleTableInsertHandles = computed(() => {
   const row = tableCellInsertTarget.value?.cellRow
   return row == null
     ? tableInsertHandles.value
-    : tableInsertHandles.value.filter((handle) => handle.kind !== 'row' || handle.index !== row)
+    : tableInsertHandles.value.filter((handle) =>
+      handle.kind !== 'row' || handle.index !== row || handle.placement === 'after',
+    )
 })
 const tableInsertHoveredKey = ref<string | null>(null)
 const hoveredTableInsertHandle = computed(() =>
@@ -1212,6 +1216,7 @@ const tableInsertRailTrack = shallowRef<TableInsertRailTrack | null>(null)
 let tableInsertTable: HTMLTableElement | null = null
 let tableHandleHideTimer: ReturnType<typeof setTimeout> | undefined
 let tableHandleFrame = 0
+let tableHandleResizeObserver: ResizeObserver | undefined
 let tablePointerX = 0
 let tablePointerY = 0
 
@@ -1222,12 +1227,24 @@ function cancelHideTableInsertHandles(): void {
 
 function hideTableInsertHandles(): void {
   cancelHideTableInsertHandles()
+  tableHandleResizeObserver?.disconnect()
+  tableHandleResizeObserver = undefined
   tableInsertTable = null
   tableInsertClipStyle.value = null
   tableInsertTopShadowStyle.value = null
   tableInsertRailTrack.value = null
   tableInsertHoveredKey.value = null
   tableInsertHandles.value = []
+}
+
+/** Column widths and the editor width can change without another pointer event. */
+function observeTableInsertLayout(table: HTMLTableElement): void {
+  tableHandleResizeObserver?.disconnect()
+  if (typeof ResizeObserver === 'undefined') return
+  tableHandleResizeObserver = new ResizeObserver(scheduleRefreshTableInsertHandles)
+  tableHandleResizeObserver.observe(table)
+  const frame = table.closest<HTMLElement>('.tableWrapper')
+  if (frame) tableHandleResizeObserver.observe(frame)
 }
 
 function scheduleHideTableInsertHandles(): void {
@@ -1478,8 +1495,9 @@ function refreshTableInsertHandles(): void {
   }
   const dotHalf = TABLE_INSERT_DOT_SIZE / 2
   const firstRow = table.rows.item(0)
-  const stickyMode = table.getAttribute('data-sticky-header')
-  const stickyRow = stickyMode === 'row' || stickyMode === 'both'
+  const legacySticky = table.getAttribute('data-sticky-header')
+  const firstRowSticky = firstRow?.getAttribute('data-sticky-row') === 'true' ||
+    legacySticky === 'row' || legacySticky === 'both'
   // The top rail belongs to the table's shadow bar. Keep the dots on that bar while the
   // table container scrolls, and pin the bar itself once it reaches the reading viewport.
   const columnRailTop = Math.max(frameRect.top - TABLE_INSERT_SHADOW_SIZE, viewportTop)
@@ -1524,12 +1542,33 @@ function refreshTableInsertHandles(): void {
         },
       })
     }
+    const lastCell = firstRow.cells.item(firstRow.cells.length - 1)
+    if (lastCell) {
+      const right = lastCell.getBoundingClientRect().right
+      if (right >= visibleLeft && right <= visibleRight) {
+        handles.push({
+          key: 'column-end',
+          kind: 'column',
+          index: firstRow.cells.length - 1,
+          placement: 'after',
+          top: columnCenter - rootRect.top,
+          left: right - rootRect.left,
+          cell: lastCell,
+          line: {
+            top: visibleTop - rootRect.top,
+            left: right - rootRect.left - 1,
+            width: 2,
+            height: Math.max(0, visibleBottom - visibleTop),
+          },
+        })
+      }
+    }
   }
   for (let index = 0; index < table.rows.length; index++) {
     const row = table.rows.item(index)
     const cell = row?.cells.item(0)
     if (!row || !cell) continue
-    const rect = index === 0 && stickyRow
+    const rect = index === 0 && firstRowSticky
       ? cell.getBoundingClientRect()
       : row.getBoundingClientRect()
     if (rect.bottom <= frameRect.top || rect.top >= frameRect.bottom) continue
@@ -1550,6 +1589,28 @@ function refreshTableInsertHandles(): void {
         height: 2,
       },
     })
+  }
+  const lastRow = table.rows.item(table.rows.length - 1)
+  const lastRowCell = lastRow?.cells.item(0)
+  if (lastRow && lastRowCell) {
+    const bottom = lastRow.getBoundingClientRect().bottom
+    if (bottom >= viewportTop && bottom <= Math.min(visibleBottom, viewportBottom)) {
+      handles.push({
+        key: 'row-end',
+        kind: 'row',
+        index: table.rows.length - 1,
+        placement: 'after',
+        top: bottom - rootRect.top,
+        left: frameRect.left - rootRect.left - TABLE_INSERT_DOT_OFFSET,
+        cell: lastRowCell,
+        line: {
+          top: bottom - rootRect.top - 1,
+          left: visibleLeft - rootRect.left,
+          width: Math.max(0, visibleRight - visibleLeft),
+          height: 2,
+        },
+      })
+    }
   }
   tableInsertHandles.value = handles
 }
@@ -1586,6 +1647,7 @@ function updateTableInsertHandles(event: PointerEvent): void {
   cancelHideTableInsertHandles()
   if (table !== tableInsertTable) {
     tableInsertTable = table
+    observeTableInsertLayout(table)
     refreshTableInsertHandles()
   } else {
     scheduleRefreshTableInsertHandles()
@@ -1606,8 +1668,12 @@ function applyTableInsert(handle: TableInsertHandle, kind: 'row' | 'column'): bo
   )
   let transaction = targetState.tr
   const inserted = kind === 'row'
-    ? addRowBefore(targetState, (next) => { transaction = next })
-    : addColumnBefore(targetState, (next) => { transaction = next })
+    ? handle.placement === 'after'
+      ? addRowAfter(targetState, (next) => { transaction = next })
+      : addRowBefore(targetState, (next) => { transaction = next })
+    : handle.placement === 'after'
+      ? addColumnAfter(targetState, (next) => { transaction = next })
+      : addColumnBefore(targetState, (next) => { transaction = next })
   if (inserted) {
     const selection = current.state.selection.map(transaction.doc, transaction.mapping)
     if (selection) transaction.setSelection(selection)
@@ -1627,6 +1693,7 @@ function insertTableRowOrColumn(handle: TableInsertHandle): void {
     return
   }
   tableInsertTable = table
+  observeTableInsertLayout(table)
   // The table keeps its DOM node for row/column inserts. Re-measure in place instead
   // of tearing the clip and dots down, so the gutter neither blinks nor loses the dot
   // under the cursor.
@@ -2252,7 +2319,8 @@ function tableDom(): HTMLElement | null {
 function currentTableNode(): { node: PMNode; pos: number } | null {
   const current = editor.value
   if (!current) return null
-  const { $from } = current.state.selection
+  const selection = current.state.selection
+  const $from = selection instanceof CellSelection ? selection.$anchorCell : selection.$from
   for (let depth = $from.depth; depth > 0; depth--) {
     if ($from.node(depth).type.name === 'table') {
       return { node: $from.node(depth), pos: $from.before(depth) }
@@ -2261,8 +2329,48 @@ function currentTableNode(): { node: PMNode; pos: number } | null {
   return null
 }
 
-function normalizeTableSticky(value: unknown): TableStickyMode {
-  return value === 'row' || value === 'column' || value === 'both' ? value : 'none'
+/** The caret's zero-based row and column in a table, and the cell it is in. */
+function tableCursorCell(found: { node: PMNode; pos: number }): { row: number; column: number; cell: PMNode } | null {
+  const current = editor.value
+  if (!current) return null
+  const selection = current.state.selection
+  const $from = selection instanceof CellSelection ? selection.$anchorCell : selection.$from
+  for (let depth = $from.depth; depth > 0; depth--) {
+    const cell = $from.node(depth)
+    if (cell.type.name !== 'tableCell' && cell.type.name !== 'tableHeader') continue
+    try {
+      const rect = TableMap.get(found.node).findCell($from.before(depth) - (found.pos + 1))
+      return { row: rect.top, column: rect.left, cell }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/** The sticky setting written by versions before rows and columns kept their own flags. */
+function legacyTableSticky(table: PMNode): { row: boolean; column: boolean } {
+  const value = table.attrs.stickyHeader
+  return { row: value === 'row' || value === 'both', column: value === 'column' || value === 'both' }
+}
+
+function tableStickyFlags(table: PMNode): { rows: Set<number>; columns: Set<number> } {
+  const rows = new Set<number>()
+  table.forEach((row, _offset, index) => {
+    if (row.attrs.stickyRow) rows.add(index)
+  })
+  const columns = new Set<number>()
+  const map = TableMap.get(table)
+  const seen = new Set<number>()
+  for (const offset of map.map) {
+    if (seen.has(offset)) continue
+    seen.add(offset)
+    const cell = table.nodeAt(offset)
+    if (!cell?.attrs.stickyColumn) continue
+    const rect = map.findCell(offset)
+    for (let column = rect.left; column < rect.right; column++) columns.add(column)
+  }
+  return { rows, columns }
 }
 
 function tableHeaderFlags(table: PMNode): { row: boolean; column: boolean } {
@@ -2280,11 +2388,7 @@ function tableHeaderFlags(table: PMNode): { row: boolean; column: boolean } {
 const tableHeaderState = computed(() => {
   void editorRevision.value
   const found = currentTableNode()
-  if (!found) return { row: false, column: false, sticky: 'none' as TableStickyMode }
-  return {
-    ...tableHeaderFlags(found.node),
-    sticky: normalizeTableSticky(found.node.attrs.stickyHeader),
-  }
+  return found ? tableHeaderFlags(found.node) : { row: false, column: false }
 })
 
 function applyTableHeaderAxis(axis: 'row' | 'column', enabled: boolean): void {
@@ -2294,9 +2398,6 @@ function applyTableHeaderAxis(axis: 'row' | 'column', enabled: boolean): void {
   const flags = tableHeaderFlags(found.node)
   const next = { row: flags.row, column: flags.column }
   next[axis] = enabled
-  let sticky = normalizeTableSticky(found.node.attrs.stickyHeader)
-  if (!next.row && (sticky === 'row' || sticky === 'both')) sticky = next.column ? 'column' : 'none'
-  if (!next.column && (sticky === 'column' || sticky === 'both')) sticky = next.row ? 'row' : 'none'
   const headerType = current.schema.nodes.tableHeader
   const cellType = current.schema.nodes.tableCell
   if (!headerType || !cellType) return
@@ -2321,9 +2422,6 @@ function applyTableHeaderAxis(axis: 'row' | 'column', enabled: boolean): void {
     })
     rowIndex++
   })
-  if (sticky !== normalizeTableSticky(found.node.attrs.stickyHeader)) {
-    tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, stickyHeader: sticky })
-  }
   if (tr.docChanged) current.view.dispatch(tr)
   current.commands.focus()
 }
@@ -2340,22 +2438,104 @@ function toggleTableHeaderColumn(): void {
   applyTableHeaderAxis('column', !tableHeaderFlags(found.node).column)
 }
 
-function setTableSticky(mode: TableStickyMode): void {
-  const current = editor.value
+const tableStickyState = computed(() => {
+  void editorRevision.value
   const found = currentTableNode()
-  if (!current || !found) return
-  const flags = tableHeaderFlags(found.node)
-  if (
-    (mode === 'row' && !flags.row) ||
-    (mode === 'column' && !flags.column) ||
-    (mode === 'both' && (!flags.row || !flags.column))
-  ) {
-    toast('请先设置对应方向的表头')
-    return
+  if (!found) return { row: false, column: false, active: false }
+  const cursor = tableCursorCell(found)
+  const legacy = legacyTableSticky(found.node)
+  const flags = tableStickyFlags(found.node)
+  const active = flags.rows.size > 0 || flags.columns.size > 0 || legacy.row || legacy.column
+  if (!cursor) return { row: false, column: false, active }
+  return {
+    row: flags.rows.has(cursor.row) || (legacy.row && cursor.row === 0),
+    column: flags.columns.has(cursor.column) || (legacy.column && cursor.column === 0),
+    active,
   }
-  const tr = current.state.tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, stickyHeader: mode })
-  current.view.dispatch(tr)
+})
+
+/** Writes one sticky row and one sticky column at most, converting the legacy setting. */
+function setTableStickyFlags(found: { node: PMNode; pos: number }, rows: Set<number>, columns: Set<number>): void {
+  const current = editor.value
+  if (!current) return
+  const tr = current.state.tr
+  const map = TableMap.get(found.node)
+  let rowIndex = 0
+  found.node.forEach((row, offset) => {
+    const wanted = rows.has(rowIndex)
+    if (!!row.attrs.stickyRow !== wanted) {
+      tr.setNodeMarkup(found.pos + 1 + offset, undefined, { ...row.attrs, stickyRow: wanted })
+    }
+    rowIndex++
+  })
+  const stickyCells = new Set<number>()
+  for (const column of columns) {
+    if (column < 0 || column >= map.width) continue
+    for (const offset of map.cellsInRect({ left: column, right: column + 1, top: 0, bottom: map.height })) {
+      stickyCells.add(offset)
+    }
+  }
+  const seen = new Set<number>()
+  for (const offset of map.map) {
+    if (seen.has(offset)) continue
+    seen.add(offset)
+    const cell = found.node.nodeAt(offset)
+    if (!cell) continue
+    const wanted = stickyCells.has(offset)
+    if (!!cell.attrs.stickyColumn !== wanted) {
+      tr.setNodeMarkup(found.pos + 1 + offset, undefined, { ...cell.attrs, stickyColumn: wanted })
+    }
+  }
+  const legacy = legacyTableSticky(found.node)
+  if (legacy.row || legacy.column) {
+    tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, stickyHeader: 'none' })
+  }
+  if (tr.docChanged) current.view.dispatch(tr)
   current.commands.focus()
+}
+
+function toggleTableStickyRow(): void {
+  const found = currentTableNode()
+  if (!found) return
+  const cursor = tableCursorCell(found)
+  if (!cursor) return
+  const flags = tableStickyFlags(found.node)
+  const legacy = legacyTableSticky(found.node)
+  const rows = new Set(flags.rows)
+  if (legacy.row) rows.add(0)
+  const columns = new Set(flags.columns)
+  if (legacy.column) columns.add(0)
+  if (rows.has(cursor.row)) rows.clear()
+  else {
+    rows.clear()
+    rows.add(cursor.row)
+  }
+  setTableStickyFlags(found, rows, columns)
+}
+
+function toggleTableStickyColumn(): void {
+  const found = currentTableNode()
+  if (!found) return
+  const cursor = tableCursorCell(found)
+  if (!cursor) return
+  const flags = tableStickyFlags(found.node)
+  const legacy = legacyTableSticky(found.node)
+  const rows = new Set(flags.rows)
+  if (legacy.row) rows.add(0)
+  const columns = new Set(flags.columns)
+  if (legacy.column) columns.add(0)
+  if (columns.has(cursor.column)) columns.clear()
+  else {
+    columns.clear()
+    columns.add(cursor.column)
+  }
+  setTableStickyFlags(found, rows, columns)
+}
+
+function clearTableSticky(): void {
+  const found = currentTableNode()
+  if (!found) return
+  setTableStickyFlags(found, new Set(), new Set())
 }
 
 let stickyOffsetFrame = 0
@@ -2370,6 +2550,18 @@ function updateTableStickyOffsets(): void {
   if (!root) return
   const scroller = root.closest<HTMLElement>('.page-scroll')
   const viewportTop = scroller ? scroller.getBoundingClientRect().top : 0
+  root.querySelectorAll<HTMLTableRowElement>('tr[data-sticky-row="true"]').forEach((row) => {
+    const table = row.closest('table')
+    const wrapper = table?.closest<HTMLElement>('.tableWrapper') ?? table
+    if (!wrapper) return
+    const rect = wrapper.getBoundingClientRect()
+    const maxOffset = Math.max(0, rect.height - row.getBoundingClientRect().height)
+    const offset = Math.min(maxOffset, Math.max(0, viewportTop - rect.top))
+    const value = `${Math.round(offset)}px`
+    if (row.style.getPropertyValue('--table-sticky-top') !== value) {
+      row.style.setProperty('--table-sticky-top', value)
+    }
+  })
   root.querySelectorAll<HTMLTableElement>('table[data-sticky-header="row"], table[data-sticky-header="both"]').forEach((table) => {
     const wrapper = table.closest<HTMLElement>('.tableWrapper') ?? table
     const headerCell = table.querySelector<HTMLElement>('tbody > tr:first-child > th')
@@ -2393,14 +2585,6 @@ function scheduleTableStickyOffsets(): void {
     stickyOffsetFrame = 0
     updateTableStickyOffsets()
   })
-}
-
-function onTableStickyChange(event: Event): void {
-  const select = event.target as HTMLSelectElement
-  const mode = normalizeTableSticky(select.value)
-  const before = tableHeaderState.value.sticky
-  setTableSticky(mode)
-  if (tableHeaderState.value.sticky === before && mode !== before) select.value = before
 }
 
 /**
@@ -2449,6 +2633,7 @@ onBeforeUnmount(() => {
   clearTimeout(insertHideTimer)
   clearTimeout(tableHandleHideTimer)
   if (tableHandleFrame) cancelAnimationFrame(tableHandleFrame)
+  tableHandleResizeObserver?.disconnect()
   if (stickyOffsetFrame) cancelAnimationFrame(stickyOffsetFrame)
   if (tableCellInsertFrame) cancelAnimationFrame(tableCellInsertFrame)
   window.removeEventListener('pointermove', onWindowPointerMove, true)
@@ -2721,11 +2906,15 @@ defineExpose({
     <div v-if="hoveredTableInsertGuide" class="table-insert-guide"
          :class="`table-insert-guide--${hoveredTableInsertGuide.kind}`"
          :style="{ top: `${hoveredTableInsertGuide.line.top}px`, left: `${hoveredTableInsertGuide.line.left}px`, width: `${hoveredTableInsertGuide.line.width}px`, height: `${hoveredTableInsertGuide.line.height}px` }" />
-    <button v-for="handle in visibleTableInsertHandles" :key="`${handle.kind}-${handle.index}`" type="button"
+    <button v-for="handle in visibleTableInsertHandles" :key="handle.key" type="button"
             class="table-insert-dot" :class="[`table-insert-dot--${handle.kind}`, { 'is-active': tableInsertHoveredKey === handle.key }]"
             :style="{ top: `${handle.top}px`, left: `${handle.left}px` }"
-            :title="handle.kind === 'row' ? '在上方插入行' : '在左侧插入列'"
-            :aria-label="handle.kind === 'row' ? '在上方插入行' : '在左侧插入列'"
+            :title="handle.kind === 'row'
+              ? (handle.placement === 'after' ? '在下方插入行' : '在上方插入行')
+              : (handle.placement === 'after' ? '在右侧插入列' : '在左侧插入列')"
+            :aria-label="handle.kind === 'row'
+              ? (handle.placement === 'after' ? '在下方插入行' : '在上方插入行')
+              : (handle.placement === 'after' ? '在右侧插入列' : '在左侧插入列')"
             @pointerenter="activateTableInsertHandle(handle)"
             @pointerleave="onTableInsertDotLeave($event, handle)"
             @focus="activateTableInsertHandle(handle)" @blur="deactivateTableInsertHandle(handle)"
@@ -2771,15 +2960,12 @@ defineExpose({
               @click="toggleTableHeaderRow">表头行</button>
       <button :class="{ on: tableHeaderState.column }" title="把首列设为表头，再点一次取消"
               @click="toggleTableHeaderColumn">表头列</button>
-      <label class="table-sticky-mode" title="只对已设置的表头生效，默认不吸顶">
-        <span>吸顶</span>
-        <select :value="tableHeaderState.sticky" @change="onTableStickyChange">
-          <option value="none">不吸顶</option>
-          <option value="row">首行</option>
-          <option value="column">首列</option>
-          <option value="both">行列</option>
-        </select>
-      </label>
+      <button :class="{ on: tableStickyState.row }" title="让光标所在行吸顶，再点一次取消"
+              @click="toggleTableStickyRow">行吸顶</button>
+      <button :class="{ on: tableStickyState.column }" title="让光标所在列吸顶，再点一次取消"
+              @click="toggleTableStickyColumn">列吸顶</button>
+      <button v-if="tableStickyState.active" title="取消当前表格的行列吸顶"
+              @click="clearTableSticky">取消吸顶</button>
       <span class="sep"></span>
       <button title="合并选中单元格" @click="editor.chain().focus().mergeCells().run()">合并</button>
       <button title="拆分单元格" @click="editor.chain().focus().splitCell().run()">拆分</button>

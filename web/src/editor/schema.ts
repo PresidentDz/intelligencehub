@@ -81,6 +81,12 @@ const cellExtraAttrs = () => ({
     renderHTML: (attributes: Record<string, any>) =>
       attributes.textAlign ? { 'data-text-align': attributes.textAlign } : {},
   },
+  stickyColumn: {
+    default: false,
+    parseHTML: (element: HTMLElement) => element.getAttribute('data-sticky-column') === 'true',
+    renderHTML: (attributes: Record<string, any>) =>
+      attributes.stickyColumn ? { 'data-sticky-column': 'true' } : {},
+  },
 })
 
 const TableCell = BaseTableCell.extend({
@@ -95,7 +101,11 @@ const TableHeader = BaseTableHeader.extend({
   },
 })
 
-/** Per-table display settings; sticky headers stay off unless the author opts in. */
+/**
+ * Sticky settings are opt-in. Rows and cells carry their own flags so inserting or deleting
+ * nearby rows/columns moves the sticky edge with the content. `stickyHeader` is the older
+ * table-level setting kept for documents written before per-row/column sticky.
+ */
 const Table = BaseTable.extend({
   addAttributes() {
     return {
@@ -119,6 +129,12 @@ const TableRow = BaseTableRow.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
+      stickyRow: {
+        default: false,
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-sticky-row') === 'true',
+        renderHTML: (attributes: Record<string, any>) =>
+          attributes.stickyRow ? { 'data-sticky-row': 'true' } : {},
+      },
       rowHeight: {
         default: null,
         parseHTML: (element: HTMLElement) => {
