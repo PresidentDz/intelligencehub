@@ -179,7 +179,7 @@ assert.equal(pasteOps(planPaste(copyOfDrawn, 24, () => -6_000_001)).filter((op) 
 const anchor = boardCommentAnchor(7, '流程')
 assert.deepEqual(anchor, { scope: 'board', start: 7, end: 8, quote: '流程' })
 const comment: Comment = {
-  id: 1, parentId: null, body: '整体不错', createdAt: '', userId: 1, author: 'a',
+  id: 1, publicId: 'c1', parentId: null, body: '整体不错', createdAt: '', userId: 1, author: 'a',
   anchorScope: 'board' as unknown as Comment['anchorScope'], anchorStart: 7, anchorEnd: 8, quote: '流程',
   likeCount: 0, likedByMe: false, likers: [], replies: [],
 }

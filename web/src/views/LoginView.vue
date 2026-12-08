@@ -17,7 +17,7 @@ async function submit() {
   error.value = ''
   try {
     await auth.login(username.value.trim(), password.value)
-    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/') ? route.query.redirect : '/'
+    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/') ? route.query.redirect : '/wiki'
     router.replace(redirect)
   } catch (e) {
     error.value = errorMessage(e)

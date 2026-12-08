@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useSpaces } from '../stores/spaces'
 import { SPACE_ROLE_LABEL } from '../types'
 import { createPage } from '../components/treeActions'
@@ -12,16 +12,24 @@ import { pageLocation } from '../pageLinks'
 
 const props = defineProps<{ spaceId: string }>()
 const spaces = useSpaces()
+const route = useRoute()
 const router = useRouter()
 const importOpen = ref(false)
 const exporting = ref(false)
-const id = computed(() => Number(props.spaceId))
+const space = computed(() => spaces.list.find((item) => item.publicId === props.spaceId || String(item.id) === props.spaceId))
+const id = computed(() => space.value?.id ?? null)
+
+watch(space, (value) => {
+  if (value && props.spaceId !== value.publicId) {
+    void router.replace({ name: 'space', params: { spaceId: value.publicId }, query: route.query, hash: route.hash })
+  }
+}, { immediate: true })
 
 async function exportSpace() {
   if (!space.value || exporting.value) return
   exporting.value = true
   try {
-    const n = await exportZip(space.value.id, null, space.value.name, () => {})
+    const n = await exportZip(space.value.publicId, null, space.value.name, () => {})
     toast(`已导出 ${n} 个页面`)
   } catch (e) {
     toast(errorMessage(e), 'error')
@@ -29,7 +37,6 @@ async function exportSpace() {
     exporting.value = false
   }
 }
-const space = computed(() => spaces.list.find((s) => s.id === id.value))
 const roots = computed(() => (spaces.treeSpaceId === id.value ? spaces.tree() : []))
 </script>
 
@@ -51,7 +58,7 @@ const roots = computed(() => (spaces.treeSpaceId === id.value ? spaces.tree() : 
           <button class="btn" :disabled="exporting || !roots.length" title="导出整个空间为 Markdown 压缩包" @click="exportSpace">
             {{ exporting ? '导出中…' : '导出空间' }}
           </button>
-          <RouterLink class="btn" :to="{ name: 'space-settings', params: { spaceId: space.id } }">成员与设置</RouterLink>
+          <RouterLink class="btn" :to="{ name: 'space-settings', params: { spaceId: space.publicId } }">成员与设置</RouterLink>
         </div>
       </div>
       <h2 class="section-title">目录</h2>
@@ -65,6 +72,6 @@ const roots = computed(() => (spaces.treeSpaceId === id.value ? spaces.tree() : 
       </div>
     </div>
     <p v-else class="empty">知识空间不存在或无权访问</p>
-    <ImportDialog v-if="importOpen" :space-id="id" @close="importOpen = false" />
+    <ImportDialog v-if="importOpen" :space-key="space?.publicId ?? props.spaceId" @close="importOpen = false" />
   </div>
 </template>

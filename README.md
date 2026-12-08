@@ -38,7 +38,7 @@ npm install
 npm run dev
 ```
 
-浏览器打开 `http://localhost:5173`。后端不在 8765 时，在 `web/.env.local` 里设置 `KB_API_TARGET`（参考 `web/.env.example`）。
+浏览器打开 `http://localhost:5173/wiki`。后端不在 8765 时，在 `web/.env.local` 里设置 `KB_API_TARGET`（参考 `web/.env.example`）。
 
 ## 构建与部署
 

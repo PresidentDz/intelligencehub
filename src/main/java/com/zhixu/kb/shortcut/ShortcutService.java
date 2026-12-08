@@ -89,7 +89,7 @@ public class ShortcutService {
                 Map<String, Object> target = spaces.get(spaceId);
                 if (target == null) continue;
                 String status = visible(target) ? "ok" : "forbidden";
-                items.add(new Item(id, SPACE, spaceId, "", String.valueOf(target.get("name")),
+                items.add(new Item(id, SPACE, spaceId, String.valueOf(target.get("publicKey")), String.valueOf(target.get("name")),
                         String.valueOf(target.get("icon")), spaceId, "", "", position, status, createdAt));
             }
         }
@@ -211,7 +211,7 @@ public class ShortcutService {
 
     private Map<Integer, Map<String, Object>> spaceTargets(List<Integer> ids, User user) {
         if (ids.isEmpty()) return Map.of();
-        String sql = "SELECT s.id,s.name,s.icon,s.visibility,(" + SpaceAccess.VISIBLE + ") visible"
+        String sql = "SELECT s.id,s.public_id publicKey,s.name,s.icon,s.visibility,(" + SpaceAccess.VISIBLE + ") visible"
                 + " FROM spaces s WHERE s.id IN (" + placeholders(ids.size()) + ")";
         Map<Integer, Map<String, Object>> result = new LinkedHashMap<>();
         for (Map<String, Object> row : jdbc.queryForList(sql, concat(SpaceAccess.params(user), ids)))

@@ -49,7 +49,7 @@ export function blockCommands(
     {
       title: '表格', hint: '选择行列', icon: '▦', keywords: ['table', 'bg'], picker: 'table',
       run: (e, r, size = { rows: 3, cols: 3 }) =>
-        chain(e, r).insertTable({ rows: size.rows, cols: size.cols, withHeaderRow: true }).run(),
+        chain(e, r).insertTable({ rows: size.rows, cols: size.cols, withHeaderRow: false }).run(),
     },
     {
       title: '图片', hint: '上传图片', icon: '🖼', keywords: ['image', 'img', 'picture', 'tp'],

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sessions(
 
 CREATE TABLE IF NOT EXISTS spaces(
   id INT AUTO_INCREMENT PRIMARY KEY,
+  public_id VARCHAR(24) NOT NULL UNIQUE,
   name VARCHAR(80) NOT NULL,
   description VARCHAR(500) NOT NULL DEFAULT '',
   icon VARCHAR(16) NOT NULL DEFAULT '📘',
@@ -58,6 +59,7 @@ CREATE TABLE IF NOT EXISTS pages(
   position INT NOT NULL DEFAULT 0,
   revision INT NOT NULL DEFAULT 1,
   collab_version BIGINT NOT NULL DEFAULT 0,
+  engagement_version BIGINT NOT NULL DEFAULT 0,
   created_by INT NOT NULL,
   updated_by INT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -91,6 +93,7 @@ CREATE TABLE IF NOT EXISTS page_versions(
 
 CREATE TABLE IF NOT EXISTS comments(
   id INT AUTO_INCREMENT PRIMARY KEY,
+  public_id VARCHAR(24) NOT NULL UNIQUE,
   page_id INT NOT NULL,
   user_id INT NOT NULL,
   parent_id INT NULL,
@@ -170,6 +173,10 @@ CREATE TABLE IF NOT EXISTS page_presence(
   cursor_offset INT NULL,
   cursor_end_block INT NULL,
   cursor_end_offset INT NULL,
+  comment_block INT NULL,
+  comment_offset INT NULL,
+  comment_end_block INT NULL,
+  comment_end_offset INT NULL,
   PRIMARY KEY (page_id, user_id),
   KEY page_presence_seen (last_seen),
   CONSTRAINT page_presence_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,

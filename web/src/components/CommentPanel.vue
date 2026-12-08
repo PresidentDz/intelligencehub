@@ -17,6 +17,7 @@ import CommentImageGallery from './CommentImageGallery.vue'
 const props = defineProps<{
   mode: 'anchor' | 'section'
   pageId: number
+  pageKey: string
   canModerate: boolean
   anchor: TextAnchor | null
   anchorTop?: number | null
@@ -26,14 +27,15 @@ const props = defineProps<{
     id: number
     request: number
     preserve?: 'card' | 'anchor'
+    highlight?: boolean
   } | null
 }>()
 const emit = defineEmits<{
   close: []
-  commentsLoaded: [comments: Comment[]]
+  commentsLoaded: [comments: Comment[], engagementVersion?: number]
   anchorCreated: [anchor: TextAnchor]
   selectAnchor: [anchor: TextAnchor]
-  activateComment: [commentId: number]
+  activateComment: [commentId: number, highlight?: boolean]
   deactivateComment: []
   draftsChanged: [anchors: TextAnchor[]]
   activeDraftChanged: [anchor: TextAnchor | null]
@@ -113,6 +115,10 @@ let layoutRequest = 0
 let activeLayoutPinned = false
 let layoutRestoreTarget: number | null = null
 let layoutRestoreOffset = 0
+let layoutShiftValue = 0
+let layoutShiftFrame = 0
+let layoutShiftToken = 0
+let layoutBaseShiftTarget: number | null = null
 let pendingAlignment: { anchor: TextAnchor; cardTop: number | null } | null = null
 const observedLayouts = new Set<Element>()
 
@@ -151,10 +157,20 @@ function draftKey(anchor: TextAnchor): string {
 function activateCommentCard(event: MouseEvent, commentId: number): void {
   if (props.mode !== 'anchor') return
   const target = event.target
-  if (target instanceof Element && target.closest('.comment-actions, .comment-engagement, .comment-head-tools')) return
+  if (!(target instanceof Element)) return
   const cardTop = event.currentTarget instanceof HTMLElement
     ? event.currentTarget.getBoundingClientRect().top
     : undefined
+  // Any click on the card activates its article anchor. The quote and the card body
+  // use the same highlight path; only embedded controls keep their own behavior.
+  if (target.closest('.comment-quote')) {
+    requestCommentCard(commentId, cardTop)
+    return
+  }
+  if (target.closest(
+    'button, a, input, textarea, select, label, form, [role="button"], [contenteditable="true"], ' +
+    '.comment-actions, .comment-engagement, .comment-head-tools, .comment-menu',
+  )) return
   requestCommentCard(commentId, cardTop)
 }
 
@@ -176,10 +192,10 @@ function activateCommentCardById(commentId: number): void {
   const card = moduleRoot.value?.querySelector<HTMLElement>(
     `.comment-module-card[data-comment-id="${commentId}"]`,
   )
-  requestCommentCard(commentId, card?.getBoundingClientRect().top)
+  requestCommentCard(commentId, card?.getBoundingClientRect().top, false)
 }
 
-function requestCommentCard(commentId: number, cardTop?: number): void {
+function requestCommentCard(commentId: number, cardTop?: number, highlight = true): void {
   openMenuId.value = null
   activeDraftKey.value = null
   const comment = findComment(comments.value, commentId)
@@ -191,7 +207,7 @@ function requestCommentCard(commentId: number, cardTop?: number): void {
   }
   pinActiveLayout()
   schedulePositionUpdate()
-  emit('activateComment', commentId)
+  emit('activateComment', commentId, highlight)
 }
 
 function removeDraftAnchor(anchor: TextAnchor): void {
@@ -263,6 +279,42 @@ async function onDraftCreated(anchor: TextAnchor): Promise<void> {
   }
 }
 
+/**
+ * Switching the active card only changes the rail's global alignment shift. Animate that
+ * shift so the whole card stack glides to its new position instead of teleporting.
+ */
+function animateLayoutShift(
+  target: number,
+  animate: boolean,
+  apply: (value: number) => void,
+): void {
+  if (layoutShiftFrame) {
+    cancelAnimationFrame(layoutShiftFrame)
+    layoutShiftFrame = 0
+  }
+  const from = layoutShiftValue
+  const distance = target - from
+  if (!animate || Math.abs(distance) < 0.5) {
+    layoutShiftValue = target
+    apply(target)
+    return
+  }
+  const duration = Math.min(900, Math.max(620, 520 + Math.abs(distance) * 0.55))
+  const started = performance.now()
+  const token = ++layoutShiftToken
+  const step = (now: number): void => {
+    if (token !== layoutShiftToken) return
+    const progress = Math.min(1, (now - started) / duration)
+    const eased = progress < 0.5
+      ? 4 * progress ** 3
+      : 1 - (-2 * progress + 2) ** 3 / 2
+    layoutShiftValue = progress >= 1 ? target : from + distance * eased
+    apply(layoutShiftValue)
+    layoutShiftFrame = progress >= 1 ? 0 : requestAnimationFrame(step)
+  }
+  layoutShiftFrame = requestAnimationFrame(step)
+}
+
 async function updatePositions() {
   const request = ++layoutRequest
   await nextTick()
@@ -308,11 +360,13 @@ async function updatePositions() {
   })
   commentPositions.value = anchored.map((item) => ({
     comment: item.comment,
-    top: previousTops.get(item.comment.id) ?? (Number.isFinite(item.desiredTop) ? item.desiredTop : 0),
+    top: previousTops.get(item.comment.id)
+      ?? (Number.isFinite(item.desiredTop) ? item.desiredTop + layoutShiftValue : layoutShiftValue),
   }))
   draftPositions.value = Object.fromEntries(draftItems.map((item) => [
     draftKey(item.anchor),
-    previousDraftTops[draftKey(item.anchor)] ?? (Number.isFinite(item.desiredTop) ? item.desiredTop : 0),
+    previousDraftTops[draftKey(item.anchor)]
+      ?? (Number.isFinite(item.desiredTop) ? item.desiredTop + layoutShiftValue : layoutShiftValue),
   ]))
 
   await nextTick()
@@ -376,6 +430,8 @@ async function updatePositions() {
   const activeBlock = activeLayoutPinned
     ? blocks.find((block) => block.key === activeKey && Number.isFinite(block.desiredTop))
     : undefined
+  let baseShift = 0
+  let shift = 0
   if (activeBlock) {
     const nextTarget = Math.max(0, activeBlock.top - activeBlock.desiredTop)
     if (layoutRestoreTarget == null || layoutRestoreOffset <= 0.01) {
@@ -385,20 +441,25 @@ async function updatePositions() {
       layoutRestoreTarget,
       Math.max(0, layoutRestoreOffset),
     )
-    const shift = activeBlock.desiredTop - activeBlock.top + layoutRestoreOffset
-    for (const block of blocks) block.top += shift
+    baseShift = activeBlock.desiredTop - activeBlock.top
+    shift = baseShift + layoutRestoreOffset
   }
   const contentBottom = blocks.length
-    ? Math.max(...blocks.map((block) => block.top + block.height))
+    ? Math.max(...blocks.map((block) => block.top + block.height)) + shift
     : 0
   trackHeight.value = Math.max(80, contentBottom + TRACK_BOTTOM_PADDING)
   if (request !== layoutRequest) return
-  commentPositions.value = blocks.flatMap((block) => block.comment
-    ? [{ comment: block.comment, top: block.top }]
-    : [])
-  draftPositions.value = Object.fromEntries(blocks.flatMap((block) => block.draft
-    ? [[draftKey(block.draft), block.top]]
-    : []))
+  const animateShift = layoutBaseShiftTarget != null
+    && Math.abs(baseShift - layoutBaseShiftTarget) > 0.5
+  layoutBaseShiftTarget = baseShift
+  animateLayoutShift(shift, animateShift, (value) => {
+    commentPositions.value = blocks.flatMap((block) => block.comment
+      ? [{ comment: block.comment, top: block.top + value }]
+      : [])
+    draftPositions.value = Object.fromEntries(blocks.flatMap((block) => block.draft
+      ? [[draftKey(block.draft), block.top + value]]
+      : []))
+  })
   await nextTick()
   if (request === layoutRequest) {
     const alignment = pendingAlignment
@@ -409,10 +470,13 @@ async function updatePositions() {
       const card = bodyElement.querySelector<HTMLElement>(
         '.comment-module-card.comment-active, .comment-draft-form.active',
       )
+      const finalCardTop = activeBlock
+        ? bodyElement.getBoundingClientRect().top + activeBlock.top + shift
+        : alignment.cardTop ?? card?.getBoundingClientRect().top ?? null
       emit(
         'alignActive',
         alignment.anchor,
-        alignment.cardTop ?? card?.getBoundingClientRect().top ?? null,
+        finalCardTop,
         isLast,
       )
     }
@@ -473,6 +537,8 @@ function observeLayout() {
   if (!body) return
   layoutObserver ??= new ResizeObserver(() => schedulePositionUpdate())
   const next = new Set<Element>(body.querySelectorAll('.comment-module-card, .comment-anchor-form'))
+  const editorBody = scrollContainer?.querySelector('.doc-body')
+  if (editorBody) next.add(editorBody)
   for (const element of observedLayouts) {
     if (!next.has(element)) {
       layoutObserver.unobserve(element)
@@ -711,8 +777,10 @@ function commentParts(comment: Comment) {
 }
 
 async function load() {
-  comments.value = (await api.get<{ comments: Comment[] }>(`/pages/${props.pageId}/comments`)).comments
-  emit('commentsLoaded', comments.value)
+  const data = await api.get<{ comments: Comment[]; engagementVersion?: number }>(
+    `/pages/${encodeURIComponent(props.pageKey)}/comments`)
+  comments.value = data.comments
+  emit('commentsLoaded', comments.value, data.engagementVersion)
   requestAnimationFrame(() => void updatePositions())
 }
 onMounted(() => {
@@ -732,7 +800,7 @@ async function submit() {
   if ((!body.value.trim() && !bodyImages.value.length) || bodyImagesUploading.value) return
   busy.value = true
   try {
-    await api.post(`/pages/${props.pageId}/comments`, {
+    await api.post(`/pages/${encodeURIComponent(props.pageKey)}/comments`, {
       body: body.value,
       mentions: selectedMentions.value.filter((user) => body.value.includes(`@${user.name}`)).map((user) => user.id),
       images: bodyImages.value,
@@ -750,15 +818,15 @@ async function submit() {
 }
 
 async function submitReply() {
-  const parentId = replyingToId.value
-  if (parentId == null
+  const parent = replyingTo.value
+  if (parent == null
     || (!replyBody.value.trim() && !replyImages.value.length)
     || replyImagesUploading.value) return
   busy.value = true
   try {
-    await api.post(`/pages/${props.pageId}/comments`, {
+    await api.post(`/pages/${encodeURIComponent(props.pageKey)}/comments`, {
       body: replyBody.value,
-      parentId,
+      parentPublicId: parent.publicId,
       mentions: replyMentions.value
         .filter((user) => replyBody.value.includes(`@${user.name}`))
         .map((user) => user.id),
@@ -781,6 +849,7 @@ onBeforeUnmount(() => {
   clearTimeout(mentionTimer)
   layoutObserver?.disconnect()
   if (layoutFrame) cancelAnimationFrame(layoutFrame)
+  if (layoutShiftFrame) cancelAnimationFrame(layoutShiftFrame)
   window.removeEventListener('resize', updatePositions)
   window.removeEventListener('pointerdown', closeCommentMenuOnOutside)
   window.removeEventListener('keydown', closeCommentMenuOnEscape)
@@ -792,7 +861,7 @@ async function remove(c: Comment) {
   if (!confirm('删除这条评论？')) return
   const removingActive = props.activeComment?.id === c.id
   try {
-    await api.del(`/comments/${c.id}`)
+    await api.del(`/comments/${encodeURIComponent(c.publicId)}`)
     await load()
     if (removingActive) {
       clearActiveLayout()
@@ -808,7 +877,7 @@ async function saveEdit(c: Comment) {
   const text = editBody.value.trim()
   if ((!text && !editImages.value.length) || editImagesUploading.value) return
   try {
-    await api.put(`/comments/${c.id}`, {
+    await api.put(`/comments/${encodeURIComponent(c.publicId)}`, {
       body: text,
       mentions: editMentions.value.filter((user) => text.includes(`@${user.name}`)).map((user) => user.id),
       images: editImages.value,
@@ -831,8 +900,10 @@ async function toggleCommentLike(comment: Comment): Promise<void> {
   likeBusy.value = { ...likeBusy.value, [comment.id]: true }
   try {
     const result = comment.likedByMe
-      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(`/comments/${comment.id}/like`)
-      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(`/comments/${comment.id}/like`)
+      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(
+          `/comments/${encodeURIComponent(comment.publicId)}/like`)
+      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageLiker[] }>(
+          `/comments/${encodeURIComponent(comment.publicId)}/like`)
     comment.likeCount = result.likeCount
     comment.likedByMe = result.likedByMe
     comment.likers = result.likers
@@ -1051,7 +1122,7 @@ defineExpose({
         </form>
       </div>
       <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
-                             :page-id="pageId" :anchor="draft" :active="activeCardKey === draftKey(draft)"
+                             :page-id="pageId" :page-key="pageKey" :anchor="draft" :active="activeCardKey === draftKey(draft)"
                              :auto-focus="autoFocusDraftKey === draftKey(draft)"
                              :style="{ top: `${draftPositions[draftKey(draft)] ?? 0}px` }"
                              @activate="activateDraft(draft, true)" @state-change="onDraftStateChange"

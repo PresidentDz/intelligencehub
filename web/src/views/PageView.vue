@@ -7,10 +7,11 @@ import { pageLocation, pageSlug, slugify } from '../pageLinks'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { useAuth } from '../stores/auth'
+import { useNotifications } from '../stores/notifications'
 import { useShortcuts } from '../stores/shortcuts'
 import { useBoardStore } from '../stores/board'
 import { boardIdOfComment, pagePanelComments } from '../board/BoardComment'
-import type { Comment, CommentAnchor, PageDetail, PageReader, TextAnchor, TocHeading } from '../types'
+import type { Comment, CommentAnchor, PageDetail, PageLiker, PageReader, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
@@ -33,6 +34,7 @@ const boardStore = useBoardStore()
 const router = useRouter()
 const route = useRoute()
 const auth = useAuth()
+const notifications = useNotifications()
 const SAVE_DELAY = 800
 /** While the user types without pausing, still persist at least this often. */
 const MAX_SAVE_DELAY = 2000
@@ -44,6 +46,7 @@ const LIVE_SYNC_MS = 1500
 const page = ref<PageDetail | null>(null)
 /** Numeric primary key used by the APIs; article URLs only carry {@link props.pageKey}. */
 const pageId = computed(() => page.value?.id ?? null)
+const pageKey = computed(() => page.value?.publicId ?? (typeof props.pageKey === 'string' ? props.pageKey : null))
 const loadError = ref('')
 const title = ref('')
 const icon = ref('')
@@ -74,6 +77,7 @@ const flashRect = ref<{ top: number; left: number; width: number; height: number
 const flashTick = ref(0)
 let scrollFrame = 0
 let scrollbarFrame = 0
+let pageScrollAnimationFrame = 0
 let scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined
 let scrollbarObserver: ResizeObserver | undefined
 type ScrollbarDrag =
@@ -98,8 +102,16 @@ const activeComment = ref<{
   id: number
   request: number
   preserve?: 'card' | 'anchor'
+  /** Article anchors only turn yellow when the quote in the comment box is clicked. */
+  highlight?: boolean
 } | null>(null)
 const activeDraftAnchor = ref<TextAnchor | null>(null)
+/**
+ * The draft composer this tab is writing. Unlike activeDraftAnchor (which follows the
+ * highlighted card in the rail), this is kept until the draft is submitted, removed or the
+ * panel closes, so focusing the composer never clears the "commenting" presence.
+ */
+const composingAnchor = ref<TextAnchor | null>(null)
 const activeDraftMarkId = computed(() => {
   if (!activeDraftAnchor.value) return null
   const index = draftCommentAnchors.value.findIndex((anchor) =>
@@ -108,8 +120,9 @@ const activeDraftMarkId = computed(() => {
 })
 const bodyCommentAnchors = computed(() => {
   const activeId = activeComment.value?.id ?? activeDraftMarkId.value
+  const highlight = activeComment.value?.highlight !== false
   return [...commentAnchors.value, ...draftCommentMarks.value]
-    .map((anchor) => anchor.id === activeId ? { ...anchor, active: true } : anchor)
+    .map((anchor) => anchor.id === activeId && highlight ? { ...anchor, active: true } : anchor)
 })
 let commentFocusRequest = 0
 const hasFullTextComments = computed(() => comments.value.some((comment) =>
@@ -157,6 +170,15 @@ const READER_AVATAR_LIMIT = 5
 const visibleReaders = computed(() => readers.value.slice(0, READER_AVATAR_LIMIT))
 const hiddenReaderCount = computed(() => Math.max(0, readers.value.length - READER_AVATAR_LIMIT))
 const readerNames = computed(() => readers.value.map((reader) => reader.name).join('、'))
+const commentingReaders = computed(() => readers.value.filter((reader) =>
+  reader.id !== auth.user?.id && reader.commentBlock != null))
+const commentPresenceLabel = computed(() => {
+  const list = commentingReaders.value
+  if (!list.length) return ''
+  return list.length === 1
+    ? `${list[0].name} 正在评论…`
+    : `${list[0].name} 等 ${list.length} 人正在评论…`
+})
 const readersOpen = ref(false)
 const readerMenu = ref<HTMLElement | null>(null)
 
@@ -268,9 +290,10 @@ type CursorPosition = {
 }
 /** Caret this tab last announced; null in read mode / after blur. */
 let currentCursor: CursorPosition | null = null
-let pendingCursor: CursorPosition | null = null
+/** Quoted range of the selection-comment composer this tab currently has open. */
+let currentCommentCursor: CursorPosition | null = null
 let cursorTimer: ReturnType<typeof setTimeout> | undefined
-let lastCursorKey = ''
+let lastPresenceKey = ''
 let lastCursorAt = 0
 /** Selection changes can be very frequent; share at most this often. */
 const CURSOR_THROTTLE_MS = 150
@@ -284,17 +307,25 @@ function cursorKey(cursor: CursorPosition | null): string {
   return `${cursor.blockIndex}:${cursor.offset}:${end}`
 }
 
+/** Identity of everything this tab broadcasts; duplicated positions must not re-send. */
+function presenceKey(): string {
+  return `${cursorKey(currentCursor)}|${cursorKey(currentCommentCursor)}`
+}
+
 /**
  * Presence is best-effort: a failed beat must never interrupt reading or editing. Refreshing
  * on every beat also picks up people who just opened or closed the page.
  */
 async function heartbeat() {
   if (document.visibilityState !== 'visible') return
-  const id = pageId.value
-  if (id == null) return
+  const key = pageKey.value
+  if (!key) return
   try {
-    const data = await api.post<{ readers: PageReader[] }>(`/pages/${id}/presence`, { cursor: currentCursor })
+    const data = await api.post<{ readers: PageReader[] }>(
+      `/pages/${encodeURIComponent(key)}/presence`, { cursor: currentCursor, comment: currentCommentCursor })
     readers.value = data.readers
+    lastPresenceKey = presenceKey()
+    lastCursorAt = Date.now()
   } catch {
     // Ignore: the next beat retries.
   }
@@ -303,38 +334,72 @@ async function heartbeat() {
 /** A throttled caret/selection update; readers draw it next to the editor's name. */
 function onCursor(cursor: CursorPosition | null) {
   currentCursor = cursor
-  pendingCursor = cursor
-  const key = cursorKey(cursor)
-  if (key === lastCursorKey) return
+  if (presenceKey() === lastPresenceKey) return
   if (!cursor) {
     clearTimeout(cursorTimer)
     cursorTimer = undefined
-    void sendCursor(null)
+    void sendPresence()
     return
   }
   const delay = Math.max(0, CURSOR_THROTTLE_MS - (Date.now() - lastCursorAt))
   if (!cursorTimer) {
     cursorTimer = setTimeout(() => {
       cursorTimer = undefined
-      void sendCursor(pendingCursor)
+      void sendPresence()
     }, delay)
   }
 }
 
-async function sendCursor(cursor: CursorPosition | null) {
-  const key = cursorKey(cursor)
-  if (key === lastCursorKey) return
-  const id = pageId.value
-  if (id == null) return
-  lastCursorKey = key
+async function sendPresence() {
+  const key = presenceKey()
+  if (key === lastPresenceKey) return
+  const page = pageKey.value
+  if (!page) return
+  lastPresenceKey = key
   lastCursorAt = Date.now()
   try {
-    const data = await api.post<{ readers: PageReader[] }>(`/pages/${id}/presence`, { cursor })
+    const data = await api.post<{ readers: PageReader[] }>(
+      `/pages/${encodeURIComponent(page)}/presence`, { cursor: currentCursor, comment: currentCommentCursor })
     if (data.readers) readers.value = data.readers
   } catch {
-    lastCursorKey = '' // retry with the next selection change or heartbeat
+    lastPresenceKey = '' // retry with the next selection change or heartbeat
   }
 }
+
+/** Presence coordinate of the range a selection-comment composer is quoting. */
+function commentCursorForAnchor(anchor: TextAnchor): CursorPosition | null {
+  if (anchorScope(anchor) === 'title') {
+    const range = resolveTitleAnchor(anchor)
+    if (!range) return null
+    return {
+      blockIndex: TITLE_CURSOR_BLOCK,
+      offset: range.end,
+      endBlockIndex: TITLE_CURSOR_BLOCK,
+      endOffset: range.start,
+    }
+  }
+  return editorRef.value?.cursorForAnchor(anchor) ?? null
+}
+
+/** Announce (or clear) the quoted range when the composer opens, closes or the body moves. */
+function updateCommentPresence() {
+  const anchor = composingAnchor.value
+  const next = anchor ? commentCursorForAnchor(anchor) : null
+  const changed = cursorKey(next) !== cursorKey(currentCommentCursor)
+  currentCommentCursor = next
+  if (changed) void sendPresence()
+}
+
+let commentPresenceTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleCommentPresence() {
+  clearTimeout(commentPresenceTimer)
+  commentPresenceTimer = setTimeout(updateCommentPresence, 200)
+}
+
+watch(composingAnchor, () => { void nextTick().then(updateCommentPresence) }, { immediate: true })
+watch(content, () => {
+  if (composingAnchor.value) scheduleCommentPresence()
+})
 
 /**
  * Chrome reports selectionDirection "none" for selections made with the mouse, so the drag
@@ -445,21 +510,21 @@ function onVisibilityChange() {
     void syncFromServer(true)
     // The cursor was cleared when the tab went to the background; announce it again.
     if (document.activeElement === titleRef.value) emitTitleCursor()
+    if (composingAnchor.value) void nextTick().then(updateCommentPresence)
     return
   }
   if (status.value === 'dirty' || status.value === 'error') void save()
-  // Leaving the tab means the caret is no longer where the other readers think it is.
-  if (currentCursor) {
-    currentCursor = null
-    void sendCursor(null)
-  }
+  // Leaving the tab means the caret and any open composer are no longer live.
+  currentCursor = null
+  currentCommentCursor = null
+  void sendPresence()
 }
 
 function stopPresence() {
   clearInterval(presenceTimer)
   presenceTimer = undefined
-  const id = pageId.value
-  if (id != null) void api.del<{ ok: boolean }>(`/pages/${id}/presence`).catch(() => {})
+  const key = pageKey.value
+  if (key) void api.del<{ ok: boolean }>(`/pages/${encodeURIComponent(key)}/presence`).catch(() => {})
 }
 
 interface PageState {
@@ -556,8 +621,20 @@ interface CursorMark {
   selections: SelectionRect[]
 }
 
+interface CommentMark {
+  id: number
+  name: string
+  color: string
+  /** Quoted range, one rectangle per visual line. */
+  selections: SelectionRect[]
+  labelTop: number
+  labelLeft: number
+}
+
 /** Other editors' carets, positioned in the article's scrolling coordinate space. */
 const cursorMarks = ref<CursorMark[]>([])
+/** Open selection-comment composers, anchored to the quoted range. */
+const commentMarks = ref<CommentMark[]>([])
 let cursorFrame = 0
 
 function cursorColor(id: number): string {
@@ -788,7 +865,7 @@ function updateTitleCommentRects() {
           start: comment.anchorStart,
           end: comment.anchorEnd,
           quote: comment.quote,
-          active: activeComment.value?.id === comment.id,
+          active: activeComment.value?.id === comment.id && activeComment.value?.highlight !== false,
         }]
       : []),
     ...draftCommentAnchors.value.flatMap((anchor, index) => anchorScope(anchor) === 'title'
@@ -953,17 +1030,82 @@ function scheduleCursorMarks() {
   })
 }
 
+/** Line boxes for a block/offset range, sorting the two endpoints like a cursor selection. */
+function rangeSelections(
+  doc: Element,
+  headBlockIndex: number,
+  headOffset: number,
+  anchorBlockIndex: number | null,
+  anchorOffset: number | null,
+  box: DOMRect,
+  scroll: HTMLElement,
+): SelectionRect[] {
+  if (anchorBlockIndex == null || anchorOffset == null) return []
+  const headBlock = doc.children[headBlockIndex]
+  const anchorBlock = doc.children[anchorBlockIndex]
+  if (!headBlock || !anchorBlock) return []
+  const headFirst = headBlockIndex < anchorBlockIndex ||
+    (headBlockIndex === anchorBlockIndex && headOffset <= anchorOffset)
+  const range = selectionRangeAt(
+    headFirst ? headBlock : anchorBlock,
+    headFirst ? headOffset : anchorOffset,
+    headFirst ? anchorBlock : headBlock,
+    headFirst ? anchorOffset : headOffset,
+  )
+  return toSelectionRects(range ? Array.from(range.getClientRects()) : [], box, scroll)
+}
+
+/** A commenter's quoted range plus the position of their "正在评论" flag. */
+function commentMark(reader: PageReader, color: string, selections: SelectionRect[], scroll: HTMLElement): CommentMark {
+  const last = selections[selections.length - 1]
+  return {
+    id: reader.id,
+    name: reader.name,
+    color,
+    selections,
+    labelTop: last.top >= 24 ? last.top - 24 : last.top + last.height + 2,
+    labelLeft: Math.max(4, Math.min(last.left + last.width + 2, Math.max(4, scroll.clientWidth - 148))),
+  }
+}
+
 function updateCursorMarks() {
   const scroll = scrollRef.value
   const doc = scroll?.querySelector('.doc-body')
   if (!scroll || !doc) {
     if (cursorMarks.value.length) cursorMarks.value = []
+    if (commentMarks.value.length) commentMarks.value = []
     return
   }
   const box = scroll.getBoundingClientRect()
   const marks: CursorMark[] = []
+  const comments: CommentMark[] = []
   for (const reader of readers.value) {
     if (reader.id === auth.user?.id) continue
+    const color = cursorColor(reader.id)
+    if (reader.commentBlock != null && reader.commentOffset != null) {
+      if (reader.commentBlock === TITLE_CURSOR_BLOCK) {
+        if (reader.commentEndBlock !== TITLE_CURSOR_BLOCK || reader.commentEndOffset == null) continue
+        const geometry = measureTitle(reader.commentOffset, reader.commentEndOffset)
+        const selections = geometry ? toSelectionRects(geometry.lines, box, scroll) : []
+        if (selections.length) {
+          comments.push(commentMark(reader, color, selections, scroll))
+          continue
+        }
+      } else {
+        let selections = rangeSelections(doc, reader.commentBlock, reader.commentOffset,
+          reader.commentEndBlock ?? null, reader.commentEndOffset ?? null, box, scroll)
+        if (!selections.length) {
+          // An image/embed comment has no text boxes; anchor the flag to its block instead.
+          const block = doc.children[reader.commentBlock]
+          const rect = block?.getBoundingClientRect()
+          if (block && rect && (rect.width || rect.height)) selections = toSelectionRects([rect], box, scroll)
+        }
+        if (selections.length) {
+          comments.push(commentMark(reader, color, selections, scroll))
+          continue
+        }
+      }
+    }
     if (reader.cursorBlock == null || reader.cursorOffset == null) continue
     if (reader.cursorBlock === TITLE_CURSOR_BLOCK) {
       const anchor = reader.cursorEndBlock === TITLE_CURSOR_BLOCK ? reader.cursorEndOffset ?? null : null
@@ -972,7 +1114,7 @@ function updateCursorMarks() {
       marks.push({
         id: reader.id,
         name: reader.name,
-        color: cursorColor(reader.id),
+        color,
         top: geometry.caret.top - box.top + scroll.scrollTop,
         left: geometry.caret.left - box.left + scroll.scrollLeft,
         height: Math.max(geometry.caret.height, 16),
@@ -1012,7 +1154,7 @@ function updateCursorMarks() {
     marks.push({
       id: reader.id,
       name: reader.name,
-      color: cursorColor(reader.id),
+      color,
       top: rect.top - box.top + scroll.scrollTop,
       left: rect.left - box.left + scroll.scrollLeft,
       height: Math.max(caret?.height ?? 0, 16),
@@ -1020,6 +1162,7 @@ function updateCursorMarks() {
     })
   }
   cursorMarks.value = marks
+  commentMarks.value = comments
 }
 
 watch(readers, scheduleCursorMarks, { deep: true })
@@ -1066,6 +1209,8 @@ let lastDraftAt = 0
 
 interface LiveMessage {
   type: 'hello' | 'draft' | 'saved' | 'readers' | 'collab-steps' | 'collab-snapshot' | 'collab-meta' | 'board-ops'
+    | 'page-like' | 'comment-created' | 'comment-updated' | 'comment-deleted' | 'comment-like'
+  engagementVersion?: number
   clientId?: string
   content?: string
   title?: string
@@ -1085,7 +1230,26 @@ interface LiveMessage {
   /** Board operations of the canvas (PRD §6.4). */
   boardId?: number
   seq?: number
+  /** Engagement events: article/comment likes and comment changes. */
+  likeCount?: number
+  likers?: PageLiker[]
+  actorId?: number
+  actorName?: string
+  liked?: boolean
+  commentId?: number
+  parentId?: number | null
+  quote?: string
 }
+
+interface EngagementSnapshot {
+  comments: Comment[]
+  engagementVersion: number
+  likeCount: number
+  likedByMe: boolean
+  likers: PageLiker[]
+}
+
+let lastEngagementVersion = 0
 
 function markLiveEditor(name: string) {
   liveEditor.value = name || '有人'
@@ -1096,7 +1260,10 @@ function markLiveEditor(name: string) {
 /** One SSE connection per open article; EventSource reconnects on its own after a drop. */
 function connectLive() {
   liveSource?.close()
-  const source = new EventSource(apiPath(`/pages/${pageId.value}/live?clientId=${encodeURIComponent(liveClientId)}`))
+  const key = pageKey.value
+  if (!key) return
+  const source = new EventSource(apiPath(
+    `/pages/${encodeURIComponent(key)}/live?clientId=${encodeURIComponent(liveClientId)}`))
   liveSource = source
   source.onopen = () => {
     liveConnected = true
@@ -1109,6 +1276,7 @@ function connectLive() {
         return
       }
       void syncFromServer(true)
+      void syncEngagement()
     }
     catchUp()
   }
@@ -1124,6 +1292,14 @@ function connectLive() {
     }
     void onLiveMessage(message)
   }
+}
+
+function liveCommentNotice(message: LiveMessage): string {
+  const actor = message.actorName || '有人'
+  if (message.parentId != null) return `${actor} 回复了评论`
+  const quote = (message.quote ?? '').replace(/\s+/g, ' ').trim()
+  if (!quote) return `${actor} 发表了评论`
+  return `${actor} 评论了「${quote.length > 18 ? `${quote.slice(0, 18)}…` : quote}」`
 }
 
 async function onLiveMessage(message: LiveMessage) {
@@ -1143,6 +1319,47 @@ async function onLiveMessage(message: LiveMessage) {
       }
     }
     if (!collabMode.value) void syncFromServer(true)
+    return
+  }
+  if (message.type === 'page-like' || message.type === 'comment-created'
+    || message.type === 'comment-updated' || message.type === 'comment-deleted'
+    || message.type === 'comment-like') {
+    const version = message.engagementVersion
+    if (version != null) {
+      if (version <= lastEngagementVersion) return
+      if (version !== lastEngagementVersion + 1) {
+        scheduleEngagementSync()
+        return
+      }
+      lastEngagementVersion = version
+    }
+  }
+  if (message.type === 'page-like') {
+    if (message.likeCount != null) page.value.likeCount = message.likeCount
+    if (message.likers) page.value.likers = message.likers
+    if (message.actorId === auth.user?.id && message.liked != null) page.value.likedByMe = message.liked
+    if (message.actorId !== auth.user?.id && message.liked) toast(`${message.actorName || '有人'} 点赞了这篇文章`)
+    return
+  }
+  if (message.type === 'comment-created') {
+    if (message.actorId !== auth.user?.id) {
+      toast(liveCommentNotice(message))
+      notifications.load().catch(() => {})
+    }
+    scheduleEngagementSync()
+    return
+  }
+  if (message.type === 'comment-updated' || message.type === 'comment-deleted') {
+    scheduleEngagementSync()
+    return
+  }
+  if (message.type === 'comment-like') {
+    if (message.commentId == null) return
+    const comment = findComment(comments.value, message.commentId)
+    if (!comment) return
+    if (message.likeCount != null) comment.likeCount = message.likeCount
+    if (message.likers) comment.likers = message.likers
+    if (message.actorId === auth.user?.id && message.liked != null) comment.likedByMe = message.liked
     return
   }
   if (message.type === 'collab-steps') {
@@ -1232,9 +1449,11 @@ function queueDraft() {
 
 async function sendDraft() {
   if (!canEdit.value || !page.value) return
+  const key = pageKey.value
+  if (!key) return
   lastDraftAt = Date.now()
   try {
-    await api.post(`/pages/${pageId.value}/draft`, {
+    await api.post(`/pages/${encodeURIComponent(key)}/draft`, {
       clientId: liveClientId,
       content: content.value,
       title: title.value.trim(),
@@ -1269,7 +1488,8 @@ async function syncFromServer(force = false) {
   }
   syncing = true
   try {
-    const state = await api.get<PageState>(`/pages/${pageId.value}/state?revision=${page.value.revision}`)
+    const state = await api.get<PageState>(
+      `/pages/${encodeURIComponent(pageKey.value!)}/state?revision=${page.value.revision}`)
     if (state.readers) readers.value = state.readers
     if (!state.changed || !page.value || state.revision <= page.value.revision) return
     if (status.value !== 'saved') return
@@ -1336,7 +1556,7 @@ async function syncCollab(attempt = 0): Promise<void> {
       steps: unknown[]
       clientIds: string[]
       reset: boolean
-    }>(`/pages/${pageId.value}/collab/state?version=${editor.collabVersionNow()}`)
+    }>(`/pages/${encodeURIComponent(pageKey.value!)}/collab/state?version=${editor.collabVersionNow()}`)
     if (state.reset) {
       await resetCollab()
       return
@@ -1383,7 +1603,8 @@ async function saveMetaNow(): Promise<void> {
   if (!page.value || !canEdit.value) return
   const value = title.value.trim()
   try {
-    const saved = await api.post<{ revision: number; updatedAt?: string }>(`/pages/${pageId.value}/collab/meta`, {
+    const saved = await api.post<{ revision: number; updatedAt?: string }>(
+      `/pages/${encodeURIComponent(pageKey.value!)}/collab/meta`, {
       clientId: liveClientId,
       title: value,
       icon: icon.value,
@@ -1418,6 +1639,7 @@ function refreshDraftCommentAnchors() {
 function onCommentSelection(anchor: TextAnchor) {
   activeComment.value = null
   activeDraftAnchor.value = { ...anchor }
+  composingAnchor.value = { ...anchor }
   rememberDraftComment(anchor)
   selectionAnchor.value = anchor
   panel.value = 'comments'
@@ -1440,6 +1662,7 @@ function onCommentClick(commentId: number) {
     id: commentId,
     request: ++commentFocusRequest,
     preserve: 'anchor',
+    highlight: false,
   }
   activeDraftAnchor.value = null
   selectionAnchor.value = null
@@ -1447,7 +1670,7 @@ function onCommentClick(commentId: number) {
   panel.value = 'comments'
 }
 
-function onCommentCardActivate(commentId: number) {
+function onCommentCardActivate(commentId: number, highlight = true) {
   if (commentId < 0) {
     const draft = draftCommentAnchors.value[-commentId - 1]
     if (draft) onCommentSelection(draft)
@@ -1459,6 +1682,7 @@ function onCommentCardActivate(commentId: number) {
     id: commentId,
     request: ++commentFocusRequest,
     preserve: 'card',
+    highlight,
   }
   activeDraftAnchor.value = null
   selectionAnchor.value = null
@@ -1468,7 +1692,6 @@ function onCommentCardActivate(commentId: number) {
 
 function onDeactivateComment() {
   activeComment.value = null
-  activeDraftAnchor.value = null
 }
 
 function commentAnchorTop(anchor: TextAnchor): number | null {
@@ -1495,12 +1718,68 @@ function onAnchorCreated(anchor: TextAnchor) {
   if (sameTextAnchor(selectionAnchor.value, anchor)) {
     activeComment.value = null
     activeDraftAnchor.value = null
+    composingAnchor.value = null
     selectionAnchor.value = null
     selectionTop.value = null
   }
 }
 
-function onCommentsLoaded(loadedComments: Comment[]) {
+let engagementSyncTimer: ReturnType<typeof setTimeout> | undefined
+let engagementSyncInFlight = false
+let engagementSyncQueued = false
+
+function scheduleEngagementSync(): void {
+  if (!page.value) return
+  engagementSyncQueued = true
+  clearTimeout(engagementSyncTimer)
+  engagementSyncTimer = setTimeout(() => void syncEngagement(), 100)
+}
+
+async function syncEngagement(): Promise<void> {
+  if (!page.value) return
+  if (engagementSyncInFlight) {
+    engagementSyncQueued = true
+    return
+  }
+  engagementSyncInFlight = true
+  engagementSyncQueued = false
+  const id = page.value.id
+  const key = pageKey.value
+  if (!key) return
+  try {
+    const data = await api.get<EngagementSnapshot>(`/pages/${encodeURIComponent(key)}/comments`)
+    if (page.value?.id === id) applyEngagementSnapshot(data)
+  } catch {
+    // The next live event or reconnect retries.
+  } finally {
+    engagementSyncInFlight = false
+    if (engagementSyncQueued) scheduleEngagementSync()
+  }
+}
+
+function applyEngagementSnapshot(snapshot: EngagementSnapshot): void {
+  if (snapshot.engagementVersion < lastEngagementVersion) return
+  lastEngagementVersion = snapshot.engagementVersion
+  if (page.value) {
+    page.value.engagementVersion = snapshot.engagementVersion
+    page.value.likeCount = snapshot.likeCount
+    page.value.likedByMe = snapshot.likedByMe
+    page.value.likers = snapshot.likers
+  }
+  onCommentsLoaded(snapshot.comments, snapshot.engagementVersion)
+}
+
+function onCommentsLoaded(loadedComments: Comment[], engagementVersion?: number) {
+  if (engagementVersion != null && engagementVersion < lastEngagementVersion) {
+    // A live event landed while this snapshot was in flight; refetch instead of
+    // overwriting newer like/comment state with the older response.
+    scheduleEngagementSync()
+    return
+  }
+  if (engagementVersion != null && engagementVersion > lastEngagementVersion) {
+    lastEngagementVersion = engagementVersion
+    if (page.value) page.value.engagementVersion = engagementVersion
+  }
   commentAnchors.value = loadedComments.flatMap((comment) => {
     // A whole-board comment (F-20) belongs to a board, not to a text range of the body.
     if ((comment.anchorScope as string | null | undefined) === 'board') return []
@@ -1524,6 +1803,9 @@ function onCommentsLoaded(loadedComments: Comment[]) {
     boardTitles.set(id, known || '画板')
   }
   comments.value = pagePanelComments(loadedComments, (boardId) => boardTitles.get(boardId) ?? `#${boardId}`)
+  if (activeComment.value && !findComment(loadedComments, activeComment.value.id)) {
+    activeComment.value = null
+  }
   scheduleTitleVisuals()
 }
 
@@ -1533,11 +1815,22 @@ function onDraftsChanged(anchors: TextAnchor[]) {
     && !draftCommentAnchors.value.some((anchor) => sameTextAnchor(anchor, activeDraftAnchor.value))) {
     activeDraftAnchor.value = null
   }
+  if (composingAnchor.value
+    && !draftCommentAnchors.value.some((anchor) => sameTextAnchor(anchor, composingAnchor.value))) {
+    composingAnchor.value = null
+  }
   scheduleTitleVisuals()
 }
 
 function onActiveDraftChanged(anchor: TextAnchor | null) {
-  activeDraftAnchor.value = anchor ? { ...anchor } : null
+  if (anchor) {
+    activeDraftAnchor.value = { ...anchor }
+    composingAnchor.value = { ...anchor }
+  } else {
+    // The rail may clear its active card when a published comment is selected; the draft
+    // composer is still open, so its presence stays until the draft itself disappears.
+    activeDraftAnchor.value = null
+  }
 }
 
 function selectCommentAnchor(anchor: TextAnchor) {
@@ -1549,6 +1842,7 @@ function closeComments() {
   panel.value = null
   activeComment.value = null
   activeDraftAnchor.value = null
+  composingAnchor.value = null
   selectionAnchor.value = null
   selectionTop.value = null
   void nextTick(() => {
@@ -1600,14 +1894,14 @@ async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
   try {
     await save()
     if (kind === 'zip') {
-      const n = await exportZip(page.value.spaceId, page.value.id, title.value.trim() || '无标题', () => {})
+      const n = await exportZip(page.value.spacePublicId, page.value.publicId, title.value.trim() || '无标题', () => {})
       toast(`已导出 ${n} 个页面`)
     } else if (kind === 'md') {
-      await exportPageMarkdown(page.value.spaceId, page.value.id)
+      await exportPageMarkdown(page.value.spacePublicId, page.value.publicId)
     } else if (kind === 'pdf') {
-      reportPartialExport(await exportPagePdf(page.value.spaceId, page.value.id))
+      reportPartialExport(await exportPagePdf(page.value.spacePublicId, page.value.publicId))
     } else {
-      reportPartialExport(await exportPageDocx(page.value.spaceId, page.value.id))
+      reportPartialExport(await exportPageDocx(page.value.spacePublicId, page.value.publicId))
     }
   } catch (e) {
     toast(errorMessage(e), 'error')
@@ -1691,6 +1985,7 @@ async function load() {
       return
     }
     page.value = data.page
+    lastEngagementVersion = data.page.engagementVersion ?? 0
     // The canonical URL has no space segment; the sidebar follows the loaded page.
     spaces.pageSpaceId = data.page.spaceId
     title.value = data.page.title
@@ -1702,8 +1997,9 @@ async function load() {
     commentAnchors.value = []
     refreshDraftCommentAnchors()
     try {
-      const commentsData = await api.get<{ comments: Comment[] }>(`/pages/${data.page.id}/comments`)
-      onCommentsLoaded(commentsData.comments)
+      const commentsData = await api.get<EngagementSnapshot>(
+        `/pages/${encodeURIComponent(data.page.publicId)}/comments`)
+      applyEngagementSnapshot(commentsData)
     } catch (e) {
       toast(errorMessage(e), 'error')
     }
@@ -1789,6 +2085,15 @@ function findComment(items: Comment[], id: number): Comment | null {
   return null
 }
 
+function findCommentByKey(items: Comment[], key: string): Comment | null {
+  for (const comment of items) {
+    if (comment.publicId === key || String(comment.id) === key) return comment
+    const reply = findCommentByKey(comment.replies ?? [], key)
+    if (reply) return reply
+  }
+  return null
+}
+
 /**
  * A comment notification lands here with ?comment=<id>. Comments are loaded with the page,
  * so wait for the target card to render (the anchored panel opens first when needed), then
@@ -1797,18 +2102,18 @@ function findComment(items: Comment[], id: number): Comment | null {
 async function revealCommentFromRoute() {
   const raw = route.query.comment
   if (typeof raw !== 'string') return
-  const commentId = Number(raw)
   stripRevealQuery()
-  if (!Number.isInteger(commentId) || commentId < 1) return
-  const target = findComment(comments.value, commentId)
+  if (!raw) return
+  const target = findCommentByKey(comments.value, raw)
   if (target && target.anchorStart != null && target.anchorEnd != null && target.quote) panel.value = 'comments'
   for (let attempt = 0; attempt < 30; attempt++) {
     await nextTick()
     // The article itself also carries data-comment-id on its highlight decoration; prefer
     // the rendered comment card/reply so the flash lands on the comment.
-    const card = document.querySelector<HTMLElement>(
-      `.comment-module-card[data-comment-id="${commentId}"], .comment-reply[data-comment-id="${commentId}"]`,
-    )
+    const current = findCommentByKey(comments.value, raw)
+    const commentId = current?.id ?? (/^\d+$/.test(raw) ? Number(raw) : null)
+    const card = commentId == null ? null : document.querySelector<HTMLElement>(
+      `.comment-module-card[data-comment-id="${commentId}"], .comment-reply[data-comment-id="${commentId}"]`)
     if (card) {
       card.scrollIntoView({ behavior: 'smooth', block: 'center' })
       card.classList.add('comment-flash')
@@ -1878,7 +2183,8 @@ async function performSave(): Promise<void> {
         revision: page.value!.revision,
       }
       try {
-        const res = await api.put<{ revision: number; updatedAt: string }>(`/pages/${pageId.value}`, body)
+        const res = await api.put<{ revision: number; updatedAt: string }>(
+          `/pages/${encodeURIComponent(pageKey.value!)}`, body)
         page.value!.revision = res.revision
         page.value!.updatedAt = res.updatedAt
         baseTitle = body.title
@@ -1912,7 +2218,7 @@ async function performSave(): Promise<void> {
  */
 async function rebaseOntoLatest(): Promise<boolean> {
   try {
-    const data = await api.get<{ page: PageDetail }>(`/pages/${pageId.value}`)
+    const data = await api.get<{ page: PageDetail }>(`/pages/${encodeURIComponent(pageKey.value!)}`)
     const localContent = content.value
     const localTitle = title.value.trim()
     const merged = mergeArticle(baseContent, localContent, data.page.content)
@@ -1954,7 +2260,7 @@ function onTitleKey(e: KeyboardEvent) {
   titlePointerDrag = null
   if (e.key === 'Enter') {
     e.preventDefault()
-    editorRef.value?.focusEnd()
+    editorRef.value?.focusStart()
   }
 }
 
@@ -2063,7 +2369,45 @@ function updatePageScrollbar() {
   pageScrollMetrics.value = { visible: true, top, height }
 }
 
+const PAGE_SCROLL_MIN_MS = 620
+const PAGE_SCROLL_MAX_MS = 900
+
+function easePageScroll(progress: number): number {
+  return progress < 0.5
+    ? 4 * progress ** 3
+    : 1 - (-2 * progress + 2) ** 3 / 2
+}
+
+function cancelPageScrollAnimation(): void {
+  if (!pageScrollAnimationFrame) return
+  cancelAnimationFrame(pageScrollAnimationFrame)
+  pageScrollAnimationFrame = 0
+}
+
+/** Eased page scroll used when a comment is selected, so the rail glides into place. */
+function animatePageScroll(scroll: HTMLElement, top: number): void {
+  cancelPageScrollAnimation()
+  const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
+  const from = scroll.scrollTop
+  const to = Math.max(0, Math.min(maxScroll, top))
+  const distance = to - from
+  if (Math.abs(distance) < 0.5) return
+  const duration = Math.min(
+    PAGE_SCROLL_MAX_MS,
+    Math.max(PAGE_SCROLL_MIN_MS, 520 + Math.abs(distance) * 0.55),
+  )
+  const started = performance.now()
+  const step = (now: number): void => {
+    const progress = Math.min(1, (now - started) / duration)
+    const eased = easePageScroll(progress)
+    scroll.scrollTop = progress >= 1 ? to : from + distance * eased
+    pageScrollAnimationFrame = progress >= 1 ? 0 : requestAnimationFrame(step)
+  }
+  pageScrollAnimationFrame = requestAnimationFrame(step)
+}
+
 function setPageScroll(scroll: HTMLElement, top: number): void {
+  cancelPageScrollAnimation()
   const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight)
   const next = Math.max(0, Math.min(maxScroll, top))
   if (Math.abs(scroll.scrollTop - next) >= 0.01) scroll.scrollTop = next
@@ -2123,9 +2467,14 @@ async function onCommentAlignActive(
     const anchorTop = commentAnchorTop(anchor)
     if (anchorTop == null) return
     const box = scroll.getBoundingClientRect()
+    const cardTarget = activeCommentCardScrollTop(scroll, viewportTop)
+    if (cardTarget != null) {
+      animatePageScroll(scroll, cardTarget)
+      schedulePageScrollbarUpdate()
+      return
+    }
     if (isLast) {
-      setPageScroll(scroll, scroll.scrollHeight - scroll.clientHeight)
-      revealActiveCommentCard(scroll)
+      animatePageScroll(scroll, scroll.scrollHeight - scroll.clientHeight)
       schedulePageScrollbarUpdate()
       return
     }
@@ -2135,35 +2484,51 @@ async function onCommentAlignActive(
         ? box.top + scroll.clientHeight * 0.35
         : Math.max(box.top + 32, Math.min(box.bottom - 120, viewportTop)),
     )
-    setPageScroll(scroll, scroll.scrollTop + anchorTop - preferred)
-    revealActiveCommentCard(scroll)
+    animatePageScroll(scroll, scroll.scrollTop + anchorTop - preferred)
     schedulePageScrollbarUpdate()
   })
 }
 
-function revealActiveCommentCard(scroll: HTMLElement, center = true): void {
+/**
+ * Final scrollTop that centers the active comment card under the sticky rail header.
+ * Card and rail positions are converted to content coordinates first, then the sticky
+ * header position is predicted per scroll candidate, so the whole move can be animated
+ * in one pass instead of snapping to the anchor and then snapping again.
+ */
+function activeCommentCardScrollTop(
+  scroll: HTMLElement,
+  cardViewportTop?: number | null,
+): number | null {
   const card = scroll.querySelector<HTMLElement>(
     '.page-comment-rail .comment-module-card.comment-active, ' +
     '.page-comment-rail .comment-draft-form.active',
   )
-  if (!card) return
+  if (!card) return null
   const box = scroll.getBoundingClientRect()
   const head = scroll.querySelector<HTMLElement>('.page-comment-rail .comment-module-head')
-  // The header sticks below the page header. When revealing the final card, the rail may
-  // first be entirely above the viewport, so its current bottom is not the sticky boundary
-  // the card will sit under once the page scrolls back. Reserve the header's actual height.
-  const headBottom = head
-    ? Math.max(box.top + head.offsetHeight, head.getBoundingClientRect().bottom)
-    : box.top
-  const top = Math.max(box.top + 16, headBottom) + 12
-  const bottom = box.bottom - 16
+  const rail = scroll.querySelector<HTMLElement>('.page-comment-rail')
+  const headHeight = head?.offsetHeight ?? 0
+  const railTop = rail ? rail.getBoundingClientRect().top - box.top + scroll.scrollTop : 0
   const rect = card.getBoundingClientRect()
-  const available = Math.max(0, bottom - top)
-  const target = center && rect.height <= available
-    ? top + (available - rect.height) / 2
-    : top
-  const delta = rect.top - target
-  if (Math.abs(delta) >= 0.5) setPageScroll(scroll, scroll.scrollTop + delta)
+  const cardTop = cardViewportTop != null
+    ? cardViewportTop - box.top + scroll.scrollTop
+    : rect.top - box.top + scroll.scrollTop
+  let target = scroll.scrollTop
+  for (let pass = 0; pass < 3; pass++) {
+    // The header sticks to the top of the page viewport once the rail scrolls past it.
+    const headBottom = Math.max(
+      box.top + headHeight,
+      box.top + railTop + headHeight - target,
+    )
+    const top = Math.max(box.top + 16, headBottom) + 12
+    const bottom = box.bottom - 16
+    const available = Math.max(0, bottom - top)
+    const targetViewportTop = rect.height <= available
+      ? top + (available - rect.height) / 2
+      : top
+    target = cardTop + box.top - targetViewportTop
+  }
+  return target
 }
 
 function onCommentLayoutChanged(): void {
@@ -2209,6 +2574,7 @@ function onPageScrollbarPointerUp() {
 
 function onPageScrollbarPointerDown(event: PointerEvent) {
   if (event.button !== 0) return
+  cancelPageScrollAnimation()
   const scroll = scrollRef.value
   const track = pageScrollbar.value
   if (!scroll || !track || !pageScrollMetrics.value.visible) return
@@ -2248,6 +2614,7 @@ function onPageScrollbarPointerDown(event: PointerEvent) {
 }
 
 function onPageScrollbarWheel(event: WheelEvent) {
+  cancelPageScrollAnimation()
   const scroll = scrollRef.value
   if (!scroll || event.ctrlKey) return
   showPageScrollbar()
@@ -2257,6 +2624,7 @@ function onPageScrollbarWheel(event: WheelEvent) {
 }
 
 function onPageWheel(event: WheelEvent) {
+  cancelPageScrollAnimation()
   if (event.ctrlKey || !commentScrollGeometry()) return
   const delta = wheelDeltaPixels(event)
   if (!delta) return
@@ -2393,8 +2761,8 @@ async function toggleFavorite() {
   if (!page.value) return
   try {
     const res = page.value.favorite
-      ? await api.del<{ favorite: boolean }>(`/pages/${pageId.value}/favorite`)
-      : await api.put<{ favorite: boolean }>(`/pages/${pageId.value}/favorite`)
+      ? await api.del<{ favorite: boolean }>(`/pages/${encodeURIComponent(pageKey.value!)}/favorite`)
+      : await api.put<{ favorite: boolean }>(`/pages/${encodeURIComponent(pageKey.value!)}/favorite`)
     page.value.favorite = res.favorite
     toast(res.favorite ? '已收藏' : '已取消收藏')
   } catch (e) {
@@ -2530,8 +2898,10 @@ async function togglePageLike() {
   articleLikeBusy.value = true
   try {
     const res = page.value.likedByMe
-      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(`/pages/${pageId.value}/like`)
-      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(`/pages/${pageId.value}/like`)
+      ? await api.del<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(
+          `/pages/${encodeURIComponent(pageKey.value!)}/like`)
+      : await api.put<{ likeCount: number; likedByMe: boolean; likers: PageDetail['likers'] }>(
+          `/pages/${encodeURIComponent(pageKey.value!)}/like`)
     page.value.likeCount = res.likeCount
     page.value.likedByMe = res.likedByMe
     page.value.likers = res.likers
@@ -2544,6 +2914,11 @@ async function togglePageLike() {
 
 async function onRestored() {
   panel.value = null
+  activeComment.value = null
+  activeDraftAnchor.value = null
+  composingAnchor.value = null
+  selectionAnchor.value = null
+  selectionTop.value = null
   await load()
   // Restoring bumps the server-side collaboration version, so the editor must remount.
   editorKey.value++
@@ -2571,9 +2946,9 @@ function beforeUnload(e: BeforeUnloadEvent) {
 function onPageHide() {
   if (collabMode.value) void editorRef.value?.flushCollab()
   else if (status.value === 'dirty' || status.value === 'error') void save()
-  const id = pageId.value
-  if (id == null) return
-  fetch(apiPath(`/pages/${id}/presence`), {
+  const key = pageKey.value
+  if (!key) return
+  fetch(apiPath(`/pages/${encodeURIComponent(key)}/presence`), {
     method: 'DELETE',
     credentials: 'include',
     keepalive: true,
@@ -2617,6 +2992,8 @@ onBeforeUnmount(() => {
   clearTimeout(timer)
   clearTimeout(draftTimer)
   clearTimeout(liveEditorTimer)
+  clearTimeout(engagementSyncTimer)
+  clearTimeout(commentPresenceTimer)
   clearTimeout(flashTimer)
   clearTimeout(cursorTimer)
   clearTimeout(articleLikeAnimationTimer)
@@ -2625,6 +3002,7 @@ onBeforeUnmount(() => {
   onPageScrollbarPointerUp()
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
   if (scrollbarFrame) cancelAnimationFrame(scrollbarFrame)
+  cancelPageScrollAnimation()
   if (cursorFrame) cancelAnimationFrame(cursorFrame)
   if (titleVisualFrame) cancelAnimationFrame(titleVisualFrame)
   titleMirrorEl?.remove()
@@ -2644,7 +3022,7 @@ onBeforeRouteLeave(async () => {
     <div class="page-main">
       <header class="page-header">
         <nav class="breadcrumb" aria-label="面包屑">
-          <RouterLink class="crumb" :to="{ name: 'space', params: { spaceId: page.spaceId } }">
+          <RouterLink class="crumb" :to="{ name: 'space', params: { spaceId: page.spacePublicId } }">
             <span class="crumb-space" aria-hidden="true">{{ page.spaceIcon }}</span>
             <span class="ellipsis">{{ page.spaceName }}</span>
           </RouterLink>
@@ -2660,7 +3038,8 @@ onBeforeRouteLeave(async () => {
             <button type="button" class="reader-stack" :title="`${readerNames} 正在阅读这篇文章`"
                     :aria-expanded="readersOpen" @click="readersOpen = !readersOpen">
               <span v-for="reader in visibleReaders" :key="reader.id" class="avatar small reader-avatar"
-                    :title="reader.department ? `${reader.name} · ${reader.department}` : reader.name">{{ reader.name.slice(0, 1) }}</span>
+                    :class="{ commenting: reader.commentBlock != null }"
+                    :title="`${reader.name}${reader.department ? ` · ${reader.department}` : ''}${reader.commentBlock != null ? ' · 正在评论' : ''}`">{{ reader.name.slice(0, 1) }}</span>
               <span v-if="hiddenReaderCount" class="avatar small reader-avatar reader-more"
                     :title="`还有 ${hiddenReaderCount} 人正在阅读，点击查看全部`">+{{ hiddenReaderCount }}</span>
             </button>
@@ -2671,11 +3050,15 @@ onBeforeRouteLeave(async () => {
                 <span class="reader-popover-info">
                   <strong>{{ reader.name }}<em v-if="reader.id === auth.user?.id">（你）</em></strong>
                   <small v-if="reader.department">{{ reader.department }}</small>
+                  <small v-if="reader.commentBlock != null" class="reader-commenting">正在评论…</small>
                 </span>
               </div>
             </div>
           </div>
           <span v-if="liveEditor" class="live-editor"><span class="live-dot" aria-hidden="true" />{{ liveEditor }} 正在输入…</span>
+          <span v-if="commentPresenceLabel" class="live-editor comment-live">
+            <span class="live-dot comment-dot" aria-hidden="true" />{{ commentPresenceLabel }}
+          </span>
           <span class="save-status" :class="status" :title="`最后保存：${fullTime(page.updatedAt)}`">
             <span class="save-dot" aria-hidden="true" />{{ statusText }}
           </span>
@@ -2770,12 +3153,22 @@ onBeforeRouteLeave(async () => {
 
       <div class="page-body">
         <TocPanel :headings="headings" :active-index="activeHeading" @jump="jumpToHeading" />
-        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll" @wheel="onPageWheel">
+        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll" @wheel="onPageWheel"
+             @pointerdown="cancelPageScrollAnimation">
         <div v-if="flashRect" :key="flashTick" class="toc-flash-overlay"
              :style="{ top: flashRect.top + 'px', left: flashRect.left + 'px', width: flashRect.width + 'px', height: flashRect.height + 'px' }" />
         <button v-if="titleCommentBubble" class="title-comment-bubble" type="button"
                 :style="{ top: titleCommentBubble.top + 'px', left: titleCommentBubble.left + 'px' }"
                 @mousedown.prevent @click="startTitleComment(true)"><AppIcon name="comment" :size="15" />评论</button>
+        <template v-for="mark in commentMarks" :key="`comment-${mark.id}`">
+          <div v-for="(area, index) in mark.selections" :key="`comment-area-${index}`" class="remote-comment-selection"
+               aria-hidden="true"
+               :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', backgroundColor: mark.color + '1f', borderBottomColor: mark.color }" />
+          <div class="remote-comment-flag" aria-hidden="true"
+               :style="{ top: mark.labelTop + 'px', left: mark.labelLeft + 'px', background: mark.color }">
+            <span class="remote-comment-pulse" />{{ mark.name }} 正在评论…
+          </div>
+        </template>
         <template v-for="mark in cursorMarks" :key="mark.id">
           <div v-for="(area, index) in mark.selections" :key="`selection-${index}`" class="remote-selection" aria-hidden="true"
                :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', background: mark.color }" />
@@ -2826,7 +3219,7 @@ onBeforeRouteLeave(async () => {
           <p class="doc-meta tiny" :title="`${page.createdBy} 创建于 ${fullTime(page.createdAt)}`">
             {{ page.updatedBy }} 修改于 {{ relativeTime(page.updatedAt) }}
           </p>
-          <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-id="page.spaceId" :current-user-id="auth.user?.id" :comment-anchors="bodyCommentAnchors"
+        <BlockEditor :key="editorKey" ref="editorRef" :content="content" :editable="canEdit" :space-key="page.spacePublicId" :page-key="page.publicId" :current-user-id="auth.user?.id" :comment-anchors="bodyCommentAnchors"
                        :page-id="page.id" :client-id="liveClientId" :collab-version="page.collabVersion" :title="title" :icon="icon"
                        @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection"
                        @image-comment="onImageComment" @comment-click="onCommentClick"
@@ -2860,36 +3253,43 @@ onBeforeRouteLeave(async () => {
                 </span>
               </Transition>
             </div>
-            <div v-if="pageLikers.length" class="article-like-avatars" aria-label="点赞成员">
-              <span v-for="(liker, index) in pageLikers" :key="liker.id" class="avatar article-like-avatar"
-                    :style="{ animationDelay: `${Math.min(index, 6) * 35}ms` }"
-                    :title="`${liker.name} 点赞了`">{{ liker.name.slice(0, 1) }}</span>
-              <span v-if="page.likeCount > pageLikers.length" class="article-like-more">+{{ page.likeCount - pageLikers.length }}</span>
+            <div v-if="pageLikers.length" class="article-likers" aria-label="已点赞成员">
+              <span class="article-likers-label">已点赞 {{ page.likeCount }} 人</span>
+              <div class="article-likers-list">
+                <span v-for="(liker, index) in pageLikers" :key="liker.id" class="article-liker"
+                      :style="{ animationDelay: `${Math.min(index, 8) * 30}ms` }"
+                      :title="`${liker.name} 点赞了`">
+                  <span class="avatar article-liker-avatar">{{ liker.name.slice(0, 1) }}</span>
+                  <span class="article-liker-name">{{ liker.name }}</span>
+                </span>
+              </div>
             </div>
           </div>
-          <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
+          <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
                         @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" @mention-click="onMentionClick" />
         </article>
         </div>
-        <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
-                      :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
-                      @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
-                      @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
-                      @select-anchor="selectCommentAnchor" @activate-comment="onCommentCardActivate"
-                      @deactivate-comment="onDeactivateComment"
-                      @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged"
-                      @mention-click="onMentionClick" />
+        <Transition name="comment-drawer">
+          <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
+                        :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
+                        @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
+                        @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
+                        @select-anchor="selectCommentAnchor" @activate-comment="onCommentCardActivate"
+                        @deactivate-comment="onDeactivateComment"
+                        @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged"
+                        @mention-click="onMentionClick" />
+        </Transition>
         </div>
         </div>
       </div>
     </div>
-    <HistoryPanel v-if="panel === 'history'" :page-id="page.id" :can-restore="canEdit" :save-pending="savePendingVersion"
+    <HistoryPanel v-if="panel === 'history'" :page-key="page.publicId" :can-restore="canEdit" :save-pending="savePendingVersion"
                   @close="panel = null" @restored="onRestored" @conflict="onVersionConflict" />
     <div v-show="pageScrollMetrics.visible" ref="pageScrollbar" class="page-scrollbar" :class="{ active: pageScrollbarActive }" aria-hidden="true"
          @pointerdown="onPageScrollbarPointerDown" @wheel="onPageScrollbarWheel">
       <div class="page-scrollbar-thumb" :style="{ top: `${pageScrollbarTop}px`, height: `${pageScrollMetrics.height}px` }" />
     </div>
-    <ImportDialog v-if="importOpen" :space-id="page.spaceId" :parent="{ id: page.id, title }" @close="importOpen = false" />
+    <ImportDialog v-if="importOpen" :space-key="page.spacePublicId" :parent="{ id: page.id, title }" @close="importOpen = false" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
          does not re-render the document editor. -->
     <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"

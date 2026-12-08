@@ -16,6 +16,13 @@ public class EngagementSchemaMigration implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
+        Integer versionColumn = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS" +
+                        " WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='pages' AND COLUMN_NAME='engagement_version'",
+                Integer.class);
+        if (versionColumn == null || versionColumn == 0) {
+            jdbc.execute("ALTER TABLE pages ADD COLUMN engagement_version BIGINT NOT NULL DEFAULT 0");
+        }
         jdbc.execute("CREATE TABLE IF NOT EXISTS page_likes(" +
                 "page_id INT NOT NULL," +
                 "user_id INT NOT NULL," +

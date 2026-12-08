@@ -29,6 +29,7 @@ const createOpen = ref(false)
 const tokensOpen = ref(false)
 const trashOpen = ref(false)
 const notificationsOpen = ref(false)
+const sidebarOpen = ref(storedSidebarOpen())
 const expandedSpaceId = ref<number | null>(null)
 const spaceDropOverId = ref<number | null>(null)
 const pendingMove = ref<{ pageId: number; sourceSpaceId: number; targetSpaceId: number } | null>(null)
@@ -36,9 +37,29 @@ const moving = ref(false)
 let notificationTimer: ReturnType<typeof setInterval> | undefined
 let shortcutTimer: ReturnType<typeof setInterval> | undefined
 
+function storedSidebarOpen(): boolean {
+  try {
+    return localStorage.getItem('zhixu.sidebar.collapsed') !== '1'
+  } catch {
+    return true
+  }
+}
+
+watch(sidebarOpen, (open) => {
+  try {
+    localStorage.setItem('zhixu.sidebar.collapsed', open ? '0' : '1')
+  } catch {
+    /* localStorage may be unavailable in private mode */
+  }
+})
+
 const spaceId = computed(() => {
   const raw = route.params.spaceId
-  if (typeof raw === 'string' && raw) return Number(raw)
+  if (typeof raw === 'string' && raw) {
+    const space = spaces.list.find((item) => item.publicId === raw || String(item.id) === raw)
+    if (space) return space.id
+    return /^\d+$/.test(raw) ? Number(raw) : null
+  }
   // Canonical article URLs omit the space; PageView publishes it once the page loads.
   return route.name === 'page' ? spaces.pageSpaceId : null
 })
@@ -47,6 +68,7 @@ const currentSpace = computed(() => spaces.list.find((s) => s.id === spaceId.val
 onMounted(() => {
   spaces.loadList().catch((e) => toast(errorMessage(e), 'error'))
   notifications.load().catch(() => {})
+  notifications.connect()
   shortcuts.load().catch(() => {})
   notificationTimer = setInterval(() => {
     if (document.visibilityState === 'visible') notifications.load().catch(() => {})
@@ -63,6 +85,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('focus', onWindowFocus)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  notifications.disconnect()
   clearInterval(notificationTimer)
   clearInterval(shortcutTimer)
 })
@@ -81,13 +104,13 @@ watch(spaceId, (id) => {
   if (id != null && spaces.treeSpaceId !== id) spaces.loadTree(id).catch((e) => toast(errorMessage(e), 'error'))
 }, { immediate: true })
 
-function toggleSpace(id: number) {
-  if (spaceId.value === id && expandedSpaceId.value === id) {
+function toggleSpace(space: typeof spaces.list[number]) {
+  if (spaceId.value === space.id && expandedSpaceId.value === space.id) {
     expandedSpaceId.value = null
     return
   }
-  expandedSpaceId.value = id
-  if (spaceId.value !== id) router.push({ name: 'space', params: { spaceId: id } })
+  expandedSpaceId.value = space.id
+  if (spaceId.value !== space.id) router.push({ name: 'space', params: { spaceId: space.publicId } })
 }
 
 function onSpaceDragOver(space: typeof spaces.list[number], event: DragEvent) {
@@ -122,7 +145,8 @@ async function confirmMove() {
     ?? (typeof key === 'string' && /^\d+$/.test(key) ? Number(key) : 0)
   const moveIncludesCurrentPage = currentPageId > 0 && spaces.isAncestor(move.pageId, currentPageId)
   try {
-    await api.post(`/pages/${move.pageId}/move`, { targetSpaceId: move.targetSpaceId, parentId: null })
+    const pageKey = spaces.pages.find((page) => page.id === move.pageId)?.publicId ?? String(move.pageId)
+    await api.post(`/pages/${encodeURIComponent(pageKey)}/move`, { targetSpaceId: move.targetSpaceId, parentId: null })
     pendingMove.value = null
     if (moveIncludesCurrentPage) {
       // The URL has no space segment now; refresh the sidebar context and remount the
@@ -154,10 +178,10 @@ async function logout() {
   router.replace({ name: 'login' })
 }
 
-function onSpaceCreated(id: number) {
+async function onSpaceCreated(space: typeof spaces.list[number]) {
   createOpen.value = false
-  spaces.loadList()
-  router.push({ name: 'space', params: { spaceId: id } })
+  await spaces.loadList()
+  router.push({ name: 'space', params: { spaceId: space.publicId } })
 }
 
 /** Pins a space to the personal shortcut list (F-3). */
@@ -172,24 +196,32 @@ async function pinSpace(space: { id: number }) {
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'sidebar-collapsed': !sidebarOpen }">
     <aside class="sidebar">
       <div class="sidebar-top">
-        <RouterLink to="/" class="brand small"><span class="brand-mark">知</span>知序</RouterLink>
+        <div class="sidebar-brand-row">
+          <RouterLink :to="{ name: 'home' }" class="brand small"><span class="brand-mark">知</span>知序</RouterLink>
+          <button class="icon-btn sidebar-collapse" title="收起侧栏" aria-label="收起侧栏" @click="sidebarOpen = false">
+            <svg class="app-icon" width="17" height="17" viewBox="0 0 20 20" aria-hidden="true">
+              <rect x="3" y="3.5" width="14" height="13" rx="2" />
+              <path d="M8 3.5v13" />
+            </svg>
+          </button>
+        </div>
         <button class="search-trigger" @click="searchOpen = true">
           <span class="search-trigger-label"><AppIcon name="search" :size="17" />搜索</span><kbd>Ctrl K</kbd>
         </button>
-        <RouterLink to="/" class="nav-item" exact-active-class="active">
+        <RouterLink :to="{ name: 'home' }" class="nav-item" exact-active-class="active">
           <AppIcon name="home" /><span>首页</span>
         </RouterLink>
         <button class="nav-item notif-nav" @click="notificationsOpen = true">
           <AppIcon name="bell" /><span>通知</span>
           <span v-if="notifications.unread" class="nav-badge">{{ notifications.unread > 99 ? '99+' : notifications.unread }}</span>
         </button>
-        <RouterLink v-if="auth.isAdmin" to="/admin" class="nav-item" active-class="active">
+        <RouterLink v-if="auth.isAdmin" :to="{ name: 'admin' }" class="nav-item" active-class="active">
           <AppIcon name="users" /><span>成员管理</span>
         </RouterLink>
-        <RouterLink to="/profile" class="nav-item" active-class="active">
+        <RouterLink :to="{ name: 'profile' }" class="nav-item" active-class="active">
           <AppIcon name="user" /><span>个人中心</span>
         </RouterLink>
         <button class="nav-item" @click="trashOpen = true">
@@ -205,30 +237,32 @@ async function pinSpace(space: { id: number }) {
           <button class="icon-btn" title="新建知识空间" @click="createOpen = true">＋</button>
         </div>
         <template v-for="s in spaces.list" :key="s.id">
-          <div class="space-entry">
-            <RouterLink :to="{ name: 'space', params: { spaceId: s.id } }" class="nav-item space-item"
-                        :class="{ active: s.id === spaceId, 'space-drop-target': spaceDropOverId === s.id }" :aria-expanded="expandedSpaceId === s.id"
-                        @dragover="onSpaceDragOver(s, $event)" @dragleave="onSpaceDragLeave(s.id, $event)" @drop="onSpaceDrop(s.id, $event)"
-                        @click.prevent="toggleSpace(s.id)">
-              <span class="space-icon">{{ s.icon }}</span><span class="ellipsis">{{ s.name }}</span>
-              <AppIcon v-if="s.visibility === 'private'" class="lock" name="lock" :size="13" title="仅成员可见" />
-            </RouterLink>
-            <span class="space-actions">
-              <button class="icon-btn" title="添加到快捷方式" aria-label="添加到快捷方式" @click="pinSpace(s)">
-                <svg class="app-icon" width="14" height="14" viewBox="0 0 20 20" fill-rule="evenodd" aria-hidden="true">
-                  <path d="M10 2.2c-3 0-5.4 2.4-5.4 5.4 0 4 5.4 9.2 5.4 9.2s5.4-5.2 5.4-9.2c0-3-2.4-5.4-5.4-5.4Z" />
-                  <path d="M10 6.2a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z" />
-                </svg>
-              </button>
-            </span>
+          <div class="space-group">
+            <div class="space-entry">
+              <RouterLink :to="{ name: 'space', params: { spaceId: s.publicId } }" class="nav-item space-item"
+                          :class="{ active: s.id === spaceId, 'space-drop-target': spaceDropOverId === s.id }" :aria-expanded="expandedSpaceId === s.id"
+                          @dragover="onSpaceDragOver(s, $event)" @dragleave="onSpaceDragLeave(s.id, $event)" @drop="onSpaceDrop(s.id, $event)"
+                          @click.prevent="toggleSpace(s)">
+                <span class="space-icon">{{ s.icon }}</span><span class="ellipsis">{{ s.name }}</span>
+                <AppIcon v-if="s.visibility === 'private'" class="lock" name="lock" :size="13" title="仅成员可见" />
+              </RouterLink>
+              <span class="space-actions">
+                <button class="icon-btn" title="添加到快捷方式" aria-label="添加到快捷方式" @click="pinSpace(s)">
+                  <svg class="app-icon" width="14" height="14" viewBox="0 0 20 20" fill-rule="evenodd" aria-hidden="true">
+                    <path d="M10 2.2c-3 0-5.4 2.4-5.4 5.4 0 4 5.4 9.2 5.4 9.2s5.4-5.2 5.4-9.2c0-3-2.4-5.4-5.4-5.4Z" />
+                    <path d="M10 6.2a1.9 1.9 0 1 1 0 3.8 1.9 1.9 0 0 1 0-3.8Z" />
+                  </svg>
+                </button>
+              </span>
+            </div>
+            <PageTree v-if="expandedSpaceId === s.id && currentSpace" :space="currentSpace" />
           </div>
-          <PageTree v-if="expandedSpaceId === s.id && currentSpace" :space="currentSpace" />
         </template>
         <p v-if="!spaces.list.length" class="muted tiny pad">还没有可访问的空间</p>
       </div>
 
       <div class="sidebar-user">
-        <RouterLink to="/profile" class="user-identity" title="个人中心">
+        <RouterLink :to="{ name: 'profile' }" class="user-identity" title="个人中心">
           <span class="avatar">{{ auth.user?.name.slice(0, 1) }}</span>
           <div class="user-meta">
             <strong>{{ auth.user?.name }}</strong>
@@ -240,6 +274,12 @@ async function pinSpace(space: { id: number }) {
         </button>
         <button class="btn ghost small" @click="logout">退出</button>
       </div>
+      <button v-if="!sidebarOpen" class="sidebar-expand" title="展开侧栏" aria-label="展开侧栏" @click="sidebarOpen = true">
+        <svg class="app-icon" width="17" height="17" viewBox="0 0 20 20" aria-hidden="true">
+          <rect x="3" y="3.5" width="14" height="13" rx="2" />
+          <path d="M8 3.5v13" />
+        </svg>
+      </button>
     </aside>
 
     <main class="main">
