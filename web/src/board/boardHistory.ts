@@ -292,25 +292,25 @@ export function inverseStep(ops: LocalOp[], before: ReadonlyMap<string, unknown>
       result.push({ opId: op.opId, type: 'ungroup', localId: op.localId, payload: { memberIds: members } })
       continue
     }
-    if (op.type === 'ungroup' && op.prior?.restorable) {
-      // The group row stayed on the server: its undo attaches the members again and inserts
-      // nothing (AC-16).
-      const members = (op.payload.memberIds as string[] | undefined) ?? []
-      result.push({ opId: op.opId, type: 'group', localId: op.localId, payload: { memberIds: [...members] }, prior: op.prior })
-      continue
-    }
     if (op.type === 'ungroup') {
       const members = (op.payload.memberIds as string[] | undefined) ?? []
       // The op names its group by the local id it removed; `parentLocalId` is read too for a
       // step recorded by an older client.
       const groupLocal = typeof op.prior?.parentLocalId === 'string' ? op.prior.parentLocalId : op.localId
-      // A group still on its way to the server has no row. Its object was taken off the
-      // canvas by the ungroup, so `before` has none either: the step's own copy is used and
-      // inserted where it was. A stored group kept its row and only needs its members back.
+      // The ungroup removed the row of its group, stored or still on its way: its undo
+      // inserts the group again (under its local id) and then attaches the members to the row
+      // that insert creates. The object was taken off the canvas, so the step's own copy is
+      // used when `before` has none.
       const group = (valueIn(before, groupLocal) ?? copies[groupLocal]) as unknown as Record<string, unknown> | undefined
-      if (group && (copies[groupLocal] != null || !hasIn(before, groupLocal))) {
+      if (group) {
         const copy = JSON.parse(JSON.stringify(group)) as Record<string, unknown>
         copy.data = { ...((copy.data as Record<string, unknown> | undefined) ?? {}), memberIds: [...members] }
+        // The object is a new row: the id of the removed one must not be forwarded (the
+        // server would read it as an update of that row).
+        delete copy.id
+        delete copy.serverId
+        delete copy.tempId
+        copy.parentId = null
         result.push(restoreOp([{ node: copy as never, parentLocalId: groupLocal }]))
       }
       result.push({ opId: op.opId, type: 'group', localId: groupLocal, payload: { memberIds: members } })

@@ -99,7 +99,10 @@ const ung = ungroupOp('g', ['a', 'b'])
 // The op an ungroup records when its group row is on the server (see `ungroupNodes`).
 ung.prior = { copy: 'g', members: ['a', 'b'], rows: [7], restorable: true }
 const undoUngroup = inverseStep([ung], new Map([['g', groupNode]]), new Map())
-check('undo of an ungroup inserts no second group row', undoUngroup.length > 0 && !undoUngroup.some((op: LocalOp) => op.type === 'restore' || op.type === 'insert'), undoUngroup)
+// The ungroup removes the group row (PRD AC-16): its undo brings the group back as a new row.
+const groupBack = undoUngroup[0]?.payload.entries as { node: { type?: string }; parentLocalId?: string }[] | undefined
+check('undo of an ungroup inserts the group again', undoUngroup[0]?.type === 'restore'
+  && groupBack?.length === 1 && groupBack[0].node.type === 'group' && groupBack[0].parentLocalId === 'g', undoUngroup)
 check('undo of an ungroup attaches the members again', undoUngroup[undoUngroup.length - 1]?.type === 'group'
   && (undoUngroup[undoUngroup.length - 1].payload.memberIds as string[]).join() === 'a,b', undoUngroup)
 // A group still on its way to the server has no row to attach to: its undo inserts it.
