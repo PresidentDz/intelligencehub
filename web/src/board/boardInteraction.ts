@@ -910,19 +910,15 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     const origin = state.origin
     const center = { x: origin.x + origin.width / 2, y: origin.y + origin.height / 2 }
     // The canvas reports the pointer in the stage's world frame while a gesture is on: the
-    // box's edges follow the pointer of the move, and the first move is already a delta
-    // from the handle (the press position is the handle itself). A north / west handle
-    // grows the box from its far corner: `resizeBox` measures those edges as
-    // `width - lx` / `height - ly`, so the pointer is mirrored around the box first.
+    // box's edges follow the pointer of the move.
     const pointer = world ?? host.pointer()
     if (!pointer) return { ...origin }
     const handle = state.handle
-    // A north / west handle grows the box from its far corner, and `resizeBox` measures
-    // those edges as `width - lx` / `height - ly`: the box keeps that corner and the
-    // pointer only moves the handled edge.
-    const north = handle.includes('n')
-    const west = handle.includes('w')
-    const at = { x: west ? origin.x * 2 + origin.width - pointer.x : pointer.x, y: north ? origin.y * 2 + origin.height - pointer.y : pointer.y }
+    // The pointer is in the stage's world frame; the press on the handle is the handle's own
+    // place, the far corner of the box for a north / west handle. The drag moves the handled
+    // edge by the pointer delta from there.
+    const grabbed = lastPressedAt ?? { x: pointer.x, y: pointer.y }
+    const at = { x: pointer.x + (origin.x - grabbed.x), y: pointer.y + (origin.y - grabbed.y) }
     const point = state.rotation ? rotateAround(at, center, -state.rotation) : at
     const local: Point = { x: point.x - origin.x, y: point.y - origin.y }
     // Only a corner (or a side handle, through the width) grows the box; the height of the
