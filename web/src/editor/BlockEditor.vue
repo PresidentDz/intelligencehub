@@ -1882,8 +1882,54 @@ interface CellClick {
   x: number
   y: number
   moved: boolean
+  /** Browser caret placement can scroll the table itself; a click must not move it. */
+  frame: HTMLElement | null
+  scrollTop: number
+  scrollLeft: number
 }
 let cellClick: CellClick | null = null
+let cellClickRestoreFrame = 0
+let cellClickCaretFrame = 0
+
+function restoreCellClickScroll(click: CellClick): void {
+  if (!click.frame) return
+  if (click.frame.scrollTop !== click.scrollTop) click.frame.scrollTop = click.scrollTop
+  if (click.frame.scrollLeft !== click.scrollLeft) click.frame.scrollLeft = click.scrollLeft
+}
+
+function scheduleCellClickScrollRestore(click: CellClick): void {
+  restoreCellClickScroll(click)
+  if (cellClickRestoreFrame) cancelAnimationFrame(cellClickRestoreFrame)
+  cellClickRestoreFrame = requestAnimationFrame(() => {
+    cellClickRestoreFrame = 0
+    restoreCellClickScroll(click)
+  })
+}
+
+function selectionForCellClick(view: Editor['view'], click: CellClick): TextSelection | null {
+  if (!isTextPositionInCell(view.state.doc, click.pos, click.targetCell)) return null
+  const $pos = view.state.doc.resolve(click.pos)
+  let selection = TextSelection.near($pos, -1) as TextSelection
+  if (cellPosAround(view.state.doc, selection.from) !== click.targetCell) {
+    selection = TextSelection.near($pos, 1) as TextSelection
+  }
+  return cellPosAround(view.state.doc, selection.from) === click.targetCell ? selection : null
+}
+
+function enforceCellClickSelection(view: Editor['view'], click: CellClick): void {
+  if (cellPosAround(view.state.doc, view.state.selection.head) === click.targetCell) return
+  const selection = selectionForCellClick(view, click)
+  if (!selection) return
+  view.dispatch(view.state.tr.setSelection(selection))
+}
+
+function scheduleCellClickCaretRestore(view: Editor['view'], click: CellClick): void {
+  if (cellClickCaretFrame) cancelAnimationFrame(cellClickCaretFrame)
+  cellClickCaretFrame = requestAnimationFrame(() => {
+    cellClickCaretFrame = 0
+    enforceCellClickSelection(view, click)
+  })
+}
 
 const ROW_RESIZE_MIN_HEIGHT = 48
 const ROW_RESIZE_EDGE = 5
@@ -1906,6 +1952,64 @@ function cellPosAround(doc: PMNode, pos: number): number | null {
   for (let depth = $pos.depth; depth > 0; depth--) {
     const role = ($pos.node(depth).type.spec as { tableRole?: string }).tableRole
     if (role === 'cell' || role === 'header_cell') return $pos.before(depth)
+  }
+  return null
+}
+
+/** Table cell position for a rendered `<td>` / `<th>`, independent of hit testing. */
+function cellPositionForDom(view: Editor['view'], cell: HTMLElement): number | null {
+  if (!view.dom.contains(cell)) return null
+  try {
+    return cellPosAround(view.state.doc, view.posAtDOM(cell, 0))
+  } catch {
+    // A collaborative update can replace this cell between mousedown and mouseup.
+    return null
+  }
+}
+
+/** First or last inline position inside a cell, skipping the cell/block boundaries. */
+function cellTextPosition(doc: PMNode, cellPos: number, atEnd: boolean): number | null {
+  const cell = doc.nodeAt(cellPos)
+  if (!cell) return null
+  let first: number | null = null
+  let last: number | null = null
+  cell.descendants((node, pos) => {
+    if (!node.isTextblock) return
+    if (first == null) first = cellPos + pos + 2
+    last = cellPos + pos + node.content.size + 2
+  })
+  return atEnd ? last : first
+}
+
+function isTextPositionInCell(doc: PMNode, pos: number, cellPos: number): boolean {
+  if (pos < 0 || pos > doc.content.size) return false
+  return cellPosAround(doc, pos) === cellPos && doc.resolve(pos).parent.isTextblock
+}
+
+/** Uses the browser's caret hit test before ProseMirror's nearest-node fallback. */
+function textPositionAtPoint(
+  view: Editor['view'],
+  targetCell: number,
+  x: number,
+  y: number,
+): number | null {
+  const doc = view.dom.ownerDocument as Document & {
+    caretRangeFromPoint?: (left: number, top: number) => Range | null
+    caretPositionFromPoint?: (left: number, top: number) => { offsetNode: Node; offset: number } | null
+  }
+  try {
+    const range = doc.caretRangeFromPoint?.(x, y)
+    if (range) {
+      const pos = view.posAtDOM(range.startContainer, range.startOffset)
+      if (isTextPositionInCell(view.state.doc, pos, targetCell)) return pos
+    }
+    const point = doc.caretPositionFromPoint?.(x, y)
+    if (point) {
+      const pos = view.posAtDOM(point.offsetNode, point.offset)
+      if (isTextPositionInCell(view.state.doc, pos, targetCell)) return pos
+    }
+  } catch {
+    // Fall through to the measured cell bounds below.
   }
   return null
 }
@@ -2044,6 +2148,10 @@ function startRowResize(view: Editor['view'], row: HTMLTableRowElement, event: M
  */
 const cellClickHandlers = {
   mousedown: (view: Editor['view'], event: Event) => {
+    if (cellClickRestoreFrame) cancelAnimationFrame(cellClickRestoreFrame)
+    cellClickRestoreFrame = 0
+    if (cellClickCaretFrame) cancelAnimationFrame(cellClickCaretFrame)
+    cellClickCaretFrame = 0
     cellClick = null
     if (!view.editable) return false
     const e = event as MouseEvent
@@ -2057,14 +2165,47 @@ const cellClickHandlers = {
     if (!target || target.closest('.column-resize-handle')) return false
     const cell = target.closest('td, th')
     if (!(cell instanceof HTMLElement) || !view.dom.contains(cell)) return false
+    const targetCell = cellPositionForDom(view, cell)
+    if (targetCell == null) return false
     const rect = cell.getBoundingClientRect()
     const pac = view.posAtCoords({
       left: Math.min(Math.max(e.clientX, rect.left + 1), rect.right - 1),
       top: Math.min(Math.max(e.clientY, rect.top + 1), rect.bottom - 2),
     })
-    const targetCell = pac ? cellPosAround(view.state.doc, pac.pos) : null
-    if (!pac || targetCell == null) return false
-    cellClick = { targetCell, pos: pac.pos, x: e.clientX, y: e.clientY, moved: false }
+    const pos =
+      textPositionAtPoint(view, targetCell, e.clientX, e.clientY) ??
+      (pac && isTextPositionInCell(view.state.doc, pac.pos, targetCell) ? pac.pos : null) ??
+      cellTextPosition(view.state.doc, targetCell, e.clientY > rect.top + rect.height / 2)
+    if (pos == null) return false
+    const frame = cell.closest<HTMLElement>('.tableWrapper')
+    cellClick = {
+      targetCell,
+      pos,
+      x: e.clientX,
+      y: e.clientY,
+      moved: false,
+      frame,
+      scrollTop: frame?.scrollTop ?? 0,
+      scrollLeft: frame?.scrollLeft ?? 0,
+    }
+    const cellNode = view.state.doc.nodeAt(targetCell)
+    const emptyCell =
+      cellNode?.childCount === 1 &&
+      cellNode.firstChild?.isTextblock === true &&
+      cellNode.firstChild.content.size === 0
+    if (emptyCell) {
+      // There is no glyph for the native caret hit test to land on, so Chrome can pick the
+      // following cell on mousedown. Prevent that default before it paints and set the caret
+      // here instead of correcting it after the user already sees the jump.
+      const selection = selectionForCellClick(view, cellClick)
+      if (selection) {
+        view.dispatch(view.state.tr.setSelection(selection))
+        view.focus()
+        restoreCellClickScroll(cellClick)
+        event.preventDefault()
+        return true
+      }
+    }
     return false
   },
   mousemove: (_view: Editor['view'], event: Event) => {
@@ -2081,16 +2222,13 @@ const cellClickHandlers = {
     setRowResizeCursor(view, false)
     return false
   },
-  mouseup: (view: Editor['view'], event: Event) => {
+  mouseup: (view: Editor['view']) => {
     const pending = cellClick
     cellClick = null
-    if (!pending || pending.moved || (event as MouseEvent).detail > 1) return false
-    if (cellPosAround(view.state.doc, view.state.selection.head) === pending.targetCell) return false
-    const $pos = view.state.doc.resolve(pending.pos)
-    let selection = TextSelection.near($pos, -1)
-    if (cellPosAround(view.state.doc, selection.from) !== pending.targetCell) selection = TextSelection.near($pos, 1)
-    if (cellPosAround(view.state.doc, selection.from) !== pending.targetCell) return false
-    view.dispatch(view.state.tr.setSelection(selection))
+    if (!pending || pending.moved) return false
+    enforceCellClickSelection(view, pending)
+    scheduleCellClickCaretRestore(view, pending)
+    scheduleCellClickScrollRestore(pending)
     return false
   },
 }
@@ -2722,6 +2860,8 @@ onBeforeUnmount(() => {
   tableControlScope?.removeEventListener('pointermove', onTableControlScopePointerMove)
   tableControlScope?.removeEventListener('pointerleave', onTableControlScopePointerLeave)
   cancelPendingSelectionComment()
+  if (cellClickRestoreFrame) cancelAnimationFrame(cellClickRestoreFrame)
+  if (cellClickCaretFrame) cancelAnimationFrame(cellClickCaretFrame)
   clearTimeout(collabSendTimer)
   clearTimeout(collabSnapshotTimer)
   mentionObserver?.disconnect()
