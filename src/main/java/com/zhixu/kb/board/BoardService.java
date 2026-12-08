@@ -194,6 +194,7 @@ public class BoardService {
         if (parentId != null && !exists(boardId, parentId)) {
             throw ApiException.badRequest("父对象不存在");
         }
+        validateConnector(boardId, type, node.get("data"));
         int zIndex = node.containsKey("zIndex") ? integer(node.get("zIndex")) : 0;
         String content = text(node.get("text"));
         if (content.length() > MAX_TEXT_LENGTH) {
@@ -246,6 +247,40 @@ public class BoardService {
                 writeObject(merged), boardId, nodeId) > 0;
     }
 
+    /**
+     * Merges the given keys into the object's type-private data (the ends of a connection
+     * line, the member list of a group). Only the delivered keys are written, so two clients
+     * changing different keys of one object keep both.
+     */
+    public boolean updateData(int boardId, int nodeId, Map<String, Object> data) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT type,data FROM board_nodes WHERE board_id=? AND id=?", boardId, nodeId);
+        if (rows.isEmpty()) return false;
+        String type = text(rows.get(0).get("type"));
+        validateConnector(boardId, type, data);
+        Map<String, Object> merged = readObject((String) rows.get(0).get("data"));
+        merged.putAll(data);
+        return jdbc.update("UPDATE board_nodes SET data=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
+                writeObject(merged), boardId, nodeId) > 0;
+    }
+
+    /**
+     * Checks the ends of a connection line (PRD F-11). An end names the row of the object it
+     * is attached to, or null for a free end; the row has to be another object of this board,
+     * and the line has to end somewhere. Data of other node types is left alone.
+     */
+    private void validateConnector(int boardId, String type, Object data) {
+        if (!"connector".equals(type)) return;
+        if (!(data instanceof Map<?, ?> map)) return;
+        for (String key : List.of("fromNodeId", "toNodeId")) {
+            if (!map.containsKey(key) || map.get(key) == null) continue;
+            Integer id = integer(map.get(key));
+            if (id == null || !exists(boardId, id)) {
+                throw ApiException.badRequest("连线端点对象不存在");
+            }
+        }
+    }
+
     /** Moves an object in the draw order. */
     public boolean reorder(int boardId, int nodeId, int zIndex) {
         return jdbc.update("UPDATE board_nodes SET z_index=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
@@ -289,6 +324,12 @@ public class BoardService {
         if (memberIds.isEmpty()) return;
         if (parentId != null && !exists(boardId, parentId)) {
             throw ApiException.badRequest("父对象不存在");
+        }
+        if (parentId != null) {
+            Integer count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND id=? AND type='group'",
+                    Integer.class, boardId, parentId);
+            if (count == null || count == 0) throw ApiException.badRequest("分组对象不存在");
         }
         List<Object> args = new ArrayList<>();
         args.add(parentId);

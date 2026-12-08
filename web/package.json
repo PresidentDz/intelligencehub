@@ -7,6 +7,7 @@
     "dev": "vite --host",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
+    "test:board": "node scripts/run-tests.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

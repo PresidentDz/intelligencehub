@@ -95,7 +95,12 @@ function buildChunks(root: HTMLElement): HTMLElement[] {
   return chunks
 }
 
-export async function pdfFromHtml(title: string, contentHtml: string): Promise<Blob> {
+export interface PdfRenderOptions {
+  /** Takes over the board placeholders of the article before it is drawn (§6.6). */
+  boardImages?: (article: HTMLElement) => Promise<unknown>
+}
+
+export async function pdfFromHtml(title: string, contentHtml: string, options: PdfRenderOptions = {}): Promise<Blob> {
   const [{ jsPDF }, html2canvasModule] = await Promise.all([import('jspdf'), import('html2canvas')])
   const html2canvas = html2canvasModule.default
 
@@ -123,6 +128,7 @@ export async function pdfFromHtml(title: string, contentHtml: string): Promise<B
 
   try {
     await renderMermaid(article)
+    if (options.boardImages) await options.boardImages(article)
     await inlineImages(article)
     if (document.fonts?.ready) await document.fonts.ready
 

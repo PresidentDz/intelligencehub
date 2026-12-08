@@ -515,19 +515,32 @@ public class PageController {
             String scope = scopeValue == null ? "body" : String.valueOf(scopeValue);
             Object quoteValue = anchorBody.get("quote");
             String quote = quoteValue == null ? "" : String.valueOf(quoteValue);
-            if (!"body".equals(scope) && !"title".equals(scope) && !"image".equals(scope))
+            if (!"body".equals(scope) && !"title".equals(scope) && !"image".equals(scope) && !"board".equals(scope))
                 throw ApiException.badRequest("评论锚点范围无效");
-            if (!"title".equals(scope)) quote = quote.trim();
-            int minimumStart = "title".equals(scope) ? 0 : 1;
-            if (start == null || end == null || start < minimumStart || end <= start || quote.isBlank() || quote.length() > 5000)
-                throw ApiException.badRequest("选中内容无效或过长");
-            jdbc.update("INSERT INTO comment_anchors(comment_id,anchor_scope,anchor_start,anchor_end,quote) VALUES(?,?,?,?,?)",
-                    commentId, scope, start, end, quote);
+            if ("board".equals(scope)) {
+                // A whole-board comment (PRD F-20): start/end carry the board row, the quote
+                // its title. The board has to belong to this page.
+                Integer boardId = jdbc.query("SELECT b.id FROM boards b" +
+                                " WHERE b.id=? AND b.page_id=? AND b.deleted_at IS NULL",
+                        rs -> rs.next() ? rs.getInt(1) : null, start, id);
+                if (boardId == null) throw ApiException.badRequest("评论的画板不存在");
+                quote = Input.text(anchorBody, "quote", 5000).trim();
+                if (quote.isBlank()) quote = "画板";
+                jdbc.update("INSERT INTO comment_anchors(comment_id,anchor_scope,anchor_start,anchor_end,quote) VALUES(?,?,?,?,?)",
+                        commentId, "board", boardId, boardId + 1, quote);
+            } else {
+                if (!"title".equals(scope)) quote = quote.trim();
+                int minimumStart = "title".equals(scope) ? 0 : 1;
+                if (start == null || end == null || start < minimumStart || end <= start || quote.isBlank() || quote.length() > 5000)
+                    throw ApiException.badRequest("选中内容无效或过长");
+                jdbc.update("INSERT INTO comment_anchors(comment_id,anchor_scope,anchor_start,anchor_end,quote) VALUES(?,?,?,?,?)",
+                        commentId, scope, start, end, quote);
+            }
         } else if (anchorValue != null) {
             throw ApiException.badRequest("评论锚点无效");
         }
-        Object mentionsValue = body.get("mentions");
         Set<Integer> mentionIds = new LinkedHashSet<>();
+        Object mentionsValue = body.get("mentions");
         if (mentionsValue != null) {
             if (!(mentionsValue instanceof List<?> mentions)) throw ApiException.badRequest("@用户列表无效");
             for (Object value : mentions) {

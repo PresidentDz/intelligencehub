@@ -1,0 +1,154 @@
+/**
+ * Unit tests of the canvas geometry (PRD F-7, F-8, F-9, F-11).
+ *
+ * The repository has no unit-test runner, so the tests are plain assertions that run in
+ * Node against the TypeScript sources, bundled on the fly with the Vite that is already a
+ * dependency: `npm run test:board` (see `scripts/run-tests.mjs`). They never touch the DOM
+ * or the network, which is what makes the coordinate rules testable at all.
+ */
+import {
+  boxEdgePoint,
+  nodeBounds,
+  rectContains,
+  rectFromPoints,
+  resizeBox,
+  STICKY_COLORS,
+  STICKY_DEFAULT_COLOR,
+  createStickyNode,
+  stickyColorOf,
+  worldToLocal,
+  type BoardBox,
+  type ResizeHandle,
+} from './boardModel'
+export {}
+
+const failures: string[] = []
+let count = 0
+
+function near(actual: number, expected: number, tolerance = 1e-6): boolean {
+  return Math.abs(actual - expected) <= tolerance
+}
+
+function check(name: string, condition: boolean, detail?: unknown): void {
+  count += 1
+  if (!condition) failures.push(`${name}${detail === undefined ? '' : `  (${JSON.stringify(detail)})`}`)
+}
+
+function pointNear(actual: { x: number; y: number }, expected: { x: number; y: number }, name: string): void {
+  check(name, near(actual.x, expected.x, 1e-6) && near(actual.y, expected.y, 1e-6), { actual, expected })
+}
+
+function boxNear(actual: BoardBox, expected: BoardBox, name: string): void {
+  check(
+    name,
+    near(actual.x, expected.x) && near(actual.y, expected.y) &&
+      near(actual.width, expected.width) && near(actual.height, expected.height),
+    { actual, expected },
+  )
+}
+
+const box: BoardBox = { x: 100, y: 50, width: 200, height: 100 }
+
+// worldToLocal is the frame resizeBox works in: top-left origin of the unrotated box.
+pointNear(worldToLocal({ x: 300, y: 150 }, box, 0), { x: 200, y: 100 }, 'worldToLocal: bottom-right corner')
+pointNear(worldToLocal({ x: 120, y: 60 }, box, 0), { x: 20, y: 10 }, 'worldToLocal: inside, no rotation')
+pointNear(worldToLocal({ x: 200, y: 100 }, box, 0), { x: 100, y: 50 }, 'worldToLocal: centre')
+// A rotation of the box turns the point back around the centre before the corner is
+// removed. The point that the canvas draws on the top-left corner of a rotated box maps
+// back to the local top-left corner; the one on its bottom-right corner to the local
+// bottom-right corner.
+const rad90 = Math.PI / 2
+const turn = (dx: number, dy: number) => ({ x: 200 + dx * Math.cos(rad90) - dy * Math.sin(rad90), y: 100 + dx * Math.sin(rad90) + dy * Math.cos(rad90) })
+pointNear(worldToLocal(turn(-100, -50), box, 90), { x: 0, y: 0 }, 'worldToLocal: rotated top-left corner')
+pointNear(worldToLocal(turn(100, 50), box, 90), { x: 200, y: 100 }, 'worldToLocal: rotated bottom-right corner')
+// The top-left corner of a rotated box, turned by the canvas, maps back to (0, 0).
+const cornerRad = (90 * Math.PI) / 180
+const turnedCorner = {
+  x: 200 + (100 - 200) * Math.cos(cornerRad) - (50 - 100) * Math.sin(cornerRad),
+  y: 100 + (100 - 200) * Math.sin(cornerRad) + (50 - 100) * Math.cos(cornerRad),
+}
+pointNear(worldToLocal(turnedCorner, box, 90), { x: 0, y: 0 }, 'worldToLocal: rotated corner')
+
+// AC-14: dragging the south-east handle changes the width, not the height.
+const sePointer = worldToLocal({ x: 350, y: 150 }, box, 0)
+const seDrag = resizeBox(box, 'se', sePointer, false)
+boxNear(seDrag, { x: 100, y: 50, width: 250, height: 100 }, 'resizeBox se: wider, same height')
+// A west handle moves the left edge only.
+const wPointer = worldToLocal({ x: 60, y: 120 }, box, 0)
+boxNear(resizeBox(box, 'w', wPointer, false), { x: 60, y: 50, width: 240, height: 100 }, 'resizeBox w: only left edge')
+// A north handle moves the top edge only.
+const nPointer = worldToLocal({ x: 200, y: 20 }, box, 0)
+boxNear(resizeBox(box, 'n', nPointer, false), { x: 100, y: 20, width: 200, height: 130 }, 'resizeBox n: only top edge')
+
+// Shift keeps the aspect ratio: 2:1 stays 2:1, and the opposite corner stays put.
+for (const handle of ['se', 'nw', 'ne', 'sw'] as ResizeHandle[]) {
+  const pointer = handle.includes('e') ? { x: 500, y: 400 } : { x: -100, y: -100 }
+  const local = worldToLocal(pointer, box, 0)
+  const result = resizeBox(box, handle, local, true)
+  check(`resizeBox ${handle} keep ratio`, near(result.width / result.height, 2, 1e-9), result)
+  if (handle === 'se' || handle === 'ne') check(`resizeBox ${handle} keeps left edge`, near(result.x, box.x))
+  if (handle === 'nw' || handle === 'ne') check(`resizeBox ${handle} keeps bottom edge`, near(result.y + result.height, box.y + box.height))
+  if (handle === 'nw' || handle === 'sw') check(`resizeBox ${handle} keeps right edge`, near(result.x + result.width, box.x + box.width))
+  if (handle === 'se' || handle === 'sw') check(`resizeBox ${handle} keeps top edge`, near(result.y, box.y))
+}
+for (const handle of ['e', 's'] as ResizeHandle[]) {
+  const local = worldToLocal({ x: 800, y: 800 }, box, 0)
+  const result = resizeBox(box, handle, local, true)
+  check(`resizeBox ${handle} keep ratio`, near(result.width / result.height, 2, 1e-9), result)
+}
+
+// AC-14 under a rotation: the pointer is taken into the frame of the rotated object, and
+// the drag of one handle still changes one dimension only.
+const turned: BoardBox = { x: 100, y: 50, width: 200, height: 100 }
+const center = { x: 200, y: 100 }
+for (const angle of [30, 90, 137]) {
+  const rad = (angle * Math.PI) / 180
+  // 60 px further along the object's own width, from its bottom-right corner.
+  const localPoint = { x: 60, y: 0 }
+  const dx = 100 + localPoint.x
+  const dy = 50 + localPoint.y
+  const pointer = {
+    x: center.x + dx * Math.cos(rad) - dy * Math.sin(rad),
+    y: center.y + dx * Math.sin(rad) + dy * Math.cos(rad),
+  }
+  const local = worldToLocal(pointer, turned, angle)
+  const result = resizeBox(turned, 'se', local, false)
+  check(`resizeBox se at ${angle}° keeps height`, near(result.height, 100), result)
+  check(`resizeBox se at ${angle}° widens by 60`, near(result.width, 260), result)
+}
+
+// AC-12: a selection rectangle picks only what it fully contains.
+const selection = rectFromPoints({ x: 300, y: 200 }, { x: 0, y: 0 })
+check('rectFromPoints normalises a rectangle', selection.x === 0 && selection.y === 0 && selection.width === 300 && selection.height === 200)
+check('rectContains: fully inside', rectContains(selection, { x: 10, y: 10, width: 100, height: 80 }))
+check('rectContains: touching edge counts', rectContains(selection, { x: 0, y: 0, width: 300, height: 200 }))
+check('rectContains: partly covered is out', !rectContains(selection, { x: 250, y: 10, width: 100, height: 80 }))
+check('rectContains: crossing a corner is out', !rectContains(selection, { x: -10, y: -10, width: 50, height: 50 }))
+
+// AC-15: a rotation does not change the width and height of a box; it only changes its
+// bounding box.
+const turnedBox = nodeBounds({ ...box, rotation: 45 })
+check('nodeBounds: rotated bounding box measured', near(turnedBox.width, 300 * Math.SQRT1_2, 1e-6) && near(turnedBox.height, 300 * Math.SQRT1_2, 1e-6), turnedBox)
+check('nodeBounds: rotated bounding box stays centred', near(turnedBox.x + turnedBox.width / 2, 200, 1e-6))
+
+// AC-17: a line between two boxes leaves each box on the side facing the other one.
+const a: BoardBox = { x: 0, y: 0, width: 100, height: 100 }
+const b: BoardBox = { x: 300, y: 0, width: 100, height: 100 }
+pointNear(boxEdgePoint(a, { x: 350, y: 50 }, { x: 50, y: 50 }), { x: 100, y: 50 }, 'boxEdgePoint: right side')
+pointNear(boxEdgePoint(b, { x: 50, y: 50 }, { x: 350, y: 50 }), { x: 300, y: 50 }, 'boxEdgePoint: left side')
+pointNear(boxEdgePoint(a, { x: 50, y: 500 }, { x: 50, y: 50 }), { x: 50, y: 100 }, 'boxEdgePoint: bottom side')
+// Diagonal lines leave through the top-left corner of a square.
+pointNear(boxEdgePoint(a, { x: -100, y: -100 }, { x: 50, y: 50 }), { x: 0, y: 0 }, 'boxEdgePoint: corner')
+
+// AC-11: nine colours, a new note is yellow.
+check('sticky palette has nine colours', STICKY_COLORS.length === 9 && new Set(STICKY_COLORS).size === 9, STICKY_COLORS)
+const note = createStickyNode(10, 10, 1)
+check('new sticky is yellow', note.type === 'sticky' && stickyColorOf(note.style) === STICKY_DEFAULT_COLOR, note.style.fill)
+check('sticky colour fallback', stickyColorOf({ fill: STICKY_COLORS[5] }) === STICKY_COLORS[5])
+
+if (failures.length) {
+  console.error(`boardModel tests: ${failures.length} of ${count} failed`)
+  for (const failure of failures) console.error(`  ✗ ${failure}`)
+  throw new Error(`${failures.length} test(s) failed`)
+}
+console.log(`boardModel tests: ${count} passed`)

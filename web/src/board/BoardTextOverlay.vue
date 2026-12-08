@@ -46,6 +46,8 @@ const composing = ref(false)
 const atLimit = ref(false)
 
 const isShape = computed(() => props.node.type === 'shape')
+// A note keeps a padding like a shape: its text is inset from the border.
+const isInset = computed(() => props.node.type === 'shape' || props.node.type === 'sticky')
 
 const boxStyle = computed(() => {
   const node = props.node
@@ -71,7 +73,7 @@ const areaStyle = computed(() => {
     textAlign: nodeTextAlign(props.node),
     // The padding has to be the same one the canvas uses, otherwise the overlay would
     // wrap the text earlier than the canvas draws it.
-    padding: `${(isShape.value ? TEXT_PADDING : 0) * scale}px`,
+    padding: `${(isInset.value ? TEXT_PADDING : 0) * scale}px`,
   }
 })
 
