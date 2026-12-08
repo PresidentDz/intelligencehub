@@ -11,14 +11,14 @@
 /* Collapsible sections: the toggle sits in the heading's left gutter. */
 .fold-toggle {
   position: absolute;
-  left: -24px;
+  left: -28px;
   top: 50%;
   transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 26px;
+  height: 26px;
   border-radius: 4px;
   color: var(--primary);
   cursor: pointer;
@@ -32,8 +32,8 @@
 .doc-body .heading-folded > .fold-toggle { opacity: 1; }
 .fold-toggle:hover { color: var(--primary); }
 .fold-toggle svg {
-  width: 11px;
-  height: 11px;
+  width: 16px;
+  height: 16px;
   fill: currentColor;
   transform: rotate(90deg);
   transition: transform 0.2s ease;
@@ -91,6 +91,129 @@
 .doc-body code { background: #f2f3f5; border-radius: 4px; padding: 1px 5px; font: 0.88em ui-monospace, 'Cascadia Code', Consolas, monospace; color: #d83931; }
 .doc-body pre { background: #f5f6f7; border-radius: 8px; padding: 14px 18px; overflow-x: auto; }
 .doc-body pre code { background: none; color: var(--text); padding: 0; font-size: 14px; line-height: 1.6; }
+.kb-code-block {
+  margin: 0.7em 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f5f6f7;
+  overflow: hidden;
+}
+.kb-code-body { display: flex; align-items: stretch; }
+.kb-code-body > pre { flex: 1; min-width: 0; margin: 0; padding: 12px 18px 14px 0; border-radius: 0; background: transparent; }
+.kb-code-gutter {
+  flex: none;
+  min-width: 40px;
+  padding: 12px 10px 14px 0;
+  color: #a1a6ad;
+  font: 14px/1.6 ui-monospace, 'Cascadia Code', Consolas, monospace;
+  text-align: right;
+  white-space: pre;
+  user-select: none;
+}
+.kb-code-gutter span { display: block; }
+.kb-code-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 8px 12px 2px 8px;
+  background: transparent;
+}
+.kb-code-title {
+  flex: none;
+  width: 54px;
+  max-width: 50%;
+  height: 26px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+  outline: none;
+}
+.kb-code-title:hover { background: rgba(31, 35, 41, 0.04); }
+.kb-code-title:focus,
+.kb-code-title:focus-visible { background: transparent; box-shadow: none; outline: none; }
+.kb-code-title:read-only { cursor: default; }
+.kb-code-meta { display: flex; align-items: center; gap: 2px; flex: none; margin-left: auto; }
+.kb-code-divider { flex: none; width: 1px; height: 14px; margin: 0 6px; background: rgba(31, 35, 41, 0.12); }
+.kb-code-language {
+  height: 28px;
+  padding: 0 20px 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background-color: transparent;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%238f959e' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 6px center;
+  background-size: 10px;
+  color: #646a73;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+}
+.kb-code-language:hover,
+.kb-code-language:focus { background-color: rgba(31, 35, 41, 0.05); color: var(--text); }
+.kb-code-language:disabled { opacity: 1; cursor: default; }
+.kb-code-block.is-collapsed > .kb-code-body,
+.kb-code-block.is-collapsed > .kb-mermaid-preview { display: none; }
+.kb-code-fold {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #646a73;
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+.kb-code-fold svg { display: block; width: 24px; height: 24px; transition: transform 0.16s ease; }
+.kb-code-fold.is-collapsed svg { transform: rotate(-90deg); }
+.kb-code-block:hover .kb-code-fold,
+.kb-code-block.is-collapsed .kb-code-fold,
+.kb-code-fold:focus-visible { opacity: 1; }
+.kb-code-fold:hover,
+.kb-code-fold:focus-visible { background: transparent; color: var(--primary); outline: none; box-shadow: none; }
+.kb-code-copy {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #646a73;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.9;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.kb-code-copy svg { display: block; width: 15px; height: 15px; }
+.kb-code-copy-label { line-height: 1; }
+.kb-code-copy:hover,
+.kb-code-copy:focus-visible { background: #e9eaec; color: var(--text); opacity: 1; outline: none; }
+.kb-code-copy.is-copied { color: #2ea121; opacity: 1; }
 .doc-body blockquote { margin: 0.6em 0; padding: 2px 0 2px 14px; border-left: 3px solid #bbbfc4; color: var(--text-2); }
 .doc-body ul, .doc-body ol { padding-left: 1.6em; margin: 0.3em 0; }
 .doc-body li > p { margin: 0.1em 0; }
