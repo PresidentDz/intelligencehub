@@ -352,6 +352,12 @@ export const useBoardStore = defineStore('board', () => {
   /** A group answer: the members of its `group` op take the row of the group's insert. */
   function attachGroupMembers(doc: BoardDoc, ops: WireOp[], sent: WireOp[]): void {
     for (const op of ops) {
+      if (op.type === 'ungroup') {
+        // A group's undo: its row stayed on the server, so the group is drawn back here, as
+        // the answer names the row the members were attached to (AC-16).
+        drawBackDetachedGroup(doc, sent, op)
+        continue
+      }
       if (op.type !== 'group') continue
       const source = sent.find((item) => item.opId === op.opId)
       if (!source) continue
@@ -363,6 +369,28 @@ export const useBoardStore = defineStore('board', () => {
         if (!member) continue
         if (member.parentId === parentId || (member.parentId != null && member.parentId < 0)) member.parentId = parentId
       }
+    }
+  }
+
+  /** Draws a group back after an ungroup that only detached it (see `ungroupNodes`). */
+  function drawBackDetachedGroup(doc: BoardDoc, sent: WireOp[], op: WireOp): void {
+    // `sent` holds the local op of every wire op, and its `prior` keeps the copy the detached
+    // group is drawn from.
+    const source = sent.find((item) => item.opId === op.opId) as LocalOp | undefined
+    const key = String(source?.prior?.copy ?? '')
+    const copy = key ? doc.restoreCopies.get(key) ?? doc.nodes.get(key) : null
+    if (!copy || copy.type !== 'group') return
+    const parentId = Number((op.payload as { parentId?: unknown } | undefined)?.parentId)
+    const members = source?.payload.memberIds as string[] | undefined ?? []
+    const localId = copy.localId
+    if (doc.nodes.has(localId)) return
+    const restored = cloneNode(copy, localId)
+    restored.parentId = null
+    restored.serverId = Number.isFinite(parentId) ? parentId : copy.serverId
+    doc.nodes.set(localId, restored)
+    for (const memberId of members) {
+      const member = doc.nodes.get(memberId)
+      if (member) member.parentId = restored.serverId
     }
   }
 
@@ -419,7 +447,9 @@ export const useBoardStore = defineStore('board', () => {
 
   function rowOf(doc: BoardDoc, localId: string): number | null {
     const node = doc.nodes.get(localId)
-    if (node) return node.serverId ?? (node.tempId != null ? -node.tempId : null) ?? doc.serverIds.get(localId) ?? null
+    // A remembered row wins over the temp id: an object removed right after its insert was
+    // answered still names its real row in the undo.
+    if (node) return node.serverId ?? doc.serverIds.get(localId) ?? (node.tempId != null ? -node.tempId : null) ?? null
     return doc.serverIds.get(localId) ?? null
   }
 
@@ -1012,6 +1042,10 @@ export const useBoardStore = defineStore('board', () => {
         .map((node) => node.localId)
       const rows = rowsOf(doc, group.localId)
       const key = localIdOfRow(doc, group.serverId) ?? group.localId
+      // The row of the group stays on the server (an ungroup only detaches its members), so
+      // the group has to be drawn back after the answer of this step: its local id would no
+      // longer resolve once it left the canvas (see `attachGroupMembers`).
+      const stored = group.serverId != null || rows.length > 0
       doc.nodes.delete(group.localId)
       for (const memberId of members) {
         const member = doc.nodes.get(memberId)
@@ -1022,7 +1056,7 @@ export const useBoardStore = defineStore('board', () => {
         type: 'ungroup' as const,
         localId: group.localId,
         payload: { memberIds: members, parentId },
-        prior: { rows, copy: key, members },
+        prior: { rows, copy: key, members, restorable: stored },
         step: step.step,
       }
       step.forward.push(op)
@@ -1216,6 +1250,20 @@ export const useBoardStore = defineStore('board', () => {
       const copy = copies[key]
       if (!copy) return []
       if (kind === 'ungroup') {
+        // A group made on the canvas still on its way to the server never had a row: its
+        // undo inserts it. A stored group kept its row (the ungroup only detached the
+        // members), so its undo attaches them again and inserts nothing (AC-16).
+        if (op.prior?.restorable) {
+          // The row the ungroup kept is drawn again by the answer (see
+          // `drawBackDetachedGroup`); the group names it when the step runs on its own.
+          return [{
+            opId: op.opId,
+            type: 'group',
+            localId: op.localId,
+            payload: { memberIds: [...(op.payload.memberIds as string[] | undefined ?? [])] },
+            prior: op.prior,
+          }]
+        }
         return [insertOp(copy)]
       }
       // A removed group comes back with its members attached; a plain object alone.
@@ -1269,7 +1317,7 @@ export const useBoardStore = defineStore('board', () => {
    * Applies a step to the canvas. An object the step brings back has the local id of the
    * step, so a redo of the opposite direction can remove exactly that object again.
    */
-  function predict(doc: BoardDoc, step: HistoryStep, back: boolean): void {
+  function predict(doc: BoardDoc, step: HistoryStep, back: boolean, copies: Record<string, BoardNode> = {}): void {
     for (const op of step.forward) {
       if (op.type === 'insert') {
         // The copies of a step are keyed by the local id of its object; a step planned
@@ -1349,11 +1397,25 @@ export const useBoardStore = defineStore('board', () => {
         continue
       }
       if (op.type === 'group') {
-        const group = doc.nodes.get(op.localId)
-        for (const memberId of op.payload.memberIds as string[] ?? []) {
+        const memberIds = op.payload.memberIds as string[] ?? []
+        let group = doc.nodes.get(op.localId)
+        if (!group) {
+          // The undo of an ungroup: the group is back, at the row the ungroup kept, and
+          // its members link to that row again (AC-16).
+          const copy = doc.restoreCopies.get(op.localId) ?? copies[op.localId]
+          const row = Number((op.prior as { rows?: number[] } | undefined)?.rows?.[0])
+          if (copy && copy.type === 'group' && Number.isFinite(row) && row > 0) {
+            group = cloneNode(copy, op.localId)
+            group.serverId = row
+            doc.nodes.set(op.localId, group)
+          }
+        }
+        const parentId = group?.serverId ?? Number(op.payload.parentId)
+          ?? (group?.tempId != null ? -group.tempId : null)
+        for (const memberId of memberIds) {
           const member = doc.nodes.get(memberId)
           if (!member) continue
-          member.parentId = op.payload.parentId as number ?? group?.serverId ?? (group?.tempId != null ? -group.tempId : null)
+          member.parentId = parentId
         }
         continue
       }
@@ -1417,7 +1479,8 @@ export const useBoardStore = defineStore('board', () => {
       return
     }
     if (!unseen) {
-      predict(doc, inverse, true)
+      // The step's copies hold objects that left the canvas (the group of an ungroup).
+      predict(doc, inverse, true, inverse.copies ?? {})
       await replay(boardId, inverse)
     }
     historyVersion.value += 1

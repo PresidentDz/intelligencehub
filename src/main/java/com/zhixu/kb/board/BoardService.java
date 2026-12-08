@@ -397,8 +397,11 @@ public class BoardService {
     }
 
     private static Integer integer(Object value) {
-        if (value == null || String.valueOf(value).isBlank()) return null;
+        // A JSON null (a connection line whose end is still free) is absent, not the text
+        // "null": String.valueOf(null) would reach Integer.valueOf and be refused.
+        if (value == null) return null;
         if (value instanceof Number n) return n.intValue();
+        if (String.valueOf(value).isBlank()) return null;
         try {
             return Integer.valueOf(String.valueOf(value));
         } catch (NumberFormatException e) {

@@ -33,6 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public class BoardCollabService {
     /** How many operations one client may send at once. */
     public static final int MAX_BATCH_OPS = 500;
+    /** The data keys of a connection line that name the object at an end (PRD F-11). */
+    private static final List<String> CONNECTOR_END_KEYS = List.of("fromNodeId", "toNodeId");
     /** How many operations are remembered per board for clients that fall behind. */
     private static final int MAX_LOG_OPS = 10_000;
 
@@ -194,7 +196,7 @@ public class BoardCollabService {
                 Object rawData = node.get("data");
                 if (rawData instanceof Map<?, ?> dataMap) {
                     for (Map.Entry<?, ?> entry : dataMap.entrySet()) {
-                        data.put(String.valueOf(entry.getKey()), resolveClientId(entry.getValue(), clientRows));
+                        data.put(String.valueOf(entry.getKey()), resolveClientId(String.valueOf(entry.getKey()), entry.getValue(), clientRows));
                     }
                     node.put("data", data);
                 }
@@ -239,7 +241,7 @@ public class BoardCollabService {
                 if (!(rawData instanceof Map<?, ?> dataMap)) throw ApiException.badRequest("画板操作缺少数据");
                 Map<String, Object> data = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> entry : dataMap.entrySet()) {
-                    data.put(String.valueOf(entry.getKey()), resolveClientId(entry.getValue(), clientRows));
+                    data.put(String.valueOf(entry.getKey()), resolveClientId(String.valueOf(entry.getKey()), entry.getValue(), clientRows));
                 }
                 boards.updateData(boardId, nodeId, data);
                 applied.put("nodeId", nodeId);
@@ -288,9 +290,14 @@ public class BoardCollabService {
      * created earlier in the batch. A positive id, null, and a client id without an insert
      * are left as they are, so the service validates them the usual way.
      */
-    private static Object resolveClientId(Object value, Map<Integer, Integer> clientRows) {
-        Integer id = integer(value);
-        if (id == null || id >= 0) return value;
+    private static Object resolveClientId(String key, Object value, Map<Integer, Integer> clientRows) {
+        // The other data of an object is not made of ids at all (the points of a connection
+        // line): only the end keys name rows, so every other value is stored as it arrives
+        // (PRD F-11).
+        if (!CONNECTOR_END_KEYS.contains(key)) return value;
+        if (!(value instanceof Integer || value instanceof Long || value instanceof Short)) return value;
+        int id = ((Number) value).intValue();
+        if (id >= 0) return value;
         Integer row = clientRows.get(id);
         return row == null ? value : row;
     }

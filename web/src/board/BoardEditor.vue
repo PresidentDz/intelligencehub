@@ -344,8 +344,9 @@ function toggleLock() {
   for (const node of selectedObjects.value) {
     bs.enqueueOp(props.boardId, updateDataOp(node.localId, { locked }, node.data))
   }
-  if (locked) bs.selection = []
-  toast(locked ? '已锁定，点击不会选中或拖动' : '已解锁')
+  // A locked object stays selected: a locked object can be picked again to unlock it, and
+  // the toolbar's unlock acts on the selection.
+  toast(locked ? '已锁定，拖动或删除不会生效' : '已解锁')
 }
 
 /** The clipboard lives for the editor session: copying, closing and reopening starts afresh. */
@@ -669,6 +670,17 @@ function onKeyDown(event: KeyboardEvent) {
   // own undo is the browser's, not the board's. A toolbar button keeps the focus after a
   // click: its Ctrl+Z is still the board's undo (AC-23).
   if (isTypingTarget(event.target)) return
+  // The style panel's controls give the focus back to the canvas when they are pressed
+  // (`mousedown`), but a browser may focus them again on the press. The board handles their
+  // keys as if the canvas had the focus: these controls are a toolbar, not a text field.
+  if (event.target instanceof HTMLElement && event.target.closest('.board-style-panel')) focusCanvas()
+  // Select all works from the toolbars as well (a style field or a button that took the
+  // focus): every tool that is not the native select-all of a text field.
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'a') {
+    event.preventDefault()
+    selectAllObjects()
+    return
+  }
   // Esc closes the editor (PRD F-2, AC-3); a text being edited closes with Escape on its own.
   if (event.key === 'Escape') {
     event.preventDefault()

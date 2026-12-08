@@ -934,6 +934,26 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     if (!localId && !box) return
     const node = localId ? findNode(localId) : null
     if (localId && !node) return
+    // A selected line draws its resize handles on its own ends: the press goes to the end
+    // under it, or the end could not be grabbed while the line is selected (PRD F-11).
+    const world = host.pointer()
+    if (world) {
+      const end = connectorEndAt(world)
+      if (end) {
+        const connector = findNode(end.connectorId)
+        if (connector) {
+          interaction.value = {
+            kind: 'connect',
+            connectorId: connector.localId,
+            end: end.end,
+            fromLocalId: connectorEndNodeId(connector, 'from') != null ? String(connectorEndNodeId(connector, 'from')) : null,
+            toLocalId: connectorEndNodeId(connector, 'to') != null ? String(connectorEndNodeId(connector, 'to')) : null,
+            moved: false,
+          }
+          return
+        }
+      }
+    }
     const origin: BoardBox = node
       ? { x: node.x, y: node.y, width: node.width, height: node.height }
       : { ...(box as BoardBox) }

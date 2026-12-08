@@ -7,6 +7,7 @@
  * or the network, which is what makes the coordinate rules testable at all.
  */
 import {
+  boundaryLine,
   boxEdgePoint,
   nodeBounds,
   rectContains,
@@ -147,7 +148,34 @@ check('new sticky is yellow', note.type === 'sticky' && stickyColorOf(note.style
 check('sticky colour fallback', stickyColorOf({ fill: STICKY_COLORS[5] }) === STICKY_COLORS[5])
 
 if (failures.length) {
-  console.error(`boardModel tests: ${failures.length} of ${count} failed`)
+  // A connection line between A (100..280) and B (600..760), mid heights 250. Each end
+// snaps to the border of its own object on the axis towards the other object's centre;
+// neither end may be computed from the other end's freshly moved position.
+const lineObjects = [
+  { id: 1, box: { x: 100, y: 200, width: 180, height: 100 } },
+  { id: 2, box: { x: 600, y: 200, width: 160, height: 100 } },
+]
+const initial = boundaryLine({ x: 280, y: 250 }, { x: 600, y: 250 }, lineObjects, 1, 2)
+pointNear(initial.from, { x: 280, y: 250 }, 'a line leaves the right edge of A at its mid height')
+pointNear(initial.to, { x: 600, y: 250 }, 'a line reaches the left edge of B at its mid height')
+const movedB = boundaryLine(initial.from, initial.to, [
+  lineObjects[0],
+  { id: 2, box: { x: 680, y: 260, width: 160, height: 100 } },
+], 1, 2)
+pointNear(movedB.from, { x: 280, y: 250 }, 'moving B leaves the near end on A')
+pointNear(movedB.to, { x: 680, y: 310 }, 'moving B takes the far end to the new mid height of B')
+const movedA = boundaryLine(movedB.from, movedB.to, [
+  { id: 1, box: { x: 680, y: 260, width: 180, height: 100 } },
+  { id: 2, box: { x: 680, y: 260, width: 160, height: 100 } },
+], 1, 2)
+check('two ends on the same place do not collapse onto one point', Math.abs(movedA.from.y - 310) <= 1e-6 || movedA.from.x !== movedA.to.x, movedA)
+const overlap = boundaryLine(movedB.from, movedB.to, [
+  { id: 1, box: { x: 680, y: 260, width: 180, height: 100 } },
+  { id: 2, box: { x: 680, y: 260, width: 160, height: 100 } },
+], 1, 2)
+pointNear(overlap.to, { x: 680, y: 310 }, 'the far end stays on the left edge of B when the two objects overlap')
+
+console.error(`boardModel tests: ${failures.length} of ${count} failed`)
   for (const failure of failures) console.error(`  ✗ ${failure}`)
   throw new Error(`${failures.length} test(s) failed`)
 }

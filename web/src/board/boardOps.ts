@@ -264,12 +264,19 @@ export function toWireOps(
     if (op.type === 'remove') {
       // A remove normally names local ids; an inverse built from row ids (`inverseStep`)
       // names the rows themselves.
-      const ids = (op.payload.nodeIds as (string | number)[] | undefined ?? [])
-        .map((id) => (typeof id === 'number' || !String(id).startsWith('s') ? Number(id) : serverIdOf(id)))
-        .map((id) => (typeof id === 'number' ? id : Number.isFinite(Number(id)) ? Number(id) : serverIdOf(String(id))))
-        .filter((id): id is number => id != null)
+      // A local id (`n1-…`) or a temp id (`-n`) resolves through the store; a row id is
+      // used as is. An object of the batch whose row is not known yet is named by the
+      // negative id its insert carries (`plannedNodeIds`).
+      const ids = (op.payload.nodeIds as (string | number)[] | undefined ?? []).flatMap((id) => {
+        const numeric = typeof id === 'number' && Number.isFinite(id)
+        const temp = numeric && id < 0
+        const row = numeric && id > 0 ? id : serverIdOf(String(id))
+        if (row != null && row > 0) return [row]
+        if (temp) return [plannedNodeIds ? plannedNodeIds(op) : null].filter((v): v is number | string => v != null)
+        return []
+      })
       if (!ids.length) continue
-      wire.push({ opId: op.opId, type: 'remove', payload: { nodeIds: ids } })
+      wire.push({ opId: op.opId, type: 'remove', payload: { nodeIds: ids.filter((id): id is number => typeof id === 'number') } })
       continue
     }
     if (op.type === 'group') {

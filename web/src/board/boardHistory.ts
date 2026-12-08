@@ -236,7 +236,8 @@ export function inverseOp(op: LocalOp, before: ReadonlyMap<string, unknown>): Lo
  * still sits where the step left it. If somebody else moved it in the meantime, undo
  * leaves the axes the step did not change alone instead of snapping the object back.
  */
-export function inverseStep(ops: LocalOp[], before: ReadonlyMap<string, unknown>, current: ReadonlyMap<string, unknown>): LocalOp[] {
+export function inverseStep(ops: LocalOp[], before: ReadonlyMap<string, unknown>, current: ReadonlyMap<string, unknown>,
+                            copies: Record<string, unknown> = {}): LocalOp[] {
   const result: LocalOp[] = []
   // Undo is the reverse of the step: the last change is the first one taken back.
   const reversed = [...ops].reverse()
@@ -270,17 +271,17 @@ export function inverseStep(ops: LocalOp[], before: ReadonlyMap<string, unknown>
         const node = valueIn(before, localId) as Record<string, unknown> | undefined
         if (!node) continue
         const copy = JSON.parse(JSON.stringify(node)) as Record<string, unknown>
-        // The payload names the row the object had; a restored object is sent with a fresh
-        // negative client id (`restoreWireOps`), so the old row id must not be forwarded.
-        delete copy.id
-        delete copy.serverId
-        delete copy.tempId
         if (copy.type === 'group') {
           const groupId = Number(copy.serverId ?? (copy.tempId != null ? -Number(copy.tempId) : NaN))
           const members = ids.filter((id) => id !== localId &&
             Number((valueIn(before, id) as { parentId?: number | null } | undefined)?.parentId) === groupId)
           copy.data = { ...((copy.data as Record<string, unknown> | undefined) ?? {}), memberIds: members }
         }
+        // The payload names the row the object had; a restored object is sent with a fresh
+        // negative client id (`restoreWireOps`), so the old row id must not be forwarded.
+        delete copy.id
+        delete copy.serverId
+        delete copy.tempId
         entries.push({ node: copy as never, parentLocalId: localId })
       }
       if (entries.length) result.push(restoreOp(entries))
@@ -291,15 +292,23 @@ export function inverseStep(ops: LocalOp[], before: ReadonlyMap<string, unknown>
       result.push({ opId: op.opId, type: 'ungroup', localId: op.localId, payload: { memberIds: members } })
       continue
     }
+    if (op.type === 'ungroup' && op.prior?.restorable) {
+      // The group row stayed on the server: its undo attaches the members again and inserts
+      // nothing (AC-16).
+      const members = (op.payload.memberIds as string[] | undefined) ?? []
+      result.push({ opId: op.opId, type: 'group', localId: op.localId, payload: { memberIds: [...members] }, prior: op.prior })
+      continue
+    }
     if (op.type === 'ungroup') {
       const members = (op.payload.memberIds as string[] | undefined) ?? []
-      const parentLocal = op.prior?.parentLocalId
-      const groupLocal = typeof parentLocal === 'string' ? parentLocal : null
-      if (!groupLocal) continue
-      const group = valueIn(before, groupLocal) as Record<string, unknown> | undefined
-      // The group rows are new ones: put the group back where it was, with the member list
-      // it had, and attach the members once its row exists (the flush of the answer).
-      if (group && !hasIn(before, groupLocal)) {
+      // The op names its group by the local id it removed; `parentLocalId` is read too for a
+      // step recorded by an older client.
+      const groupLocal = typeof op.prior?.parentLocalId === 'string' ? op.prior.parentLocalId : op.localId
+      // A group still on its way to the server has no row. Its object was taken off the
+      // canvas by the ungroup, so `before` has none either: the step's own copy is used and
+      // inserted where it was. A stored group kept its row and only needs its members back.
+      const group = (valueIn(before, groupLocal) ?? copies[groupLocal]) as unknown as Record<string, unknown> | undefined
+      if (group && (copies[groupLocal] != null || !hasIn(before, groupLocal))) {
         const copy = JSON.parse(JSON.stringify(group)) as Record<string, unknown>
         copy.data = { ...((copy.data as Record<string, unknown> | undefined) ?? {}), memberIds: [...members] }
         result.push(restoreOp([{ node: copy as never, parentLocalId: groupLocal }]))
