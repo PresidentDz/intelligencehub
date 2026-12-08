@@ -1668,9 +1668,8 @@ function onCommentClick(commentId: number) {
   selectionAnchor.value = null
   selectionTop.value = null
   panel.value = 'comments'
-  // A whole-board comment has no text range: its card opens the board (PRD AC-26).
-  const boardId = boardIdOfCard(commentId)
-  if (boardId != null) openBoardComments(boardId)
+  // A whole-board comment has no text range: its card locates the board (PRD AC-26).
+  locateBoardOfCard(commentId)
 }
 
 function onCommentCardActivate(commentId: number, highlight = true) {
@@ -1681,12 +1680,8 @@ function onCommentCardActivate(commentId: number, highlight = true) {
   }
   const comment = comments.value.find((item) => item.id === commentId)
   if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
-  // A whole-board comment has no text range to highlight: its card opens the board (AC-26).
-  const boardId = boardIdOfCard(commentId)
-  if (boardId != null) {
-    openBoardComments(boardId)
-    return
-  }
+  // A whole-board comment has no text range to highlight: its card locates the board (AC-26).
+  locateBoardOfCard(commentId)
   activeComment.value = {
     id: commentId,
     request: ++commentFocusRequest,
@@ -1958,17 +1953,24 @@ function insertOpenBoardImage(image: { url: string; width: number; height: numbe
 }
 
 /** A board comment was posted / edited / deleted in the editor; the page's list follows (F-20). */
-const boardEditorRef = ref<{ openComments?: () => void } | null>(null)
+let boardHighlightTimer: ReturnType<typeof setTimeout> | undefined
 
-/** A whole-board comment of the page panel: open the board with its comments showing (AC-26). */
-function openBoardComments(boardId: number): void {
-  openBoardId.value = boardId
-  void nextTick(() => boardEditorRef.value?.openComments?.())
-}
-
-function boardIdOfCard(commentId: number): number | null {
+/**
+ * A whole-board comment of the page panel: scroll the page to that board and mark it for a
+ * moment (PRD AC-26). The board has no text range, so the block itself is the target.
+ */
+function locateBoardOfCard(commentId: number): void {
   const comment = comments.value.find((item) => item.id === commentId)
-  return comment ? boardIdOfComment(comment) : null
+  const boardId = comment ? boardIdOfComment(comment) : null
+  if (boardId == null) return
+  void nextTick(() => {
+    const block = document.querySelector<HTMLElement>(`[data-type="board"][data-board-id="${boardId}"]`)
+    if (!block) return
+    block.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    block.classList.add('board-block-located')
+    clearTimeout(boardHighlightTimer)
+    boardHighlightTimer = setTimeout(() => block.classList.remove('board-block-located'), 2400)
+  })
 }
 
 async function onBoardCommentsChanged(): Promise<void> {
@@ -3314,7 +3316,7 @@ onBeforeRouteLeave(async () => {
     <ImportDialog v-if="importOpen" :space-key="page.spacePublicId" :parent="{ id: page.id, title }" @close="importOpen = false" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
          does not re-render the document editor. -->
-    <BoardEditor v-if="openBoardId != null" ref="boardEditorRef" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"
+    <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"
                  @exit="closeBoard" :insert-image="insertOpenBoardImage"
                  @comments-changed="onBoardCommentsChanged" />
   </div>

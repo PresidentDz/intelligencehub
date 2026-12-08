@@ -329,6 +329,17 @@ const pendingLineConfig = computed(() => {
 const handleSize = computed(() => HANDLE_SIZE / props.scale)
 const handleStroke = computed(() => 1.5 / props.scale)
 
+/** The objects a group contains, linked by its row (or the negated client id before that). */
+function groupMembersOf(localId: string) {
+  const group = props.nodes.find((node) => node.localId === localId)
+  if (!group) return []
+  const keys = [group.serverId, group.tempId != null && group.tempId < 0 ? -group.tempId : group.tempId]
+    .filter((key): key is number => typeof key === 'number')
+  return props.nodes
+    .filter((node) => node.localId !== localId && node.parentId != null && keys.includes(node.parentId))
+    .map((node) => ({ localId: node.localId, type: node.type, x: node.x, y: node.y, width: node.width, height: node.height }))
+}
+
 /** The frame around several objects: they share one box around all of them. */
 const selectionFrameConfig = computed(() => {
   if (!multipleSelection.value) return {}
@@ -942,7 +953,9 @@ onMounted(() => {
   root.value?.addEventListener('wheel', onWheel, { passive: false })
   if (import.meta.env.DEV) {
     // The browser check maps board coordinates to the real canvas with these numbers.
-    ;(window as any).__boardStage = () => ({ stage: stageNode(), root: root.value, width: width.value, height: height.value, selection: [...liveSelection.value], id: stageRefName, delaysSteps: () => true })
+    // A group lists its members with the row a child's `parentId` uses for it (PRD AC-16:
+    // a click inside a group picks the group, and the members are what it stands for).
+    ;(window as any).__boardStage = () => ({ stage: stageNode(), root: root.value, width: width.value, height: height.value, selection: [...liveSelection.value], id: stageRefName, delaysSteps: () => true, groupMembers: groupMembersOf })
   }
 })
 

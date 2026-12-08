@@ -258,6 +258,28 @@ export function toWireOps(
       continue
     }
     const serverId = serverIdOf(op.localId)
+    if (op.type === 'restore') {
+      // The step's objects are new rows. Its next op names one of them by the entry's id
+      // (`restoreLocalId`), so the client id the insert carries is planned for it as well.
+      const entries = op.payload.entries as { localId?: string; node: Record<string, unknown> }[] | undefined ?? []
+      // The object an undo brings back has no id of its own: it is planned like an insert.
+      const planned = plannedNodeIds?.(op) ?? newClientNodeId()
+      const restored: LocalOp = {
+        ...op,
+        payload: {
+          ...op.payload,
+          entries: entries.map((entry) => {
+            const node = { ...entry.node }
+            // Every restored object is a new row: the id it had (a removed row, or the
+            // client id of an earlier insert) is never forwarded as the row's id.
+            if (planned != null) node.id = planned
+            return { ...entry, node, localId: entry.localId ?? op.localId }
+          }),
+        },
+      }
+      for (const wireOp of restoreWireOps(restored, serverIdOf)) wire.push(wireOp)
+      continue
+    }
     // A remove may name the rows of its objects directly (the objects are gone from the
     // canvas); it needs no row for a local id of its own.
     if (serverId == null && op.type !== 'group' && op.type !== 'ungroup' && op.type !== 'remove') continue
@@ -287,7 +309,11 @@ export function toWireOps(
       // but the prior of the op keeps the client id of the group row.
       const groupTempId = Number((op.payload.node as Record<string, unknown> | undefined)?.id
         ?? (op.prior as { tempId?: unknown } | undefined)?.tempId)
-      const parentId = groupId ?? (Number.isFinite(groupTempId) && groupTempId < 0 ? groupTempId : null)
+      // The row an undone ungroup names may still be on its way to the server: the id the
+      // insert in front of this op carries (a row that is gone is no row of this batch).
+      const plannedParent = Number.isFinite(groupTempId) && groupTempId < 0 ? groupTempId
+        : plannedNodeIds && op.payload.node ? Number(plannedNodeIds(op)) : NaN
+      const parentId = groupId ?? (plannedParent < 0 ? plannedParent : groupTempId < 0 ? groupTempId : null)
       const memberIds = op.payload.memberIds as string[] | undefined ?? []
       const members = memberIds
         .map((localId) => serverIdOf(localId))
@@ -301,13 +327,12 @@ export function toWireOps(
         .map((localId) => serverIdOf(localId))
         .filter((id): id is number => id != null)
       if (!members.length) continue
-      wire.push({ opId: op.opId, type: 'ungroup', payload: { parentId: null, memberIds: members } })
-      continue
-    }
-    if (op.type === 'restore') {
-      // One `insert` per object: the server answers each with the row it created, and the
-      // answers carry the negative id that pairs the row with the client object again.
-      for (const wireOp of restoreWireOps(op, serverIdOf)) wire.push(wireOp)
+      // The server removes the row of the group with the ungroup (PRD AC-16), so the op names
+      // it: by the row when the group is stored, otherwise by the client id its insert sent.
+      const groupRow = serverIdOf(String(op.prior?.groupId ?? op.localId)) ?? (serverId ?? null)
+      const payload: Record<string, unknown> = { parentId: null, memberIds: members }
+      if (groupRow != null) payload.groupId = groupRow
+      wire.push({ opId: op.opId, type: 'ungroup', payload })
       continue
     }
     wire.push({ opId: op.opId, type: op.type, nodeId: serverId ?? undefined, payload: op.payload })

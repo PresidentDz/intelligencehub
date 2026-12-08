@@ -755,10 +755,29 @@ export const useBoardStore = defineStore('board', () => {
     if (!batch.length) return
     const planned = new Map<LocalOp, number | string | null>()
     for (const op of batch) {
-      if (op.type !== 'insert') continue
+      // An object an undo / redo brings back (`restore`) is a new row as well.
+      if (op.type !== 'insert' && op.type !== 'restore') continue
+      if (op.type === 'restore') {
+        planned.set(op, newClientNodeId())
+        continue
+      }
       const node = op.payload.node as Record<string, unknown> | undefined
       if (!node) continue
       const carried = Number(node.id)
+      // A group made on the canvas (or brought back by an undo) names its members by the
+      // client id of its insert (`clientId`); the insert sends that id.
+      const declared = Number((node as { clientId?: unknown }).clientId)
+      if (declared < 0) {
+        node.id = declared
+        for (const other of batch) {
+          if (other === op) continue
+          if (other.payload.parentId === carried) other.payload.parentId = declared
+          const link = other.payload.node as Record<string, unknown> | undefined
+          if (link && Number(link.id) === carried) link.id = declared
+        }
+        planned.set(op, declared)
+        continue
+      }
       if (carried < 0) node.id = newClientNodeId()
       planned.set(op, Number(node.id))
     }
@@ -1056,7 +1075,10 @@ export const useBoardStore = defineStore('board', () => {
         type: 'ungroup' as const,
         localId: group.localId,
         payload: { memberIds: members, parentId },
-        prior: { rows, copy: key, members, restorable: stored },
+        // `groupId` names the group row for the ungroup itself (the server removes it) and
+        // for its undo; the copy is keyed by that row, which replaces the local id on a
+        // reload (`localIdOfRow`).
+        prior: { rows, copy: key, members, restorable: stored, groupId: group.localId },
         step: step.step,
       }
       step.forward.push(op)
@@ -1250,21 +1272,32 @@ export const useBoardStore = defineStore('board', () => {
       const copy = copies[key]
       if (!copy) return []
       if (kind === 'ungroup') {
-        // A group made on the canvas still on its way to the server never had a row: its
-        // undo inserts it. A stored group kept its row (the ungroup only detached the
-        // members), so its undo attaches them again and inserts nothing (AC-16).
-        if (op.prior?.restorable) {
-          // The row the ungroup kept is drawn again by the answer (see
-          // `drawBackDetachedGroup`); the group names it when the step runs on its own.
-          return [{
-            opId: op.opId,
-            type: 'group',
-            localId: op.localId,
-            payload: { memberIds: [...(op.payload.memberIds as string[] | undefined ?? [])] },
-            prior: op.prior,
-          }]
+        // The ungroup removed the row of the group (AC-16): its undo inserts the group again
+        // under a fresh row, then attaches the members to that row. A group still on its way
+        // never had a row, so it is inserted too.
+        const back = cloneNode(copy, op.localId)
+        back.serverId = null
+        delete (back as unknown as Record<string, unknown>).id
+        // The group brings its members' links back by id, as when it was made on the canvas
+        // (`groupNodes`): they name the new row through the client id of this insert.
+        const parentId = newClientNodeId()
+        const target = insertOp(back)
+        ;(target.payload.node as Record<string, unknown>).clientId = parentId
+        const ops: LocalOp[] = [target]
+        const group = {
+          opId: `${op.opId}-attach`,
+          type: 'group' as const,
+          localId: op.localId,
+          payload: {
+            memberIds: [...(op.payload.memberIds as string[] | undefined ?? [])],
+            parentId,
+            node: { id: parentId },
+          },
+          prior: op.prior,
+          step: op.step,
         }
-        return [insertOp(copy)]
+        ops.push(group)
+        return ops
       }
       // A removed group comes back with its members attached; a plain object alone.
       const groupMembers = op.prior?.copies as string[] | undefined ?? []
@@ -1400,15 +1433,23 @@ export const useBoardStore = defineStore('board', () => {
         const memberIds = op.payload.memberIds as string[] ?? []
         let group = doc.nodes.get(op.localId)
         if (!group) {
-          // The undo of an ungroup: the group is back, at the row the ungroup kept, and
-          // its members link to that row again (AC-16).
+          // The undo of an ungroup: the step's insert brought the group back (it may still
+          // be on its way, named by the client id of the insert), and its members link to
+          // it again (AC-16).
           const copy = doc.restoreCopies.get(op.localId) ?? copies[op.localId]
           const row = Number((op.prior as { rows?: number[] } | undefined)?.rows?.[0])
-          if (copy && copy.type === 'group' && Number.isFinite(row) && row > 0) {
+          if (copy && copy.type === 'group') {
             group = cloneNode(copy, op.localId)
-            group.serverId = row
+            group.serverId = copy.serverId ?? (Number.isFinite(row) && row > 0 ? row : null)
+            group.tempId = copy.tempId
             doc.nodes.set(op.localId, group)
           }
+        } else if (op.payload.parentId != null) {
+          // The group is drawn already (`predict` drew it before the batch was sent): it is
+          // the row of the insert in front of this op, not the row the ungroup removed.
+          const parent = Number(op.payload.parentId)
+          if (parent > 0) group.serverId = parent
+          else group.tempId = parent
         }
         const parentId = group?.serverId ?? Number(op.payload.parentId)
           ?? (group?.tempId != null ? -group.tempId : null)
