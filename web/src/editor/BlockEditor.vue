@@ -286,6 +286,69 @@ const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
 const editorRoot = ref<HTMLElement>()
 const imageAction = ref<{ anchor: TextAnchor; top: number; left: number } | null>(null)
 const editorRevision = ref(0)
+let selectionCommentFrame = 0
+let pendingSelectionCommentId: number | null = null
+let lastSelectionCommentId: number | null = null
+
+function cancelPendingSelectionComment(): void {
+  if (selectionCommentFrame) cancelAnimationFrame(selectionCommentFrame)
+  selectionCommentFrame = 0
+  pendingSelectionCommentId = null
+}
+
+/** The most specific comment decoration under a collapsed editing caret. */
+function commentIdAtSelection(current: Editor): number | null {
+  const selection = current.state.selection
+  if (!selection.empty) return null
+  const decorations = commentAnchorsKey.getState(current.state)
+  if (!decorations) return null
+  const from = Math.min(selection.from, current.state.doc.content.size - 1)
+  const to = Math.min(current.state.doc.content.size, from + 1)
+  let result: number | null = null
+  let resultLength = Number.POSITIVE_INFINITY
+  for (const decoration of decorations.find(from, to)) {
+    if (decoration.from > selection.from || decoration.to <= selection.from) continue
+    const id = Number(decoration.spec.commentId)
+    if (!Number.isFinite(id)) continue
+    const length = decoration.to - decoration.from
+    if (length < resultLength) {
+      result = id
+      resultLength = length
+    }
+  }
+  return result
+}
+
+/**
+ * Opening from a caret waits one frame so a mouse click can claim the same comment
+ * without emitting twice. Keyboard and programmatic caret moves still open it.
+ */
+function scheduleSelectionCommentNotice(): void {
+  const current = editor.value
+  if (!current) return
+  if (!current.isFocused) {
+    cancelPendingSelectionComment()
+    lastSelectionCommentId = null
+    return
+  }
+  const commentId = commentIdAtSelection(current)
+  if (commentId === lastSelectionCommentId) return
+  if (commentId != null && pendingSelectionCommentId === commentId) return
+  cancelPendingSelectionComment()
+  if (commentId == null) {
+    lastSelectionCommentId = null
+    return
+  }
+  pendingSelectionCommentId = commentId
+  selectionCommentFrame = requestAnimationFrame(() => {
+    selectionCommentFrame = 0
+    pendingSelectionCommentId = null
+    const latest = editor.value
+    if (!latest || lastSelectionCommentId === commentId || commentIdAtSelection(latest) !== commentId) return
+    lastSelectionCommentId = commentId
+    emit('commentClick', commentId)
+  })
+}
 
 function resolveAnchor(doc: Parameters<typeof DecorationSet.create>[0], anchor: TextAnchor): TextAnchor | null {
   if (anchor.start >= 1 && anchor.end > anchor.start && anchor.end <= doc.content.size &&
@@ -384,13 +447,13 @@ const CommentAnchors = Extension.create({
                 return range ? [Decoration.node(range.start, range.end, {
                   class: `comment-image-anchor${anchor.active ? ' comment-image-anchor-active' : ''}`,
                   'data-comment-id': String(anchor.id),
-                })] : []
+                }, { commentId: anchor.id })] : []
               }
               const range = resolveAnchor(transaction.doc, anchor)
               return range ? [Decoration.inline(range.start, range.end, {
                 class: `comment-anchor${anchor.active ? ' comment-anchor-active' : ''}`,
                 'data-comment-id': String(anchor.id),
-              })] : []
+              }, { commentId: anchor.id })] : []
             })
             return DecorationSet.create(transaction.doc, ranges)
           }
@@ -2187,8 +2250,12 @@ const editor = useEditor({
       const marker = target.closest<HTMLElement>('[data-comment-id]')
       if (marker) {
         imageAction.value = null
+        cancelPendingSelectionComment()
         const commentId = Number(marker.dataset.commentId)
-        if (Number.isFinite(commentId)) emit('commentClick', commentId)
+        if (Number.isFinite(commentId)) {
+          lastSelectionCommentId = commentId
+          emit('commentClick', commentId)
+        }
         return false
       }
       const image = target.closest('img')
@@ -2224,14 +2291,18 @@ const editor = useEditor({
   onSelectionUpdate: ({ editor: current }) => {
     editorRevision.value++
     rememberTextSelection(current)
+    scheduleSelectionCommentNotice()
     scheduleRefreshTableCellInsertTarget()
     emitCursor()
   },
   onFocus: () => {
+    scheduleSelectionCommentNotice()
     scheduleRefreshTableCellInsertTarget()
     emitCursor()
   },
   onBlur: () => {
+    cancelPendingSelectionComment()
+    lastSelectionCommentId = null
     if (!insertMenuOpen.value) tableCellInsertTarget.value = null
     emit('cursor', null)
   },
@@ -2613,7 +2684,9 @@ watch(bodyEditable, (value) => {
   else emitCursor()
 })
 watch(() => props.commentAnchors, (anchors) => {
-  if (editor.value) editor.value.view.dispatch(editor.value.state.tr.setMeta(commentAnchorsKey, anchors ?? []))
+  if (!editor.value) return
+  editor.value.view.dispatch(editor.value.state.tr.setMeta(commentAnchorsKey, anchors ?? []))
+  scheduleSelectionCommentNotice()
 }, { deep: true })
 
 // Content is replaced from outside only when another version is loaded (restore, reload, live sync).
@@ -2648,6 +2721,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onViewportChange)
   tableControlScope?.removeEventListener('pointermove', onTableControlScopePointerMove)
   tableControlScope?.removeEventListener('pointerleave', onTableControlScopePointerLeave)
+  cancelPendingSelectionComment()
   clearTimeout(collabSendTimer)
   clearTimeout(collabSnapshotTimer)
   mentionObserver?.disconnect()
