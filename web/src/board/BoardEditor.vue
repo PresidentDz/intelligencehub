@@ -170,6 +170,8 @@ function setSelection(next: string[]) {
 
 /** Opens the comment panel for the whole board (PRD F-20). */
 const commentsOpen = ref(false)
+/** Whether the editor was opened from a whole-board comment of the page (see below). */
+let openCommentsOnEnter = false
 
 /** Leaves text editing before a command that needs the canvas to have the keyboard. */
 function closeText() {
@@ -765,6 +767,9 @@ function stopBehind(event: KeyboardEvent): void {
 }
 
 onMounted(() => {
+  // A whole-board comment of the page panel opens the board with its comments showing
+  // (PRD AC-26: the card locates the board).
+  if (openCommentsOnEnter) commentsOpen.value = true
   bs.openBoard(props.boardId)
   syncHistoryButtons()
   void bs.loadBoard(props.boardId).then(syncHistoryButtons)
@@ -829,7 +834,12 @@ onBeforeUnmount(() => {
   void bs.flushNow(props.boardId)
 })
 
-defineExpose({ focusContainer, captureStageDataURL, limitMessageOf })
+/** Opens the comment panel of this board (the page's whole-board comment card asks for it). */
+function openComments(): void {
+  commentsOpen.value = true
+}
+
+defineExpose({ focusContainer, captureStageDataURL, limitMessageOf, openComments })
 
 /**
  * Focus a container element, e.g. after a dialog in the B part closes. Kept here because

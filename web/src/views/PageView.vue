@@ -1668,6 +1668,9 @@ function onCommentClick(commentId: number) {
   selectionAnchor.value = null
   selectionTop.value = null
   panel.value = 'comments'
+  // A whole-board comment has no text range: its card opens the board (PRD AC-26).
+  const boardId = boardIdOfCard(commentId)
+  if (boardId != null) openBoardComments(boardId)
 }
 
 function onCommentCardActivate(commentId: number, highlight = true) {
@@ -1678,6 +1681,12 @@ function onCommentCardActivate(commentId: number, highlight = true) {
   }
   const comment = comments.value.find((item) => item.id === commentId)
   if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
+  // A whole-board comment has no text range to highlight: its card opens the board (AC-26).
+  const boardId = boardIdOfCard(commentId)
+  if (boardId != null) {
+    openBoardComments(boardId)
+    return
+  }
   activeComment.value = {
     id: commentId,
     request: ++commentFocusRequest,
@@ -1949,6 +1958,19 @@ function insertOpenBoardImage(image: { url: string; width: number; height: numbe
 }
 
 /** A board comment was posted / edited / deleted in the editor; the page's list follows (F-20). */
+const boardEditorRef = ref<{ openComments?: () => void } | null>(null)
+
+/** A whole-board comment of the page panel: open the board with its comments showing (AC-26). */
+function openBoardComments(boardId: number): void {
+  openBoardId.value = boardId
+  void nextTick(() => boardEditorRef.value?.openComments?.())
+}
+
+function boardIdOfCard(commentId: number): number | null {
+  const comment = comments.value.find((item) => item.id === commentId)
+  return comment ? boardIdOfComment(comment) : null
+}
+
 async function onBoardCommentsChanged(): Promise<void> {
   const id = pageId.value
   if (id == null) return
@@ -3292,7 +3314,7 @@ onBeforeRouteLeave(async () => {
     <ImportDialog v-if="importOpen" :space-key="page.spacePublicId" :parent="{ id: page.id, title }" @close="importOpen = false" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
          does not re-render the document editor. -->
-    <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"
+    <BoardEditor v-if="openBoardId != null" ref="boardEditorRef" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"
                  @exit="closeBoard" :insert-image="insertOpenBoardImage"
                  @comments-changed="onBoardCommentsChanged" />
   </div>
