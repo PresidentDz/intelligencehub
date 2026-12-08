@@ -2,9 +2,17 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
-import type { Selection } from '@tiptap/pm/state'
+import type { Selection, Transaction } from '@tiptap/pm/state'
 import { Step } from '@tiptap/pm/transform'
-import { addColumnBefore, addRowBefore, CellSelection } from '@tiptap/pm/tables'
+import {
+  addColumnBefore,
+  addRowBefore,
+  CellSelection,
+  deleteColumn as deleteTableColumns,
+  deleteRow as deleteTableRows,
+  selectedRect,
+  TableMap,
+} from '@tiptap/pm/tables'
 import type { Node as PMNode } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { collab, getVersion, receiveTransaction, sendableSteps } from 'prosemirror-collab'
@@ -774,12 +782,13 @@ interface BlockInsertTarget {
   safeBottom: number
   safeLeft: number
   safeRight: number
-  /** Row of the hovered table cell, so its row-insert dot can yield to the block button. */
+  /** Row whose insert dot is covered by a first-column block button. */
   cellRow: number | null
 }
 
 const insertCommands = blockCommands(chooseImage, insertBoard)
 const insertTarget = ref<BlockInsertTarget | null>(null)
+const tableCellInsertTarget = shallowRef<BlockInsertTarget | null>(null)
 const insertMenuOpen = ref(false)
 const insertMenuPanel = ref<HTMLElement>()
 const insertMenuRef = ref<InstanceType<typeof SlashMenu>>()
@@ -886,20 +895,18 @@ function updateInsertTarget(event: PointerEvent): void {
   }
   const hit = current.view.posAtCoords({ left: event.clientX, top: event.clientY })
   if (hit == null) return
-  const cellDom = target.closest('td, th')
-  let block = insertBlockAt(current.state.doc, hit.pos)
-  if (cellDom && (!block || block.cellStart == null)) {
-    // Empty cells resolve to the table node above, not to the cell's empty paragraph.
-    // Re-resolve from the cell so the menu inserts inside this cell.
-    try {
-      const cellBlock = insertBlockAt(current.state.doc, current.view.posAtDOM(cellDom, 0))
-      if (cellBlock) block = cellBlock
-    } catch {
-      // The table may change underneath the pointer; keep the coordinate-based target.
-    }
+  // Inside a table, the insert button follows the caret rather than the pointer. See
+  // refreshTableCellInsertTarget(); keeping a hover target here would cover the cell.
+  if (target.closest('td, th')) {
+    insertTarget.value = null
+    return
   }
-  if (!block) return
-  const { start, node, cellStart } = block
+  const block = insertBlockAt(current.state.doc, hit.pos)
+  if (!block || block.cellStart != null) {
+    insertTarget.value = null
+    return
+  }
+  const { start, node } = block
   const dom = current.view.nodeDOM(start)
   if (!(dom instanceof HTMLElement)) return
   const rootRect = root.getBoundingClientRect()
@@ -909,53 +916,223 @@ function updateInsertTarget(event: PointerEvent): void {
   // Normal blocks get their gutter from the article's horizontal padding; keeping the
   // button there leaves the text column completely free for selection and editing.
   const leftGutter = docRect ? Math.max(0, rootRect.left - docRect.left) : 0
-  const resolvedCell = cellStart == null
-    ? null
-    : cellDom ?? current.view.nodeDOM(cellStart)
-  const anchorRect = resolvedCell instanceof HTMLElement ? resolvedCell.getBoundingClientRect() : rect
   const line = current.view.coordsAtPos(start + 1)
   const lineTop = line.top - rootRect.top
   const lineHeight = Math.max(INSERT_BUTTON_SIZE, line.bottom - line.top)
-  let insertLeft =
-    anchorRect.left - rootRect.left - INSERT_BUTTON_SIZE - (cellStart == null ? INSERT_BUTTON_GAP : 2)
-  let cellRow: number | null = null
-  if (cellStart != null && resolvedCell instanceof HTMLElement) {
-    const table = resolvedCell.closest('table')
-    const frame = table?.closest<HTMLElement>('.tableWrapper') ?? table
-    if (frame) {
-      // Keep the button in the table's left gutter, aligned with the hovered cell's row,
-      // so it never covers cell content. That row's insert dot is hidden below.
-      const frameRect = frame.getBoundingClientRect()
-      insertLeft = frameRect.left - rootRect.left - INSERT_BUTTON_SIZE - INSERT_BUTTON_GAP
-      const row = resolvedCell.closest('tr')
-      if (table && row) cellRow = Array.from(table.rows).indexOf(row)
-    }
+  let insertLeft = rect.left - rootRect.left - INSERT_BUTTON_SIZE - INSERT_BUTTON_GAP
+  const foldToggle = dom.querySelector<HTMLElement>(':scope > .fold-toggle')
+  const foldRect = foldToggle?.getBoundingClientRect()
+  if (foldRect && foldRect.width > 0) {
+    // The fold triangle owns the first 18px of the heading gutter. Place the
+    // insert button completely before it instead of stacking two hit targets.
+    insertLeft = Math.min(
+      insertLeft,
+      foldRect.left - rootRect.left - INSERT_BUTTON_GAP - INSERT_BUTTON_SIZE,
+    )
   }
-  const buttonLeft = docRect ? Math.max(insertLeft, -leftGutter) : insertLeft
+  const buttonLeft = !foldRect && docRect ? Math.max(insertLeft, -leftGutter) : insertLeft
   insertTarget.value = {
     top: Math.max(0, lineTop + (lineHeight - INSERT_BUTTON_SIZE) / 2),
     left: buttonLeft,
     menuTop: Math.max(0, line.bottom - rootRect.top + 4),
-    menuLeft: cellStart == null
-      ? Math.max(0, Math.min(rect.left - rootRect.left, rootRect.width - INSERT_MENU_WIDTH - 8))
-      : Math.max(
-        0,
-        Math.min(
-          buttonLeft + INSERT_BUTTON_SIZE + 6,
-          rootRect.width - INSERT_MENU_WIDTH - 8,
-        ),
-      ),
+    menuLeft: Math.max(0, Math.min(rect.left - rootRect.left, rootRect.width - INSERT_MENU_WIDTH - 8)),
     start,
     end: start + node.nodeSize,
     empty: node.content.size === 0,
     safeTop: line.top - 12,
     safeBottom: line.bottom + 12,
-    safeLeft: cellStart == null ? anchorRect.left - 56 : rootRect.left + buttonLeft - 12,
-    safeRight: cellStart == null
-      ? anchorRect.left + 4
-      : rootRect.left + buttonLeft + INSERT_BUTTON_SIZE + 12,
+    safeLeft: rect.left - 56,
+    safeRight: rect.left + 4,
+    cellRow: null,
+  }
+}
+
+interface SelectedTableCell {
+  pos: number
+  dom: HTMLTableCellElement
+  previous: HTMLTableCellElement | null
+  row: number | null
+}
+
+/** Resolves the caret's table cell to both its document position and rendered DOM. */
+function selectedTableCell(current: Editor): SelectedTableCell | null {
+  const selection = current.state.selection
+  let pos: number
+  let node: PMNode | null
+  if (selection instanceof CellSelection) {
+    pos = selection.$headCell.pos
+    node = selection.$headCell.nodeAfter
+  } else {
+    const head = selection.$head
+    let cellDepth = 0
+    for (let depth = head.depth; depth > 0; depth--) {
+      const role = (head.node(depth).type.spec as { tableRole?: string }).tableRole
+      if (role === 'cell' || role === 'header_cell') {
+        cellDepth = depth
+        break
+      }
+    }
+    if (!cellDepth) return null
+    pos = head.before(cellDepth)
+    node = head.node(cellDepth)
+  }
+  if (!node) return null
+  const dom = current.view.nodeDOM(pos)
+  if (!(dom instanceof HTMLTableCellElement)) return null
+
+  let previous: HTMLTableCellElement | null = null
+  let row: number | null = null
+  try {
+    const $cell = current.state.doc.resolve(pos)
+    const table = $cell.node(-1)
+    if ((table.type.spec as { tableRole?: string }).tableRole === 'table') {
+      const tableStart = $cell.start(-1)
+      const map = TableMap.get(table)
+      const rect = map.findCell(pos - tableStart)
+      row = rect.top
+      if (rect.left > 0) {
+        const previousPos = tableStart + map.map[rect.top * map.width + rect.left - 1]
+        const previousDom = current.view.nodeDOM(previousPos)
+        if (previousDom instanceof HTMLTableCellElement) previous = previousDom
+      }
+    }
+  } catch {
+    // A table can be replaced between the selection update and this measurement.
+  }
+  if (!previous && dom.previousElementSibling instanceof HTMLTableCellElement) {
+    previous = dom.previousElementSibling
+  }
+  if (row == null) {
+    const table = dom.closest('table')
+    if (table) row = Array.from(table.rows).findIndex((candidate) => candidate.contains(dom))
+  }
+  return { pos, dom, previous, row }
+}
+
+let tableCellInsertFrame = 0
+const TABLE_CELL_INSERT_GAP = 4
+
+/**
+ * Places the insert button against the caret's cell. When there is a cell to its left,
+ * the button lives in that previous cell's right edge, so the editing cell stays clear.
+ */
+function refreshTableCellInsertTarget(): void {
+  const current = editor.value
+  const root = editorRoot.value
+  if (insertMenuOpen.value) return
+  if (!bodyEditable.value || !current || !root || !current.view.hasFocus()) {
+    tableCellInsertTarget.value = null
+    return
+  }
+  const cell = selectedTableCell(current)
+  if (!cell) {
+    tableCellInsertTarget.value = null
+    return
+  }
+  const selection = current.state.selection
+  const block = insertBlockAt(
+    current.state.doc,
+    selection instanceof CellSelection ? cell.pos + 1 : selection.head,
+  ) ?? insertBlockAt(current.state.doc, cell.pos + 1)
+  if (!block || block.cellStart == null) {
+    tableCellInsertTarget.value = null
+    return
+  }
+
+  const rootRect = root.getBoundingClientRect()
+  const cellRect = cell.dom.getBoundingClientRect()
+  const wrapper = cell.dom.closest<HTMLElement>('.tableWrapper')
+  const wrapperRect = wrapper?.getBoundingClientRect()
+  if (
+    cellRect.width <= 0 ||
+    cellRect.height <= 0 ||
+    (wrapperRect != null && (
+      cellRect.bottom <= wrapperRect.top ||
+      cellRect.top >= wrapperRect.bottom ||
+      cellRect.right <= wrapperRect.left ||
+      cellRect.left >= wrapperRect.right
+    ))
+  ) {
+    tableCellInsertTarget.value = null
+    return
+  }
+
+  let left =
+    cellRect.left - rootRect.left - INSERT_BUTTON_SIZE - TABLE_CELL_INSERT_GAP
+  let cellRow: number | null = null
+  if (cell.previous) {
+    const previousRect = cell.previous.getBoundingClientRect()
+    const minLeft = previousRect.left - rootRect.left + 1
+    const maxLeft = previousRect.right - rootRect.left - INSERT_BUTTON_SIZE - 1
+    left = Math.max(minLeft, Math.min(left, Math.max(minLeft, maxLeft)))
+  } else {
+    const table = cell.dom.closest<HTMLTableElement>('table')
+    const frame = table?.closest<HTMLElement>('.tableWrapper') ?? table
+    const frameRect = frame?.getBoundingClientRect()
+    if (frameRect) {
+      const dotLeft =
+        frameRect.left - rootRect.left - TABLE_INSERT_DOT_OFFSET - TABLE_INSERT_DOT_SIZE / 2
+      left = dotLeft - TABLE_CELL_INSERT_GAP - INSERT_BUTTON_SIZE
+      const dotRight = dotLeft + TABLE_INSERT_DOT_SIZE
+      if (cell.row != null && left < dotRight && left + INSERT_BUTTON_SIZE > dotLeft) {
+        cellRow = cell.row
+      }
+    }
+  }
+
+  const caretPos = selection instanceof CellSelection ? block.start + 1 : selection.head
+  let lineTop = cellRect.top
+  let lineBottom = cellRect.top + INSERT_BUTTON_SIZE
+  try {
+    const line = current.view.coordsAtPos(caretPos)
+    lineTop = line.top
+    lineBottom = line.bottom
+  } catch {
+    // Keep the cell-based fallback while the view is between renders.
+  }
+  const lineHeight = Math.max(INSERT_BUTTON_SIZE, lineBottom - lineTop)
+  const minTop = cellRect.top - rootRect.top + 1
+  const maxTop = cellRect.bottom - rootRect.top - INSERT_BUTTON_SIZE - 1
+  const top = Math.max(
+    minTop,
+    Math.min(
+      lineTop - rootRect.top + (lineHeight - INSERT_BUTTON_SIZE) / 2,
+      Math.max(minTop, maxTop),
+    ),
+  )
+  const safeTop = rootRect.top + top
+  const safeLeft = rootRect.left + left
+  tableCellInsertTarget.value = {
+    top,
+    left,
+    menuTop: Math.min(rootRect.height - 8, top + INSERT_BUTTON_SIZE + 4),
+    menuLeft: Math.max(0, Math.min(
+      left + INSERT_BUTTON_SIZE + 6,
+      rootRect.width - INSERT_MENU_WIDTH - 8,
+    )),
+    start: block.start,
+    end: block.start + block.node.nodeSize,
+    empty: block.node.content.size === 0,
+    safeTop: safeTop - 12,
+    safeBottom: safeTop + INSERT_BUTTON_SIZE + 12,
+    safeLeft: safeLeft - 12,
+    safeRight: safeLeft + INSERT_BUTTON_SIZE + 12,
     cellRow,
   }
+}
+
+function scheduleRefreshTableCellInsertTarget(): void {
+  if (tableCellInsertFrame) return
+  tableCellInsertFrame = requestAnimationFrame(() => {
+    tableCellInsertFrame = 0
+    refreshTableCellInsertTarget()
+  })
+}
+
+function openTableCellInsertMenu(): void {
+  if (!tableCellInsertTarget.value) return
+  insertTarget.value = tableCellInsertTarget.value
+  openInsertMenu()
 }
 
 function cancelHideInsertTarget(): void {
@@ -1014,9 +1191,9 @@ interface TableInsertRailTrack {
 }
 
 const tableInsertHandles = shallowRef<TableInsertHandle[]>([])
-/** The block insert button occupies the same gutter as the hovered row's insert dot. */
+/** A first-column block button occupies the gutter where that row's insert dot lives. */
 const visibleTableInsertHandles = computed(() => {
-  const row = insertTarget.value?.cellRow
+  const row = tableCellInsertTarget.value?.cellRow
   return row == null
     ? tableInsertHandles.value
     : tableInsertHandles.value.filter((handle) => handle.kind !== 'row' || handle.index !== row)
@@ -1475,6 +1652,7 @@ function onViewportChange(): void {
   // pointerleave. Keep the currently visible gutter controls alive while the user scrolls.
   if (tableInsertTable) cancelHideTableInsertHandles()
   scheduleRefreshTableInsertHandles()
+  scheduleRefreshTableCellInsertTarget()
 }
 
 let tableControlScope: HTMLElement | null = null
@@ -1502,6 +1680,8 @@ function openInsertMenu(): void {
 function closeInsertMenu(): void {
   insertMenuOpen.value = false
   insertTarget.value = null
+  if (!editor.value?.view.hasFocus()) tableCellInsertTarget.value = null
+  scheduleRefreshTableCellInsertTarget()
 }
 
 function chooseInsertCommand(item: BlockCommand): void {
@@ -1964,6 +2144,7 @@ const editor = useEditor({
   onUpdate: ({ editor }) => {
     editorRevision.value++
     scheduleTableStickyOffsets()
+    scheduleRefreshTableCellInsertTarget()
     emit('update', editor.getHTML())
     markMyMentions()
     emitCursor()
@@ -1971,10 +2152,17 @@ const editor = useEditor({
   onSelectionUpdate: ({ editor: current }) => {
     editorRevision.value++
     rememberTextSelection(current)
+    scheduleRefreshTableCellInsertTarget()
     emitCursor()
   },
-  onFocus: () => emitCursor(),
-  onBlur: () => emit('cursor', null),
+  onFocus: () => {
+    scheduleRefreshTableCellInsertTarget()
+    emitCursor()
+  },
+  onBlur: () => {
+    if (!insertMenuOpen.value) tableCellInsertTarget.value = null
+    emit('cursor', null)
+  },
   onCreate: ({ editor }) => {
     editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? []))
     markMyMentions()
@@ -2231,6 +2419,7 @@ function tableVirtualElement() {
 watch(bodyEditable, (value) => {
   // A board that is open keeps the document read-only until it is closed.
   setBodyEditable(value && openBoardId.value == null)
+  scheduleRefreshTableCellInsertTarget()
   if (!value) emit('cursor', null)
   else emitCursor()
 })
@@ -2248,6 +2437,7 @@ watch(() => props.content, (html) => {
       editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
       markMyMentions()
       scheduleTableStickyOffsets()
+      scheduleRefreshTableCellInsertTarget()
     } finally {
       queueMicrotask(() => { suppressCursor = false })
     }
@@ -2260,6 +2450,7 @@ onBeforeUnmount(() => {
   clearTimeout(tableHandleHideTimer)
   if (tableHandleFrame) cancelAnimationFrame(tableHandleFrame)
   if (stickyOffsetFrame) cancelAnimationFrame(stickyOffsetFrame)
+  if (tableCellInsertFrame) cancelAnimationFrame(tableCellInsertFrame)
   window.removeEventListener('pointermove', onWindowPointerMove, true)
   window.removeEventListener('pointerdown', onInsertMenuOutsidePointer, true)
   window.removeEventListener('keydown', onInsertMenuEscape, true)
@@ -2291,6 +2482,7 @@ onMounted(() => {
   window.addEventListener('scroll', onViewportChange, true)
   window.addEventListener('resize', onViewportChange)
   scheduleTableStickyOffsets()
+  scheduleRefreshTableCellInsertTarget()
 })
 
 function setLink() {
@@ -2306,12 +2498,64 @@ function focusEnd() {
   editor.value?.commands.focus('end')
 }
 
+function focusStart() {
+  editor.value?.commands.focus('start')
+}
+
 function setCellBg(color: string | null) {
   editor.value?.chain().focus().setCellAttribute('backgroundColor', color).run()
 }
 
 function setCellAlign(align: string) {
   editor.value?.chain().focus().setCellAttribute('textAlign', align).run()
+}
+
+function deleteTableRowKeepingPosition() {
+  const current = editor.value
+  if (!current) return
+  const rect = selectedRect(current.state)
+  if (rect.top === 0 && rect.bottom === rect.map.height) {
+    current.chain().focus().deleteTable().run()
+    return
+  }
+  let transaction: Transaction | null = null
+  deleteTableRows(current.state, (next) => {
+    const table = next.doc.nodeAt(rect.tableStart - 1)
+    if (!table) return
+    const map = TableMap.get(table)
+    const row = Math.max(0, Math.min(rect.top, map.height - 1))
+    const column = Math.max(0, Math.min(rect.left, map.width - 1))
+    const cellPos = rect.tableStart + map.positionAt(row, column, table)
+    next.setSelection(TextSelection.near(next.doc.resolve(cellPos + 2), 1))
+    transaction = next
+  })
+  if (!transaction) return
+  current.view.dispatch(transaction)
+  current.view.focus()
+}
+
+function deleteTableColumnKeepingPosition() {
+  const current = editor.value
+  if (!current) return
+  const rect = selectedRect(current.state)
+  if (rect.left === 0 && rect.right === rect.map.width) {
+    current.chain().focus().deleteTable().run()
+    return
+  }
+  let transaction: Transaction | null = null
+  deleteTableColumns(current.state, (next) => {
+    const table = next.doc.nodeAt(rect.tableStart - 1)
+    if (!table) return
+    const map = TableMap.get(table)
+    const row = Math.max(0, Math.min(rect.top, map.height - 1))
+    const column = Math.max(0, Math.min(rect.left, map.width - 1))
+    const cellPos = rect.tableStart + map.positionAt(row, column, table)
+    next.setSelection(TextSelection.near(next.doc.resolve(cellPos + 2), 1))
+    transaction = next
+  })
+  if (!transaction) return
+  current.view.dispatch(transaction)
+  current.view.focus()
 }
 
 function commentSelection() {
@@ -2419,6 +2663,7 @@ function revealMention(userId: number, occurrence: number): boolean {
 
 defineExpose({
   focusEnd,
+  focusStart,
   focusAnchor,
   anchorTop,
   cursorForAnchor,
@@ -2434,6 +2679,13 @@ defineExpose({
 <template>
   <div ref="editorRoot" class="block-editor"
        @pointermove="onEditorPointerMove" @pointerleave="onEditorPointerLeave">
+    <button v-if="bodyEditable && tableCellInsertTarget" class="block-insert-trigger" type="button"
+            :style="{ top: `${tableCellInsertTarget.top}px`, left: `${tableCellInsertTarget.left}px` }"
+            title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
+            :aria-expanded="insertMenuOpen" @pointerdown.prevent.stop
+            @click.stop="openTableCellInsertMenu">
+      <AppIcon name="plus" :size="15" />
+    </button>
     <button v-if="bodyEditable && insertTarget" class="block-insert-trigger" type="button"
             :style="{ top: `${insertTarget.top}px`, left: `${insertTarget.left}px` }"
             title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
@@ -2512,8 +2764,8 @@ defineExpose({
                 :get-referenced-virtual-element="tableVirtualElement">
       <button @click="editor.chain().focus().addRowAfter().run()">＋行</button>
       <button @click="editor.chain().focus().addColumnAfter().run()">＋列</button>
-      <button @click="editor.chain().focus().deleteRow().run()">－行</button>
-      <button @click="editor.chain().focus().deleteColumn().run()">－列</button>
+      <button @click="deleteTableRowKeepingPosition">－行</button>
+      <button @click="deleteTableColumnKeepingPosition">－列</button>
       <span class="sep"></span>
       <button :class="{ on: tableHeaderState.row }" title="把首行设为表头，再点一次取消"
               @click="toggleTableHeaderRow">表头行</button>

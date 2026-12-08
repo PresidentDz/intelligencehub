@@ -2215,7 +2215,7 @@ function onTitleKey(e: KeyboardEvent) {
   titlePointerDrag = null
   if (e.key === 'Enter') {
     e.preventDefault()
-    editorRef.value?.focusEnd()
+    editorRef.value?.focusStart()
   }
 }
 
