@@ -82,10 +82,43 @@ input:focus, select:focus, textarea:focus {
 
 /* Application shell */
 .sidebar {
-  width: 252px;
+  --sidebar-width: 252px;
+  position: relative;
+  width: var(--sidebar-width);
+  overflow: hidden;
   background: #f7f8fa;
   border-right-color: #e9ebee;
+  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
+.shell.sidebar-collapsed .sidebar { width: 48px; }
+.shell.sidebar-collapsed .sidebar > :not(.sidebar-expand) {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.sidebar > :not(.sidebar-expand) {
+  transition: opacity 0.12s ease;
+}
+.sidebar-brand-row { display: flex; align-items: center; gap: 4px; }
+.sidebar-brand-row .brand { flex: 1; min-width: 0; }
+.sidebar-collapse { flex: none; width: 30px; height: 30px; }
+.sidebar-expand {
+  position: absolute;
+  left: 8px;
+  top: 12px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #646a73;
+}
+.sidebar-expand:hover { background: #eef0f3; color: #1f2329; }
 .sidebar-top { padding: 14px 12px 6px; gap: 2px; }
 .brand.small {
   height: 36px;
@@ -1413,13 +1446,13 @@ input:focus, select:focus, textarea:focus {
 .menu-popover button:hover { background: #f5f6f7; }
 
 @media (max-width: 1000px) {
-  .sidebar { width: 224px; }
+  .sidebar { --sidebar-width: 224px; }
   .home, .space-home, .settings { padding: 36px 32px 72px; }
   .doc { padding-left: 40px; padding-right: 40px; }
 }
 
 @media (max-width: 700px) {
-  .sidebar { width: 204px; }
+  .sidebar { --sidebar-width: 204px; }
   .doc { padding: 34px 24px 120px; }
   .doc-title-input { font-size: 32px; }
   .home, .space-home, .settings { padding: 28px 20px 60px; }
