@@ -38,37 +38,49 @@ const hasText = computed(() => props.nodes.some((node) => node.type === 'text' |
 function emitChange(style: Record<string, unknown>) {
   emit('change', style)
 }
+
+function releaseFocus(event: MouseEvent) {
+  // A focused control keeps the keys for itself (Delete, a letter, Ctrl+A); the canvas
+  // shortcuts need them. The press still reaches the control.
+  const target = event.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT')) {
+    target.blur()
+    // Hand the focus to the canvas so the canvas' own key listener answers first.
+    const canvas = target.closest('.board-editor')?.querySelector<HTMLElement>('.board-editor-canvas')
+    canvas?.focus()
+  }
+}
 </script>
 
 <template>
   <div class="board-style-panel" role="toolbar" aria-label="样式" data-board-style>
-    <label class="board-style-field" data-style-field="fill">
+    <label class="board-style-field" data-style-field="fill" @mousedown="releaseFocus">
       <span>填充</span>
       <input type="color" :value="fill === 'transparent' ? '#ffffff' : fill" data-style="fill"
              :disabled="!!stickyOnly" @input="emitChange({ fill: ($event.target as HTMLInputElement).value })" />
     </label>
-    <label class="board-style-field" data-style-field="stroke">
+    <label class="board-style-field" data-style-field="stroke" @mousedown="releaseFocus">
       <span>描边</span>
       <input type="color" :value="stroke === 'transparent' ? '#ffffff' : stroke" data-style="stroke"
              @input="emitChange({ stroke: ($event.target as HTMLInputElement).value })" />
     </label>
-    <label class="board-style-field" data-style-field="strokeWidth">
+    <label class="board-style-field" data-style-field="strokeWidth" @mousedown="releaseFocus">
       <span>线宽</span>
       <select :value="strokeWidth" data-style="strokeWidth" @change="emitChange({ strokeWidth: Number(($event.target as HTMLSelectElement).value) })">
         <option v-for="width in [1, 2, 3, 4, 6, 8]" :key="width" :value="width">{{ width }}</option>
       </select>
     </label>
-    <label class="board-style-field" data-style-field="opacity">
+    <label class="board-style-field" data-style-field="opacity" @mousedown="releaseFocus">
       <span>透明度</span>
       <input type="range" min="10" max="100" step="5" :value="opacity" data-style="opacity"
              @change="emitChange({ opacity: Number(($event.target as HTMLInputElement).value) / 100 })" />
     </label>
-    <label v-if="textCapable" class="board-style-field" data-style-field="color">
+    <label v-if="textCapable" class="board-style-field" data-style-field="color" @mousedown="releaseFocus">
       <span>文字</span>
       <input type="color" :value="color" :disabled="!hasText" data-style="color"
              @input="emitChange({ color: ($event.target as HTMLInputElement).value })" />
     </label>
-    <label v-if="textCapable" class="board-style-field" data-style-field="fontSize">
+    <label v-if="textCapable" class="board-style-field" data-style-field="fontSize" @mousedown="releaseFocus">
       <span>字号</span>
       <select :value="fontSize" :disabled="!hasText" data-style="fontSize"
               @change="emitChange({ fontSize: Number(($event.target as HTMLSelectElement).value) })">

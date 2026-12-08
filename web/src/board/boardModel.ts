@@ -399,8 +399,13 @@ export function boundaryLine(
   const toBox = toId == null ? undefined : objects.find((item) => item.id === toId)?.box
   let start = from
   let end = to
-  if (fromBox) start = boxEdgePoint(fromBox, toBox ? center(toBox) : to, center(fromBox))
-  if (toBox) end = boxEdgePoint(toBox, start, center(toBox))
+  // Each attached end aims at the *centre* of the object on the other side. Feeding the
+  // start that was just moved back into the end would make the second end depend on the
+  // first: both ends of A→B then collapsed onto one point after A moved.
+  const towardStart = fromBox ? center(fromBox) : from
+  const towardEnd = toBox ? center(toBox) : to
+  if (fromBox) start = boxEdgePoint(fromBox, towardEnd, center(fromBox))
+  if (toBox) end = boxEdgePoint(toBox, towardStart, center(toBox))
   return { from: start, to: end }
 }
 

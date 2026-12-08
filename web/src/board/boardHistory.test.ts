@@ -89,15 +89,25 @@ const entries = (undoRemove[0].payload.entries as { node: Record<string, unknown
 check('undo of a remove restores the object', undoRemove[0].type === 'restore' && entries.length === 1, undoRemove)
 check('undo of a remove restores the position', entries[0].node.x === 12 && entries[0].node.y === 34)
 
-// Group / ungroup undo by the opposite membership operation, in reverse order.
+// Group / ungroup undo by the opposite membership operation, in reverse order. An ungroup
+// detaches the members only (its group row stays on the server), so its undo attaches them
+// again and does not insert a second group (AC-16).
 const undoGroup = inverseStep([groupOp('g', ['a', 'b'])], new Map(), new Map())
 check('undo of a group detaches its members', undoGroup[0].type === 'ungroup', undoGroup)
 const groupNode = group as unknown as Record<string, unknown>
 const ung = ungroupOp('g', ['a', 'b'])
-ung.prior = { parentLocalId: 'g' }
-const undoUngroup = inverseStep([ung, { opId: 'x', type: 'remove', localId: 'g', payload: { nodeIds: ['g'] } }], new Map([['g', groupNode]]), new Map())
-check('undo of an ungroup restores the group first', undoUngroup.some((op: LocalOp) => op.type === 'restore'), undoUngroup)
-check('undo of an ungroup attaches the members again', undoUngroup[undoUngroup.length - 1].type === 'group', undoUngroup)
+// The op an ungroup records when its group row is on the server (see `ungroupNodes`).
+ung.prior = { copy: 'g', members: ['a', 'b'], rows: [7], restorable: true }
+const undoUngroup = inverseStep([ung], new Map([['g', groupNode]]), new Map())
+check('undo of an ungroup inserts no second group row', undoUngroup.length > 0 && !undoUngroup.some((op: LocalOp) => op.type === 'restore' || op.type === 'insert'), undoUngroup)
+check('undo of an ungroup attaches the members again', undoUngroup[undoUngroup.length - 1]?.type === 'group'
+  && (undoUngroup[undoUngroup.length - 1].payload.memberIds as string[]).join() === 'a,b', undoUngroup)
+// A group still on its way to the server has no row to attach to: its undo inserts it.
+const ungNew = ungroupOp('g', ['a', 'b'])
+ungNew.prior = { copy: 'g', members: ['a', 'b'], rows: [], restorable: false }
+const undoNew = inverseStep([ungNew], new Map(), new Map(), { g: groupNode })
+check('undo of an ungroup of a group without a row inserts the group',
+  undoNew.some((op: LocalOp) => op.type === 'restore') && undoNew[undoNew.length - 1]?.type === 'group', undoNew)
 
 // Reorder undo restores the level; a reorder of several objects in one step stays per object.
 const undoOrder = inverseStep([reorderOp('a', 5, 2)], new Map(), new Map([['a', node({ zIndex: 5 })]]))

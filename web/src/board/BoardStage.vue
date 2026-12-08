@@ -684,8 +684,9 @@ function groupConfig(n: BoardNode) {
       x: box.x,
       y: box.y,
       rotation: 0,
-      // A locked object (F-25) is drawn but takes no press: it cannot be selected or dragged.
-      listening: !n.data?.locked,
+      // A locked object (F-25) still answers a press so it can be selected and then unlocked;
+      // the interaction refuses every drag of it.
+      listening: true,
       onMousedown: (event: any) => onNodePress(findNode(n.localId) ?? n, event),
       onDblclick: (event: any) => onNodeDoubleClick(n, event),
     }
@@ -698,7 +699,9 @@ function groupConfig(n: BoardNode) {
     offsetX: n.width / 2,
     offsetY: n.height / 2,
     rotation: n.rotation,
-    listening: !n.data?.locked,
+    // A locked object (F-25) still answers a press so it can be selected and then unlocked;
+    // the interaction refuses every drag of it.
+    listening: true,
     // The handlers are part of the config and not template listeners: vue-konva turns
     // every `on…` entry of the config into a Konva listener, while a template listener
     // would end up as a plain attribute on a component without a single root element.
@@ -789,6 +792,13 @@ function connectorConfig(n: BoardNode) {
   }
 }
 
+/** The group of the end dots: the same top-left the line group is placed at. */
+function connectorEndsGroupConfig(n: BoardNode) {
+  const ends = connectorEnds(n)
+  const box = rectFromPoints(ends.from, ends.to)
+  return { x: box.x, y: box.y, listening: false }
+}
+
 /** The dots that show the two ends of a connection line. */
 function connectorEndConfig(n: BoardNode, end: 'from' | 'to') {
   const ends = connectorEnds(n)
@@ -862,6 +872,8 @@ function onDocumentKeyDown(event: KeyboardEvent) {
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
+  // The style panel's controls are a toolbar: the board's keys stay the board's there.
+  if (target.closest('.board-style-panel')) return false
   const tag = target.tagName
   return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable
 }
@@ -983,8 +995,13 @@ onBeforeUnmount(() => {
       <VLayer :config="{ listening: true }">
         <template v-for="node in nodes" :key="`end-dots-${node.localId}`">
           <template v-if="node.type === 'connector'">
-            <VCircle :config="connectorEndConfig(node, 'from')" />
-            <VCircle :config="connectorEndConfig(node, 'to')" />
+            <!-- The dots are drawn from the same ends as the line: the line sits in a group
+                 placed at the top-left of its ends (see `groupConfig`), so a dot has to be
+                 placed there too or it would show at the ends plus that offset. -->
+            <VGroup :config="connectorEndsGroupConfig(node)">
+              <VCircle :config="connectorEndConfig(node, 'from')" />
+              <VCircle :config="connectorEndConfig(node, 'to')" />
+            </VGroup>
           </template>
         </template>
       </VLayer>
