@@ -1658,6 +1658,12 @@ function onCommentClick(commentId: number) {
   }
   const comment = comments.value.find((item) => item.id === commentId)
   if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
+  // A whole-board comment is listed in the page panel as the board it belongs to; it has no
+  // text range, so it goes through the card path that locates the board (PRD AC-26).
+  if (boardIdOfPanelComment(comment) != null) {
+    onCommentCardActivate(commentId)
+    return
+  }
   activeComment.value = {
     id: commentId,
     request: ++commentFocusRequest,
@@ -1668,8 +1674,6 @@ function onCommentClick(commentId: number) {
   selectionAnchor.value = null
   selectionTop.value = null
   panel.value = 'comments'
-  // A whole-board comment has no text range: its card locates the board (PRD AC-26).
-  locateBoardOfCard(commentId)
 }
 
 function onCommentCardActivate(commentId: number, highlight = true) {
@@ -1960,17 +1964,38 @@ let boardHighlightTimer: ReturnType<typeof setTimeout> | undefined
  * moment (PRD AC-26). The board has no text range, so the block itself is the target.
  */
 function locateBoardOfCard(commentId: number): void {
+  // The page panel lists a whole-board comment as the board it belongs to (`pagePanelComments`):
+  // the card has no text range, so the board id is read from that listing, not from the
+  // stored anchor (whose scope the panel has rewritten).
   const comment = comments.value.find((item) => item.id === commentId)
-  const boardId = comment ? boardIdOfComment(comment) : null
+  const panelBoardId = comment ? boardIdOfPanelComment(comment) : null
+  const anchorBoardId = comment ? boardIdOfComment(comment) : null
+  const boardId = panelBoardId ?? anchorBoardId
   if (boardId == null) return
   void nextTick(() => {
     const block = document.querySelector<HTMLElement>(`[data-type="board"][data-board-id="${boardId}"]`)
-    if (!block) return
-    block.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    block.classList.add('board-block-located')
-    clearTimeout(boardHighlightTimer)
-    boardHighlightTimer = setTimeout(() => block.classList.remove('board-block-located'), 2400)
+    if (!block) {
+      toast('没有找到这条评论所在的画板', 'error')
+      return
+    }
+    highlightBoardBlock(block)
   })
+}
+
+/** The board a card of the page panel stands for (see `pagePanelComments`). */
+function boardIdOfPanelComment(comment: Comment): number | null {
+  const start = Number(comment.anchorStart)
+  if (!Number.isFinite(start) || start < 1_000_000) return null
+  const boardId = start - 1_000_000
+  return Number.isInteger(boardId) && boardId > 0 ? boardId : null
+}
+
+/** Scrolls the board into the middle of the view and marks it for a moment (AC-26). */
+function highlightBoardBlock(block: HTMLElement): void {
+  block.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  block.classList.add('board-block-located')
+  clearTimeout(boardHighlightTimer)
+  boardHighlightTimer = setTimeout(() => block.classList.remove('board-block-located'), 2400)
 }
 
 async function onBoardCommentsChanged(): Promise<void> {
