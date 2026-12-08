@@ -1,4 +1,7 @@
+.vite/
 target/
+artifacts/
+
 .m2repo/
 *.log
 data/
