@@ -914,11 +914,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     const pointer = world ?? host.pointer()
     if (!pointer) return { ...origin }
     const handle = state.handle
-    // The pointer is in the stage's world frame; the press on the handle is the handle's own
-    // place, the far corner of the box for a north / west handle. The drag moves the handled
-    // edge by the pointer delta from there.
-    const grabbed = lastPressedAt ?? { x: pointer.x, y: pointer.y }
-    const at = { x: pointer.x + (origin.x - grabbed.x), y: pointer.y + (origin.y - grabbed.y) }
+    const at = { x: pointer.x, y: pointer.y }
     const point = state.rotation ? rotateAround(at, center, -state.rotation) : at
     const local: Point = { x: point.x - origin.x, y: point.y - origin.y }
     // Only a corner (or a side handle, through the width) grows the box; the height of the

@@ -9,7 +9,7 @@ const mentionPluginKey = new PluginKey('mentions')
 
 export interface MentionOptions {
   /** When set, the picker only suggests people who can open this space. */
-  spaceId?: number
+  spaceKey?: string
 }
 
 /** Typing "@" opens the member directory and inserts an inline mention. */
@@ -17,11 +17,11 @@ export const MentionCommands = Extension.create<MentionOptions>({
   name: 'mentionCommands',
 
   addOptions() {
-    return { spaceId: undefined }
+    return { spaceKey: undefined }
   },
 
   addProseMirrorPlugins() {
-    const spaceId = this.options.spaceId
+    const spaceKey = this.options.spaceKey
     return [
       Suggestion<DirectoryUser, DirectoryUser>({
         editor: this.editor,
@@ -46,7 +46,7 @@ export const MentionCommands = Extension.create<MentionOptions>({
         },
         items: async ({ query }) => {
           try {
-            const scope = spaceId == null ? '' : `&spaceId=${spaceId}`
+            const scope = spaceKey == null ? '' : `&spaceKey=${encodeURIComponent(spaceKey)}`
             const { users } = await api.get<{ users: DirectoryUser[] }>(`/auth/users?q=${encodeURIComponent(query.trim())}${scope}`)
             return users
           } catch {

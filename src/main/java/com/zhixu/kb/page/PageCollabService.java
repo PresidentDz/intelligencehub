@@ -124,7 +124,8 @@ public class PageCollabService {
             doc.snapshotVersion = version;
             while (!doc.log.isEmpty() && doc.log.peekFirst().version() <= version) doc.log.removeFirst();
             live.publishCollabSnapshot(pageId, ((Number) saved.get("revision")).intValue(),
-                    (String) saved.get("content"), title, icon, clientId, saved.get("updatedAt"), user.name());
+                    (String) saved.get("content"), (String) saved.get("title"), (String) saved.get("icon"),
+                    clientId, saved.get("updatedAt"), user.name());
             return saved;
         }
     }

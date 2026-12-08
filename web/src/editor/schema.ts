@@ -4,6 +4,7 @@ import Image from '@tiptap/extension-image'
 import { TaskItem, TaskList } from '@tiptap/extension-list'
 import {
   TableKit,
+  Table as BaseTable,
   TableCell as BaseTableCell,
   TableHeader as BaseTableHeader,
   TableRow as BaseTableRow,
@@ -80,6 +81,12 @@ const cellExtraAttrs = () => ({
     renderHTML: (attributes: Record<string, any>) =>
       attributes.textAlign ? { 'data-text-align': attributes.textAlign } : {},
   },
+  stickyColumn: {
+    default: false,
+    parseHTML: (element: HTMLElement) => element.getAttribute('data-sticky-column') === 'true',
+    renderHTML: (attributes: Record<string, any>) =>
+      attributes.stickyColumn ? { 'data-sticky-column': 'true' } : {},
+  },
 })
 
 const TableCell = BaseTableCell.extend({
@@ -94,10 +101,40 @@ const TableHeader = BaseTableHeader.extend({
   },
 })
 
+/**
+ * Sticky settings are opt-in. Rows and cells carry their own flags so inserting or deleting
+ * nearby rows/columns moves the sticky edge with the content. `stickyHeader` is the older
+ * table-level setting kept for documents written before per-row/column sticky.
+ */
+const Table = BaseTable.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      stickyHeader: {
+        default: 'none',
+        parseHTML: (element: HTMLElement) => {
+          const value = element.getAttribute('data-sticky-header')
+          return value === 'row' || value === 'column' || value === 'both' ? value : 'none'
+        },
+        renderHTML: (attributes: Record<string, any>) =>
+          attributes.stickyHeader === 'row' || attributes.stickyHeader === 'column' || attributes.stickyHeader === 'both'
+            ? { 'data-sticky-header': attributes.stickyHeader }
+            : {},
+      },
+    }
+  },
+})
+
 const TableRow = BaseTableRow.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
+      stickyRow: {
+        default: false,
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-sticky-row') === 'true',
+        renderHTML: (attributes: Record<string, any>) =>
+          attributes.stickyRow ? { 'data-sticky-row': 'true' } : {},
+      },
       rowHeight: {
         default: null,
         parseHTML: (element: HTMLElement) => {
@@ -138,11 +175,12 @@ export const schemaExtensions = [
   TaskList,
   TaskItem.configure({ nested: true }),
   TableKit.configure({
-    table: { resizable: true, handleWidth: 6, cellMinWidth: 48 },
+    table: false,
     tableCell: false,
     tableHeader: false,
     tableRow: false,
   }),
+  Table.configure({ resizable: true, handleWidth: 6, cellMinWidth: 48 }),
   TableCell,
   TableHeader,
   TableRow,

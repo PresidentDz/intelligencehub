@@ -82,10 +82,43 @@ input:focus, select:focus, textarea:focus {
 
 /* Application shell */
 .sidebar {
-  width: 252px;
+  --sidebar-width: 252px;
+  position: relative;
+  width: var(--sidebar-width);
+  overflow: hidden;
   background: #f7f8fa;
   border-right-color: #e9ebee;
+  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
+.shell.sidebar-collapsed .sidebar { width: 48px; }
+.shell.sidebar-collapsed .sidebar > :not(.sidebar-expand) {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.sidebar > :not(.sidebar-expand) {
+  transition: opacity 0.12s ease;
+}
+.sidebar-brand-row { display: flex; align-items: center; gap: 4px; }
+.sidebar-brand-row .brand { flex: 1; min-width: 0; }
+.sidebar-collapse { flex: none; width: 30px; height: 30px; }
+.sidebar-expand {
+  position: absolute;
+  left: 8px;
+  top: 12px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #646a73;
+}
+.sidebar-expand:hover { background: #eef0f3; color: #1f2329; }
 .sidebar-top { padding: 14px 12px 6px; gap: 2px; }
 .brand.small {
   height: 36px;
@@ -147,9 +180,9 @@ input:focus, select:focus, textarea:focus {
   font-size: 10px;
   line-height: 17px;
 }
-.sidebar-section { padding: 4px 12px 14px; }
+.sidebar-section { padding: 0 12px 14px; }
 .section-head {
-  padding: 12px 8px 6px;
+  padding: 16px 8px 6px;
   color: #8f959e;
   font-size: 12px;
   font-weight: 500;
@@ -293,12 +326,15 @@ input:focus, select:focus, textarea:focus {
 .doc-body pre { border: 1px solid #eaebee; background: #f7f8fa; }
 .doc-body .comment-anchor {
   border-radius: 3px;
-  background: rgba(255, 208, 0, 0.2);
-  box-shadow: inset 0 -1px 0 rgba(214, 143, 0, 0.56);
+  background: transparent;
+  box-shadow: inset 0 -2px 0 rgba(224, 151, 0, 0.7);
   cursor: pointer;
-  transition: background 0.13s ease;
+  transition: background 0.13s ease, box-shadow 0.13s ease;
 }
-.doc-body .comment-anchor:hover { background: rgba(255, 208, 0, 0.29); }
+.doc-body .comment-anchor:hover {
+  background: transparent;
+  box-shadow: inset 0 -2px 0 rgba(214, 143, 0, 0.95);
+}
 .doc-body .comment-anchor.comment-anchor-active,
 .doc-body .comment-anchor.comment-anchor-active:hover {
   background: rgba(255, 199, 0, 0.42);
@@ -541,36 +577,51 @@ input:focus, select:focus, textarea:focus {
 }
 .article-like-caption.liked { color: #8f959e; }
 .app-icon.filled { fill: currentColor; }
-.article-like-avatars {
+.article-likers {
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 420px;
+  margin-top: 14px;
+}
+.article-likers-label {
+  color: #8f959e;
+  font-size: 12px;
+  line-height: 18px;
+}
+.article-likers-list {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  margin-top: 14px;
-  padding-left: 6px;
+  gap: 6px;
 }
-.article-like-avatar {
-  width: 28px;
-  height: 28px;
-  margin-left: -6px;
-  border: 2px solid #fff;
-  box-sizing: border-box;
-  font-size: 11px;
-}
-.article-like-row.is-liking .article-like-avatar {
-  animation: article-like-avatar-in 360ms cubic-bezier(0.2, 0.85, 0.3, 1.25) both;
-}
-.article-like-more {
+.article-liker {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  min-width: 24px;
-  height: 24px;
-  margin-left: 6px;
-  padding: 0 6px;
-  border-radius: 12px;
-  background: #f2f3f5;
-  color: #646a73;
-  font-size: 11px;
+  gap: 6px;
+  max-width: 180px;
+  padding: 4px 10px 4px 4px;
+  border-radius: 999px;
+  background: #f7f8fa;
+  color: #4e5969;
+  font-size: 12px;
+  line-height: 18px;
+}
+.article-liker-avatar {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  font-size: 10px;
+}
+.article-liker-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.article-like-row.is-liking .article-liker {
+  animation: article-like-avatar-in 360ms cubic-bezier(0.2, 0.85, 0.3, 1.25) both;
 }
 
 @keyframes article-like-button-pop {
@@ -683,7 +734,7 @@ input:focus, select:focus, textarea:focus {
 @media (prefers-reduced-motion: reduce) {
   .article-like-circle,
   .article-like-circle .app-icon,
-  .article-like-row.is-liking .article-like-avatar {
+  .article-like-row.is-liking .article-liker {
     animation: none !important;
   }
   .article-like-burst { display: none; }
@@ -1395,16 +1446,17 @@ input:focus, select:focus, textarea:focus {
 .menu-popover button:hover { background: #f5f6f7; }
 
 @media (max-width: 1000px) {
-  .sidebar { width: 224px; }
+  .sidebar { --sidebar-width: 224px; }
   .home, .space-home, .settings { padding: 36px 32px 72px; }
   .doc { padding-left: 40px; padding-right: 40px; }
 }
 
 @media (max-width: 700px) {
-  .sidebar { width: 204px; }
+  .sidebar { --sidebar-width: 204px; }
   .doc { padding: 34px 24px 120px; }
   .doc-title-input { font-size: 32px; }
   .home, .space-home, .settings { padding: 28px 20px 60px; }
   .doc-space { display: none; }
   .article-comment-section { margin-top: 40px; }
+  .article-likers { max-width: 100%; }
 }
