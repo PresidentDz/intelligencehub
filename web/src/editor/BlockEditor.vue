@@ -1287,26 +1287,56 @@ function refreshTableInsertHandles(): void {
   const visibleRight = Math.min(tableRect.right, frameRect.right)
   const visibleTop = Math.max(tableRect.top, frameRect.top)
   const visibleBottom = Math.min(tableRect.bottom, frameRect.bottom)
+  const scroller = root.closest<HTMLElement>('.page-scroll')
+  const viewportTop = scroller ? scroller.getBoundingClientRect().top : 0
+  const viewportBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight
+  if (frameRect.bottom <= viewportTop || frameRect.top >= viewportBottom) {
+    // Keep the table anchored so scrolling back restores the dots without a pointer move.
+    tableInsertHandles.value = []
+    tableInsertClipStyle.value = null
+    tableInsertTopShadowStyle.value = null
+    tableInsertRailTrack.value = null
+    tableInsertHoveredKey.value = null
+    return
+  }
+  const dotHalf = TABLE_INSERT_DOT_SIZE / 2
+  const firstRow = table.rows.item(0)
+  const stickyMode = table.getAttribute('data-sticky-header')
+  const stickyRow = stickyMode === 'row' || stickyMode === 'both'
+  // The top rail belongs to the table's shadow bar. Keep the dots on that bar while the
+  // table container scrolls, and pin the bar itself once it reaches the reading viewport.
+  const columnRailTop = Math.max(frameRect.top - TABLE_INSERT_SHADOW_SIZE, viewportTop)
+  const columnCenter = Math.max(
+    columnRailTop + TABLE_INSERT_SHADOW_SIZE - TABLE_INSERT_DOT_OFFSET,
+    viewportTop + dotHalf,
+  )
+  const columnsVisible =
+    visibleBottom > viewportTop &&
+    visibleTop < viewportBottom &&
+    columnCenter >= viewportTop &&
+    columnCenter <= viewportBottom
+  const minRowCenter = Math.max(visibleTop, viewportTop)
+  const maxRowCenter = Math.min(visibleBottom, viewportBottom)
   // Both rails start after the corner square, leaving the top-left intersection empty.
   tableInsertTopShadowStyle.value = {
-    top: 0,
+    top: Math.max(0, columnRailTop - (frameRect.top - TABLE_INSERT_SHADOW_SIZE)),
     left: visibleLeft - frameRect.left + TABLE_INSERT_SHADOW_SIZE,
     width: Math.max(0, visibleRight - visibleLeft),
     height: TABLE_INSERT_SHADOW_SIZE,
   }
   const handles: TableInsertHandle[] = []
-  const firstRow = table.rows.item(0)
-  if (firstRow) {
+  if (firstRow && columnsVisible) {
     for (let index = 0; index < firstRow.cells.length; index++) {
       const cell = firstRow.cells.item(index)
       if (!cell) continue
       const rect = cell.getBoundingClientRect()
       if (rect.right <= frameRect.left || rect.left >= frameRect.right) continue
+      if (rect.left < visibleLeft || rect.left > visibleRight) continue
       handles.push({
         key: `column-${index}`,
         kind: 'column',
         index,
-        top: tableRect.top - rootRect.top - TABLE_INSERT_DOT_OFFSET,
+        top: columnCenter - rootRect.top,
         left: rect.left - rootRect.left,
         cell,
         line: {
@@ -1322,17 +1352,22 @@ function refreshTableInsertHandles(): void {
     const row = table.rows.item(index)
     const cell = row?.cells.item(0)
     if (!row || !cell) continue
-    const rect = row.getBoundingClientRect()
+    const rect = index === 0 && stickyRow
+      ? cell.getBoundingClientRect()
+      : row.getBoundingClientRect()
     if (rect.bottom <= frameRect.top || rect.top >= frameRect.bottom) continue
+    if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue
+    const center = rect.top + rect.height / 2
+    if (center - dotHalf < minRowCenter || center + dotHalf > maxRowCenter) continue
     handles.push({
       key: `row-${index}`,
       kind: 'row',
       index,
-      top: rect.top - rootRect.top,
+      top: center - rootRect.top,
       left: frameRect.left - rootRect.left - TABLE_INSERT_DOT_OFFSET,
       cell,
       line: {
-        top: rect.top - rootRect.top - 1,
+        top: center - rootRect.top - 1,
         left: visibleLeft - rootRect.left,
         width: Math.max(0, visibleRight - visibleLeft),
         height: 2,
@@ -1433,6 +1468,12 @@ function onEditorPointerLeave(): void {
 }
 
 function onViewportChange(): void {
+  // Scroll events run before paint; measure synchronously so the pinned header does not
+  // trail the page by a frame while the reader scrolls.
+  updateTableStickyOffsets()
+  // Scrolling can move the table out from under a stationary pointer and fire
+  // pointerleave. Keep the currently visible gutter controls alive while the user scrolls.
+  if (tableInsertTable) cancelHideTableInsertHandles()
   scheduleRefreshTableInsertHandles()
 }
 
@@ -1922,6 +1963,7 @@ const editor = useEditor({
   },
   onUpdate: ({ editor }) => {
     editorRevision.value++
+    scheduleTableStickyOffsets()
     emit('update', editor.getHTML())
     markMyMentions()
     emitCursor()
@@ -2128,6 +2170,43 @@ function setTableSticky(mode: TableStickyMode): void {
   current.commands.focus()
 }
 
+let stickyOffsetFrame = 0
+
+/**
+ * `position: sticky` on the cells is trapped inside `.tableWrapper`, which is a scroll
+ * container. Offset the header by however far the tile has moved above the reading
+ * viewport so the same setting also sticks while the article page itself scrolls.
+ */
+function updateTableStickyOffsets(): void {
+  const root = editorRoot.value
+  if (!root) return
+  const scroller = root.closest<HTMLElement>('.page-scroll')
+  const viewportTop = scroller ? scroller.getBoundingClientRect().top : 0
+  root.querySelectorAll<HTMLTableElement>('table[data-sticky-header="row"], table[data-sticky-header="both"]').forEach((table) => {
+    const wrapper = table.closest<HTMLElement>('.tableWrapper') ?? table
+    const headerCell = table.querySelector<HTMLElement>('tbody > tr:first-child > th')
+    if (!headerCell) {
+      table.style.removeProperty('--table-sticky-top')
+      return
+    }
+    const rect = wrapper.getBoundingClientRect()
+    const maxOffset = Math.max(0, rect.height - headerCell.getBoundingClientRect().height)
+    const offset = Math.min(maxOffset, Math.max(0, viewportTop - rect.top))
+    const value = `${Math.round(offset)}px`
+    if (table.style.getPropertyValue('--table-sticky-top') !== value) {
+      table.style.setProperty('--table-sticky-top', value)
+    }
+  })
+}
+
+function scheduleTableStickyOffsets(): void {
+  if (stickyOffsetFrame) return
+  stickyOffsetFrame = requestAnimationFrame(() => {
+    stickyOffsetFrame = 0
+    updateTableStickyOffsets()
+  })
+}
+
 function onTableStickyChange(event: Event): void {
   const select = event.target as HTMLSelectElement
   const mode = normalizeTableSticky(select.value)
@@ -2168,6 +2247,7 @@ watch(() => props.content, (html) => {
       editor.value.commands.setContent(html, { emitUpdate: false })
       editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
       markMyMentions()
+      scheduleTableStickyOffsets()
     } finally {
       queueMicrotask(() => { suppressCursor = false })
     }
@@ -2179,6 +2259,7 @@ onBeforeUnmount(() => {
   clearTimeout(insertHideTimer)
   clearTimeout(tableHandleHideTimer)
   if (tableHandleFrame) cancelAnimationFrame(tableHandleFrame)
+  if (stickyOffsetFrame) cancelAnimationFrame(stickyOffsetFrame)
   window.removeEventListener('pointermove', onWindowPointerMove, true)
   window.removeEventListener('pointerdown', onInsertMenuOutsidePointer, true)
   window.removeEventListener('keydown', onInsertMenuEscape, true)
@@ -2209,6 +2290,7 @@ onMounted(() => {
   tableControlScope?.addEventListener('pointerleave', onTableControlScopePointerLeave)
   window.addEventListener('scroll', onViewportChange, true)
   window.addEventListener('resize', onViewportChange)
+  scheduleTableStickyOffsets()
 })
 
 function setLink() {

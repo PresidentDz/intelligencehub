@@ -192,7 +192,7 @@
 }
 .doc-body th:not([colwidth]), .doc-body td:not([colwidth]) { width: 120px; }
 .doc-body th p, .doc-body td p { margin: 0; line-height: 22px; }
-.doc-body th { font-weight: 600; text-align: left; }
+.doc-body th { font-weight: 600; text-align: left; background: var(--table-head-bg); }
 
 /* Sticky table headers are opt-in per table: horizontal (top row), vertical (left column),
    both, or off. Only cells the author marked as headers participate. */
@@ -201,11 +201,11 @@
 .doc-body table[data-sticky-header='both'] > tbody > tr:first-child > th,
 .doc-body table[data-sticky-header='both'] > tbody > tr > th:first-child {
   position: sticky;
-  background: var(--bg);
+  background: var(--table-head-bg);
 }
 .doc-body table[data-sticky-header='row'] > tbody > tr:first-child > th,
 .doc-body table[data-sticky-header='both'] > tbody > tr:first-child > th {
-  top: 0;
+  top: var(--table-sticky-top, 0px);
   z-index: 2;
   box-shadow: inset 0 -1px 0 var(--line);
 }
