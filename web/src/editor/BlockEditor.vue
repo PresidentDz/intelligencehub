@@ -2431,6 +2431,9 @@ const editor = useEditor({
   onUpdate: ({ editor }) => {
     editorRevision.value++
     scheduleTableStickyOffsets()
+    // A transaction can move the table (for example a new line before it) without
+    // changing its size, so the resize observer alone leaves the gutter behind.
+    scheduleRefreshTableInsertHandles()
     scheduleRefreshTableCellInsertTarget()
     emit('update', editor.getHTML())
     markMyMentions()
