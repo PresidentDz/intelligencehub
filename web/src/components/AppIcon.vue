@@ -8,6 +8,7 @@ type IconName =
   | 'search'
   | 'key'
   | 'clock'
+  | 'calendar'
   | 'star'
   | 'comment'
   | 'like'
@@ -63,6 +64,12 @@ const paths: Record<IconName, string[]> = {
   clock: [
     'M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z',
     'M10 6v4l3 2',
+  ],
+  calendar: [
+    'M4.5 5.5h11v11h-11z',
+    'M4.5 8.5h11',
+    'M7.2 3.8v3.4',
+    'M12.8 3.8v3.4',
   ],
   star: [
     'm10 2.8 2.15 4.36 4.8.7-3.48 3.4.82 4.8L10 13.8 5.72 16l.82-4.8-3.48-3.4 4.8-.7z',

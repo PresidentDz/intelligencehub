@@ -163,6 +163,21 @@ CREATE TABLE IF NOT EXISTS notifications(
   CONSTRAINT notifications_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- One row per delivered task reminder. The frontend stores the deadline and reminder offset
+-- on the task list item; the scheduler parses the saved body and uses this key to avoid
+-- notifying the same assignee twice for the same task/deadline combination.
+CREATE TABLE IF NOT EXISTS task_reminder_deliveries(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  page_id INT NOT NULL,
+  task_key CHAR(64) NOT NULL,
+  user_id INT NOT NULL,
+  sent_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY task_reminder_once (page_id, task_key, user_id),
+  KEY task_reminder_user (user_id, sent_at),
+  CONSTRAINT task_reminder_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT task_reminder_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Ephemeral "who has this page open" presence. Clients heartbeat while the page is visible;
 -- rows that stop heartbeating are ignored by readers and pruned periodically.
 CREATE TABLE IF NOT EXISTS page_presence(

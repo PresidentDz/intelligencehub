@@ -37,7 +37,7 @@ async function open(item: NotificationItem) {
   emit('close')
   const query: Record<string, string> = item.type === 'comment' && (item.commentPublicId || item.commentId)
     ? { comment: String(item.commentPublicId ?? item.commentId) }
-    : { mention: String(item.occurrence) }
+    : item.type === 'task' ? {} : { mention: String(item.occurrence) }
   // Keep the marker in the URL so it can be shared/reloaded, and change the nonce so the
   // same notification reveals again even when its article is already open.
   query.reveal = String(Date.now())
@@ -54,12 +54,13 @@ async function open(item: NotificationItem) {
       </div>
       <p v-if="error" class="form-error pad">{{ error }}</p>
       <p v-else-if="store.loading && !store.loaded" class="muted pad">加载中…</p>
-      <p v-else-if="!store.items.length" class="muted pad">暂无通知。有人在文章里 @ 你时，会出现在这里。</p>
+      <p v-else-if="!store.items.length" class="muted pad">暂无通知。有人在文章里 @ 你或任务到期时，会出现在这里。</p>
       <div v-else class="inbox-list">
         <button v-for="item in store.items" :key="item.id" class="inbox-row" :class="{ unread: !item.read }" @click="open(item)">
-          <span class="inbox-avatar">{{ item.actorName.slice(0, 1) }}</span>
+          <span class="inbox-avatar" :class="{ task: item.type === 'task' }">{{ item.type === 'task' ? '⏰' : item.actorName.slice(0, 1) }}</span>
           <span class="inbox-main">
-            <span class="inbox-line"><strong>{{ item.actorName }}</strong> 在《{{ item.pageTitle || '无标题' }}》<template v-if="item.type === 'comment'">的评论中</template> @ 了你</span>
+            <span v-if="item.type === 'task'" class="inbox-line"><strong>任务提醒</strong> ·《{{ item.pageTitle || '无标题' }}》</span>
+            <span v-else class="inbox-line"><strong>{{ item.actorName }}</strong> 在《{{ item.pageTitle || '无标题' }}》<template v-if="item.type === 'comment'">的评论中</template> @ 了你</span>
             <span v-if="item.excerpt" class="inbox-excerpt">{{ item.excerpt }}</span>
             <span class="inbox-meta">{{ item.spaceIcon }} {{ item.spaceName }} · {{ relativeTime(item.createdAt) }}</span>
           </span>
@@ -85,6 +86,7 @@ async function open(item: NotificationItem) {
   display: inline-flex; align-items: center; justify-content: center; flex: none; width: 30px; height: 30px;
   margin-top: 1px; border-radius: 50%; background: var(--primary); color: #fff; font-size: 13px;
 }
+.inbox-avatar.task { background: #fff3e8; color: #d9730d; font-size: 15px; }
 .inbox-main { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
 .inbox-line { font-size: 14px; line-height: 1.5; color: var(--text); }
 .inbox-excerpt {

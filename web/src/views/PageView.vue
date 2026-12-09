@@ -25,6 +25,7 @@ import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
 import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '../transfer/exporter'
+import { subscribePage } from '../live/sharedLiveClient'
 
 const props = defineProps<{ pageKey: string }>()
 const spaces = useSpaces()
@@ -117,11 +118,30 @@ const activeDraftMarkId = computed(() => {
     sameTextAnchor(anchor, activeDraftAnchor.value))
   return index >= 0 ? -(index + 1) : null
 })
+/**
+ * Yellow number badges in the right gutter, the way Feishu keeps collapsed comment
+ * threads visible on the line they were written on. Hovering a badge previews the
+ * anchor; clicking opens the comment rail on that thread.
+ */
+const hoveredMarginCommentIds = ref<number[]>([])
+const commentMarginMarkers = ref<{
+  ids: number[]
+  count: number
+  top: number
+  left: number
+}[]>([])
+let commentMarginFrame = 0
+let commentMarginObserver: ResizeObserver | undefined
+let commentMarginBody: HTMLElement | null = null
 const bodyCommentAnchors = computed(() => {
   const activeId = activeComment.value?.id ?? activeDraftMarkId.value
   const highlight = activeComment.value?.highlight !== false
   return [...commentAnchors.value, ...draftCommentMarks.value]
-    .map((anchor) => anchor.id === activeId && highlight ? { ...anchor, active: true } : anchor)
+    .map((anchor) => {
+      if (anchor.id === activeId && highlight) return { ...anchor, active: true }
+      if (hoveredMarginCommentIds.value.includes(anchor.id)) return { ...anchor, active: true }
+      return anchor
+    })
 })
 let commentFocusRequest = 0
 const hasFullTextComments = computed(() => comments.value.some((comment) =>
@@ -1171,6 +1191,7 @@ watch(title, () => {
   scheduleCursorMarks()
   scheduleTitleVisuals()
   schedulePageScrollbarUpdate()
+  scheduleCommentMarginMarkers()
   commentRailRef.value?.refreshPositions()
 })
 // Opening a side panel narrows the article; caret overlays must follow.
@@ -1178,7 +1199,9 @@ watch(panel, () => nextTick().then(() => {
   scheduleCursorMarks()
   scheduleTitleVisuals()
   schedulePageScrollbarUpdate()
+  scheduleCommentMarginMarkers()
 }))
+watch(comments, scheduleCommentMarginMarkers, { deep: true })
 watch(scrollRef, (scroll) => {
   scrollbarObserver?.disconnect()
   scrollbarObserver = undefined
@@ -1188,6 +1211,7 @@ watch(scrollRef, (scroll) => {
   const body = scroll.querySelector('.doc-body')
   if (body) scrollbarObserver.observe(body)
   schedulePageScrollbarUpdate()
+  scheduleCommentMarginMarkers()
 }, { flush: 'post' })
 
 /** Drafts are relayed at most this often while typing; autosave still persists them. */
@@ -1200,7 +1224,7 @@ const liveClientId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
 /** Name of the remote editor currently typing, shown in the header. */
 const liveEditor = ref('')
 let liveEditorTimer: ReturnType<typeof setTimeout> | undefined
-let liveSource: EventSource | undefined
+let disconnectLive: (() => void) | undefined
 /** True while the live channel is open; the polling fallback stays quiet in that case. */
 let liveConnected = false
 let draftTimer: ReturnType<typeof setTimeout> | undefined
@@ -1256,41 +1280,41 @@ function markLiveEditor(name: string) {
   liveEditorTimer = setTimeout(() => { liveEditor.value = '' }, 6000)
 }
 
-/** One SSE connection per open article; EventSource reconnects on its own after a drop. */
+/** One shared SSE connection per article across tabs; it reconnects on its own after a drop. */
 function connectLive() {
-  liveSource?.close()
+  disconnectLive?.()
+  disconnectLive = undefined
   const key = pageKey.value
   if (!key) return
-  const source = new EventSource(apiPath(
-    `/pages/${encodeURIComponent(key)}/live?clientId=${encodeURIComponent(liveClientId)}`))
-  liveSource = source
-  source.onopen = () => {
-    liveConnected = true
-    // Catch up on anything saved or stepped while the connection was down. The polling
-    // fallback may still be in flight; retry briefly so its `syncing` guard cannot swallow
-    // this one-off catch-up after polling has been switched off.
-    const catchUp = () => {
-      if (syncing) {
-        window.setTimeout(catchUp, 50)
+  disconnectLive = subscribePage(key, liveClientId, {
+    onOpen: () => {
+      liveConnected = true
+      // Catch up on anything saved or stepped while the connection was down. The polling
+      // fallback may still be in flight; retry briefly so its `syncing` guard cannot swallow
+      // this one-off catch-up after polling has been switched off.
+      const catchUp = () => {
+        if (syncing) {
+          window.setTimeout(catchUp, 50)
+          return
+        }
+        void syncFromServer(true)
+        void syncEngagement()
+      }
+      catchUp()
+    },
+    onError: () => {
+      liveConnected = false
+    },
+    onMessage: (data) => {
+      let message: LiveMessage
+      try {
+        message = JSON.parse(data) as LiveMessage
+      } catch {
         return
       }
-      void syncFromServer(true)
-      void syncEngagement()
-    }
-    catchUp()
-  }
-  source.onerror = () => {
-    liveConnected = false
-  }
-  source.onmessage = (event) => {
-    let message: LiveMessage
-    try {
-      message = JSON.parse(event.data) as LiveMessage
-    } catch {
-      return
-    }
-    void onLiveMessage(message)
-  }
+      void onLiveMessage(message)
+    },
+  })
 }
 
 function liveCommentNotice(message: LiveMessage): string {
@@ -1337,7 +1361,13 @@ async function onLiveMessage(message: LiveMessage) {
     if (message.likeCount != null) page.value.likeCount = message.likeCount
     if (message.likers) page.value.likers = message.likers
     if (message.actorId === auth.user?.id && message.liked != null) page.value.likedByMe = message.liked
-    if (message.actorId !== auth.user?.id && message.liked) toast(`${message.actorName || '有人'} 点赞了这篇文章`)
+    if (message.liked) {
+      // The acting tab already started its burst from the click. Every other tab—even
+      // one signed in as the same user—restarts immediately while the old burst fades.
+      const localEcho = message.actorId === auth.user?.id && Date.now() < localLikeEchoUntil
+      if (!localEcho) playArticleLikeAnimation(true)
+      if (message.actorId !== auth.user?.id) toast(`${message.actorName || '有人'} 点赞了这篇文章`)
+    }
     return
   }
   if (message.type === 'comment-created') {
@@ -1708,6 +1738,114 @@ function resolveCommentAnchorTop(anchor: TextAnchor): number | null {
   return commentAnchorTop(anchor)
 }
 
+/**
+ * Places one yellow badge per commented line in the right gutter. Several threads on the
+ * same line collapse into one badge whose number is the number of threads on that line,
+ * the way Feishu keeps the margin readable. Coordinates are scroll-document coordinates.
+ */
+function updateCommentMarginMarkers(): void {
+  const scroll = scrollRef.value
+  const body = scroll?.querySelector<HTMLElement>('.doc-body')
+  if (!scroll || !body || panel.value !== null) {
+    commentMarginMarkers.value = []
+    return
+  }
+  if (body !== commentMarginBody) {
+    if (commentMarginBody) commentMarginObserver?.unobserve(commentMarginBody)
+    commentMarginBody = body
+    if (!commentMarginObserver) {
+      commentMarginObserver = new ResizeObserver(scheduleCommentMarginMarkers)
+    }
+    commentMarginObserver.observe(body)
+    // The sidebar collapse changes the scroll column's width without changing the
+    // article's own width, so the gutter badges must follow the container too.
+    commentMarginObserver.observe(scroll)
+  }
+  const box = scroll.getBoundingClientRect()
+  const bodyRect = body.getBoundingClientRect()
+  const scrollLeft = scroll.scrollLeft
+  // Sit near the viewport's right edge like Feishu, but never ride over the text column
+  // on a narrow window. The custom page scrollbar owns the last 12px.
+  const left = Math.max(bodyRect.right - box.left + scrollLeft + 8, scroll.clientWidth - 36 + scrollLeft)
+  if (left + 26 > scroll.clientWidth + scrollLeft) {
+    commentMarginMarkers.value = []
+    return
+  }
+  const titleBox = titleWrap.value?.getBoundingClientRect() ?? null
+  const items: { id: number; top: number }[] = []
+  for (const comment of comments.value) {
+    if (comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) continue
+    let rect: DOMRect | null = null
+    if (comment.anchorScope === 'title') {
+      const titleRect = titleCommentRects.value.find((item) => item.id === comment.id)
+      if (titleRect && titleBox) {
+        rect = new DOMRect(
+          titleBox.left + titleRect.left,
+          titleBox.top + titleRect.top,
+          titleRect.width,
+          titleRect.height,
+        )
+      } else {
+        const top = commentAnchorTop({
+          scope: 'title',
+          start: comment.anchorStart,
+          end: comment.anchorEnd,
+          quote: comment.quote,
+        })
+        if (top != null) rect = new DOMRect(box.left, top, 1, 28)
+      }
+    } else {
+      rect = scroll
+        .querySelector(`.doc-body [data-comment-id="${comment.id}"]`)
+        ?.getBoundingClientRect() ?? null
+    }
+    if (!rect || rect.width <= 0 || rect.height <= 0) continue
+    items.push({
+      id: comment.id,
+      // The 26px hit area centres an 18px chip; lift it so the chip sits on the
+      // first quoted line instead of hanging below its baseline.
+      top: rect.top - box.top + scroll.scrollTop - 4,
+    })
+  }
+  items.sort((leftItem, rightItem) =>
+    leftItem.top - rightItem.top || leftItem.id - rightItem.id)
+  const lines: { ids: number[]; top: number }[] = []
+  for (const item of items) {
+    const line = lines[lines.length - 1]
+    // Inline anchors on one line can differ by a pixel or two (different marks,
+    // superscripts, images); adjacent lines are at least a full line-height apart.
+    if (line && item.top - line.top <= 8) {
+      line.ids.push(item.id)
+    } else {
+      lines.push({ ids: [item.id], top: item.top })
+    }
+  }
+  let cursor = Number.NEGATIVE_INFINITY
+  commentMarginMarkers.value = lines.map((line) => {
+    const top = Math.max(line.top, cursor)
+    cursor = top + 26
+    return { ids: line.ids, count: line.ids.length, top, left }
+  })
+}
+
+function scheduleCommentMarginMarkers(): void {
+  if (commentMarginFrame) return
+  commentMarginFrame = requestAnimationFrame(() => {
+    commentMarginFrame = 0
+    updateCommentMarginMarkers()
+  })
+}
+
+function previewMarginComment(commentIds: number[]): void {
+  hoveredMarginCommentIds.value = commentIds
+}
+
+function openMarginComment(commentIds: number[]): void {
+  hoveredMarginCommentIds.value = []
+  const first = commentIds[0]
+  if (first != null) onCommentCardActivate(first, true)
+}
+
 async function updateSelectionTop() {
   await nextTick()
   if (selectionAnchor.value) selectionTop.value = commentAnchorTop(selectionAnchor.value)
@@ -1797,6 +1935,7 @@ function onCommentsLoaded(loadedComments: Comment[], engagementVersion?: number)
     }]
   })
   scheduleTitleVisuals()
+  scheduleCommentMarginMarkers()
 }
 
 function onDraftsChanged(anchors: TextAnchor[]) {
@@ -2235,6 +2374,7 @@ function onContent(html: string) {
   content.value = html
   refreshHeadings()
   schedulePageScrollbarUpdate()
+  scheduleCommentMarginMarkers()
   // Remote caret positions are expressed as block index + character offset, so they can
   // be outdated while the text they point at is still arriving. Replacing the DOM is the
   // signal to re-measure; otherwise a cursor that arrived just before the steps would
@@ -2729,7 +2869,11 @@ const articleLikeBusy = ref(false)
 const articleLikeAnimation = ref<'like' | 'unlike' | null>(null)
 const articleLikeParticles = ref<Record<string, string>[]>([])
 const articleLikeCenterParticles = ref<Record<string, string>[]>([])
+/** Changes on every burst so Vue remounts the node and CSS animations restart. */
+const articleLikeBurstSeq = ref(0)
 let articleLikeAnimationTimer: ReturnType<typeof setTimeout> | undefined
+/** Suppresses the SSE echo of this tab's click without blocking likes from other tabs. */
+let localLikeEchoUntil = 0
 
 const ARTICLE_LIKE_BURST_COLORS = [
   '#f39a8d',
@@ -2836,6 +2980,7 @@ function articleLikeHaloStyle(index: number): Record<string, string> {
 
 function playArticleLikeAnimation(liked: boolean): void {
   clearTimeout(articleLikeAnimationTimer)
+  if (liked) articleLikeBurstSeq.value++
   articleLikeAnimation.value = liked ? 'like' : 'unlike'
   articleLikeParticles.value = liked ? createArticleLikeParticles() : []
   articleLikeCenterParticles.value = liked ? createArticleLikeCenterParticles() : []
@@ -2849,6 +2994,7 @@ function playArticleLikeAnimation(liked: boolean): void {
 async function togglePageLike() {
   if (!page.value || articleLikeBusy.value) return
   const nextLiked = !page.value.likedByMe
+  if (nextLiked) localLikeEchoUntil = Date.now() + 1500
   playArticleLikeAnimation(nextLiked)
   articleLikeBusy.value = true
   try {
@@ -2924,6 +3070,7 @@ onMounted(() => {
   window.addEventListener('resize', scheduleCursorMarks)
   window.addEventListener('resize', scheduleTitleVisuals)
   window.addEventListener('resize', schedulePageScrollbarUpdate)
+  window.addEventListener('resize', scheduleCommentMarginMarkers)
   document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   document.addEventListener('selectionchange', onDocumentSelectionChange)
@@ -2938,11 +3085,13 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', scheduleCursorMarks)
   window.removeEventListener('resize', scheduleTitleVisuals)
   window.removeEventListener('resize', schedulePageScrollbarUpdate)
+  window.removeEventListener('resize', scheduleCommentMarginMarkers)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('selectionchange', onDocumentSelectionChange)
   stopPresence()
-  liveSource?.close()
+  disconnectLive?.()
+  disconnectLive = undefined
   clearInterval(syncTimer)
   clearTimeout(timer)
   clearTimeout(draftTimer)
@@ -2953,6 +3102,10 @@ onBeforeUnmount(() => {
   clearTimeout(cursorTimer)
   clearTimeout(articleLikeAnimationTimer)
   scrollbarObserver?.disconnect()
+  commentMarginObserver?.disconnect()
+  commentMarginObserver = undefined
+  commentMarginBody = null
+  if (commentMarginFrame) cancelAnimationFrame(commentMarginFrame)
   clearTimeout(scrollbarHideTimer)
   onPageScrollbarPointerUp()
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
@@ -3115,6 +3268,19 @@ onBeforeRouteLeave(async () => {
         <button v-if="titleCommentBubble" class="title-comment-bubble" type="button"
                 :style="{ top: titleCommentBubble.top + 'px', left: titleCommentBubble.left + 'px' }"
                 @mousedown.prevent @click="startTitleComment(true)"><AppIcon name="comment" :size="15" />评论</button>
+        <button v-for="marker in commentMarginMarkers" :key="`comment-margin-${marker.ids[0]}`"
+                type="button" class="comment-margin-marker"
+                :data-comment-ids="marker.ids.join(',')"
+                :style="{ top: `${marker.top}px`, left: `${marker.left}px` }"
+                :title="`查看本行评论（${marker.count}）`"
+                :aria-label="`查看本行评论，共 ${marker.count} 条`"
+                @pointerenter="previewMarginComment(marker.ids)"
+                @pointerleave="previewMarginComment([])"
+                @focus="previewMarginComment(marker.ids)"
+                @blur="previewMarginComment([])"
+                @click="openMarginComment(marker.ids)">
+          <span class="comment-margin-chip">{{ marker.count }}</span>
+        </button>
         <template v-for="mark in commentMarks" :key="`comment-${mark.id}`">
           <div v-for="(area, index) in mark.selections" :key="`comment-area-${index}`" class="remote-comment-selection"
                aria-hidden="true"
@@ -3181,7 +3347,8 @@ onBeforeRouteLeave(async () => {
                        @collab-saved="onCollabSaved" @collab-reset="resetCollab" />
           <div class="article-like-row" :class="{ 'is-liking': articleLikeAnimation === 'like' }">
             <div class="article-like-circle-wrap">
-              <span v-if="articleLikeAnimation === 'like'" class="article-like-burst" aria-hidden="true">
+              <span v-if="articleLikeAnimation === 'like'" :key="`article-like-burst-${articleLikeBurstSeq}`"
+                    class="article-like-burst" aria-hidden="true">
                 <i v-for="index in 8" :key="`halo-${index}`" class="article-like-halo"
                    :style="articleLikeHaloStyle(index)"></i>
                 <i v-for="(particle, index) in articleLikeCenterParticles" :key="`center-${index}`"
