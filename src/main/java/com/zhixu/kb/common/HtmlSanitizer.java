@@ -15,10 +15,11 @@ public final class HtmlSanitizer {
             .addAttributes("img", "src", "alt", "title", "width")
             .addAttributes("ol", "start")
             .addAttributes("ul", "data-type")
-            .addAttributes("li", "data-type", "data-checked")
+            .addAttributes("li", "data-type", "data-checked", "data-task-id", "data-assignee-id", "data-assignee-name",
+                    "data-due-at", "data-due-has-time", "data-reminder")
             .addAttributes("code", "class")
             .addAttributes("pre", "class", "data-code-title")
-            .addAttributes("div", "data-type", "data-board-id")
+            .addAttributes("div", "data-type", "data-board-id", "data-task-content")
             .addAttributes("span", "data-mention-id", "data-mention-name")
             .addAttributes("table", "data-sticky-header")
             .addAttributes("tr", "height", "data-sticky-row")

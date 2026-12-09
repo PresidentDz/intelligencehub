@@ -1,8 +1,9 @@
 import { acceptHMRUpdate, defineStore } from 'pinia'
 import { ref } from 'vue'
-import { api, apiPath } from '../api'
+import { api } from '../api'
 import type { NotificationItem } from '../types'
 import { toast } from '../utils'
+import { subscribeNotifications } from '../live/sharedLiveClient'
 
 /** The signed-in user's inbox. Shared by the sidebar badge and the notification dialog. */
 export const useNotifications = defineStore('notifications', () => {
@@ -10,7 +11,7 @@ export const useNotifications = defineStore('notifications', () => {
   const unread = ref(0)
   const loaded = ref(false)
   const loading = ref(false)
-  let source: EventSource | undefined
+  let disconnectLive: (() => void) | undefined
 
   async function load() {
     loading.value = true
@@ -50,32 +51,36 @@ export const useNotifications = defineStore('notifications', () => {
    * inbox so the badge and list stay on exactly the same data.
    */
   function connect() {
-    if (source || typeof EventSource === 'undefined') return
-    const stream = new EventSource(apiPath('/notifications/live'))
-    source = stream
-    stream.onopen = () => {
-      void load().catch(() => {})
-    }
-    stream.onmessage = (event) => {
-      let message: { type?: string; kind?: string; actorName?: string; pageTitle?: string }
-      try {
-        message = JSON.parse(event.data) as typeof message
-      } catch {
-        return
-      }
-      if (message.type === 'notification') {
-        const where = message.kind === 'comment' ? '的评论中' : ''
-        toast(`${message.actorName || '有人'} 在《${message.pageTitle || '无标题'}》${where} @ 了你`)
-      }
-      if (message.type === 'notification' || message.type === 'notifications-changed') {
+    if (disconnectLive) return
+    disconnectLive = subscribeNotifications({
+      onOpen: () => {
         void load().catch(() => {})
-      }
-    }
+      },
+      onMessage: (data) => {
+        let message: { type?: string; kind?: string; actorName?: string; pageTitle?: string; excerpt?: string }
+        try {
+          message = JSON.parse(data) as typeof message
+        } catch {
+          return
+        }
+        if (message.type === 'notification') {
+          if (message.kind === 'task') {
+            toast(message.excerpt || `任务提醒：《${message.pageTitle || '无标题'}》`)
+          } else {
+            const where = message.kind === 'comment' ? '的评论中' : ''
+            toast(`${message.actorName || '有人'} 在《${message.pageTitle || '无标题'}》${where} @ 了你`)
+          }
+        }
+        if (message.type === 'notification' || message.type === 'notifications-changed') {
+          void load().catch(() => {})
+        }
+      },
+    })
   }
 
   function disconnect() {
-    source?.close()
-    source = undefined
+    disconnectLive?.()
+    disconnectLive = undefined
   }
 
   return { items, unread, loaded, loading, load, markRead, markAllRead, reset, connect, disconnect }
