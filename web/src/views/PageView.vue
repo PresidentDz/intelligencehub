@@ -2867,10 +2867,13 @@ async function toggleFavorite() {
 
 const articleLikeBusy = ref(false)
 const articleLikeAnimation = ref<'like' | 'unlike' | null>(null)
-const articleLikeParticles = ref<Record<string, string>[]>([])
-const articleLikeCenterParticles = ref<Record<string, string>[]>([])
-/** Changes on every burst so Vue remounts the node and CSS animations restart. */
-const articleLikeBurstSeq = ref(0)
+const articleLikeBursts = ref<{
+  id: number
+  particles: Record<string, string>[]
+  centerParticles: Record<string, string>[]
+}[]>([])
+const articleLikeBurstTimers = new Map<number, ReturnType<typeof setTimeout>>()
+let articleLikeBurstSeq = 0
 let articleLikeAnimationTimer: ReturnType<typeof setTimeout> | undefined
 /** Suppresses the SSE echo of this tab's click without blocking likes from other tabs. */
 let localLikeEchoUntil = 0
@@ -2980,15 +2983,29 @@ function articleLikeHaloStyle(index: number): Record<string, string> {
 
 function playArticleLikeAnimation(liked: boolean): void {
   clearTimeout(articleLikeAnimationTimer)
-  if (liked) articleLikeBurstSeq.value++
-  articleLikeAnimation.value = liked ? 'like' : 'unlike'
-  articleLikeParticles.value = liked ? createArticleLikeParticles() : []
-  articleLikeCenterParticles.value = liked ? createArticleLikeCenterParticles() : []
-  articleLikeAnimationTimer = setTimeout(() => {
-    articleLikeAnimation.value = null
-    articleLikeParticles.value = []
-    articleLikeCenterParticles.value = []
-  }, liked ? 4900 : 320)
+  if (!liked) {
+    articleLikeAnimation.value = 'unlike'
+    articleLikeAnimationTimer = setTimeout(() => {
+      articleLikeAnimation.value = articleLikeBursts.value.length ? 'like' : null
+    }, 320)
+    return
+  }
+  const id = ++articleLikeBurstSeq
+  articleLikeBursts.value.push({
+    id,
+    particles: createArticleLikeParticles(),
+    centerParticles: createArticleLikeCenterParticles(),
+  })
+  articleLikeAnimation.value = 'like'
+  const timer = setTimeout(() => {
+    const index = articleLikeBursts.value.findIndex((burst) => burst.id === id)
+    if (index >= 0) articleLikeBursts.value.splice(index, 1)
+    articleLikeBurstTimers.delete(id)
+    if (!articleLikeBursts.value.length && articleLikeAnimation.value === 'like') {
+      articleLikeAnimation.value = null
+    }
+  }, 4900)
+  articleLikeBurstTimers.set(id, timer)
 }
 
 async function togglePageLike() {
@@ -3101,6 +3118,8 @@ onBeforeUnmount(() => {
   clearTimeout(flashTimer)
   clearTimeout(cursorTimer)
   clearTimeout(articleLikeAnimationTimer)
+  articleLikeBurstTimers.forEach((burstTimer) => clearTimeout(burstTimer))
+  articleLikeBurstTimers.clear()
   scrollbarObserver?.disconnect()
   commentMarginObserver?.disconnect()
   commentMarginObserver = undefined
@@ -3347,13 +3366,13 @@ onBeforeRouteLeave(async () => {
                        @collab-saved="onCollabSaved" @collab-reset="resetCollab" />
           <div class="article-like-row" :class="{ 'is-liking': articleLikeAnimation === 'like' }">
             <div class="article-like-circle-wrap">
-              <span v-if="articleLikeAnimation === 'like'" :key="`article-like-burst-${articleLikeBurstSeq}`"
+              <span v-for="burst in articleLikeBursts" :key="burst.id"
                     class="article-like-burst" aria-hidden="true">
                 <i v-for="index in 8" :key="`halo-${index}`" class="article-like-halo"
                    :style="articleLikeHaloStyle(index)"></i>
-                <i v-for="(particle, index) in articleLikeCenterParticles" :key="`center-${index}`"
+                <i v-for="(particle, index) in burst.centerParticles" :key="`center-${index}`"
                    class="article-like-center-particle" :style="particle"></i>
-                <i v-for="(particle, index) in articleLikeParticles" :key="index" class="article-like-particle"
+                <i v-for="(particle, index) in burst.particles" :key="index" class="article-like-particle"
                    :style="particle"></i>
               </span>
               <button class="article-like-circle" :class="{
