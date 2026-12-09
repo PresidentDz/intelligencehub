@@ -81,6 +81,7 @@ input:focus, select:focus, textarea:focus {
 }
 
 /* Application shell */
+.shell { position: relative; }
 .sidebar {
   --sidebar-width: 252px;
   position: relative;
@@ -90,35 +91,65 @@ input:focus, select:focus, textarea:focus {
   border-right-color: #e9ebee;
   transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
-.shell.sidebar-collapsed .sidebar { width: 48px; }
-.shell.sidebar-collapsed .sidebar > :not(.sidebar-expand) {
+.shell.sidebar-collapsed .sidebar {
+  width: 0;
+  border-right-width: 0;
+}
+.shell.sidebar-collapsed .sidebar > * {
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
 }
-.sidebar > :not(.sidebar-expand) {
+.sidebar > * {
   transition: opacity 0.12s ease;
 }
 .sidebar-brand-row { display: flex; align-items: center; gap: 4px; }
 .sidebar-brand-row .brand { flex: 1; min-width: 0; }
 .sidebar-collapse { flex: none; width: 30px; height: 30px; }
-.sidebar-expand {
+.sidebar-collapsed-bar {
   position: absolute;
-  left: 8px;
-  top: 12px;
-  z-index: 2;
+  top: 10px;
+  left: 12px;
+  z-index: 130;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: #646a73;
+  gap: 2px;
+  height: 36px;
+  padding: 0 3px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  animation: sidebar-collapsed-in 0.18s ease-out;
 }
-.sidebar-expand:hover { background: #eef0f3; color: #1f2329; }
+@keyframes sidebar-collapsed-in {
+  from { opacity: 0; transform: translateX(-3px); }
+}
+.collapsed-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 6px 0 3px;
+  border-radius: 7px;
+  color: #1f2329;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-decoration: none;
+}
+.collapsed-brand:hover { background: #f2f3f5; }
+.collapsed-brand .brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 13px;
+  box-shadow: 0 2px 5px rgba(51, 112, 255, 0.18);
+}
+.collapsed-brand-name { white-space: nowrap; }
+.collapsed-expand { width: 30px; height: 30px; }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-collapsed-bar { animation: none; }
+}
 .sidebar-top { padding: 14px 12px 6px; gap: 2px; }
 .brand.small {
   height: 36px;
@@ -229,6 +260,10 @@ input:focus, select:focus, textarea:focus {
   border-bottom-color: #eef0f2;
   background: rgba(255, 255, 255, 0.95);
   backdrop-filter: blur(10px);
+  transition: padding-left 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.shell.sidebar-collapsed .page-header {
+  padding-left: 140px;
 }
 .breadcrumb { gap: 3px; color: #7d838b; }
 .crumb {
@@ -296,9 +331,9 @@ input:focus, select:focus, textarea:focus {
 .doc-title-input {
   padding: 10px 0 3px;
   color: #1f2329;
-  font-size: 36px;
+  font-size: 34px;
   font-weight: 650;
-  line-height: 1.3;
+  line-height: 1.625;
   letter-spacing: -0.025em;
 }
 .doc-title-input::placeholder { color: #c3c7ce; }
@@ -314,9 +349,9 @@ input:focus, select:focus, textarea:focus {
   letter-spacing: 0.002em;
 }
 .doc-body p { margin: 0.38em 0; }
-.doc-body h1 { margin-top: 1.3em; font-size: 28px; letter-spacing: -0.015em; }
+.doc-body h1 { margin-top: 1.3em; font-size: 26px; letter-spacing: -0.015em; }
 .doc-body h2 { margin-top: 1.2em; font-size: 22px; letter-spacing: -0.01em; }
-.doc-body h3 { margin-top: 1.05em; font-size: 18px; }
+.doc-body h3 { margin-top: 1.05em; font-size: 20px; }
 .doc-body a { text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .doc-body blockquote {
   border-left-color: #c8ccd2;
@@ -394,6 +429,61 @@ input:focus, select:focus, textarea:focus {
   border-color: #b9caff;
   color: #245bdb;
   box-shadow: 0 4px 14px rgba(31, 35, 41, 0.12);
+}
+/* Collapsed comment threads keep a Feishu-style yellow count badge on their line. */
+.comment-margin-marker {
+  position: absolute;
+  z-index: 44;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.comment-margin-marker:hover,
+.comment-margin-marker:focus-visible {
+  background: #f2f3f5;
+}
+.comment-margin-marker:focus-visible {
+  outline: 2px solid rgba(255, 198, 10, 0.65);
+  outline-offset: 1px;
+}
+.comment-margin-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #ffc60a;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 1px 2px rgba(31, 35, 41, 0.14);
+  transition: background-color 0.12s ease;
+}
+.comment-margin-chip::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  bottom: -3px;
+  width: 5px;
+  height: 4px;
+  background: inherit;
+  clip-path: polygon(0 0, 100% 0, 0 100%);
+}
+.comment-margin-marker:hover .comment-margin-chip {
+  background: #f0b400;
 }
 
 /* Full-width document comments */
@@ -1350,6 +1440,11 @@ input:focus, select:focus, textarea:focus {
   max-width: 1080px;
   padding: 46px 56px 88px;
 }
+.shell.sidebar-collapsed .home,
+.shell.sidebar-collapsed .space-home,
+.shell.sidebar-collapsed .settings {
+  padding-top: 60px;
+}
 .home-title {
   margin-bottom: 30px;
   color: #1f2329;
@@ -1453,6 +1548,7 @@ input:focus, select:focus, textarea:focus {
 
 @media (max-width: 700px) {
   .sidebar { --sidebar-width: 204px; }
+  .shell.sidebar-collapsed .page-header { padding-left: 128px; }
   .doc { padding: 34px 24px 120px; }
   .doc-title-input { font-size: 32px; }
   .home, .space-home, .settings { padding: 28px 20px 60px; }

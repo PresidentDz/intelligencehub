@@ -102,7 +102,7 @@ public class NotificationService {
     }
 
     /** The page's space must be visible to the recipient (member, public space, or admin). */
-    private boolean canRead(int spaceId, int userId) {
+    public boolean canRead(int spaceId, int userId) {
         Integer count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM users u JOIN spaces s ON s.id=?" +
                         " WHERE u.id=? AND u.active=1 AND (u.role='admin' OR s.visibility='public'" +

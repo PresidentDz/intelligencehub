@@ -864,11 +864,21 @@ const TABLE_INSERT_DOT_SIZE = 22
 const TABLE_INSERT_SHADOW_SIZE = 10
 const TABLE_INSERT_HOVER_REACH = 32
 /**
+ * The drag control sits on the diagonal outside the top-left corner and holds the table
+ * icon and the six-dot grip in one box, so hovering and dragging cover both. Its right
+ * edge stops 12px before the table frame, clear of the corner where the edge-dot hit
+ * areas begin.
+ */
+const TABLE_DRAG_HANDLE_WIDTH = 32
+const TABLE_DRAG_HANDLE_HEIGHT = 18
+const TABLE_DRAG_HANDLE_RIGHT = 12
+/**
  * The table toolbar floats above the table. It has to clear the band occupied by
  * the edge insert dots, otherwise their mostly transparent hit boxes cover the
  * toolbar buttons and swallow their clicks.
  */
 const TABLE_TOOLS_OFFSET = TABLE_INSERT_DOT_OFFSET + TABLE_INSERT_DOT_SIZE / 2 + 1
+const TABLE_DRAG_HANDLE_OFFSET = TABLE_TOOLS_OFFSET
 let insertHideTimer: ReturnType<typeof setTimeout> | undefined
 
 interface InsertBlockTarget {
@@ -1276,12 +1286,73 @@ const hoveredTableInsertGuide = computed<{ kind: 'row' | 'column'; line: TableIn
 const tableInsertClipStyle = shallowRef<TableInsertFrame | null>(null)
 const tableInsertTopShadowStyle = shallowRef<TableInsertFrame | null>(null)
 const tableInsertRailTrack = shallowRef<TableInsertRailTrack | null>(null)
+const tableDragHandleStyle = shallowRef<{ top: number; left: number } | null>(null)
+const tableDragDropLine = shallowRef<{ top: number; left: number; width: number } | null>(null)
+const tableDragActive = ref(false)
 let tableInsertTable: HTMLTableElement | null = null
 let tableHandleHideTimer: ReturnType<typeof setTimeout> | undefined
 let tableHandleFrame = 0
 let tableHandleResizeObserver: ResizeObserver | undefined
 let tablePointerX = 0
 let tablePointerY = 0
+
+type BlockDragKind = 'table' | 'code' | 'board' | 'divider'
+
+interface BlockDragHandle {
+  top: number
+  left: number
+  element: Element
+  kind: BlockDragKind
+}
+
+interface TopLevelBlock {
+  from: number
+  node: PMNode
+  dom: Element
+}
+
+const BLOCK_DRAG_TYPES: Record<BlockDragKind, string> = {
+  table: 'table',
+  code: 'codeBlock',
+  board: 'board',
+  divider: 'horizontalRule',
+}
+const BLOCK_DRAG_LABELS: Record<BlockDragKind, string> = {
+  table: '表格',
+  code: '代码块',
+  board: '画板',
+  divider: '分割线',
+}
+
+const tableDragHandleElement = shallowRef<HTMLTableElement | null>(null)
+const genericBlockDragHandle = shallowRef<BlockDragHandle | null>(null)
+const activeBlockDragHandle = computed<BlockDragHandle | null>(() => {
+  const element = tableDragHandleElement.value
+  if (tableDragHandleStyle.value && element) {
+    return {
+      top: tableDragHandleStyle.value.top,
+      left: tableDragHandleStyle.value.left,
+      element,
+      kind: 'table',
+    }
+  }
+  return genericBlockDragHandle.value
+})
+let blockHandleHideTimer: ReturnType<typeof setTimeout> | undefined
+let blockHandleFrame = 0
+
+interface BlockDrag {
+  view: Editor['view']
+  kind: BlockDragKind
+  from: number
+  to: number
+  startX: number
+  startY: number
+  pointerId: number
+  moved: boolean
+  drop: { pos: number; insert: number } | null
+}
+let blockDrag: BlockDrag | null = null
 
 function cancelHideTableInsertHandles(): void {
   clearTimeout(tableHandleHideTimer)
@@ -1296,6 +1367,9 @@ function hideTableInsertHandles(): void {
   tableInsertClipStyle.value = null
   tableInsertTopShadowStyle.value = null
   tableInsertRailTrack.value = null
+  tableDragHandleStyle.value = null
+  tableDragHandleElement.value = null
+  tableDragDropLine.value = null
   tableInsertHoveredKey.value = null
   tableInsertHandles.value = []
 }
@@ -1316,6 +1390,7 @@ function observeTableInsertLayout(table: HTMLTableElement): void {
 }
 
 function scheduleHideTableInsertHandles(): void {
+  if (blockDrag) return
   cancelHideTableInsertHandles()
   tableHandleHideTimer = setTimeout(hideTableInsertHandles, 180)
 }
@@ -1545,6 +1620,19 @@ function refreshTableInsertHandles(): void {
     width: frameRect.width + TABLE_INSERT_SHADOW_SIZE,
     height: frameRect.height + TABLE_INSERT_SHADOW_SIZE,
   }
+  // Only tables that are direct children of the document can be reordered between
+  // top-level blocks. Nested tables keep their insert dots but do not get a drag button.
+  tableDragHandleStyle.value = tableBlockPosition(current.view, table) == null
+    ? null
+    : {
+        top: frameRect.top - rootRect.top - TABLE_DRAG_HANDLE_OFFSET,
+        left:
+          frameRect.left -
+          rootRect.left -
+          TABLE_DRAG_HANDLE_RIGHT -
+          TABLE_DRAG_HANDLE_WIDTH,
+      }
+  tableDragHandleElement.value = tableDragHandleStyle.value ? table : null
   const visibleLeft = Math.max(tableRect.left, frameRect.left)
   const visibleRight = Math.min(tableRect.right, frameRect.right)
   const visibleTop = Math.max(tableRect.top, frameRect.top)
@@ -1557,6 +1645,8 @@ function refreshTableInsertHandles(): void {
     tableInsertHandles.value = []
     tableInsertClipStyle.value = null
     tableInsertTopShadowStyle.value = null
+    tableDragHandleStyle.value = null
+    tableDragHandleElement.value = null
     tableInsertRailTrack.value = null
     tableInsertHoveredKey.value = null
     return
@@ -1691,6 +1781,354 @@ function scheduleRefreshTableInsertHandles(): void {
   })
 }
 
+/** Top-level document position of the table whose DOM node is `table`. */
+function tableBlockPosition(view: Editor['view'], table: HTMLTableElement): number | null {
+  try {
+    const $pos = view.state.doc.resolve(view.posAtDOM(table, 0))
+    for (let depth = $pos.depth; depth > 0; depth--) {
+      if ($pos.node(depth).type.name !== 'table') continue
+      // Reordering is defined between document blocks; a table inside a cell or a
+      // blockquote must not be extracted to the top of the page by this handle.
+      return depth === 1 ? $pos.before(1) : null
+    }
+  } catch {
+    // The table can be replaced while a collaborative update is arriving.
+  }
+  return null
+}
+
+/** The rendered wrapper for a block that can be dragged from its gutter. */
+function blockDragWrapper(element: Element, kind: BlockDragKind): Element | null {
+  if (kind === 'table') return element.closest('table')
+  if (kind === 'code') return element.closest('.kb-code-block')
+  if (kind === 'board') return element.closest('.board-block')
+  return element.closest('hr')
+}
+
+/**
+ * Resolves the block only when the hovered node is a direct child of the document.
+ * Blocks nested in a table cell, a quote or a list do not get a drag handle, so they
+ * cannot be extracted out of their container by a stray drag.
+ */
+function topLevelBlockFor(
+  view: Editor['view'],
+  element: Element,
+  kind: BlockDragKind,
+): TopLevelBlock | null {
+  const doc = view.state.doc
+  const type = BLOCK_DRAG_TYPES[kind]
+  let offset = 0
+  for (let index = 0; index < doc.childCount; index++) {
+    const node = doc.child(index)
+    if (node.type.name === type) {
+      const dom = view.nodeDOM(offset)
+      if (dom instanceof Element && (dom === element || dom.contains(element))) {
+        return { from: offset, node, dom }
+      }
+    }
+    offset += node.nodeSize
+  }
+  return null
+}
+
+function blockDragHandleFor(block: TopLevelBlock, kind: BlockDragKind): BlockDragHandle | null {
+  const root = editorRoot.value
+  if (!root) return null
+  const rect = block.dom.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  const rootRect = root.getBoundingClientRect()
+  const top = kind === 'divider'
+    ? rect.top - rootRect.top - TABLE_DRAG_HANDLE_HEIGHT / 2
+    : rect.top - rootRect.top - TABLE_DRAG_HANDLE_HEIGHT
+  return {
+    top: Math.max(0, top),
+    left: rect.left - rootRect.left - TABLE_DRAG_HANDLE_RIGHT - TABLE_DRAG_HANDLE_WIDTH,
+    element: block.dom,
+    kind,
+  }
+}
+
+function cancelHideBlockDragHandle(): void {
+  clearTimeout(blockHandleHideTimer)
+  blockHandleHideTimer = undefined
+}
+
+function scheduleHideBlockDragHandle(): void {
+  if (blockDrag) return
+  cancelHideBlockDragHandle()
+  blockHandleHideTimer = setTimeout(() => {
+    blockHandleHideTimer = undefined
+    if (!blockDrag) genericBlockDragHandle.value = null
+  }, 200)
+}
+
+/** Keeps the handle on the block while the document scrolls under a stationary pointer. */
+function refreshBlockDragHandle(): void {
+  const handle = genericBlockDragHandle.value
+  const current = editor.value
+  if (!handle || !current || blockDrag) return
+  if (!handle.element.isConnected) {
+    genericBlockDragHandle.value = null
+    return
+  }
+  const block = topLevelBlockFor(current.view, handle.element, handle.kind)
+  if (!block) {
+    genericBlockDragHandle.value = null
+    return
+  }
+  const rect = block.dom.getBoundingClientRect()
+  const scroller = editorRoot.value?.closest<HTMLElement>('.page-scroll')
+  if (scroller) {
+    const viewport = scroller.getBoundingClientRect()
+    if (rect.bottom <= viewport.top || rect.top >= viewport.bottom) {
+      genericBlockDragHandle.value = null
+      return
+    }
+  }
+  genericBlockDragHandle.value = blockDragHandleFor(block, handle.kind)
+}
+
+function scheduleRefreshBlockDragHandle(): void {
+  if (blockHandleFrame) return
+  blockHandleFrame = requestAnimationFrame(() => {
+    blockHandleFrame = 0
+    refreshBlockDragHandle()
+  })
+}
+
+function updateBlockDragHandle(event: PointerEvent): void {
+  if (!bodyEditable.value || !editor.value || !editorRoot.value || blockDrag) return
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.block-drag-handle')) {
+    cancelHideBlockDragHandle()
+    return
+  }
+  // Tables use their own gutter controls, including the table-shaped drag button.
+  if (target?.closest('table, .tableWrapper')) {
+    cancelHideBlockDragHandle()
+    genericBlockDragHandle.value = null
+    return
+  }
+  const kind: BlockDragKind | null = target?.closest('.kb-code-block')
+    ? 'code'
+    : target?.closest('.board-block')
+      ? 'board'
+      : target?.closest('hr')
+        ? 'divider'
+        : null
+  if (!target || !kind) {
+    const current = genericBlockDragHandle.value
+    if (current?.element.isConnected) {
+      const rect = current.element.getBoundingClientRect()
+      // A slack band lets the pointer cross the gap between the block and its handle.
+      if (
+        event.clientX >= rect.left - TABLE_DRAG_HANDLE_WIDTH - 24 &&
+        event.clientX <= rect.left + 16 &&
+        event.clientY >= rect.top - TABLE_DRAG_HANDLE_HEIGHT - 8 &&
+        event.clientY <= rect.bottom + 8
+      ) {
+        cancelHideBlockDragHandle()
+        return
+      }
+    }
+    scheduleHideBlockDragHandle()
+    return
+  }
+  const wrapper = blockDragWrapper(target, kind)
+  if (!wrapper) {
+    scheduleHideBlockDragHandle()
+    return
+  }
+  const block = topLevelBlockFor(editor.value.view, wrapper, kind)
+  const next = block ? blockDragHandleFor(block, kind) : null
+  if (!next) {
+    scheduleHideBlockDragHandle()
+    return
+  }
+  cancelHideBlockDragHandle()
+  genericBlockDragHandle.value = next
+}
+
+/**
+ * Maps the pointer to the nearest top-level block boundary. The pointer's vertical
+ * position decides the line; its horizontal position is irrelevant, so the table can be
+ * dropped while dragging in the page gutter.
+ */
+function blockDropTarget(
+  view: Editor['view'],
+  clientX: number,
+  clientY: number,
+  from: number,
+  to: number,
+): { drop: { pos: number; insert: number }; line: { top: number; left: number; width: number } } | null {
+  const root = editorRoot.value
+  if (!root) return null
+  const scope = view.dom.closest<HTMLElement>('.page-scroll')
+  if (scope) {
+    const scopeRect = scope.getBoundingClientRect()
+    if (
+      clientX < scopeRect.left - 48 ||
+      clientX > scopeRect.right + 48 ||
+      clientY < scopeRect.top - 48 ||
+      clientY > scopeRect.bottom + 48
+    ) return null
+  }
+  const rootRect = root.getBoundingClientRect()
+  const doc = view.state.doc
+  let offset = 0
+  let lastRect: DOMRect | null = null
+  let pos: number | null = null
+  let rect: DOMRect | null = null
+  let after = false
+  for (let index = 0; index < doc.childCount; index++) {
+    const node = doc.child(index)
+    const dom = view.nodeDOM(offset)
+    const blockRect = dom instanceof HTMLElement ? dom.getBoundingClientRect() : null
+    if (blockRect && blockRect.height > 0) {
+      lastRect = blockRect
+      if (clientY < blockRect.top) {
+        pos = offset
+        rect = blockRect
+        break
+      }
+      if (clientY <= blockRect.bottom) {
+        after = clientY >= blockRect.top + blockRect.height / 2
+        pos = after ? offset + node.nodeSize : offset
+        rect = blockRect
+        break
+      }
+    }
+    offset += node.nodeSize
+  }
+  if (pos == null && lastRect) {
+    pos = doc.content.size
+    rect = lastRect
+    after = true
+  }
+  if (pos == null || !rect) return null
+  const insert = pos > from ? pos - (to - from) : pos
+  if (insert < 0 || insert > doc.content.size - (to - from)) return null
+  return {
+    drop: { pos, insert },
+    line: {
+      top: (after ? rect.bottom : rect.top) - rootRect.top - 1,
+      left: rect.left - rootRect.left,
+      width: rect.width,
+    },
+  }
+}
+
+function startBlockDrag(event: PointerEvent): void {
+  if (blockDrag || !bodyEditable.value) return
+  const current = editor.value
+  const handle = activeBlockDragHandle.value
+  if (!current || !handle || !handle.element.isConnected) return
+  const block = topLevelBlockFor(current.view, handle.element, handle.kind)
+  if (!block) return
+  cancelHideTableInsertHandles()
+  cancelHideBlockDragHandle()
+  blockDrag = {
+    view: current.view,
+    kind: handle.kind,
+    from: block.from,
+    to: block.from + block.node.nodeSize,
+    startX: event.clientX,
+    startY: event.clientY,
+    pointerId: event.pointerId,
+    moved: false,
+    drop: null,
+  }
+  window.addEventListener('pointermove', onBlockDragMove, true)
+  window.addEventListener('pointerup', onBlockDragEnd, true)
+  window.addEventListener('pointercancel', onBlockDragCancel, true)
+  window.addEventListener('keydown', onBlockDragKey, true)
+  event.preventDefault()
+}
+
+function onBlockDragMove(event: PointerEvent): void {
+  const drag = blockDrag
+  if (!drag || event.pointerId !== drag.pointerId) return
+  if (!drag.moved) {
+    if (Math.abs(event.clientX - drag.startX) < 4 && Math.abs(event.clientY - drag.startY) < 4) return
+    drag.moved = true
+    tableDragActive.value = true
+    editorRoot.value?.classList.add('block-drag-active')
+  }
+  event.preventDefault()
+  const scroller = drag.view.dom.closest<HTMLElement>('.page-scroll')
+  if (scroller) {
+    const rect = scroller.getBoundingClientRect()
+    if (event.clientY < rect.top + 56) scroller.scrollTop -= 14
+    else if (event.clientY > rect.bottom - 56) scroller.scrollTop += 14
+  }
+  const node = drag.view.state.doc.nodeAt(drag.from)
+  const target = node && drag.from + node.nodeSize === drag.to
+    ? blockDropTarget(drag.view, event.clientX, event.clientY, drag.from, drag.to)
+    : null
+  if (!target || target.drop.insert === drag.from) {
+    drag.drop = null
+    tableDragDropLine.value = null
+    return
+  }
+  drag.drop = target.drop
+  tableDragDropLine.value = target.line
+}
+
+function onBlockDragEnd(event: PointerEvent): void {
+  if (!blockDrag || event.pointerId !== blockDrag.pointerId) return
+  event.preventDefault()
+  finishBlockDrag(true)
+}
+
+function onBlockDragCancel(): void {
+  finishBlockDrag(false)
+}
+
+function onBlockDragKey(event: KeyboardEvent): void {
+  if (event.key !== 'Escape' || !blockDrag) return
+  event.preventDefault()
+  finishBlockDrag(false)
+}
+
+function finishBlockDrag(commit: boolean): void {
+  const drag = blockDrag
+  blockDrag = null
+  window.removeEventListener('pointermove', onBlockDragMove, true)
+  window.removeEventListener('pointerup', onBlockDragEnd, true)
+  window.removeEventListener('pointercancel', onBlockDragCancel, true)
+  window.removeEventListener('keydown', onBlockDragKey, true)
+  tableDragActive.value = false
+  tableDragDropLine.value = null
+  editorRoot.value?.classList.remove('block-drag-active')
+  if (!drag) return
+  if (!commit || !drag.moved || !drag.drop) return
+  const { view } = drag
+  const node = view.state.doc.nodeAt(drag.from)
+  if (!node || drag.from + node.nodeSize !== drag.to) return
+  const insert = drag.drop.insert
+  if (insert === drag.from) return
+  view.dispatch(view.state.tr.delete(drag.from, drag.to).insert(insert, node))
+  // The block is a new DOM node after the move; re-adopt it so its gutter controls
+  // reappear in place instead of staying hidden until the next pointer move.
+  requestAnimationFrame(() => {
+    if (!view.dom.isConnected) return
+    const dom = view.nodeDOM(insert)
+    if (!(dom instanceof Element)) return
+    if (drag.kind === 'table') {
+      const table = dom instanceof HTMLTableElement
+        ? dom
+        : dom.querySelector<HTMLTableElement>('table')
+      if (!table || !table.isConnected) return
+      tableInsertTable = table
+      observeTableInsertLayout(table)
+      refreshTableInsertHandles()
+      return
+    }
+    const block = topLevelBlockFor(view, dom, drag.kind)
+    genericBlockDragHandle.value = block ? blockDragHandleFor(block, drag.kind) : null
+  })
+}
+
 function updateTableInsertHandles(event: PointerEvent): void {
   if (!props.editable || !editor.value || !editorRoot.value) {
     hideTableInsertHandles()
@@ -1699,7 +2137,7 @@ function updateTableInsertHandles(event: PointerEvent): void {
   tablePointerX = event.clientX
   tablePointerY = event.clientY
   const target = event.target instanceof Element ? event.target : null
-  if (target?.closest('.table-insert-dot')) {
+  if (target?.closest('.table-insert-dot, .block-drag-handle')) {
     cancelHideTableInsertHandles()
     return
   }
@@ -1772,11 +2210,13 @@ function insertTableRowOrColumn(handle: TableInsertHandle): void {
 function onEditorPointerMove(event: PointerEvent): void {
   updateInsertTarget(event)
   updateTableInsertHandles(event)
+  updateBlockDragHandle(event)
 }
 
 function onEditorPointerLeave(): void {
   scheduleHideInsertTarget()
   scheduleHideTableInsertHandles()
+  scheduleHideBlockDragHandle()
 }
 
 function onViewportChange(): void {
@@ -1788,6 +2228,7 @@ function onViewportChange(): void {
   if (tableInsertTable) cancelHideTableInsertHandles()
   scheduleRefreshTableInsertHandles()
   scheduleRefreshTableCellInsertTarget()
+  refreshBlockDragHandle()
 }
 
 let tableControlScope: HTMLElement | null = null
@@ -1799,11 +2240,13 @@ let tableControlScope: HTMLElement | null = null
 function onTableControlScopePointerMove(event: PointerEvent): void {
   const target = event.target instanceof Element ? event.target : null
   if (target?.closest('.block-editor')) return
+  updateBlockDragHandle(event)
   updateTableInsertHandles(event)
 }
 
 function onTableControlScopePointerLeave(): void {
   scheduleHideTableInsertHandles()
+  scheduleHideBlockDragHandle()
 }
 
 function openInsertMenu(): void {
@@ -2435,6 +2878,7 @@ const editor = useEditor({
     // changing its size, so the resize observer alone leaves the gutter behind.
     scheduleRefreshTableInsertHandles()
     scheduleRefreshTableCellInsertTarget()
+    scheduleRefreshBlockDragHandle()
     emit('update', editor.getHTML())
     markMyMentions()
     emitCursor()
@@ -2858,10 +3302,13 @@ watch(() => props.content, (html) => {
 })
 
 onBeforeUnmount(() => {
+  finishBlockDrag(false)
   finishRowResize(false)
   clearTimeout(insertHideTimer)
   clearTimeout(tableHandleHideTimer)
+  clearTimeout(blockHandleHideTimer)
   if (tableHandleFrame) cancelAnimationFrame(tableHandleFrame)
+  if (blockHandleFrame) cancelAnimationFrame(blockHandleFrame)
   tableHandleResizeObserver?.disconnect()
   if (stickyOffsetFrame) cancelAnimationFrame(stickyOffsetFrame)
   if (tableCellInsertFrame) cancelAnimationFrame(tableCellInsertFrame)
@@ -3135,6 +3582,47 @@ defineExpose({
       <div v-if="tableInsertRailTrack" class="table-insert-rail-highlight"
            :style="{ top: `${tableInsertRailTrack.rail.top}px`, left: `${tableInsertRailTrack.rail.left}px`, width: `${tableInsertRailTrack.rail.width}px`, height: `${tableInsertRailTrack.rail.height}px` }" />
     </div>
+    <button v-if="bodyEditable && activeBlockDragHandle" class="block-drag-handle"
+            :class="{ 'is-dragging': tableDragActive }" type="button"
+            :style="{ top: `${activeBlockDragHandle.top}px`, left: `${activeBlockDragHandle.left}px`, width: `${TABLE_DRAG_HANDLE_WIDTH}px`, height: `${TABLE_DRAG_HANDLE_HEIGHT}px` }"
+            :title="`拖动${BLOCK_DRAG_LABELS[activeBlockDragHandle.kind]}`"
+            :aria-label="`拖动${BLOCK_DRAG_LABELS[activeBlockDragHandle.kind]}`"
+            @pointerdown.prevent.stop="startBlockDrag"
+            @pointerenter="cancelHideBlockDragHandle"
+            @pointerleave="scheduleHideBlockDragHandle"
+            @click.stop>
+      <svg v-if="activeBlockDragHandle.kind === 'table'" class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <rect x="2" y="2.75" width="12" height="10.5" rx="2"
+              fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
+        <path d="M2 6.2h12M6.2 6.2v7.05M9.9 6.2v7.05"
+              fill="none" stroke="currentColor" stroke-width="1.1" />
+      </svg>
+      <svg v-else-if="activeBlockDragHandle.kind === 'code'" class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <rect x="2" y="2.75" width="12" height="10.5" rx="2"
+              fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
+        <path d="M6.4 5.6 4.4 8l2 2.4M9.6 5.6 11.6 8l-2 2.4"
+              fill="none" stroke="currentColor" stroke-width="1.15"
+              stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <svg v-else-if="activeBlockDragHandle.kind === 'board'" class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <rect x="2" y="2.75" width="12" height="10.5" rx="2"
+              fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
+        <circle cx="5.5" cy="6.5" r="1.15" fill="currentColor" />
+        <rect x="8.6" y="7.6" width="3.2" height="2.7" rx="0.8"
+              fill="none" stroke="currentColor" stroke-width="1" />
+        <path d="M6.5 7.2 8.6 8.6" stroke="currentColor" stroke-width="1" />
+      </svg>
+      <svg v-else class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <rect x="2" y="2.75" width="12" height="10.5" rx="2"
+              fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
+        <path d="M2.5 8h11" stroke="currentColor" stroke-width="1.2" />
+        <circle cx="5" cy="8" r="0.9" fill="currentColor" />
+        <circle cx="11" cy="8" r="0.9" fill="currentColor" />
+      </svg>
+      <span class="block-drag-grip" aria-hidden="true" />
+    </button>
+    <div v-if="tableDragDropLine" class="block-drag-drop-line"
+         :style="{ top: `${tableDragDropLine.top}px`, left: `${tableDragDropLine.left}px`, width: `${tableDragDropLine.width}px` }" />
     <div v-if="hoveredTableInsertGuide" class="table-insert-guide"
          :class="`table-insert-guide--${hoveredTableInsertGuide.kind}`"
          :style="{ top: `${hoveredTableInsertGuide.line.top}px`, left: `${hoveredTableInsertGuide.line.left}px`, width: `${hoveredTableInsertGuide.line.width}px`, height: `${hoveredTableInsertGuide.line.height}px` }" />
