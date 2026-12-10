@@ -2231,6 +2231,8 @@ function applyTableInsert(handle: TableInsertHandle, kind: 'row' | 'column'): bo
   const targetState = current.state.apply(
     current.state.tr.setSelection(TextSelection.create(current.state.doc, hit.pos)),
   )
+  const placement = handle.placement === 'after' ? 'after' : 'before'
+  const target = tableInsertTarget(targetState, kind, placement)
   let transaction = targetState.tr
   const inserted = kind === 'row'
     ? handle.placement === 'after'
@@ -2240,9 +2242,12 @@ function applyTableInsert(handle: TableInsertHandle, kind: 'row' | 'column'): bo
       ? addColumnAfter(targetState, (next) => { transaction = next })
       : addColumnBefore(targetState, (next) => { transaction = next })
   if (inserted) {
-    const selection = current.state.selection.map(transaction.doc, transaction.mapping)
-    if (selection) transaction.setSelection(selection)
+    if (!target || !selectTableCell(target.tablePos, target.row, target.column, transaction)) {
+      const selection = current.state.selection.map(transaction.doc, transaction.mapping)
+      if (selection) transaction.setSelection(selection)
+    }
     current.view.dispatch(transaction)
+    current.view.focus()
   }
   return inserted
 }
@@ -2755,6 +2760,60 @@ const cellClickHandlers = {
 }
 
 /**
+ * Chrome and some IMEs can leave the just-committed character selected after a
+ * composition ends. ProseMirror only re-reads the DOM selection when the document view
+ * was damaged, so the next keystroke would replace that character. Collapse the caret to
+ * the end of the committed text inside table cells once the composition has been parsed.
+ */
+let tableCompositionText = ''
+
+function trackTableComposition(_view: Editor['view'], event: Event): boolean {
+  const composition = event as CompositionEvent
+  if (composition.type === 'compositionstart') {
+    tableCompositionText = ''
+  } else if (composition.data) {
+    tableCompositionText = composition.data
+  }
+  return false
+}
+
+function settleTableCompositionSelection(view: Editor['view'], event: Event): boolean {
+  const composition = event as CompositionEvent
+  const committed = composition.data || tableCompositionText
+  tableCompositionText = ''
+  if (!committed) return false
+  setTimeout(() => {
+    const current = editor.value
+    if (!current || current.view !== view || !view.hasFocus()) return
+    const domSelection = window.getSelection()
+    if (!domSelection || domSelection.rangeCount === 0) return
+    const range = domSelection.getRangeAt(0)
+    const container = range.commonAncestorContainer
+    const element = container.nodeType === Node.ELEMENT_NODE
+      ? container as Element
+      : container.parentElement
+    const cell = element?.closest('td, th')
+    if (!cell || !view.dom.contains(cell)) return
+    let pos: number
+    try {
+      pos = view.posAtDOM(range.endContainer, range.endOffset)
+    } catch {
+      // A collaborative update can replace the cell while the composition is ending.
+      return
+    }
+    const targetCell = cellPosAround(view.state.doc, pos)
+    if (targetCell == null) return
+    const selection = TextSelection.near(view.state.doc.resolve(pos))
+    if (cellPosAround(view.state.doc, selection.from) !== targetCell) return
+    if (!view.state.selection.eq(selection)) {
+      view.dispatch(view.state.tr.setSelection(selection))
+    }
+    view.focus()
+  }, 0)
+  return false
+}
+
+/**
  * Shares the caret as a top-level block index plus a flattened character offset, which stays
  * stable across the small serialisation differences between clients. Only an editable, focused
  * editor broadcasts a cursor; read mode and blur clear it.
@@ -2889,7 +2948,12 @@ const editor = useEditor({
   ],
   editorProps: {
     attributes: { class: 'doc-body', spellcheck: 'false' },
-    handleDOMEvents: cellClickHandlers,
+    handleDOMEvents: {
+      ...cellClickHandlers,
+      compositionstart: trackTableComposition,
+      compositionupdate: trackTableComposition,
+      compositionend: settleTableCompositionSelection,
+    },
     handleClick: (_view, _pos, event) => {
       const eventTarget = event.target
       const target = eventTarget instanceof Element ? eventTarget : eventTarget instanceof Node ? eventTarget.parentElement : null
@@ -3069,23 +3133,63 @@ function currentTableNode(): { node: PMNode; pos: number } | null {
   return null
 }
 
+/** The zero-based row and column of the cell containing the current selection. */
+function tableCellAtSelection(
+  state: Editor['state'],
+): { row: number; column: number; cell: PMNode; table: PMNode; tablePos: number } | null {
+  const selection = state.selection
+  const $from = selection instanceof CellSelection ? selection.$anchorCell : selection.$from
+  for (let depth = $from.depth; depth > 0; depth--) {
+    if ($from.node(depth).type.name !== 'table') continue
+    const table = $from.node(depth)
+    const tablePos = $from.before(depth)
+    for (let cellDepth = $from.depth; cellDepth > depth; cellDepth--) {
+      const cell = $from.node(cellDepth)
+      if (cell.type.name !== 'tableCell' && cell.type.name !== 'tableHeader') continue
+      try {
+        const rect = TableMap.get(table).findCell($from.before(cellDepth) - (tablePos + 1))
+        return { row: rect.top, column: rect.left, cell, table, tablePos }
+      } catch {
+        return null
+      }
+    }
+  }
+  return null
+}
+
 /** The caret's zero-based row and column in a table, and the cell it is in. */
 function tableCursorCell(found: { node: PMNode; pos: number }): { row: number; column: number; cell: PMNode } | null {
   const current = editor.value
   if (!current) return null
-  const selection = current.state.selection
-  const $from = selection instanceof CellSelection ? selection.$anchorCell : selection.$from
-  for (let depth = $from.depth; depth > 0; depth--) {
-    const cell = $from.node(depth)
-    if (cell.type.name !== 'tableCell' && cell.type.name !== 'tableHeader') continue
-    try {
-      const rect = TableMap.get(found.node).findCell($from.before(depth) - (found.pos + 1))
-      return { row: rect.top, column: rect.left, cell }
-    } catch {
-      return null
-    }
+  const cell = tableCellAtSelection(current.state)
+  if (!cell || cell.tablePos !== found.pos) return null
+  return { row: cell.row, column: cell.column, cell: cell.cell }
+}
+
+/** Position the caret in a cell of the table at `tablePos`. */
+function selectTableCell(tablePos: number, row: number, column: number, transaction: Transaction): boolean {
+  const table = transaction.doc.nodeAt(tablePos)
+  if (!table || table.type.name !== 'table') return false
+  const map = TableMap.get(table)
+  if (row < 0 || column < 0 || row >= map.height || column >= map.width) return false
+  const cellPos = tablePos + 1 + map.positionAt(row, column, table) + 1
+  transaction.setSelection(TextSelection.near(transaction.doc.resolve(cellPos)))
+  return true
+}
+
+/** The first content position of the cell at `row`/`column`, used by table inserts. */
+function tableInsertTarget(
+  state: Editor['state'],
+  kind: 'row' | 'column',
+  placement: 'before' | 'after',
+): { tablePos: number; row: number; column: number } | null {
+  const cell = tableCellAtSelection(state)
+  if (!cell) return null
+  return {
+    tablePos: cell.tablePos,
+    row: kind === 'row' ? cell.row + (placement === 'after' ? 1 : 0) : cell.row,
+    column: kind === 'column' ? cell.column + (placement === 'after' ? 1 : 0) : cell.column,
   }
-  return null
 }
 
 /** The sticky setting written by versions before rows and columns kept their own flags. */
