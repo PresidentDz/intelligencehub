@@ -639,6 +639,57 @@ const HeadingFold = Extension.create({
   },
 })
 
+/**
+ * The serial column is generated from row order rather than stored as text, so adding or
+ * deleting a row renumbers the table immediately. The first cell of every row is marked
+ * non-editable; its number is painted by the matching CSS counter.
+ */
+const TableSerial = Extension.create({
+  name: 'tableSerial',
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      props: {
+        decorations(state) {
+          const decorations: Decoration[] = []
+          state.doc.descendants((node, pos) => {
+            if (node.type.name !== 'table' || !node.attrs.serial) return
+            const map = TableMap.get(node)
+            const seen = new Set<number>()
+            let rowIndex = 0
+            node.forEach((rowNode, rowOffset) => {
+              if (rowIndex === 0) {
+                let headerRow = rowNode.childCount > 0
+                rowNode.forEach((cell) => {
+                  if (cell.type.name !== 'tableHeader') headerRow = false
+                })
+                if (headerRow) {
+                  decorations.push(Decoration.node(pos + 1 + rowOffset, pos + 1 + rowOffset + rowNode.nodeSize, {
+                    class: 'table-serial-head-row',
+                  }))
+                }
+              }
+              const offset = map.map[rowIndex * map.width]
+              if (offset != null && !seen.has(offset)) {
+                seen.add(offset)
+                const cell = node.nodeAt(offset)
+                if (cell) {
+                  const cellPos = pos + 1 + offset
+                  decorations.push(Decoration.node(cellPos, cellPos + cell.nodeSize, {
+                    class: 'table-serial-cell',
+                    contenteditable: 'false',
+                  }))
+                }
+              }
+              rowIndex++
+            })
+          })
+          return DecorationSet.create(state.doc, decorations)
+        },
+      },
+    })]
+  },
+})
+
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
 
 /** Locate the inline image node the reader just clicked, using its src and visible position. */
@@ -2823,6 +2874,7 @@ const editor = useEditor({
     CommentAnchors,
     TableRowResizePreview,
     HeadingFold,
+    TableSerial,
     Placeholder.configure({
       placeholder: ({ node }) => (node.type.name === 'heading' ? '标题' : '输入 / 插入内容块'),
     }),
@@ -3060,9 +3112,12 @@ function tableHeaderFlags(table: PMNode): { row: boolean; column: boolean } {
   const firstRow = table.firstChild
   const row = !!firstRow && firstRow.childCount > 0 &&
     Array.from({ length: firstRow.childCount }, (_, index) => firstRow.child(index)).every(isHeader)
-  let column = table.childCount > 0
+  const columnIndex = table.attrs.serial ? 1 : 0
+  let column = table.childCount > 0 && columnIndex < TableMap.get(table).width
   table.forEach((rowNode) => {
-    if (!isHeader(rowNode.firstChild)) column = false
+    if (!column) return
+    const cell = columnIndex < rowNode.childCount ? rowNode.child(columnIndex) : null
+    if (!isHeader(cell)) column = false
   })
   return { row, column }
 }
@@ -3083,13 +3138,14 @@ function applyTableHeaderAxis(axis: 'row' | 'column', enabled: boolean): void {
   const headerType = current.schema.nodes.tableHeader
   const cellType = current.schema.nodes.tableCell
   if (!headerType || !cellType) return
+  const headerColumnIndex = found.node.attrs.serial ? 1 : 0
   const tr = current.state.tr
   let rowIndex = 0
   found.node.forEach((rowNode, rowOffset) => {
     let cellIndex = 0
     rowNode.forEach((cell, cellOffset) => {
       const inRow = rowIndex === 0
-      const inColumn = cellIndex === 0
+      const inColumn = cellIndex === headerColumnIndex
       if ((axis === 'row' && inRow) || (axis === 'column' && inColumn)) {
         const isCell = cell.type.name === 'tableCell' || cell.type.name === 'tableHeader'
         if (isCell) {
@@ -3118,6 +3174,95 @@ function toggleTableHeaderColumn(): void {
   const found = currentTableNode()
   if (!found) return
   applyTableHeaderAxis('column', !tableHeaderFlags(found.node).column)
+}
+
+const tableSerialState = computed(() => {
+  void editorRevision.value
+  return !!currentTableNode()?.node.attrs.serial
+})
+
+/** Every cell in the generated left column is an empty paragraph until numbering is off. */
+function firstColumnCanBeRemoved(table: PMNode): boolean {
+  const map = TableMap.get(table)
+  if (map.width <= 1) return false
+  const seen = new Set<number>()
+  for (let row = 0; row < map.height; row++) {
+    const offset = map.map[row * map.width]
+    if (offset == null || seen.has(offset)) continue
+    seen.add(offset)
+    const cell = table.nodeAt(offset)
+    if (!cell) return false
+    if (Number(cell.attrs.colspan ?? 1) !== 1 || Number(cell.attrs.rowspan ?? 1) !== 1) return false
+    if (cell.textContent.trim() || cell.content.childCount !== 1) return false
+    const paragraph = cell.firstChild
+    if (paragraph?.type.name !== 'paragraph' || paragraph.content.size > 0) return false
+  }
+  return true
+}
+
+function firstCellContentPos(table: PMNode, tablePos: number): number | null {
+  const map = TableMap.get(table)
+  const offset = map.map[0]
+  return offset == null ? null : tablePos + 1 + offset + 1
+}
+
+function setTableSerialEnabled(found: { node: PMNode; pos: number }, enabled: boolean): void {
+  const current = editor.value
+  if (!current) return
+  const sticky = tableStickyFlags(found.node)
+  const legacy = legacyTableSticky(found.node)
+  const stickyRows = new Set(sticky.rows)
+  if (legacy.row) stickyRows.add(0)
+  const keepFirstColumnSticky = sticky.columns.has(0) || legacy.column
+
+  if (enabled) {
+    const contentPos = firstCellContentPos(found.node, found.pos)
+    if (contentPos == null) return
+    const targetState = current.state.apply(
+      current.state.tr.setSelection(TextSelection.near(current.state.doc.resolve(contentPos))),
+    )
+    let transaction = targetState.tr
+    const inserted = addColumnBefore(targetState, (next) => { transaction = next })
+    if (!inserted) return
+    transaction.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, serial: true })
+    current.view.dispatch(transaction)
+    if (keepFirstColumnSticky) {
+      const table = current.view.state.doc.nodeAt(found.pos)
+      if (table) setTableStickyFlags({ node: table, pos: found.pos }, stickyRows, new Set([0]))
+    }
+    current.commands.focus()
+    return
+  }
+
+  const contentPos = firstCellContentPos(found.node, found.pos)
+  if (contentPos == null || !firstColumnCanBeRemoved(found.node)) {
+    current.view.dispatch(current.state.tr.setNodeMarkup(found.pos, undefined, {
+      ...found.node.attrs,
+      serial: false,
+    }))
+    current.commands.focus()
+    return
+  }
+
+  const targetState = current.state.apply(
+    current.state.tr.setSelection(TextSelection.near(current.state.doc.resolve(contentPos))),
+  )
+  let transaction = targetState.tr
+  const deleted = deleteTableColumns(targetState, (next) => { transaction = next })
+  if (!deleted) return
+  transaction.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, serial: false })
+  current.view.dispatch(transaction)
+  if (keepFirstColumnSticky) {
+    const table = current.view.state.doc.nodeAt(found.pos)
+    if (table) setTableStickyFlags({ node: table, pos: found.pos }, stickyRows, new Set([0]))
+  }
+  current.commands.focus()
+}
+
+function toggleTableSerial(): void {
+  const found = currentTableNode()
+  if (!found) return
+  setTableSerialEnabled(found, !found.node.attrs.serial)
 }
 
 const tableStickyState = computed(() => {
@@ -3691,6 +3836,8 @@ defineExpose({
               @click="toggleTableHeaderRow">表头行</button>
       <button :class="{ on: tableHeaderState.column }" title="把首列设为表头，再点一次取消"
               @click="toggleTableHeaderColumn">表头列</button>
+      <button :class="{ on: tableSerialState }" title="在最左侧添加自动序号列，再点一次取消"
+              @click="toggleTableSerial">序号</button>
       <button :class="{ on: tableStickyState.row }" title="让光标所在行吸顶，再点一次取消"
               @click="toggleTableStickyRow">行吸顶</button>
       <button :class="{ on: tableStickyState.column }" title="让光标所在列吸顶，再点一次取消"
