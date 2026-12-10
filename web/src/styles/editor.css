@@ -241,8 +241,8 @@
 .kb-mermaid-preview svg { max-width: 100%; height: auto; }
 .kb-mermaid-preview[data-error] { text-align: left; color: var(--danger); font-size: 13px; line-height: 1.6; }
 .kb-mermaid-preview[data-error]::before { content: '图表语法错误：' attr(data-error); }
-.kb-mermaid-block pre { margin-top: 8px; margin-bottom: 0; }
-.kb-mermaid-block:not([data-source-visible='true']):not([data-error='true']) pre { display: none; }
+.kb-mermaid-block > .kb-code-body pre { margin-top: 8px; margin-bottom: 0; }
+.kb-mermaid-block:not([data-source-visible='true']):not([data-error='true']) > .kb-code-body { display: none; }
 
 .doc-body ul[data-type='taskList'] { list-style: none; margin: 4px 0; padding-left: 0; }
 .doc-body ul[data-type='taskList'] li {
