@@ -1,7 +1,7 @@
 import { strToU8, zipSync, type Zippable } from 'fflate'
 import { api, downloadUploadedFile, UPLOADED_FILE } from '../api'
 import { htmlToDoc, mapImages, pageToMarkdown } from './markdown'
-import { safeName, saveBlob } from './files'
+import { safeName, saveBlob, type SaveTarget } from './files'
 
 interface ExportPage {
   id: number
@@ -34,30 +34,39 @@ async function fetchTree(spaceKey: string, pageKey: string | null): Promise<Expo
 }
 
 /** Exports one page as a .md file. Uploaded images are linked by absolute URL. */
-export async function exportPageMarkdown(spaceKey: string, pageKey: string) {
+export async function exportPageMarkdown(spaceKey: string, pageKey: string, target?: SaveTarget) {
   const [page] = await fetchTree(spaceKey, pageKey)
   if (!page) throw new Error('页面不存在')
   const doc = htmlToDoc(page.content)
   await mapImages(doc, async (src) => (src.startsWith('/') ? new URL(src, location.origin).href : src))
-  saveBlob(new Blob([pageToMarkdown(page.title, doc)], { type: 'text/markdown;charset=utf-8' }), `${safeName(page.title)}.md`)
+  const blob = new Blob([pageToMarkdown(page.title, doc)], { type: 'text/markdown;charset=utf-8' })
+  if (target) await target.write(blob)
+  else saveBlob(blob, `${safeName(page.title)}.md`)
 }
 
 /** Exports one page as a PDF. Rendering runs in the browser so Chinese fonts and styles survive. */
-export async function exportPagePdf(spaceKey: string, pageKey: string) {
+export async function exportPagePdf(
+  spaceKey: string,
+  pageKey: string,
+  onProgress?: (detail: string, progress?: number) => void,
+  target?: SaveTarget,
+) {
   const [page] = await fetchTree(spaceKey, pageKey)
   if (!page) throw new Error('页面不存在')
   const { pdfFromHtml } = await import('./pdf')
-  const blob = await pdfFromHtml(page.title, page.content)
-  saveBlob(blob, `${safeName(page.title)}.pdf`)
+  const blob = await pdfFromHtml(page.title, page.content, onProgress)
+  if (target) await target.write(blob)
+  else saveBlob(blob, `${safeName(page.title)}.pdf`)
 }
 
 /** Exports one page as an editable Word document. */
-export async function exportPageDocx(spaceKey: string, pageKey: string) {
+export async function exportPageDocx(spaceKey: string, pageKey: string, target?: SaveTarget) {
   const [page] = await fetchTree(spaceKey, pageKey)
   if (!page) throw new Error('页面不存在')
   const { docxFromHtml } = await import('./docx')
   const blob = await docxFromHtml(page.title, page.content)
-  saveBlob(blob, `${safeName(page.title)}.docx`)
+  if (target) await target.write(blob)
+  else saveBlob(blob, `${safeName(page.title)}.docx`)
 }
 
 /**
@@ -66,7 +75,7 @@ export async function exportPageDocx(spaceKey: string, pageKey: string) {
  * import reads back. Uploaded images are bundled under assets/ and linked relatively.
  */
 export async function exportZip(spaceKey: string, pageKey: string | null, zipName: string,
-                                onProgress: (text: string) => void): Promise<number> {
+                                onProgress: (text: string) => void, target?: SaveTarget): Promise<number> {
   const roots = await fetchTree(spaceKey, pageKey)
   if (!roots.length) throw new Error('没有可导出的页面')
   const zip: Zippable = {}
@@ -111,6 +120,8 @@ export async function exportZip(spaceKey: string, pageKey: string | null, zipNam
   if (Object.keys(assets).length) zip.assets = assets
   onProgress('正在打包…')
   const data = zipSync(zip, { level: 6 })
-  saveBlob(new Blob([data], { type: 'application/zip' }), `${safeName(zipName)}.zip`)
+  const blob = new Blob([data], { type: 'application/zip' })
+  if (target) await target.write(blob)
+  else saveBlob(blob, `${safeName(zipName)}.zip`)
   return done
 }

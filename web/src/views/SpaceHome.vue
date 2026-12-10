@@ -8,6 +8,7 @@ import ImportDialog from '../components/ImportDialog.vue'
 import { errorMessage } from '../api'
 import { toast } from '../utils'
 import { exportZip } from '../transfer/exporter'
+import { chooseSaveTarget, safeName } from '../transfer/files'
 import { pageLocation } from '../pageLinks'
 
 const props = defineProps<{ spaceId: string }>()
@@ -29,8 +30,10 @@ async function exportSpace() {
   if (!space.value || exporting.value) return
   exporting.value = true
   try {
-    const n = await exportZip(space.value.publicId, null, space.value.name, () => {})
-    toast(`已导出 ${n} 个页面`)
+    const target = await chooseSaveTarget(`${safeName(space.value.name || '无标题')}.zip`)
+    if (!target) return
+    const n = await exportZip(space.value.publicId, null, space.value.name, () => {}, target)
+    toast(target.askLocation ? `已保存 ${n} 个页面` : `已导出 ${n} 个页面`)
   } catch (e) {
     toast(errorMessage(e), 'error')
   } finally {

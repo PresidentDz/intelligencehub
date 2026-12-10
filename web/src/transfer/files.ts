@@ -44,6 +44,59 @@ export function saveBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+interface SaveFileHandle {
+  name: string
+  createWritable(): Promise<{
+    write(data: Blob): Promise<void>
+    close(): Promise<void>
+  }>
+}
+
+type ShowSaveFilePicker = (options?: { suggestedName?: string }) => Promise<SaveFileHandle>
+
+export interface SaveTarget {
+  filename: string
+  /** True when the browser asked the user for a location; false means the default download folder. */
+  askLocation: boolean
+  write(blob: Blob): Promise<void>
+}
+
+export function downloadTarget(filename: string): SaveTarget {
+  return {
+    filename,
+    askLocation: false,
+    write: async (blob) => saveBlob(blob, filename),
+  }
+}
+
+/**
+ * Opens the system save dialog when the browser supports the File System Access API. The
+ * dialog is opened before any async export work, while the click still counts as a user
+ * gesture. Browsers without the API, or a denied picker, fall back to a normal download.
+ */
+export async function chooseSaveTarget(filename: string): Promise<SaveTarget | null> {
+  const picker = (window as Window & { showSaveFilePicker?: ShowSaveFilePicker }).showSaveFilePicker
+  if (!picker) return downloadTarget(filename)
+  try {
+    const handle = await picker.call(window, { suggestedName: filename })
+    return {
+      filename: handle.name || filename,
+      askLocation: true,
+      write: async (blob) => {
+        const writable = await handle.createWritable()
+        try {
+          await writable.write(blob)
+        } finally {
+          await writable.close()
+        }
+      },
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return null
+    return downloadTarget(filename)
+  }
+}
+
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i
 
 /** Turns a page title into a file name that is valid on Windows, macOS and Linux. */
