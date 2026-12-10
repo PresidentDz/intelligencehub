@@ -821,6 +821,42 @@
 .doc-body th p, .doc-body td p { margin: 0; font-size: 14px; line-height: 23px; }
 .doc-body th { font-weight: 600; text-align: left; background: var(--table-head-bg); }
 
+/* The serial column is generated from row order. TableSerial marks its cells read-only;
+   hide the empty paragraph and paint the current row number in the cell box. */
+.doc-body table[data-serial='true'] { counter-reset: table-serial; }
+.doc-body table[data-serial='true'] > tbody > tr { counter-increment: table-serial; }
+.doc-body table[data-serial='true'] > tbody > tr.table-serial-head-row { counter-increment: none; }
+.doc-body td.table-serial-cell,
+.doc-body th.table-serial-cell {
+  width: 48px;
+  min-width: 48px;
+  padding: 0;
+  text-align: center;
+  vertical-align: middle;
+  cursor: default;
+  user-select: none;
+}
+.doc-body .table-serial-cell > * { display: none; }
+.doc-body .table-serial-cell::before {
+  content: counter(table-serial);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: 6px 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.doc-body .table-serial-head-row > .table-serial-cell::before {
+  content: '序号';
+  padding: 6px 0;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+}
+
 /* Sticky rows and columns are opt-in per table. A row or cell carries its own flag, so
    inserting or deleting rows and columns nearby moves the sticky edge with the content.
    The data-sticky-header rules keep documents written before those flags working. */
