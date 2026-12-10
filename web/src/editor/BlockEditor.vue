@@ -1731,9 +1731,13 @@ function refreshTableInsertHandles(): void {
   }
   const handles: TableInsertHandle[] = []
   if (firstRow && columnsVisible) {
+    const firstDataCell = Array.from(firstRow.cells)
+      .find((cell) => !cell.classList.contains('table-serial-cell')) ?? null
     for (let index = 0; index < firstRow.cells.length; index++) {
       const cell = firstRow.cells.item(index)
       if (!cell) continue
+      const insertionCell = cell.classList.contains('table-serial-cell') ? firstDataCell : cell
+      if (!insertionCell) continue
       const rect = cell.getBoundingClientRect()
       if (rect.right <= frameRect.left || rect.left >= frameRect.right) continue
       if (rect.left < visibleLeft || rect.left > visibleRight) continue
@@ -1743,7 +1747,7 @@ function refreshTableInsertHandles(): void {
         index,
         top: columnCenter - rootRect.top,
         left: rect.left - rootRect.left,
-        cell,
+        cell: insertionCell,
         line: {
           top: visibleTop - rootRect.top,
           left: rect.left - rootRect.left - 1,
@@ -1776,7 +1780,8 @@ function refreshTableInsertHandles(): void {
   }
   for (let index = 0; index < table.rows.length; index++) {
     const row = table.rows.item(index)
-    const cell = row?.cells.item(0)
+    const cell = row && Array.from(row.cells)
+      .find((candidate) => !candidate.classList.contains('table-serial-cell'))
     if (!row || !cell) continue
     const rect = index === 0 && firstRowSticky
       ? cell.getBoundingClientRect()
@@ -1802,7 +1807,8 @@ function refreshTableInsertHandles(): void {
     })
   }
   const lastRow = table.rows.item(table.rows.length - 1)
-  const lastRowCell = lastRow?.cells.item(0)
+  const lastRowCell = lastRow && Array.from(lastRow.cells)
+    .find((cell) => !cell.classList.contains('table-serial-cell'))
   if (lastRow && lastRowCell) {
     const bottom = lastRow.getBoundingClientRect().bottom
     if (bottom >= viewportTop && bottom <= Math.min(visibleBottom, viewportBottom)) {
