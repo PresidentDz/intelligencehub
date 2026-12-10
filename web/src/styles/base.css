@@ -535,7 +535,13 @@ button.nav-item { width: 100%; border: 0; background: transparent; text-align: l
 .menu-icon.filled { color: #f5b400; fill: #f5b400; stroke: #f5b400; }
 .menu-label { margin: 6px 0 2px; padding: 7px 10px 0; border-top: 1px solid var(--line-soft); color: var(--text-3); font-size: 11px; }
 .conflict-bar { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 8px 16px; background: #fff3e8; color: #b25a00; font-size: 13px; }
-.doc { max-width: 840px; margin: 0 auto; padding: 44px 56px 160px; }
+.doc {
+  /* Grow with the space the page actually has, but keep a readable line length. */
+  width: clamp(840px, 76%, 1180px);
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 44px 56px 160px;
+}
 .doc-icon-row { position: relative; display: flex; align-items: center; min-height: 38px; }
 .doc-icon { border: 0; background: none; font-size: 40px; line-height: 1; padding: 2px 6px; margin-left: -6px; border-radius: 8px; }
 .doc-icon:hover:not(:disabled) { background: var(--hover); }
