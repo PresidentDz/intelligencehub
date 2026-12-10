@@ -324,7 +324,6 @@ input:focus, select:focus, textarea:focus {
 }
 
 .doc {
-  max-width: 840px;
   padding: 50px 56px 180px;
 }
 .doc-icon-row { min-height: 36px; }
