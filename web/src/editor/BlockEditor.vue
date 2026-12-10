@@ -30,6 +30,7 @@ import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import { flatOffsetWithin, flatSize, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
+import ImageViewer from '../components/ImageViewer.vue'
 import { documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
 import type { CommentAnchor, TextAnchor } from '../types'
 
@@ -285,6 +286,7 @@ const CollabBridge = Extension.create({
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
 const editorRoot = ref<HTMLElement>()
 const imageAction = ref<{ anchor: TextAnchor; top: number; left: number } | null>(null)
+const imagePreview = ref<{ src: string; alt: string } | null>(null)
 const editorRevision = ref(0)
 let selectionCommentFrame = 0
 let pendingSelectionCommentId: number | null = null
@@ -2594,6 +2596,15 @@ function startRowResize(view: Editor['view'], row: HTMLTableRowElement, event: M
  * into that cell at the nearest text position.
  */
 const cellClickHandlers = {
+  dblclick: (view: Editor['view'], event: Event) => {
+    const target = event.target instanceof Element ? event.target : null
+    const image = target?.closest<HTMLImageElement>('img')
+    if (!image || !view.dom.contains(image)) return false
+    event.preventDefault()
+    imageAction.value = null
+    imagePreview.value = { src: image.currentSrc || image.src, alt: image.alt }
+    return true
+  },
   mousedown: (view: Editor['view'], event: Event) => {
     if (cellClickRestoreFrame) cancelAnimationFrame(cellClickRestoreFrame)
     cellClickRestoreFrame = 0
@@ -3703,5 +3714,7 @@ defineExpose({
     </BubbleMenu>
 
     <EditorContent :editor="editor" />
+    <ImageViewer v-if="imagePreview" :src="imagePreview.src" :alt="imagePreview.alt"
+                 @close="imagePreview = null" />
   </div>
 </template>
