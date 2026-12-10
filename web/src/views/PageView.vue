@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, apiPath, ApiError, errorMessage } from '../api'
-import { anchorScope, sameTextAnchor } from '../commentAnchors'
+import { anchorScope, commentThreadCount, sameTextAnchor } from '../commentAnchors'
 import { pageLocation, pageSlug, slugify } from '../pageLinks'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
@@ -25,6 +25,7 @@ import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
 import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '../transfer/exporter'
+import { chooseSaveTarget, safeName } from '../transfer/files'
 import { subscribePage } from '../live/sharedLiveClient'
 
 const props = defineProps<{ pageKey: string }>()
@@ -179,8 +180,24 @@ const moreMenuOpen = ref(false)
 const moreMenu = ref<HTMLElement | null>(null)
 const importOpen = ref(false)
 const exporting = ref(false)
+type ExportKind = 'md' | 'pdf' | 'docx' | 'zip'
+const EXPORT_LABEL: Record<ExportKind, string> = {
+  md: 'Markdown',
+  pdf: 'PDF',
+  docx: 'Word',
+  zip: '压缩包',
+}
+const EXPORT_EXTENSION: Record<ExportKind, string> = {
+  md: 'md',
+  pdf: 'pdf',
+  docx: 'docx',
+  zip: 'zip',
+}
+const exportState = ref<{ title: string; detail: string; progress: number } | null>(null)
+let exportStateTimer: ReturnType<typeof setTimeout> | undefined
 const hasChildren = computed(() => pageId.value != null && spaces.pages.some((p) => p.parentId === pageId.value))
-const commentCount = computed(() => comments.value.length)
+const commentCount = computed(() =>
+  comments.value.reduce((total, comment) => total + commentThreadCount(comment), 0))
 
 /** Everyone whose open tab is currently heartbeating this page (including this user). */
 const readers = ref<PageReader[]>([])
@@ -1772,7 +1789,7 @@ function updateCommentMarginMarkers(): void {
     return
   }
   const titleBox = titleWrap.value?.getBoundingClientRect() ?? null
-  const items: { id: number; top: number }[] = []
+  const items: { id: number; top: number; count: number }[] = []
   for (const comment of comments.value) {
     if (comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) continue
     let rect: DOMRect | null = null
@@ -1802,6 +1819,7 @@ function updateCommentMarginMarkers(): void {
     if (!rect || rect.width <= 0 || rect.height <= 0) continue
     items.push({
       id: comment.id,
+      count: commentThreadCount(comment),
       // The 26px hit area centres an 18px chip; lift it so the chip sits on the
       // first quoted line instead of hanging below its baseline.
       top: rect.top - box.top + scroll.scrollTop - 4,
@@ -1809,22 +1827,23 @@ function updateCommentMarginMarkers(): void {
   }
   items.sort((leftItem, rightItem) =>
     leftItem.top - rightItem.top || leftItem.id - rightItem.id)
-  const lines: { ids: number[]; top: number }[] = []
+  const lines: { ids: number[]; top: number; count: number }[] = []
   for (const item of items) {
     const line = lines[lines.length - 1]
     // Inline anchors on one line can differ by a pixel or two (different marks,
     // superscripts, images); adjacent lines are at least a full line-height apart.
     if (line && item.top - line.top <= 8) {
       line.ids.push(item.id)
+      line.count += item.count
     } else {
-      lines.push({ ids: [item.id], top: item.top })
+      lines.push({ ids: [item.id], top: item.top, count: item.count })
     }
   }
   let cursor = Number.NEGATIVE_INFINITY
   commentMarginMarkers.value = lines.map((line) => {
     const top = Math.max(line.top, cursor)
     cursor = top + 26
-    return { ids: line.ids, count: line.ids.length, top, left }
+    return { ids: line.ids, count: line.count, top, left }
   })
 }
 
@@ -2016,23 +2035,57 @@ function copyLinkFromMenu() {
 }
 
 /** Exports this page in the requested format, or with its subpages as a .zip. Pending edits are saved first. */
-async function exportPage(kind: 'md' | 'pdf' | 'docx' | 'zip') {
+async function exportPage(kind: ExportKind) {
   moreMenuOpen.value = false
   if (!page.value || exporting.value) return
   exporting.value = true
   try {
+    const target = await chooseSaveTarget(`${safeName(title.value.trim() || '无标题')}.${EXPORT_EXTENSION[kind]}`)
+    if (!target) return
+    clearTimeout(exportStateTimer)
+    const label = EXPORT_LABEL[kind]
+    exportState.value = { title: `正在导出 ${label}`, detail: '正在保存最新内容…', progress: 0.02 }
     await save()
     if (kind === 'zip') {
-      const n = await exportZip(page.value.spacePublicId, page.value.publicId, title.value.trim() || '无标题', () => {})
-      toast(`已导出 ${n} 个页面`)
+      const n = await exportZip(page.value.spacePublicId, page.value.publicId, title.value.trim() || '无标题', (text) => {
+        if (exportState.value) {
+          exportState.value.detail = text
+          exportState.value.progress = 0.6
+        }
+      }, target)
+      if (exportState.value) exportState.value.progress = 1
+      toast(target.askLocation ? `已保存 ${n} 个页面` : `已导出 ${n} 个页面`)
     } else if (kind === 'md') {
-      await exportPageMarkdown(page.value.spacePublicId, page.value.publicId)
+      if (exportState.value) {
+        exportState.value.detail = '正在生成 Markdown…'
+        exportState.value.progress = 0.5
+      }
+      await exportPageMarkdown(page.value.spacePublicId, page.value.publicId, target)
+      if (exportState.value) exportState.value.progress = 1
+      toast(target.askLocation ? 'Markdown 已保存' : 'Markdown 已开始下载')
     } else if (kind === 'pdf') {
-      await exportPagePdf(page.value.spacePublicId, page.value.publicId)
+      await exportPagePdf(page.value.spacePublicId, page.value.publicId, (detail, progress) => {
+        if (!exportState.value) return
+        exportState.value.detail = detail
+        if (progress != null) exportState.value.progress = progress
+      }, target)
+      toast(target.askLocation ? 'PDF 已保存' : 'PDF 已开始下载')
     } else {
-      await exportPageDocx(page.value.spacePublicId, page.value.publicId)
+      if (exportState.value) {
+        exportState.value.detail = '正在生成 Word 文档…'
+        exportState.value.progress = 0.5
+      }
+      await exportPageDocx(page.value.spacePublicId, page.value.publicId, target)
+      if (exportState.value) exportState.value.progress = 1
+      toast(target.askLocation ? 'Word 已保存' : 'Word 已开始下载')
     }
+    if (exportState.value) {
+      exportState.value.detail = '导出完成'
+      exportState.value.progress = 1
+    }
+    exportStateTimer = setTimeout(() => { exportState.value = null }, 900)
   } catch (e) {
+    exportState.value = null
     toast(errorMessage(e), 'error')
   } finally {
     exporting.value = false
@@ -3111,6 +3164,7 @@ onBeforeUnmount(() => {
   disconnectLive = undefined
   clearInterval(syncTimer)
   clearTimeout(timer)
+  clearTimeout(exportStateTimer)
   clearTimeout(draftTimer)
   clearTimeout(liveEditorTimer)
   clearTimeout(engagementSyncTimer)
@@ -3429,6 +3483,17 @@ onBeforeRouteLeave(async () => {
     <div v-show="pageScrollMetrics.visible" ref="pageScrollbar" class="page-scrollbar" :class="{ active: pageScrollbarActive }" aria-hidden="true"
          @pointerdown="onPageScrollbarPointerDown" @wheel="onPageScrollbarWheel">
       <div class="page-scrollbar-thumb" :style="{ top: `${pageScrollbarTop}px`, height: `${pageScrollMetrics.height}px` }" />
+    </div>
+    <div v-if="exportState" class="export-progress" role="status" aria-live="polite">
+      <div class="export-progress-head">
+        <span class="export-progress-spinner" aria-hidden="true" />
+        <strong>{{ exportState.title }}</strong>
+        <span class="export-progress-percent">{{ Math.round(exportState.progress * 100) }}%</span>
+      </div>
+      <p class="export-progress-detail">{{ exportState.detail }}</p>
+      <div class="export-progress-track" aria-hidden="true">
+        <span :style="{ width: `${Math.max(4, Math.round(exportState.progress * 100))}%` }" />
+      </div>
     </div>
     <ImportDialog v-if="importOpen" :space-key="page.spacePublicId" :parent="{ id: page.id, title }" @close="importOpen = false" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
