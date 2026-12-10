@@ -757,7 +757,9 @@
 .doc-body table {
   border-collapse: collapse;
   width: max-content;
-  min-width: 100%;
+  /* prosemirror-tables writes the actual width/min-width inline while resizing. A 100%
+     minimum here would stretch a fixed-width table to the page and make it unshrinkable. */
+  min-width: 0;
   table-layout: fixed;
 }
 .doc-body .tableWrapper {
