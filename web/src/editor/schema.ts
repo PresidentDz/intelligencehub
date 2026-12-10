@@ -112,6 +112,12 @@ const Table = BaseTable.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
+      serial: {
+        default: false,
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-serial') === 'true',
+        renderHTML: (attributes: Record<string, any>) =>
+          attributes.serial ? { 'data-serial': 'true' } : {},
+      },
       stickyHeader: {
         default: 'none',
         parseHTML: (element: HTMLElement) => {
