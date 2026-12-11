@@ -762,6 +762,71 @@
   min-width: 0;
   table-layout: fixed;
 }
+.doc-body table.table-drag-highlight {
+  outline: 1px solid rgba(51, 112, 255, 0.55);
+  outline-offset: -1px;
+  transform: translate(-2px, -2px);
+  animation: table-drag-pickup 190ms cubic-bezier(0.22, 0.9, 0.28, 1);
+}
+.doc-body table.table-drag-highlight th,
+.doc-body table.table-drag-highlight td {
+  box-shadow: inset 0 0 0 9999px rgba(51, 112, 255, 0.06);
+}
+@keyframes table-drag-pickup {
+  0% { transform: translate(1px, 1px); }
+  65% { transform: translate(-2.5px, -2.5px); }
+  100% { transform: translate(-2px, -2px); }
+}
+.table-drag-lift {
+  position: absolute;
+  z-index: 60;
+  pointer-events: none;
+  overflow: hidden;
+  border-radius: 5px;
+  background: #fff;
+  transform: translate(-4px, -4px);
+  box-shadow:
+    0 0 0 2px rgba(51, 112, 255, 0.62),
+    6px 10px 20px rgba(31, 35, 41, 0.16),
+    14px 24px 42px rgba(31, 35, 41, 0.2);
+  animation: table-drag-lift-in 180ms cubic-bezier(0.22, 0.9, 0.28, 1);
+}
+.table-drag-lift::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  background: rgba(51, 112, 255, 0.045);
+  pointer-events: none;
+}
+.table-drag-ghost-body {
+  position: absolute;
+  z-index: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  width: max-content;
+  pointer-events: none;
+  user-select: none;
+}
+@keyframes table-drag-lift-in {
+  from {
+    opacity: 0.35;
+    transform: translate(3px, 3px) scale(0.997);
+    box-shadow:
+      0 0 0 1px rgba(51, 112, 255, 0.35),
+      0 2px 5px rgba(31, 35, 41, 0.06);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-4px, -4px) scale(1);
+    box-shadow:
+      0 0 0 2px rgba(51, 112, 255, 0.62),
+      6px 10px 20px rgba(31, 35, 41, 0.16),
+      14px 24px 42px rgba(31, 35, 41, 0.2);
+  }
+}
 .doc-body .tableWrapper {
   /* Feishu uses a 30px band above a table (29.5px measured) and 24px below. The top
      band is exactly what the floating table toolbar and edge insert dots need, so the
@@ -917,6 +982,8 @@
     linear-gradient(to top, var(--line) 1px, transparent 1px);
 }
 .doc-body .selectedCell::after { content: ''; position: absolute; inset: 0; background: rgba(51, 112, 255, 0.12); pointer-events: none; }
+.doc-body.cell-range-dragging,
+.doc-body.cell-range-dragging * { cursor: cell !important; user-select: none; }
 .doc-body.row-resize-cursor,
 .doc-body.row-resize-cursor *,
 .doc-body.row-resize-dragging,
