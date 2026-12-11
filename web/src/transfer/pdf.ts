@@ -1,22 +1,21 @@
 import { inlineImages } from './binary'
 
 /**
- * Renders an article as a PDF in the browser. Page breaks are calculated on DOM blocks (and
- * between table rows, code lines or list items), then each page is rasterised with html2canvas
- * and written with jsPDF. This keeps Chinese text and complex editor styling intact without
- * embedding a CJK font, and never cuts a line of content at a page boundary.
+ * Renders an article as one continuous PDF page in the browser. The whole document is
+ * rasterised with html2canvas and written with jsPDF, which keeps Chinese text and complex
+ * editor styling intact without embedding a CJK font and never splits content across pages.
  */
 
 const PAGE_WIDTH = 595.28
-const PAGE_HEIGHT = 841.89
 const MARGIN = 40
 const RENDER_WIDTH = 794
 const RENDER_PADDING = 48
 const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2
-const CONTENT_HEIGHT = PAGE_HEIGHT - MARGIN * 2
 const RENDER_CONTENT_WIDTH = RENDER_WIDTH - RENDER_PADDING * 2
-/** A page container uses the same width as the PDF content area, so heights map 1:1. */
-const PAGE_CONTENT_HEIGHT_PX = CONTENT_HEIGHT * RENDER_CONTENT_WIDTH / CONTENT_WIDTH
+/** PDF 1.6 caps a page at 14,400 units; leave a little headroom for the margins. */
+const MAX_PAGE_HEIGHT = 14_400
+/** Browsers reject canvases above roughly 32k pixels in either direction. */
+const MAX_CANVAS_DIMENSION = 32_000
 
 /**
  * The server's HTML whitelist drops <label>/<input>, so rendering the stored task list
@@ -79,193 +78,6 @@ function newPage(): HTMLElement {
   return page
 }
 
-function fitsInPage(page: HTMLElement, node: HTMLElement): boolean {
-  page.appendChild(node)
-  const fits = page.getBoundingClientRect().height <= PAGE_CONTENT_HEIGHT_PX + 0.5
-  node.remove()
-  return fits
-}
-
-interface SplitBlock {
-  first: HTMLElement
-  rest: HTMLElement | null
-}
-
-/**
- * Fills the remaining space on a page with as many table rows as fit, repeating the header on
- * the remainder. Row spans cannot be split safely, so those tables move to the next page.
- */
-function splitTableToFit(table: HTMLTableElement, page: HTMLElement): SplitBlock | null {
-  const rows = Array.from(table.rows)
-  if (rows.some((row) => Array.from(row.cells).some((cell) => cell.rowSpan > 1))) return null
-  const headerCount = table.tHead?.rows.length ??
-    (rows[0] && Array.from(rows[0].cells).every((cell) => cell.tagName === 'TH') ? 1 : 0)
-  const bodyRows = rows.slice(headerCount)
-  if (bodyRows.length <= 1) return null
-
-  const makeTable = (from: number, to: number): HTMLTableElement => {
-    const shell = table.cloneNode(false) as HTMLTableElement
-    const colgroup = table.querySelector(':scope > colgroup')
-    if (colgroup) shell.appendChild(colgroup.cloneNode(true))
-    const body = document.createElement('tbody')
-    shell.appendChild(body)
-    for (const row of rows.slice(0, headerCount)) body.appendChild(row.cloneNode(true))
-    for (const row of bodyRows.slice(from, to)) body.appendChild(row.cloneNode(true))
-    return shell
-  }
-
-  let low = 1
-  let high = bodyRows.length
-  let take = 0
-  while (low <= high) {
-    const middle = (low + high) >> 1
-    if (fitsInPage(page, makeTable(0, middle))) {
-      take = middle
-      low = middle + 1
-    } else {
-      high = middle - 1
-    }
-  }
-  if (!take) return null
-  return {
-    first: makeTable(0, take),
-    rest: take < bodyRows.length ? makeTable(take, bodyRows.length) : null,
-  }
-}
-
-/** Long code fences flow across pages at line boundaries, never cutting through a line. */
-function splitCodeToFit(pre: HTMLPreElement, page: HTMLElement): SplitBlock | null {
-  const code = pre.querySelector(':scope > code')
-  if (!code || code.childElementCount > 0) return null
-  if (/(^|\s)language-mermaid(\s|$)/.test(code.className)) return null
-  const lines = (code.textContent ?? '').split('\n')
-  if (lines.length <= 1) return null
-
-  const makeBlock = (from: number, to: number): HTMLPreElement => {
-    const block = pre.cloneNode(false) as HTMLPreElement
-    const codeClone = code.cloneNode(false) as HTMLElement
-    codeClone.textContent = lines.slice(from, to).join('\n')
-    block.appendChild(codeClone)
-    return block
-  }
-
-  let low = 1
-  let high = lines.length
-  let take = 0
-  while (low <= high) {
-    const middle = (low + high) >> 1
-    if (fitsInPage(page, makeBlock(0, middle))) {
-      take = middle
-      low = middle + 1
-    } else {
-      high = middle - 1
-    }
-  }
-  if (!take) return null
-  return {
-    first: makeBlock(0, take),
-    rest: take < lines.length ? makeBlock(take, lines.length) : null,
-  }
-}
-
-/** Lists fill the rest of a page between items; ordered lists keep their numbering. */
-function splitListToFit(
-  list: HTMLUListElement | HTMLOListElement,
-  page: HTMLElement,
-): SplitBlock | null {
-  const items = Array.from(list.children).filter((child) => child.tagName === 'LI') as HTMLElement[]
-  if (items.length <= 1) return null
-  const ordered = list instanceof HTMLOListElement
-  const start = ordered ? Number(list.getAttribute('start') ?? 1) : 1
-
-  const makeList = (from: number, to: number): HTMLElement => {
-    const shell = list.cloneNode(false) as HTMLUListElement | HTMLOListElement
-    for (const item of items.slice(from, to)) shell.appendChild(item.cloneNode(true))
-    if (ordered) shell.setAttribute('start', String(start + from))
-    return shell
-  }
-
-  let low = 1
-  let high = items.length
-  let take = 0
-  while (low <= high) {
-    const middle = (low + high) >> 1
-    if (fitsInPage(page, makeList(0, middle))) {
-      take = middle
-      low = middle + 1
-    } else {
-      high = middle - 1
-    }
-  }
-  if (!take) return null
-  return {
-    first: makeList(0, take),
-    rest: take < items.length ? makeList(take, items.length) : null,
-  }
-}
-
-function splitToFit(block: HTMLElement, page: HTMLElement): SplitBlock | null {
-  if (block instanceof HTMLTableElement) return splitTableToFit(block, page)
-  if (block instanceof HTMLPreElement) return splitCodeToFit(block, page)
-  if (block instanceof HTMLUListElement || block instanceof HTMLOListElement) {
-    return splitListToFit(block, page)
-  }
-  return null
-}
-
-function isHeading(node: Element | null): boolean {
-  return node instanceof HTMLElement && /^H[1-6]$/.test(node.tagName)
-}
-
-/** Fills each page with blocks (or parts of tables, code and lists) before starting the next. */
-function paginate(article: HTMLElement): HTMLElement[] {
-  const queue = Array.from(article.children) as HTMLElement[]
-  const pages: HTMLElement[] = []
-  let page = newPage()
-  article.appendChild(page)
-  pages.push(page)
-  let newPageNext = false
-
-  while (queue.length) {
-    if (newPageNext) {
-      page = newPage()
-      article.appendChild(page)
-      pages.push(page)
-      newPageNext = false
-    }
-    const block = queue.shift()!
-    page.appendChild(block)
-    if (page.getBoundingClientRect().height <= PAGE_CONTENT_HEIGHT_PX + 0.5) continue
-    page.removeChild(block)
-
-    const split = splitToFit(block, page)
-    if (split) {
-      page.appendChild(split.first)
-      if (split.rest) queue.unshift(split.rest)
-      continue
-    }
-    if (page.childElementCount > 0) {
-      // There may be enough room for this block on a fresh page.
-      queue.unshift(block)
-      const heading = page.lastElementChild
-      if (heading && isHeading(heading) && page.childElementCount > 1) {
-        page.removeChild(heading)
-        queue.unshift(heading as HTMLElement)
-      }
-      page = newPage()
-      article.appendChild(page)
-      pages.push(page)
-      continue
-    }
-    // A single unsplittable block is taller than a page; the renderer scales it to fit.
-    page.appendChild(block)
-    newPageNext = true
-  }
-
-  if (!pages[pages.length - 1]?.childElementCount) pages.pop()?.remove()
-  return pages
-}
-
 export type PdfProgress = (detail: string, progress?: number) => void
 
 export async function pdfFromHtml(
@@ -316,41 +128,53 @@ export async function pdfFromHtml(
     await inlineImages(article)
     if (document.fonts?.ready) await document.fonts.ready
 
-    onProgress?.('正在计算分页…', 0.12)
-    const pdf = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait', compress: true })
+    onProgress?.('正在计算页面…', 0.12)
+    const page = newPage()
+    while (article.firstChild) page.appendChild(article.firstChild)
+    article.appendChild(page)
+    const pageHeightPx = page.getBoundingClientRect().height
+    const naturalContentHeight = pageHeightPx * CONTENT_WIDTH / RENDER_CONTENT_WIDTH
+    let pageHeight = naturalContentHeight + MARGIN * 2
+    let imageHeight = naturalContentHeight
+    let imageWidth = CONTENT_WIDTH
+    if (pageHeight > MAX_PAGE_HEIGHT) {
+      imageHeight = MAX_PAGE_HEIGHT - MARGIN * 2
+      imageWidth = CONTENT_WIDTH * imageHeight / naturalContentHeight
+      pageHeight = MAX_PAGE_HEIGHT
+    }
+    const pdf = new jsPDF({
+      unit: 'pt',
+      format: [PAGE_WIDTH, pageHeight],
+      // jsPDF swaps custom formats to satisfy the named orientation; a short document must
+      // still keep the A4 width instead of turning into a narrow portrait page.
+      orientation: pageHeight < PAGE_WIDTH ? 'landscape' : 'portrait',
+      compress: true,
+    })
     pdf.setProperties({ title: title.trim() || '无标题' })
-    const layoutPages = paginate(article)
-    const total = layoutPages.length
-    for (let index = 0; index < layoutPages.length; index++) {
-      if (index > 0) pdf.addPage()
-      const canvas = await html2canvas(layoutPages[index], {
-        scale: 2,
-        backgroundColor: '#ffffff',
-        logging: false,
-        useCORS: true,
-        windowWidth: RENDER_WIDTH,
-      })
-      const image = canvas.toDataURL('image/jpeg', 0.92)
-      let width = CONTENT_WIDTH
-      let height = canvas.height * CONTENT_WIDTH / canvas.width
-      if (height > CONTENT_HEIGHT + 0.5) {
-        const scale = CONTENT_HEIGHT / height
-        width *= scale
-        height = CONTENT_HEIGHT
-      }
-      pdf.addImage(image, 'JPEG', MARGIN + (CONTENT_WIDTH - width) / 2, MARGIN, width, height)
-      onProgress?.(`正在渲染第 ${index + 1} / ${total} 页…`, 0.15 + 0.75 * (index + 1) / total)
-    }
-
+    // Keep the raster below browser canvas limits; the image is mapped to the page size.
+    const rasterScale = Math.min(
+      2,
+      MAX_CANVAS_DIMENSION / Math.max(pageHeightPx, 1),
+      MAX_CANVAS_DIMENSION / RENDER_WIDTH,
+    )
+    onProgress?.('正在渲染整页…', 0.15)
+    const canvas = await html2canvas(page, {
+      scale: Math.max(rasterScale, 0.2),
+      backgroundColor: '#ffffff',
+      logging: false,
+      useCORS: true,
+      windowWidth: RENDER_WIDTH,
+    })
+    const image = canvas.toDataURL('image/jpeg', 0.92)
+    pdf.addImage(
+      image,
+      'JPEG',
+      MARGIN + (CONTENT_WIDTH - imageWidth) / 2,
+      MARGIN,
+      imageWidth,
+      imageHeight,
+    )
     onProgress?.('正在生成 PDF 文件…', 0.93)
-    const pageCount = pdf.getNumberOfPages()
-    pdf.setFont('helvetica', 'normal')
-    pdf.setFontSize(9)
-    pdf.setTextColor(150)
-    for (let page = 1; page <= pageCount; page++) {
-      pdf.setPage(page)
-      pdf.text(`${page} / ${pageCount}`, PAGE_WIDTH / 2, PAGE_HEIGHT - 20, { align: 'center' })
-    }
     const blob = pdf.output('blob')
     onProgress?.('导出完成', 1)
     return blob
