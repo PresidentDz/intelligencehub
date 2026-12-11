@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
 import type { BlockCommand } from './commands'
+import InsertBlockIcon from './InsertBlockIcon.vue'
 
 const props = defineProps<{ items: BlockCommand[]; command: (item: BlockCommand) => void }>()
 const TABLE_PICKER_ROWS = 10
@@ -114,7 +115,7 @@ defineExpose({ onKeyDown })
       <div class="slash-head">基础块</div>
       <button v-for="(item, i) in items" :key="item.title" type="button" class="slash-item" :class="{ selected: i === selected }"
               role="option" :aria-selected="i === selected" @mouseenter="selected = i" @mousedown.prevent="choose(i)">
-        <span class="slash-icon">{{ item.icon }}</span>
+        <InsertBlockIcon :name="item.icon" />
         <span class="slash-title">{{ item.title }}</span>
         <span class="slash-hint">{{ item.hint }}</span>
       </button>

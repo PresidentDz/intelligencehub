@@ -5,10 +5,25 @@ export interface TableSize {
   cols: number
 }
 
+export type BlockCommandIcon =
+  | 'text'
+  | 'heading-1'
+  | 'heading-2'
+  | 'heading-3'
+  | 'bullet-list'
+  | 'ordered-list'
+  | 'task'
+  | 'quote'
+  | 'code'
+  | 'divider'
+  | 'table'
+  | 'image'
+  | 'board'
+
 export interface BlockCommand {
   title: string
   hint: string
-  icon: string
+  icon: BlockCommandIcon
   /** Extra search terms, e.g. markdown shortcuts and pinyin initials. */
   keywords: string[]
   /** Render an inline size picker before running the command. */
@@ -36,30 +51,30 @@ export function blockCommands(
 ): BlockCommand[] {
   const chain = (editor: Editor, range: Range) => editor.chain().focus().deleteRange(range)
   return [
-    { title: '正文', hint: '普通段落', icon: 'T', keywords: ['text', 'p', 'zw'], run: (e, r) => chain(e, r).setParagraph().run() },
-    { title: '一级标题', hint: '#', icon: 'H1', keywords: ['h1', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 1 }).run() },
-    { title: '二级标题', hint: '##', icon: 'H2', keywords: ['h2', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 2 }).run() },
-    { title: '三级标题', hint: '###', icon: 'H3', keywords: ['h3', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 3 }).run() },
-    { title: '无序列表', hint: '-', icon: '•', keywords: ['ul', 'bullet', 'list', 'lb'], run: (e, r) => chain(e, r).toggleBulletList().run() },
-    { title: '有序列表', hint: '1.', icon: '1.', keywords: ['ol', 'ordered', 'list', 'lb'], run: (e, r) => chain(e, r).toggleOrderedList().run() },
-    { title: '待办列表', hint: '[]', icon: '☑', keywords: ['todo', 'task', 'check', 'db'], run: (e, r) => chain(e, r).toggleTaskList().run() },
-    { title: '引用', hint: '>', icon: '❝', keywords: ['quote', 'blockquote', 'yy'], run: (e, r) => chain(e, r).toggleBlockquote().run() },
-    { title: '代码块', hint: '```', icon: '</>', keywords: ['code', 'pre', 'dm'], run: (e, r) => chain(e, r).toggleCodeBlock().run() },
-    { title: '分割线', hint: '---', icon: '—', keywords: ['hr', 'divider', 'line', 'fgx'], run: (e, r) => chain(e, r).setHorizontalRule().run() },
+    { title: '正文', hint: '普通段落', icon: 'text', keywords: ['text', 'p', 'zw'], run: (e, r) => chain(e, r).setParagraph().run() },
+    { title: '一级标题', hint: '#', icon: 'heading-1', keywords: ['h1', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 1 }).run() },
+    { title: '二级标题', hint: '##', icon: 'heading-2', keywords: ['h2', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 2 }).run() },
+    { title: '三级标题', hint: '###', icon: 'heading-3', keywords: ['h3', 'heading', 'bt'], run: (e, r) => chain(e, r).setHeading({ level: 3 }).run() },
+    { title: '无序列表', hint: '-', icon: 'bullet-list', keywords: ['ul', 'bullet', 'list', 'lb'], run: (e, r) => chain(e, r).toggleBulletList().run() },
+    { title: '有序列表', hint: '1.', icon: 'ordered-list', keywords: ['ol', 'ordered', 'list', 'lb'], run: (e, r) => chain(e, r).toggleOrderedList().run() },
+    { title: '待办列表', hint: '[]', icon: 'task', keywords: ['todo', 'task', 'check', 'db'], run: (e, r) => chain(e, r).toggleTaskList().run() },
+    { title: '引用', hint: '>', icon: 'quote', keywords: ['quote', 'blockquote', 'yy'], run: (e, r) => chain(e, r).toggleBlockquote().run() },
+    { title: '代码块', hint: '```', icon: 'code', keywords: ['code', 'pre', 'dm'], run: (e, r) => chain(e, r).toggleCodeBlock().run() },
+    { title: '分割线', hint: '---', icon: 'divider', keywords: ['hr', 'divider', 'line', 'fgx'], run: (e, r) => chain(e, r).setHorizontalRule().run() },
     {
-      title: '表格', hint: '选择行列', icon: '▦', keywords: ['table', 'bg'], picker: 'table',
+      title: '表格', hint: '选择行列', icon: 'table', keywords: ['table', 'bg'], picker: 'table',
       run: (e, r, size = { rows: 3, cols: 3 }) =>
         chain(e, r).insertTable({ rows: size.rows, cols: size.cols, withHeaderRow: false }).run(),
     },
     {
-      title: '图片', hint: '上传图片', icon: '🖼', keywords: ['image', 'img', 'picture', 'tp'],
+      title: '图片', hint: '上传图片', icon: 'image', keywords: ['image', 'img', 'picture', 'tp'],
       run: (e, r) => {
         chain(e, r).run()
         insertImage(e)
       },
     },
     {
-      title: '画板', hint: '插入画布', icon: '▦', keywords: ['board', 'huaban', 'hb', 'canvas', 'huabu'],
+      title: '画板', hint: '插入画布', icon: 'board', keywords: ['board', 'huaban', 'hb', 'canvas', 'huabu'],
       run: (e, r) => {
         chain(e, r).run()
         insertBoard(e)
