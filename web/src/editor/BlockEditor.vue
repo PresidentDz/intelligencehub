@@ -1661,6 +1661,7 @@ function selectTableInsertRailTrack(): void {
 
 /** Recomputes the row and column affordances from the table's rendered geometry. */
 function refreshTableInsertHandles(): void {
+  if (blockMoveAnimation) return
   const current = editor.value
   const root = editorRoot.value
   const table = tableInsertTable
@@ -2088,6 +2089,7 @@ function blockDropTarget(
 
 function startBlockDrag(event: PointerEvent): void {
   if (blockDrag || !bodyEditable.value) return
+  cancelBlockMoveAnimation()
   const current = editor.value
   const handle = activeBlockDragHandle.value
   if (!current || !handle || !handle.element.isConnected) return
@@ -2302,6 +2304,59 @@ function onBlockDragKey(event: KeyboardEvent): void {
   finishBlockDrag(false)
 }
 
+let blockMoveAnimation: {
+  element: HTMLElement
+  timeout: number
+  transition: string
+  transform: string
+} | null = null
+
+function cancelBlockMoveAnimation(): void {
+  const animation = blockMoveAnimation
+  if (!animation) return
+  blockMoveAnimation = null
+  window.clearTimeout(animation.timeout)
+  animation.element.style.transition = animation.transition
+  animation.element.style.transform = animation.transform
+}
+
+/**
+ * Settles a block into its new document position. The lifted table is removed on drop,
+ * so the real block starts at the ghost's last screen position and glides into the final
+ * layout slot instead of popping there.
+ */
+function animateBlockMove(view: Editor['view'], position: number, from: DOMRect): void {
+  const dom = view.nodeDOM(position)
+  if (!(dom instanceof HTMLElement)) return
+  const to = dom.getBoundingClientRect()
+  const dx = from.left - to.left
+  const dy = from.top - to.top
+  if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return
+  cancelBlockMoveAnimation()
+  const animation = {
+    element: dom,
+    timeout: 0,
+    transition: dom.style.transition,
+    transform: dom.style.transform,
+  }
+  dom.style.transition = 'none'
+  dom.style.transform = `translate(${dx}px, ${dy}px)`
+  // Commit the starting frame before the easing begins.
+  void dom.offsetWidth
+  animation.timeout = window.setTimeout(() => {
+    if (blockMoveAnimation !== animation) return
+    blockMoveAnimation = null
+    dom.style.transition = animation.transition
+    dom.style.transform = animation.transform
+  }, 300)
+  blockMoveAnimation = animation
+  requestAnimationFrame(() => {
+    if (blockMoveAnimation !== animation) return
+    dom.style.transition = 'transform 240ms cubic-bezier(0.22, 0.9, 0.28, 1)'
+    dom.style.transform = 'translate(0px, 0px)'
+  })
+}
+
 function finishBlockDrag(commit: boolean): void {
   const drag = blockDrag
   blockDrag = null
@@ -2309,6 +2364,14 @@ function finishBlockDrag(commit: boolean): void {
   window.removeEventListener('pointerup', onBlockDragEnd, true)
   window.removeEventListener('pointercancel', onBlockDragCancel, true)
   window.removeEventListener('keydown', onBlockDragKey, true)
+  // Capture the lifted position before the ghost is torn down; this is where the real
+  // block should begin its settle animation.
+  const from = drag && commit && drag.moved && drag.drop && drag.drop.insert !== drag.from
+    ? drag.kind === 'table'
+      ? tableDragLiftGhost.value?.querySelector('table')?.getBoundingClientRect() ??
+        drag.element.getBoundingClientRect()
+      : drag.element.getBoundingClientRect()
+    : null
   if (drag) setBlockDragHighlight(drag, false)
   tableDragLiftStyle.value = null
   clearTableDragGhost()
@@ -2323,9 +2386,12 @@ function finishBlockDrag(commit: boolean): void {
   const insert = drag.drop.insert
   if (insert === drag.from) return
   view.dispatch(view.state.tr.delete(drag.from, drag.to).insert(insert, node))
+  if (from) animateBlockMove(view, insert, from)
   // The block is a new DOM node after the move; re-adopt it so its gutter controls
-  // reappear in place instead of staying hidden until the next pointer move.
-  requestAnimationFrame(() => {
+  // reappear in place instead of staying hidden until the next pointer move. While the
+  // settle animation runs, measuring would use the transformed table, so wait it out.
+  if (from) hideTableInsertHandles()
+  const adoptMovedBlock = () => {
     if (!view.dom.isConnected) return
     const dom = view.nodeDOM(insert)
     if (!(dom instanceof Element)) return
@@ -2341,10 +2407,13 @@ function finishBlockDrag(commit: boolean): void {
     }
     const block = topLevelBlockFor(view, dom, drag.kind)
     genericBlockDragHandle.value = block ? blockDragHandleFor(block, drag.kind) : null
-  })
+  }
+  if (from) window.setTimeout(adoptMovedBlock, 320)
+  else requestAnimationFrame(adoptMovedBlock)
 }
 
 function updateTableInsertHandles(event: PointerEvent): void {
+  if (blockMoveAnimation) return
   if (!props.editable || !editor.value || !editorRoot.value) {
     hideTableInsertHandles()
     return
@@ -4027,6 +4096,7 @@ onBeforeUnmount(() => {
   clearCellRangeMemory()
   endCellRangeDrag()
   finishBlockDrag(false)
+  cancelBlockMoveAnimation()
   finishRowResize(false)
   clearTimeout(insertHideTimer)
   clearTimeout(tableHandleHideTimer)
