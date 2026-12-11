@@ -2,8 +2,9 @@ import { inlineImages } from './binary'
 
 /**
  * Renders an article as one continuous PDF page in the browser. The whole document is
- * rasterised with html2canvas and written with jsPDF, which keeps Chinese text and complex
- * editor styling intact without embedding a CJK font and never splits content across pages.
+ * rasterised with html2canvas at up to 300 DPI and written with jsPDF, which keeps Chinese
+ * text and complex editor styling intact without embedding a CJK font and never splits
+ * content across pages.
  */
 
 const PAGE_WIDTH = 595.28
@@ -16,6 +17,12 @@ const RENDER_CONTENT_WIDTH = RENDER_WIDTH - RENDER_PADDING * 2
 const MAX_PAGE_HEIGHT = 14_400
 /** Browsers reject canvases above roughly 32k pixels in either direction. */
 const MAX_CANVAS_DIMENSION = 32_000
+/** Cap the pixel budget so a long page does not exhaust memory while rasterising. */
+const MAX_CANVAS_AREA = 48_000_000
+/** Aim at print-grade text instead of the default ~195 DPI bitmap. */
+const TARGET_DPI = 300
+/** Rendered CSS pixels per PDF inch at scale 1 (the page is mapped onto A4 width). */
+const BASE_DPI = 72 * RENDER_CONTENT_WIDTH / CONTENT_WIDTH
 
 /**
  * The server's HTML whitelist drops <label>/<input>, so rendering the stored task list
@@ -152,10 +159,11 @@ export async function pdfFromHtml(
     })
     pdf.setProperties({ title: title.trim() || '无标题' })
     // Keep the raster below browser canvas limits; the image is mapped to the page size.
+    // Text is embedded as a bitmap, so render close to 300 DPI where memory allows.
     const rasterScale = Math.min(
-      2,
+      TARGET_DPI / BASE_DPI,
       MAX_CANVAS_DIMENSION / Math.max(pageHeightPx, 1),
-      MAX_CANVAS_DIMENSION / RENDER_WIDTH,
+      Math.sqrt(MAX_CANVAS_AREA / Math.max(RENDER_CONTENT_WIDTH * pageHeightPx, 1)),
     )
     onProgress?.('正在渲染整页…', 0.15)
     const canvas = await html2canvas(page, {
@@ -165,7 +173,9 @@ export async function pdfFromHtml(
       useCORS: true,
       windowWidth: RENDER_WIDTH,
     })
-    const image = canvas.toDataURL('image/jpeg', 0.92)
+    // JPEG keeps the export fast and compact; the extra raster resolution is what makes
+    // glyphs crisp on screen and in print.
+    const image = canvas.toDataURL('image/jpeg', 0.94)
     pdf.addImage(
       image,
       'JPEG',
