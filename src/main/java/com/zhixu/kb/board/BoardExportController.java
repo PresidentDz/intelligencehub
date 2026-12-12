@@ -18,6 +18,7 @@ import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
+import java.awt.Shape;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Line2D;
 import java.awt.geom.Rectangle2D;
@@ -45,6 +46,9 @@ public class BoardExportController {
     /** The longest side of the drawing: a very large board is scaled down, not refused. */
     private static final int MAX_SIDE = 4096;
     private static final int PAD = 24;
+    /** The group frame, the same as `GROUP_FRAME` of the canvas (boardModel.ts). */
+    private static final Color GROUP_FILL = new Color(51, 112, 255, 20);
+    private static final Color GROUP_STROKE = new Color(0x5B8DEF);
 
     private final BoardService boards;
 
@@ -71,9 +75,13 @@ public class BoardExportController {
         double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
         double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
         List<Map<String, Object>> visible = new ArrayList<>();
+        List<Map<String, Object>> groups = new ArrayList<>();
         for (Map<String, Object> node : nodes) {
             byId.put((int) num(node.get("id")), node);
-            if ("group".equals(node.get("type"))) continue;
+            if ("group".equals(node.get("type"))) {
+                groups.add(node);
+                continue;
+            }
             visible.add(node);
             double x = num(node.get("x")), y = num(node.get("y"));
             double w = num(node.get("width")), h = num(node.get("height"));
@@ -97,6 +105,8 @@ public class BoardExportController {
             g.fillRect(0, 0, image.getWidth(), image.getHeight());
             g.scale(scale, scale);
             g.translate(PAD - minX, PAD - minY);
+            // A group's frame is its bottom, under every object (PRD F-10).
+            for (Map<String, Object> group : groups) drawGroupFrame(g, group, byId);
             for (Map<String, Object> node : visible) draw(g, node, byId);
         } finally {
             g.dispose();
@@ -150,6 +160,36 @@ public class BoardExportController {
                 ty += m.getHeight();
             }
         }
+    }
+
+    /** The box of a group's members (its stored box is only a snapshot), or its own box. */
+    private static void drawGroupFrame(Graphics2D g, Map<String, Object> group, Map<Integer, Map<String, Object>> byId) {
+        int id = (int) num(group.get("id"));
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        int members = 0;
+        for (Map<String, Object> member : byId.values()) {
+            if (!group.get("id").equals(member.get("parentId"))) continue;
+            double x = num(member.get("x")), y = num(member.get("y"));
+            double w = num(member.get("width")), h = num(member.get("height"));
+            minX = Math.min(minX, Math.min(x, x + w));
+            minY = Math.min(minY, Math.min(y, y + h));
+            maxX = Math.max(maxX, Math.max(x, x + w));
+            maxY = Math.max(maxY, Math.max(y, y + h));
+            members++;
+        }
+        if (members == 0) {
+            minX = num(group.get("x"));
+            minY = num(group.get("y"));
+            maxX = minX + num(group.get("width"));
+            maxY = minY + num(group.get("height"));
+        }
+        Shape frame = new RoundRectangle2D.Double(minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY), 8, 8);
+        g.setColor(GROUP_FILL);
+        g.fill(frame);
+        g.setColor(GROUP_STROKE);
+        g.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_ROUND, 1f, new float[]{6f, 4f}, 0f));
+        g.draw(frame);
     }
 
     private static java.awt.Shape polygon(double[] xs, double[] ys) {

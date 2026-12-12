@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { contentBounds, exportPixelRatio, MAX_EXPORT_PIXELS, exportFileName } from './BoardExport'
-import { collectCopyNodes, makeClipboard, pasteOps, planPaste, COPY_OFFSET } from './BoardCopyPaste'
+import { collectCopyNodes, makeClipboard, pasteOps, planPaste, uniqueCopyItems, COPY_OFFSET } from './BoardCopyPaste'
 import { boardCommentAnchor, boardIdOfComment, pagePanelComments, commentsOfBoard } from './BoardComment'
 import type { BoardNode } from './boardModel'
 import type { Comment } from '../types'
@@ -133,6 +133,68 @@ for (const op of pasteOps(groupPlan)) {
   }
 }
 
+// b15 (AC-29 / F-22): the copy is taken right after Ctrl+G. The members name the group by a
+// negated link (`-4`), the line leaves the member row 1 and ends on the member row 2. Five
+// objects are copied; the pasted line ends name the client ids of the copied members, and the
+// copy of the line sits 24px down and right of the original.
+const b15Group = node({ type: 'group', localId: 'b15g', serverId: 4, x: 300, y: 300, width: 560, height: 100, zIndex: 6 })
+const b15A = node({ localId: 'b15a', serverId: 1, parentId: -4, x: 300, y: 300 })
+const b15B = node({ localId: 'b15b', serverId: 2, parentId: -4, x: 700, y: 300 })
+const b15Line = node({ type: 'connector', localId: 'b15l', serverId: 3, x: 460, y: 340, width: 240, height: 20,
+  data: { fromNodeId: 1, toNodeId: 2, from: { x: 460, y: 350 }, to: { x: 700, y: 350 } } })
+{
+  let next = -6_000_000
+  const snapshot = makeClipboard(1, [b15Group, b15A, b15B, b15Line], ['b15a', 'b15b', 'b15l', 'b15g'])!
+  const b15Plan = planPaste(snapshot, COPY_OFFSET, () => (next -= 1))
+  const b15Ops = pasteOps(b15Plan)
+  const b15Inserts = b15Ops.filter((op) => op.type === 'insert')
+  const b15Ids = new Set(b15Inserts.map((op) => Number((op.payload.node as { id: number }).id)))
+  assert.equal(b15Plan.nodes.length, 4, 'the group, the two members and the line')
+  assert.equal(b15Ids.size, 4)
+  const copiedLine = b15Inserts.find((op) => (op.payload.node as { type: string }).type === 'connector')!
+  const copiedData = (copiedLine.payload.node as { data: { fromNodeId: number; toNodeId: number; from: { x: number; y: number }; to: { x: number; y: number } } }).data
+  assert.ok(b15Ids.has(copiedData.fromNodeId), 'the copied line start names a pasted insert')
+  assert.ok(b15Ids.has(copiedData.toNodeId), 'the copied line end names a pasted insert')
+  assert.deepEqual(copiedData.from, { x: 484, y: 374 }, 'the copied start moves by 24')
+  assert.deepEqual(copiedData.to, { x: 724, y: 374 }, 'the copied end moves by 24')
+  const b15GroupOp = b15Ops.find((op) => op.type === 'group')
+  assert.ok(b15GroupOp, 'the copied group is linked')
+  assert.ok(b15Ids.has(Number((b15GroupOp!.payload.node as { id: number }).id)), 'the group link names the copied group insert')
+  const b15Members = b15GroupOp!.payload.memberIds as string[]
+  const owned = b15Plan.nodes.filter((n) => b15Members.includes(n.localId) && n.type !== 'group')
+  assert.equal(owned.length, 2, 'the copied members are linked to the copied group')
+  assert.deepEqual(owned.map((n) => Number(n.tempId)).sort((x, y) => x - y), [b15Plan.links.get('b15a')!, b15Plan.links.get('b15b')!].sort((x, y) => x - y),
+    'the members are the copied group\'s objects by their paste client ids')
+
+  // The group alone is selected (Ctrl+A includes the line; a plain click on the group does
+  // not): the snapshot must still carry the members and the line, and the pasteOps output
+  // must name them with the client ids of its own inserts. This is the snapshot the leader
+  // replayed offline as "only the group came out".
+  let groupOnlyNext = -6_500_000
+  const groupOnlySnapshot = makeClipboard(1, [b15Group, b15A, b15B, b15Line], ['b15g'])!
+  assert.equal(groupOnlySnapshot.items.length, 4, 'the group alone brings its two members and the line')
+  const groupOnlyPlan = planPaste(groupOnlySnapshot, COPY_OFFSET, () => (groupOnlyNext -= 1))
+  const groupOnlyOps = pasteOps(groupOnlyPlan)
+  const groupOnlyInserts = groupOnlyOps.filter((op) => op.type === 'insert')
+  const groupOnlyIds = new Set(groupOnlyInserts.map((op) => Number((op.payload.node as { id: number }).id)))
+  assert.equal(groupOnlyInserts.length, 4, 'one insert per copied object')
+  const groupOnlyLine = groupOnlyInserts.find((op) => (op.payload.node as { type: string }).type === 'connector')!
+  const groupOnlyData = (groupOnlyLine.payload.node as { data: { fromNodeId: number; toNodeId: number } }).data
+  assert.ok(groupOnlyIds.has(groupOnlyData.fromNodeId) && groupOnlyIds.has(groupOnlyData.toNodeId), 'both line ends name inserts of this paste')
+  const groupOnlyLink = groupOnlyOps.find((op) => op.type === 'group')!
+  const groupOnlyGroupId = Number((groupOnlyLink.payload.node as { id: number }).id)
+  assert.ok(groupOnlyIds.has(groupOnlyGroupId), 'the group link names the copied group insert')
+  const groupOnlyMembers = groupOnlyLink.payload.memberIds as string[]
+  assert.equal(groupOnlyMembers.length, 2, 'both copied members are linked')
+  const groupOnlyTempIds = groupOnlyMembers.map((localId) => Number(groupOnlyPlan.nodes.find((n) => n.localId === localId)!.tempId))
+  assert.ok(groupOnlyTempIds.every((id) => groupOnlyIds.has(id) && id < 0), 'each member link is the client id of its insert')
+  const groupOnlyUpdates = groupOnlyOps.filter((op) => op.type === 'updateData')
+  assert.equal(groupOnlyUpdates.length, 2, 'the line ends are re-attached by updateData')
+  for (const update of groupOnlyUpdates) {
+    for (const value of Object.values(update.payload.data as Record<string, unknown>)) assert.ok(groupOnlyIds.has(Number(value)))
+  }
+}
+
 // A group of the editor: its members name it by its local id (a group made on the canvas
 // has no row on the canvas yet), which a copy has to follow like a stored row.
 const freshGroup = node({ type: 'group', localId: 'g1', serverId: 10, tempId: -7, width: 300 })
@@ -174,6 +236,109 @@ const copyOfDrawn = makeClipboard(1, [drawn, ...linkedByRow], ['g3'])!
 assert.deepEqual(copyOfDrawn.items.map((i) => i.sourceId).sort(), ['g3', 'la', 'lb'], 'members linked by the row come with the group')
 assert.ok(copyOfDrawn.items.filter((i) => i.sourceId !== 'g3').every((i) => i.groupSource === 'g3'), 'they name the copied group')
 assert.equal(pasteOps(planPaste(copyOfDrawn, 24, () => -6_000_001)).filter((op) => op.type === 'group').length, 1)
+
+// AC-29: the copy the store groups (selection = A, B and the line) is what is copied, with
+// or without the line in the clipboard selection: the line ends name the copied members and
+// the line is a member of the copied group.
+{
+  const grouped = node({ type: 'group', localId: 'ag', serverId: 40, x: 100, y: 100, width: 500, height: 100 })
+  const ga = node({ localId: 'aa', serverId: 41, parentId: 40, x: 100, y: 100 })
+  const gb = node({ localId: 'ab', serverId: 42, parentId: 40, x: 400, y: 100 })
+  const gl = node({ type: 'connector', localId: 'al', serverId: 43, parentId: 40, x: 300, y: 140, width: 200, height: 0,
+    data: { fromNodeId: 41, toNodeId: 42, from: { x: 300, y: 150 }, to: { x: 500, y: 150 } } })
+  for (const selection of [['ag'], ['aa', 'ab', 'al']]) {
+    let next = -7_000_000
+    const groupedPlan = planPaste(makeClipboard(1, [grouped, ga, gb, gl], selection)!, COPY_OFFSET, () => (next -= 1))
+    const copiedGroup = groupedPlan.nodes.find((n) => n.type === 'group')!
+    const copiedLine = groupedPlan.nodes.find((n) => n.type === 'connector')!
+    const copiedMembers = groupedPlan.nodes.filter((n) => n.type === 'shape')
+    assert.equal(groupedPlan.nodes.length, 4)
+    assert.ok(copiedMembers.some((n) => n.tempId === copiedLine.data.fromNodeId), 'copied line start names a copied member')
+    assert.ok(copiedMembers.some((n) => n.tempId === copiedLine.data.toNodeId), 'copied line end names a copied member')
+    assert.equal(copiedLine.parentId, -(copiedGroup.tempId!), 'the copied line is inside the copied group')
+    assert.equal(copiedLine.x, gl.x + COPY_OFFSET)
+    assert.equal(copiedLine.y, gl.y + COPY_OFFSET)
+    const glFrom = gl.data.from as { x: number; y: number }
+    const glTo = gl.data.to as { x: number; y: number }
+    assert.deepEqual(copiedLine.data.from, { x: glFrom.x + COPY_OFFSET, y: glFrom.y + COPY_OFFSET })
+    assert.deepEqual(copiedLine.data.to, { x: glTo.x + COPY_OFFSET, y: glTo.y + COPY_OFFSET })
+    const groupedOps = pasteOps(groupedPlan)
+    // The wire sends the line's ends twice as the canvas until the batch: `pasteOps` carries
+    // the client ids, and the `updateData` after the inserts repeats them once the answers
+    // can name the rows (`enqueueOps` translates them). Either form names the copied members.
+    const groupedLineUpdates = groupedOps.filter((op) => op.type === 'updateData' && op.localId === copiedLine.localId)
+    assert.equal(groupedLineUpdates.length, 2, 'the copied line ends are written with its insert batch')
+  }
+}
+
+// AC-29 (revised): A + B drawn with a line, Ctrl+A takes the three top-level objects, Ctrl+G
+// groups them and Ctrl+C copies the group. The line came into the group from the editor
+// (`groupNodes` closes the selection) before the copy; the copy carries the group, both
+// members and the line, with the ends and the parent of the line on the copy.
+{
+  const ax = node({ localId: 'la', serverId: 398, x: 300, y: 300, width: 160, height: 100 })
+  const bx = node({ localId: 'lb', serverId: 399, x: 700, y: 300, width: 160, height: 100 })
+  const line = node({ type: 'connector', localId: 'lc', serverId: 400, x: 400, y: 300, width: 400, height: 100,
+    data: { fromNodeId: 398, toNodeId: 399, from: { x: 460, y: 350 }, to: { x: 700, y: 350 } } })
+  const all = [ax, bx, line]
+  const snapshot = makeClipboard(1, all, ['la', 'lb', 'lc'])!
+  assert.deepEqual(snapshot.items.map((i) => i.sourceId).sort(), ['la', 'lb', 'lc'], 'the A + B + line copy carries the line')
+  let next = -8_000_000
+  const plan = planPaste(snapshot, COPY_OFFSET, () => (next -= 1))
+  const copyLine = plan.nodes.find((n) => n.type === 'connector')!
+  const copiedMembers = plan.nodes.filter((n) => n.type === 'shape')
+  assert.ok(copiedMembers.some((copy) => copy.tempId === copyLine.data.fromNodeId && copy.x === ax.x + COPY_OFFSET),
+    'the copied line starts on the copy of A')
+  assert.ok(copiedMembers.some((copy) => copy.tempId === copyLine.data.toNodeId && copy.x === bx.x + COPY_OFFSET),
+    'the copied line ends on the copy of B')
+  assert.equal(copyLine.data.fromNodeId, plan.links.get('la'))
+  assert.equal(copyLine.data.toNodeId, plan.links.get('lb'))
+  assert.ok(copiedMembers.every((copy) => copy.tempId == null || copy.tempId < 0), 'the ends name client ids of this paste')
+  assert.equal(copyLine.x, line.x + COPY_OFFSET)
+  assert.equal(copyLine.y, line.y + COPY_OFFSET)
+  assert.deepEqual(copyLine.data.from, { x: 484, y: 374 })
+  assert.deepEqual(copyLine.data.to, { x: 724, y: 374 })
+  // Once the group exists (Ctrl+G has stored it and the members name its row), the same
+  // Ctrl+A + Ctrl+C carries the line as a member of the copied group.
+  const stored = node({ type: 'group', localId: 'lg', serverId: 401, x: 300, y: 300, width: 560, height: 100 })
+  const grouped = [
+    node({ ...ax, parentId: 401 }),
+    node({ ...bx, parentId: 401 }),
+    node({ ...line, parentId: 401 }),
+    stored,
+  ]
+  const groupedSnapshot = makeClipboard(1, grouped, ['lg'])!
+  assert.deepEqual(groupedSnapshot.items.map((i) => i.sourceId).sort(), ['la', 'lb', 'lc', 'lg'], 'the group copy carries the grouped line')
+  const groupedPlan = planPaste(groupedSnapshot, COPY_OFFSET)
+  const groupedLine = groupedPlan.nodes.find((n) => n.type === 'connector')!
+  const groupedCopy = groupedPlan.nodes.find((n) => n.type === 'group')!
+  assert.equal(groupedLine.parentId, -(groupedCopy.tempId!), 'the copied line is inside the copied group')
+  // A snapshot that names one object twice (the copy of the group, then the group that holds
+  // it, or a line once per link; the artifact a29b6-copy.json had four shapes and two lines
+  // under one pasted group) makes one copy of each object, not two.
+  const doubled = [...snapshot.items, ...snapshot.items]
+  assert.equal(uniqueCopyItems(doubled).length, 3, 'an object named twice is copied once')
+  const doubledPlan = planPaste({ ...snapshot, items: doubled }, COPY_OFFSET)
+  assert.deepEqual(doubledPlan.nodes.map((n) => n.type).sort(), ['connector', 'shape', 'shape'], 'the paste has one member of each kind')
+  assert.equal(pasteOps(doubledPlan).filter((op) => op.type === 'insert').length, 3, 'three inserts, not six')
+  // The copy is pasted over its original (AC-29): its rows are drawn above every original
+  // row, whatever zIndex the copies were taken with; the copy group is in front of its members.
+  const pasted = planPaste(snapshot, COPY_OFFSET)
+  const originTop = Math.max(...all.map((n) => n.zIndex))
+  assert.ok(pasted.nodes.every((n) => n.zIndex > originTop), 'every copy is above every original')
+  const pastedGroup = pasted.nodes.find((n) => n.type === 'group')
+  const pastedOthers = pasted.nodes.filter((n) => n !== pastedGroup)
+  assert.ok(!pastedGroup || pastedGroup.zIndex > Math.min(...pastedOthers.map((n) => n.zIndex)),
+    'the group of the copy is inserted in front of its members, as the group of the original is')
+  // A line an older board stored with only its box (no ends in `data`) still copies with its
+  // ends 24px away: the copy keeps the shape the canvas drew, not a jump back to the original.
+  const boxed = node({ type: 'connector', localId: 'lbx', serverId: 401, x: 380, y: 350, width: 400, height: 0,
+    data: { fromNodeId: 398, toNodeId: 399 } })
+  const boxedPlan = planPaste(makeClipboard(1, [ax, bx, boxed], ['la', 'lb', 'lbx'])!, COPY_OFFSET)
+  const boxedCopy = boxedPlan.nodes.find((n) => n.type === 'connector')!
+  assert.deepEqual(boxedCopy.data.from, { x: 404, y: 374 }, 'the box start of the line moves by 24')
+  assert.deepEqual(boxedCopy.data.to, { x: 804, y: 374 }, 'the box end of the line moves by 24')
+}
 
 // Board comments: the anchor carries the board row, and the page panel lists it as the board.
 const anchor = boardCommentAnchor(7, '流程')

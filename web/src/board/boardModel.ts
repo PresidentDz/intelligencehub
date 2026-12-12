@@ -539,6 +539,17 @@ export function groupContentBounds(
   return unionBox(members.map((member) => nodeBounds(member)))
 }
 
+/**
+ * The frame a group is drawn with on the canvas and in an export: a light fill and a dashed
+ * border around the members, so the group is a visible area of the board and not only a
+ * selection (PRD F-10). The same frame is drawn on a white or a dark page.
+ */
+export const GROUP_FRAME = {
+  fill: 'rgba(51, 112, 255, 0.08)',
+  stroke: '#5b8def',
+  strokeWidth: 1.5,
+} as const
+
 /** The box a selection frame is drawn around: a group counts by its members. */
 export function selectionBoxOf(
   node: BoardNode,
