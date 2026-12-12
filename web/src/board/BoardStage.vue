@@ -412,12 +412,16 @@ function outlineConfig(n: BoardNode) {
     stroke: '#3370ff',
     strokeWidth: 1 / props.scale,
     dash: [4 / props.scale, 3 / props.scale],
-    // A connection line has no box of its own: its two ends are its handles, so the
-    // frame and its eight squares would only be in the way of the line.
-    visible: n.type !== 'connector',
+    // A connection line and a drawn line have no box of their own: their ends are their
+    // handles, so the frame and its eight squares would only be in the way of the line.
+    visible: n.type !== 'connector' && n.subtype !== 'line',
     listening: false,
   }
 }
+
+/** True when the selection is one drawn line (its two ends are its handles). */
+const singleLineShape = computed(() =>
+  selectedNodes.value.length === 1 && selectedNodes.value[0].subtype === 'line')
 
 /** True when the selection is nothing but connection lines. */
 const onlyConnectors = computed(() =>
@@ -511,7 +515,7 @@ const resizeHandles = computed(() => onlyConnectors.value ? [] : resizeHandlePoi
 ))
 
 const rotateHandlePosition = computed(() => {
-  if (onlyConnectors.value) return null
+  if (onlyConnectors.value || singleLineShape.value) return null
   const box = selectionBounds.value
   if (!box) return null
   const nodes = selectedNodes.value
@@ -523,6 +527,23 @@ const rotateHandlePosition = computed(() => {
   }
   return { x: box.x + box.width / 2, y: box.y - ROTATE_HANDLE_OFFSET / props.scale }
 })
+
+/** The dot on the end of a drawn line; dragging it moves that end. */
+function lineEndHandleConfig(point: { handle: ResizeHandle; x: number; y: number }) {
+  const size = HANDLE_SIZE / props.scale
+  return {
+    x: point.x,
+    y: point.y,
+    radius: size / 2,
+    fill: '#ffffff',
+    stroke: '#3370ff',
+    strokeWidth: handleStroke.value,
+    name: `handle-${point.handle}`,
+    hitStrokeWidth: 0,
+    onMousedown: (event: any) =>
+      interaction.onHandleMouseDown(point.handle, resizableNode()?.localId ?? '', resolvedEvent(event)),
+  }
+}
 
 function handleConfigAt(point: { handle: ResizeHandle; x: number; y: number }) {
   const target = resizableNode()
@@ -1627,7 +1648,8 @@ onBeforeUnmount(() => {
           <VRect v-for="node in selectedNodes" :key="`outline-${node.localId}`"
                  :config="outlineConfig(node)" :name="`outline-${node.localId}`" />
           <VRect :config="selectionFrameConfig" name="selection-outline" />
-        <VRect v-for="point in resizeHandles" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
+        <VRect v-for="point in resizeHandles" v-if="!singleLineShape" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
+          <VCircle v-for="point in resizeHandles" v-if="singleLineShape" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="lineEndHandleConfig(point)" />
           <VLine :config="rotateStemConfig" />
           <VEllipse :config="rotateHandleConfig" />
         </VGroup>
