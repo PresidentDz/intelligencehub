@@ -1174,13 +1174,25 @@ function captureStageDataURL(pixelRatio = 2): string | null {
   flex-direction: column;
   flex: none;
   min-height: 0;
-  width: 58px;
+  /* Two columns of 46px buttons plus the gap between them: a narrower column let the
+     second column of the layer actions spill over the canvas, which covered them. */
+  width: 98px;
   border-right: 1px solid var(--line-soft);
+  /* The column scrolls as a whole, so a short window never hides a tool behind the
+     layer actions below it. */
+  overflow-y: auto;
 }
 .board-editor-tools .board-toolbar {
   border-right: 0;
-  flex: 0 1 auto;
+  flex: none;
   min-height: 0;
+  width: 100%;
+  padding: 8px 0;
+  overflow: visible;
+  display: grid;
+  grid-template-columns: repeat(2, 46px);
+  gap: 2px;
+  justify-content: center;
 }
 .board-layer-tools {
   flex: none;
