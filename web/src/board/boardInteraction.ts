@@ -19,6 +19,7 @@ import {
   rotatePoint,
   connectorEndNodeId,
   connectorEnds,
+  connectorStrokePath,
   nodeBounds,
   nodeCenter,
   rectContains,
@@ -158,11 +159,20 @@ function has(doc: SelectionDoc, key: string | undefined): boolean {
  */
 export function isLineHit(node: Pick<BoardNode, 'type' | 'data'>, world: Point): boolean {
   if (node.type !== 'connector') return false
-  const ends = connectorEnds(node as BoardNode)
-  const length = Math.hypot(ends.to.x - ends.from.x, ends.to.y - ends.from.y)
-  if (length === 0) return Math.hypot(world.x - ends.from.x, world.y - ends.from.y) <= 8
-  const t = Math.max(0, Math.min(1, ((world.x - ends.from.x) * (ends.to.x - ends.from.x) + (world.y - ends.from.y) * (ends.to.y - ends.from.y)) / (length * length)))
-  return Math.hypot(world.x - (ends.from.x + t * (ends.to.x - ends.from.x)), world.y - (ends.from.y + t * (ends.to.y - ends.from.y))) <= 8
+  // The line is hit on each of its segments, the same line the canvas draws.
+  const path = connectorStrokePath(node as BoardNode)
+  for (let index = 0; index + 1 < path.length; index++) {
+    const a = path[index]
+    const b = path[index + 1]
+    const length = Math.hypot(b.x - a.x, b.y - a.y)
+    if (length === 0) {
+      if (Math.hypot(world.x - a.x, world.y - a.y) <= 8) return true
+      continue
+    }
+    const t = Math.max(0, Math.min(1, ((world.x - a.x) * (b.x - a.x) + (world.y - a.y) * (b.y - a.y)) / (length * length)))
+    if (Math.hypot(world.x - (a.x + t * (b.x - a.x)), world.y - (a.y + t * (b.y - a.y))) <= 8) return true
+  }
+  return false
 }
 
 /**
