@@ -16,6 +16,15 @@ export type BoardShapeKind = 'rect' | 'roundRect' | 'ellipse' | 'diamond' | 'lin
 
 export type BoardTextAlign = 'left' | 'center' | 'right'
 
+/** The arrowheads of a connection line. */
+export type ConnectorArrow = 'none' | 'end' | 'both'
+
+/** The shape of a connection line: a straight line or a polyline that bends like a curve. */
+export type ConnectorLineShape = 'straight' | 'elbow'
+
+/** What a stored line shape can be: `curve` is the old name of the polyline. */
+export type StoredLineShape = ConnectorLineShape | 'curve'
+
 export interface BoardStyle {
   fill?: string
   stroke?: string
@@ -25,6 +34,12 @@ export interface BoardStyle {
   textAlign?: BoardTextAlign
   bold?: boolean
   color?: string
+  /** The arrow of a connection line: none, at the end, or at both ends. */
+  arrow?: ConnectorArrow
+  /** The shape of a connection line: a straight line or a polyline that bends like a curve. */
+  lineShape?: StoredLineShape
+  /** A connection line is drawn dashed instead of solid. */
+  dash?: boolean
 }
 
 export interface BoardNode {
@@ -326,6 +341,156 @@ export interface ConnectorData {
 export const CONNECTOR_DEFAULTS = {
   stroke: '#5f6b7a',
   strokeWidth: 2,
+}
+
+/** The arrow of a connection line: none, at the end (the target), or at both ends. */
+export function connectorArrow(node: { style?: BoardStyle }): ConnectorArrow {
+  const value = node.style?.arrow
+  if (value === 'none' || value === 'both') return value
+  // A new connection line points at the object it was drawn to (PRD F-11).
+  return 'end'
+}
+
+/**
+ * The shape of a connection line: a straight line, or a polyline that bends like a curve.
+ * The old value `curve` is the same polyline and is read as such.
+ */
+export function connectorLineShape(node: { style?: BoardStyle }): ConnectorLineShape {
+  const value = node.style?.lineShape
+  return value === 'elbow' || value === 'curve' ? 'elbow' : 'straight'
+}
+
+/**
+ * The corner of an elbow line: the line leaves the start horizontally (or vertically)
+ * and turns towards the end in the middle of the way. The two objects side by side
+ * get a horizontal bend, the two above each other a vertical one.
+ */
+export function connectorAutoBend(from: Point, to: Point): Point {
+  const dx = Math.abs(to.x - from.x)
+  const dy = Math.abs(to.y - from.y)
+  if (dx >= dy) return { x: (from.x + to.x) / 2, y: from.y }
+  return { x: from.x, y: (from.y + to.y) / 2 }
+}
+
+/** The bend of an elbow line: the one the user moved, or the automatic one. */
+export function connectorBend(node: BoardBox & { data?: Record<string, unknown> }, from: Point, to: Point): Point {
+  const raw = node.data?.bend
+  if (raw && typeof raw === 'object') {
+    const value = raw as { x?: unknown; y?: unknown }
+    const x = Number(value.x)
+    const y = Number(value.y)
+    if (Number.isFinite(x) && Number.isFinite(y)) return { x, y }
+  }
+  return connectorAutoBend(from, to)
+}
+
+/** How many points the smooth bend of a polyline is drawn with. */
+export const CONNECTOR_CURVE_STEPS = 24
+
+/**
+ * The points of the smooth bend of a polyline: a quadratic curve from the start to the
+ * end with the bend as its control point. The curve is sampled, so the canvas, the hit
+ * test and the export all follow the very same line.
+ */
+export function connectorCurvePoints(from: Point, bend: Point, to: Point, steps = CONNECTOR_CURVE_STEPS): Point[] {
+  const points: Point[] = []
+  for (let step = 0; step <= steps; step += 1) {
+    const t = step / steps
+    const rest = 1 - t
+    points.push({
+      x: rest * rest * from.x + 2 * rest * t * bend.x + t * t * to.x,
+      y: rest * rest * from.y + 2 * rest * t * bend.y + t * t * to.y,
+    })
+  }
+  return points
+}
+
+/**
+ * The points of a connection line: two for a straight line, the sampled smooth bend for
+ * a polyline. The polyline bends like a curve instead of turning at a sharp angle.
+ */
+export function connectorPath(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): Point[] {
+  const { from, to } = connectorEnds(node)
+  if (connectorLineShape(node) === 'straight') return [from, to]
+  return connectorCurvePoints(from, connectorBend(node, from, to), to)
+}
+
+/** The box that holds every point of a connection line. */
+export function connectorPathBox(path: Point[]): BoardRect {
+  const xs = path.map((point) => point.x)
+  const ys = path.map((point) => point.y)
+  const x = Math.min(...xs)
+  const y = Math.min(...ys)
+  return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y }
+}
+
+/**
+ * The triangle of an arrowhead: the tip sits on the end of the line, the base is
+ * `length` behind it, `width` wide.
+ */
+/** The length of an arrowhead, and the part of the line it covers. */
+export const ARROW_LENGTH = 14
+export const ARROW_WIDTH = 10
+
+export function arrowHeadPoints(tip: Point, direction: Point, length = ARROW_LENGTH, width = ARROW_WIDTH): number[] {
+  const norm = Math.hypot(direction.x, direction.y) || 1
+  const ux = direction.x / norm
+  const uy = direction.y / norm
+  const base = { x: tip.x - ux * length, y: tip.y - uy * length }
+  const px = (-uy * width) / 2
+  const py = (ux * width) / 2
+  return [tip.x, tip.y, base.x + px, base.y + py, base.x - px, base.y - py]
+}
+
+/** Whether a connection line is drawn dashed. */
+export function connectorDash(node: { style?: BoardStyle }): boolean {
+  return node.style?.dash === true
+}
+
+/**
+ * The line as it is drawn: the part of the line under an arrowhead is left out, so the
+ * arrow does not lie under the line but in front of it.
+ */
+export function connectorStrokePath(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): Point[] {
+  const path = connectorPath(node)
+  const arrow = connectorArrow(node)
+  let drawn = path
+  if (arrow === 'end' || arrow === 'both') drawn = trimEnd(drawn, ARROW_LENGTH)
+  if (arrow === 'both') drawn = trimStart(drawn, ARROW_LENGTH)
+  return drawn
+}
+
+/** The line without its last `length` units. */
+function trimEnd(path: Point[], length: number): Point[] {
+  if (path.length < 2) return path
+  const last = path[path.length - 1]
+  const before = path[path.length - 2]
+  const norm = Math.hypot(last.x - before.x, last.y - before.y) || 1
+  const back = Math.min(length, norm)
+  return [...path.slice(0, -1), { x: last.x - ((last.x - before.x) / norm) * back, y: last.y - ((last.y - before.y) / norm) * back }]
+}
+
+/** The line without its first `length` units. */
+function trimStart(path: Point[], length: number): Point[] {
+  if (path.length < 2) return path
+  const first = path[0]
+  const next = path[1]
+  const norm = Math.hypot(first.x - next.x, first.y - next.y) || 1
+  const cut = Math.min(length, norm)
+  return [{ x: first.x + ((first.x - next.x) / norm) * cut, y: first.y + ((first.y - next.y) / norm) * cut }, ...path.slice(1)]
+}
+
+/** The direction of the line at one of its ends (the last or the first segment). */
+export function connectorEndDirection(path: Point[], end: 'from' | 'to'): Point {
+  if (path.length < 2) return { x: 1, y: 0 }
+  if (end === 'to') {
+    const last = path[path.length - 1]
+    const before = path[path.length - 2]
+    return { x: last.x - before.x, y: last.y - before.y }
+  }
+  const first = path[0]
+  const next = path[1]
+  return { x: first.x - next.x, y: first.y - next.y }
 }
 
 export function createConnectorNode(from: Point, to: Point, zIndex: number): BoardNode {

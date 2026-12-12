@@ -316,12 +316,28 @@ function removeSelection() {
 const selectedObjects = computed(() => nodes.value.filter((node) => selection.value.includes(node.localId)))
 
 /** A style key applied to every selected object that has it (PRD F-21, AC-28). */
+/**
+ * The style keys every kind of object accepts. The panel shows all of them; a key that
+ * does not apply to the object at hand is not written to it.
+ */
+const STYLE_KEYS: Record<string, string[]> = {
+  shape: ['fill', 'stroke', 'strokeWidth', 'opacity', 'color', 'fontSize', 'textAlign', 'bold'],
+  sticky: ['fill', 'stroke', 'strokeWidth', 'opacity', 'color', 'fontSize', 'textAlign', 'bold'],
+  text: ['opacity', 'color', 'fontSize', 'textAlign', 'bold'],
+  connector: ['stroke', 'strokeWidth', 'opacity', 'arrow', 'lineShape', 'dash'],
+  group: ['opacity'],
+}
+
 function applyStyle(style: Record<string, unknown>) {
   if (!props.editable) return
   focusCanvas()
   for (const node of selectedObjects.value) {
     if (node.data?.locked) continue
-    bs.setNodeStyle(props.boardId, node.localId, style)
+    // The arrow and the shape of a line are its own settings: a shape has no arrow.
+    const allowed = STYLE_KEYS[node.type] ?? []
+    const own = Object.fromEntries(Object.entries(style).filter(([key]) => allowed.includes(key)))
+    if (!Object.keys(own).length) continue
+    bs.setNodeStyle(props.boardId, node.localId, own)
   }
 }
 
