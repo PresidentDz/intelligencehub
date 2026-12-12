@@ -1810,3 +1810,27 @@ R3-4（AC-29）状态见 §11.12.1 与 §11.12.7：复制主线复测仍 PASS；
 - **待用户决定**：R0 口径——选项 A 本轮修（建议）/ 选项 B 不阻断登记已知缺口（与 P-1 冲突，需书面接受）；见 §11.18.2 第 6 条。
 - **待负责人决定**：① G-1 是“本轮修”还是“迭代 3 P1”（产品建议：迭代 3 P1，不阻断）；② r9 修复范围是否连带修 R0/选项 A、G-1、G-5；③ G-4 / G-5 是否列入 r9 复跑清单（产品建议：列入，不单独阻断）。
 - **已定（非待决）**：R-a 关闭；B-5 关闭；F-4 非缺陷并收口；P-1 不变；AC-12/Space 为发布阻断。
+
+## 12. 2026-12-12 · 连接线箭头与线型、对象属性面板完整展示
+
+### 12.1 需求来源
+
+用户直接提出：连线要能「加上箭头指向」，并「可选折线」；随后补充「需要圆曲的折线」并确认「对的，是平滑曲线」（折线要像曲线一样弯折，不是尖角折线、也不是拐角圆弧）；再提出「每种图形的属性选择框的属性没有完整展示出来，要完整展示出来」与「各个属性值没有都完全展示出来」（属性项与属性值都要完整）；随后要求「线需要能选择成虚线」，并问起选中连线时线周围的 8 个小方格（连接线没有包围盒，这 8 个手柄没有作用，已去掉）。本节把这些写成可验收的条目。
+
+### 12.2 功能与验收标准
+
+| 编号 | 功能 | 验收标准 |
+| --- | --- | --- |
+| **F-38** | 连接线样式：箭头与线型 | **AC-41**：选中一条连接线后，属性面板里能选择箭头（无箭头 / 末端箭头 / 两端箭头）与线型（直线 / 折线（弯曲）），选择后画布立即变化，刷新后保持不变，库中该连线的 `style` 里有 `arrow` 与 `lineShape`。 |
+| **F-39** | 平滑折线 | **AC-42**：「折线」画成**平滑曲线**（以拐点为控制点的二次曲线，采样 24 段绘制），像曲线一样弯折而不是尖角折线；箭头指向各自的方向。 |
+| **F-40** | 属性面板完整展示 | **AC-43**：选中任何一种对象（矩形 / 圆角矩形 / 椭圆 / 菱形 / 直线 / 便签 / 文本 / 连接线）时，属性面板都完整显示这 11 项：填充、描边、线宽、透明度、文字颜色、字号、对齐、加粗、箭头、虚线、连线型；不适用的项显示为禁用，不隐藏。形状与便签的文字颜色、字号、对齐、加粗可编辑并写库（此前形状的文字属性被禁用，加粗没有入口）。 |
+| **F-41** | 属性值的完整展示 | **AC-44**：面板里的每个属性都显示该对象**真实**的值，而不是猜测的默认值：颜色显示色值（透明写「透明」）、线宽与字号显示数字、透明度显示百分比、箭头与连线型显示中文名称；下拉框里的文字完整可见，不被控件高度或全局 `padding: 7px` 切成半截；面板可换行，各项同时可见。 |
+| **F-42** | 连线的细节 | **AC-45**：箭头不被线遮住（线在箭头处收尾，箭头在有箭头的一端不再画端点圆点）；连接线可切换**虚线**（虚线段 8、间隔 6）；选中连接线时不再显示包围盒和 8 个缩放手柄（连线的两个端点就是它的手柄）；导出与画布一致。 |
+
+### 12.3 实现与证据（负责人直改，未经子任务验收）
+
+- 几何与样式：`web/src/board/boardModel.ts`（`connectorArrow`、`connectorLineShape`、`connectorCurvePoints`、`connectorPath`、`connectorStrokePath`、`connectorDash`、`arrowHeadPoints`）、`web/src/board/BoardStage.vue`（平滑折线、箭头三角形、虚线、选中连线不画包围盒与 8 个手柄）、`web/src/board/BoardStylePanel.vue`（属性项全部展示 + 加粗 + 虚线）、`web/src/board/BoardEditor.vue`（`applyStyle` 按对象类型过滤可写入的样式键）、`web/src/board/boardInteraction.ts`（命中判定跟着实际绘制的路径）。
+- 导出一致：`web/src/board/BoardExport.ts`（PNG/PDF 用同一条路径与箭头）、`src/main/java/com/zhixu/kb/board/BoardExportController.java`（服务端 PNG 导出同样画圆角折线、曲线与箭头；**该改动需要重启后端才生效**，当前运行中的后端仍是旧包）。
+- 连线细节（AC-42、AC-45）：`web/src/board/boardModel.ts` 新增 `connectorCurvePoints`（二次曲线采样）、`connectorStrokePath`（在箭头处收尾的绘制路径）、`connectorDash`；`web/src/board/BoardStage.vue` 画平滑折线与虚线、箭头端不再画圆点、选中连线不画包围盒与 8 个手柄；`web/src/board/boardInteraction.ts` 的命中判定改用同一条绘制路径；`web/src/board/BoardStylePanel.vue` 新增「虚线」开关；`src/main/java/com/zhixu/kb/board/BoardExportController.java` 同步画虚线与收尾。
+- 属性值展示（AC-41 ~ AC-45）：`web/src/board/BoardStylePanel.vue` 改为读取对象真实样式（便签填充取调色板颜色），颜色项旁显示色值、透明度显示百分比；下拉框改为 `height: 26px; padding: 0 4px 0 8px; line-height: 24px`（全局表单 `padding: 7px` 会把选项文字切成半截），`min-width: 96px`，面板 `flex-wrap: wrap`。
+- 证据：`web/src/board/boardModel.test.ts` 新增断言，`node scripts/run-tests.mjs` 15 个测试文件全绿；浏览器实测（本地 5173/8765 栈，画板「箭头折线」）截图见 `/tmp/arrow/`：`dashed-line.png`（平滑虚线 + 箭头不被线遮住 + 选中连线无 8 个方块）、`zoom-arrow2.png`（箭头在折线之前）、`panel-only.png`（属性面板 11 项与真实值）、`export.png`（导出 PNG 与画布一致）、`shape-styled.png`（形状的文字颜色/字号/加粗生效）；库中 `board_nodes` 的 `style` 已写入 `arrow`、`lineShape`、`bold`、`fontSize`、`color`。
