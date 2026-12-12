@@ -7,7 +7,7 @@
  * that accepts it.
  */
 import { computed } from 'vue'
-import type { BoardNode, BoardTextAlign } from './boardModel'
+import { connectorArrow, connectorDash, connectorLineShape, stickyColorOf, type BoardNode, type BoardTextAlign, type ConnectorArrow, type ConnectorLineShape } from './boardModel'
 
 const props = defineProps<{
   nodes: BoardNode[]
@@ -25,15 +25,56 @@ const ALIGNS: { value: BoardTextAlign; label: string }[] = [
 
 const first = computed(() => props.nodes[0] ?? null)
 const styleOf = (key: string): unknown => (first.value?.style as Record<string, unknown> | undefined)?.[key]
-const fill = computed(() => String(styleOf('fill') ?? (first.value?.type === 'sticky' ? '#fff2a8' : '#ffffff')))
+/** The value a control shows: the one the object really has, never a guess. */
+const fill = computed(() => (first.value?.type === 'sticky'
+  ? stickyColorOf(first.value.style)
+  : String(styleOf('fill') ?? '#ffffff')))
 const stroke = computed(() => String(styleOf('stroke') ?? '#1a73e8'))
 const strokeWidth = computed(() => Number(styleOf('strokeWidth') ?? 2))
 const opacity = computed(() => Math.round(Number(styleOf('opacity') ?? 1) * 100))
 const color = computed(() => String(styleOf('color') ?? '#1f2329'))
 const fontSize = computed(() => Number(styleOf('fontSize') ?? 14))
 const align = computed<BoardTextAlign>(() => (styleOf('textAlign') as BoardTextAlign) || 'center')
-const textCapable = computed(() => props.nodes.some((node) => node.type !== 'group' && node.type !== 'connector'))
-const hasText = computed(() => props.nodes.some((node) => node.type === 'text' || node.type === 'sticky'))
+const bold = computed(() => Boolean(styleOf('bold')))
+/** A connection line can be drawn dashed. */
+const dash = computed(() => Boolean(first.value?.type === 'connector' && connectorDash(first.value)))
+/** The colour codes, so the panel shows the value of every colour and not only a swatch. */
+function colorText(value: string): string {
+  const raw = String(value ?? '').trim()
+  if (!raw || raw === 'transparent') return '透明'
+  if (raw === 'none') return '无'
+  return raw.toUpperCase()
+}
+const fillText = computed(() => colorText(fill.value))
+const strokeText = computed(() => colorText(stroke.value))
+const colorTextValue = computed(() => colorText(color.value))
+
+/**
+ * What the selected objects can change. Every control of the panel is always shown;
+ * the ones that do not apply to the selection are greyed out, so the panel always
+ * shows the whole set of properties of the object at hand (PRD F-21).
+ */
+const kinds = computed(() => new Set(props.nodes.map((node) => node.type)))
+const canFill = computed(() => kinds.value.has('shape') || kinds.value.has('sticky'))
+const canStroke = computed(() => kinds.value.has('shape') || kinds.value.has('sticky') || kinds.value.has('connector'))
+const canText = computed(() => kinds.value.has('shape') || kinds.value.has('sticky') || kinds.value.has('text'))
+const canOpacity = computed(() => props.nodes.length > 0)
+
+/** The arrow and the shape of a connection line are its own settings (PRD F-11). */
+const hasConnector = computed(() => kinds.value.has('connector'))
+const arrow = computed<ConnectorArrow>(() => (first.value?.type === 'connector' ? connectorArrow(first.value) : 'none'))
+const lineShape = computed<ConnectorLineShape>(() => (first.value?.type === 'connector' ? connectorLineShape(first.value) : 'straight'))
+
+const ARROWS: { value: ConnectorArrow; label: string }[] = [
+  { value: 'none', label: '无箭头' },
+  { value: 'end', label: '末端箭头' },
+  { value: 'both', label: '两端箭头' },
+]
+
+const LINE_SHAPES: { value: ConnectorLineShape; label: string }[] = [
+  { value: 'straight', label: '直线' },
+  { value: 'elbow', label: '折线（弯曲）' },
+]
 
 function emitChange(style: Record<string, unknown>) {
   emit('change', style)
@@ -57,43 +98,76 @@ function releaseFocus(event: MouseEvent) {
     <label class="board-style-field" data-style-field="fill" @mousedown="releaseFocus">
       <span>填充</span>
       <input type="color" :value="fill === 'transparent' ? '#ffffff' : fill" data-style="fill"
-             :disabled="!!stickyOnly" @input="emitChange({ fill: ($event.target as HTMLInputElement).value })" />
+             :disabled="!canFill || !!stickyOnly" :title="stickyOnly ? '便签颜色在便签调色板里选' : '填充颜色'"
+             @input="emitChange({ fill: ($event.target as HTMLInputElement).value })" />
+      <span class="board-style-value" data-style-value="fill">{{ fillText }}</span>
     </label>
     <label class="board-style-field" data-style-field="stroke" @mousedown="releaseFocus">
       <span>描边</span>
       <input type="color" :value="stroke === 'transparent' ? '#ffffff' : stroke" data-style="stroke"
+             :disabled="!canStroke" title="描边颜色"
              @input="emitChange({ stroke: ($event.target as HTMLInputElement).value })" />
+      <span class="board-style-value" data-style-value="stroke">{{ strokeText }}</span>
     </label>
     <label class="board-style-field" data-style-field="strokeWidth" @mousedown="releaseFocus">
       <span>线宽</span>
-      <select :value="strokeWidth" data-style="strokeWidth" @change="emitChange({ strokeWidth: Number(($event.target as HTMLSelectElement).value) })">
+      <select :value="strokeWidth" data-style="strokeWidth" :disabled="!canStroke"
+              @change="emitChange({ strokeWidth: Number(($event.target as HTMLSelectElement).value) })">
         <option v-for="width in [1, 2, 3, 4, 6, 8]" :key="width" :value="width">{{ width }}</option>
       </select>
     </label>
     <label class="board-style-field" data-style-field="opacity" @mousedown="releaseFocus">
       <span>透明度</span>
-      <input type="range" min="10" max="100" step="5" :value="opacity" data-style="opacity"
+      <input type="range" min="10" max="100" step="5" :value="opacity" data-style="opacity" :disabled="!canOpacity"
              @change="emitChange({ opacity: Number(($event.target as HTMLInputElement).value) / 100 })" />
+      <span class="board-style-value" data-style-value="opacity">{{ opacity }}%</span>
     </label>
-    <label v-if="textCapable" class="board-style-field" data-style-field="color" @mousedown="releaseFocus">
+    <label class="board-style-field" data-style-field="color" @mousedown="releaseFocus">
       <span>文字</span>
-      <input type="color" :value="color" :disabled="!hasText" data-style="color"
+      <input type="color" :value="color" :disabled="!canText" data-style="color" title="文字颜色"
              @input="emitChange({ color: ($event.target as HTMLInputElement).value })" />
+      <span class="board-style-value" data-style-value="color">{{ colorTextValue }}</span>
     </label>
-    <label v-if="textCapable" class="board-style-field" data-style-field="fontSize" @mousedown="releaseFocus">
+    <label class="board-style-field" data-style-field="fontSize" @mousedown="releaseFocus">
       <span>字号</span>
-      <select :value="fontSize" :disabled="!hasText" data-style="fontSize"
+      <select :value="fontSize" :disabled="!canText" data-style="fontSize"
               @change="emitChange({ fontSize: Number(($event.target as HTMLSelectElement).value) })">
         <option v-for="size in SIZES" :key="size" :value="size">{{ size }}</option>
       </select>
     </label>
-    <div v-if="textCapable" class="board-style-field" data-style-field="textAlign" role="group" aria-label="对齐">
+    <div class="board-style-field" data-style-field="textAlign" role="group" aria-label="对齐">
       <span>对齐</span>
       <button v-for="item in ALIGNS" :key="item.value" type="button" class="board-style-align"
               :class="{ 'is-on': align === item.value }" :data-align="item.value" :title="item.label"
-              :aria-label="item.label" :aria-pressed="align === item.value ? 'true' : 'false'" :disabled="!hasText"
+              :aria-label="item.label" :aria-pressed="align === item.value ? 'true' : 'false'" :disabled="!canText"
               @click="emitChange({ textAlign: item.value })">{{ item.value === 'left' ? '左' : item.value === 'center' ? '中' : '右' }}</button>
     </div>
+    <div class="board-style-field" data-style-field="bold" role="group" aria-label="加粗">
+      <span>加粗</span>
+      <button type="button" class="board-style-align" :class="{ 'is-on': bold }" data-style="bold"
+              :aria-pressed="bold ? 'true' : 'false'" :disabled="!canText" title="文字加粗"
+              @click="emitChange({ bold: !bold })">粗</button>
+    </div>
+    <label class="board-style-field" data-style-field="arrow" @mousedown="releaseFocus">
+      <span>箭头</span>
+      <select :value="arrow" data-style="arrow" :disabled="!hasConnector"
+              @change="emitChange({ arrow: ($event.target as HTMLSelectElement).value })">
+        <option v-for="item in ARROWS" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select>
+    </label>
+    <div class="board-style-field" data-style-field="dash" role="group" aria-label="虚线">
+      <span>线型</span>
+      <button type="button" class="board-style-align" :class="{ 'is-on': dash }" data-style="dash"
+              :aria-pressed="dash ? 'true' : 'false'" :disabled="!hasConnector" title="虚线"
+              @click="emitChange({ dash: !dash })">虚</button>
+    </div>
+    <label class="board-style-field" data-style-field="lineShape" @mousedown="releaseFocus">
+      <span>连线</span>
+      <select :value="lineShape" data-style="lineShape" :disabled="!hasConnector"
+              @change="emitChange({ lineShape: ($event.target as HTMLSelectElement).value })">
+        <option v-for="item in LINE_SHAPES" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select>
+    </label>
     <span class="board-style-note">{{ nodes.length > 1 ? `已选 ${nodes.length} 个对象` : '' }}</span>
   </div>
 </template>
@@ -107,9 +181,9 @@ function releaseFocus(event: MouseEvent) {
   z-index: 5;
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   max-width: calc(100% - 24px);
-  overflow-x: auto;
   padding: 6px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -136,8 +210,21 @@ function releaseFocus(event: MouseEvent) {
   width: 70px;
 }
 .board-style-field select {
-  height: 24px;
+  height: 26px;
   font-size: 12px;
+  /* The application gives every field a padding of 7px; inside a 26px box that cuts
+     the text of the option in half. The value has to be readable, not just there. */
+  padding: 0 4px 0 8px;
+  line-height: 24px;
+  background: #fff;
+  /* The whole text of the option stays readable: a clipped value is a hidden value. */
+  min-width: 96px;
+}
+.board-style-value {
+  min-width: 46px;
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
 }
 .board-style-align {
   min-width: 24px;

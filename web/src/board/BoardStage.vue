@@ -27,7 +27,14 @@ import BoardTextOverlay from './BoardTextOverlay.vue'
 import {
   BOARD_FONT_FAMILY,
   TEXT_LINE_HEIGHT,
+  arrowHeadPoints,
+  connectorArrow,
+  connectorDash,
   connectorEnds,
+  connectorEndDirection,
+  connectorPath,
+  connectorPathBox,
+  connectorStrokePath,
   nodeBounds,
   nodeCenter,
   nodeFontSize,
@@ -405,9 +412,16 @@ function outlineConfig(n: BoardNode) {
     stroke: '#3370ff',
     strokeWidth: 1 / props.scale,
     dash: [4 / props.scale, 3 / props.scale],
+    // A connection line has no box of its own: its two ends are its handles, so the
+    // frame and its eight squares would only be in the way of the line.
+    visible: n.type !== 'connector',
     listening: false,
   }
 }
+
+/** True when the selection is nothing but connection lines. */
+const onlyConnectors = computed(() =>
+  selectedNodes.value.length > 0 && selectedNodes.value.every((node) => node.type === 'connector'))
 
 /** The style of the pointer over the canvas. */
 const cursorStyle = computed(() => {
@@ -463,7 +477,7 @@ function groupMembersOf(localId: string) {
 
 /** The frame around several objects: they share one box around all of them. */
 const selectionFrameConfig = computed(() => {
-  if (!multipleSelection.value) return {}
+  if (!multipleSelection.value || onlyConnectors.value) return {}
   const box = selectionBounds.value
   if (!box) return {}
   return {
@@ -489,7 +503,7 @@ function rotateAround(point: Point, center: Point, degree: number): Point {
  * The resize handles of a single object or the frame around a group. A rotated object is
  * dragged by the handles of its unrotated box, which is drawn rotated with the object.
  */
-const resizeHandles = computed(() => resizeHandlePoints(
+const resizeHandles = computed(() => onlyConnectors.value ? [] : resizeHandlePoints(
   selectedNodes.value,
   selectionBounds.value,
   (node) => nodeBounds(node),
@@ -497,6 +511,7 @@ const resizeHandles = computed(() => resizeHandlePoints(
 ))
 
 const rotateHandlePosition = computed(() => {
+  if (onlyConnectors.value) return null
   const box = selectionBounds.value
   if (!box) return null
   const nodes = selectedNodes.value
@@ -1151,8 +1166,7 @@ function groupConfig(n: BoardNode) {
   // A connection line is drawn straight from its ends. An attached line follows its objects
   // while they move, so it is positioned at the top-left of its ends, not at its stored box.
   if (n.type === 'connector') {
-    const ends = connectorEnds(n)
-    const box = rectFromPoints(ends.from, ends.to)
+    const box = connectorPathBox(connectorPath(n))
     return {
       x: box.x,
       y: box.y,
@@ -1257,12 +1271,15 @@ function lineConfig(n: BoardNode) {
 }
 
 function connectorConfig(n: BoardNode) {
-  const ends = connectorEnds(n)
-  const box = rectFromPoints(ends.from, ends.to)
-  const from = { x: ends.from.x - box.x, y: ends.from.y - box.y }
-  const to = { x: ends.to.x - box.x, y: ends.to.y - box.y }
+  // The line stops at the arrowhead, so the arrow lies in front of the line.
+  const path = connectorStrokePath(n)
+  const box = connectorPathBox(path)
+  // A straight line has two points, a polyline the points of its smooth bend.
+  const points = path.flatMap((point) => [point.x - box.x, point.y - box.y])
   return {
-    points: [from.x, from.y, to.x, to.y],
+    points,
+    // A dashed line is drawn with dashes of eight and gaps of six.
+    dash: connectorDash(n) ? [8, 6] : [],
     stroke: strokeOf(n),
     strokeWidth: strokeWidthOf(n),
     lineCap: 'round',
@@ -1274,11 +1291,39 @@ function connectorConfig(n: BoardNode) {
   }
 }
 
+/**
+ * The arrowheads of a connection line: at the end (the target of the line), at both
+ * ends or at none. The head is drawn as a filled triangle whose tip is on the end
+ * of the line, so the line keeps pointing at the object it is attached to.
+ */
+function connectorArrowConfigs(n: BoardNode): { points: number[]; name: string }[] {
+  const arrow = connectorArrow(n)
+  if (arrow === 'none') return []
+  const path = connectorPath(n)
+  const box = connectorPathBox(path)
+  const ends: ('from' | 'to')[] = arrow === 'both' ? ['from', 'to'] : ['to']
+  return ends.map((end) => {
+    const tip = end === 'to' ? path[path.length - 1] : path[0]
+    const direction = connectorEndDirection(path, end)
+    const raw = arrowHeadPoints(tip, direction)
+    // The triangle is placed in the group of the line, so its points are relative to it.
+    const points = raw.map((value, index) => (index % 2 === 0 ? value - box.x : value - box.y))
+    return { points, name: `connector-arrow-${end}-${n.localId}` }
+  })
+}
+
 /** The group of the end dots: the same top-left the line group is placed at. */
 function connectorEndsGroupConfig(n: BoardNode) {
   const ends = connectorEnds(n)
   const box = rectFromPoints(ends.from, ends.to)
   return { x: box.x, y: box.y, listening: false }
+}
+
+/** True when an arrowhead sits on that end: the dot would hide the arrow. */
+function connectorEndHasArrow(n: BoardNode, end: 'from' | 'to'): boolean {
+  const arrow = connectorArrow(n)
+  if (arrow === 'both') return true
+  return arrow === 'end' && end === 'to'
 }
 
 /** The dots that show the two ends of a connection line. */
@@ -1542,6 +1587,10 @@ onBeforeUnmount(() => {
         <VGroup v-for="node in nodes" :key="`node-${node.localId}`" :config="groupConfig(node)">
           <template v-if="node.type === 'connector'">
             <VLine :config="connectorConfig(node)" />
+            <VLine v-for="head in connectorArrowConfigs(node)" :key="head.name"
+                   :config="{ points: head.points, closed: true, fill: strokeOf(node),
+                              stroke: strokeOf(node), strokeWidth: 1, opacity: opacityOf(node),
+                              listening: false, name: head.name }" />
           </template>
           <template v-else>
             <VRect v-if="node.subtype === 'rect' || node.subtype === 'roundRect' || node.type === 'sticky'"
@@ -1560,8 +1609,8 @@ onBeforeUnmount(() => {
                  placed at the top-left of its ends (see `groupConfig`), so a dot has to be
                  placed there too or it would show at the ends plus that offset. -->
             <VGroup :config="connectorEndsGroupConfig(node)">
-              <VCircle :config="connectorEndConfig(node, 'from')" />
-              <VCircle :config="connectorEndConfig(node, 'to')" />
+              <VCircle v-if="!connectorEndHasArrow(node, 'from')" :config="connectorEndConfig(node, 'from')" />
+              <VCircle v-if="!connectorEndHasArrow(node, 'to')" :config="connectorEndConfig(node, 'to')" />
             </VGroup>
           </template>
         </template>
