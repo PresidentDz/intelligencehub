@@ -9,6 +9,8 @@
 import {
   boundaryLine,
   boxEdgePoint,
+  GROUP_FRAME,
+  groupContentBounds,
   nodeBounds,
   rectContains,
   rectFromPoints,
@@ -174,6 +176,18 @@ const overlap = boundaryLine(movedB.from, movedB.to, [
   { id: 2, box: { x: 680, y: 260, width: 160, height: 100 } },
 ], 1, 2)
 pointNear(overlap.to, { x: 680, y: 310 }, 'the far end stays on the left edge of B when the two objects overlap')
+
+// PRD F-10: a group has a visible bottom. Its frame is the box of its members (the stored
+// row is only a snapshot), the same on a light and a dark page.
+const groupRow = { ...createStickyNode(0, 0, 5), localId: 'g', type: 'group' as const, subtype: 'group', serverId: 40, tempId: null, width: 10, height: 10, parentId: null }
+const members = [
+  { ...createStickyNode(100, 100, 6), localId: 'm1', serverId: 41, parentId: 40 },
+  { ...createStickyNode(300, 160, 7), localId: 'm2', serverId: 42, parentId: 40 },
+]
+const frame = groupContentBounds(groupRow, [groupRow, ...members])
+check('a group frame covers its members', frame.x === 100 && frame.y === 100 && frame.width === 360 && frame.height === 160, frame)
+const paint: { fill: string; stroke: string } = GROUP_FRAME
+check('a group frame has a fill and a border', paint.fill !== 'none' && paint.stroke !== 'none' && GROUP_FRAME.strokeWidth > 0, GROUP_FRAME)
 
 console.error(`boardModel tests: ${failures.length} of ${count} failed`)
   for (const failure of failures) console.error(`  ✗ ${failure}`)

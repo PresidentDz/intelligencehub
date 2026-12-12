@@ -18,10 +18,10 @@
  *   `data.fromNodeId` / `data.toNodeId`; the editor recomputes and stores them when the
  *   attached object moves.
  */
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { Component } from 'vue'
 import { loadEngine } from './boardEngine'
-import { createBoardInteraction, listenCanvasRelease, type GeometryPatch } from './boardInteraction'
+import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, type GeometryPatch } from './boardInteraction'
 import { pointerDown, pointerScreen, setPointerClient, setPointerDown, setPointerScreen } from './boardViewport'
 import BoardTextOverlay from './BoardTextOverlay.vue'
 import {
@@ -35,6 +35,7 @@ import {
   nodeTextColor,
   nodeTextPadding,
   rectFromPoints,
+  selectionBoxOf,
   stickyColorOf,
   type BoardNode,
   type BoardTool,
@@ -78,7 +79,7 @@ const emit = defineEmits<{
   /** One user gesture: every change between these two events is one undo step. */
   (e: 'gesture-end'): void
   /** The end of a connection line is attached to an object, or freed. */
-  (e: 'attach-connector', payload: { connectorId: string; end: 'from' | 'to'; targetId: string | null }): void
+  (e: 'attach-connector', payload: { connectorId: string; end: 'from' | 'to'; targetId: string | null; point?: Point | null }): void
   (e: 'edit-text', localId: string): void
   (e: 'close-text'): void
   (e: 'text-change', payload: { localId: string; text: string }): void
@@ -120,6 +121,8 @@ void loadEngine().then((loaded) => {
 
 const ROTATE_HANDLE_OFFSET = 26
 const HANDLE_SIZE = 9
+/** The tolerance around a handle's point, in screen pixels (half a handle plus a few). */
+const HANDLE_TOLERANCE = HANDLE_SIZE / 2 + 4
 
 const root = ref<HTMLElement>()
 const stageRefName = `board-stage-${Math.random().toString(36).slice(2)}`
@@ -130,27 +133,15 @@ const stageRefName = `board-stage-${Math.random().toString(36).slice(2)}`
 const stagesByName: Record<string, any> = {}
 function rememberStage(instance: any) {
   stagesByName[stageRefName] = instance?.getStage?.() ?? instance?.stage ?? null
+  // A mounted canvas answers its stage to the unit test of the press path (the template's
+  // `<VStage>` cannot be built in Node, so the test mounts the script alone and takes the
+  // stage the handlers read from here; DEV only, the editor does not use this).
+  if (import.meta.env?.DEV) {
+    ;(globalThis as unknown as { __boardStageMounts?: Map<string, any> }).__boardStageMounts?.set(stageRefName, stagesByName[stageRefName])
+  }
 }
 const width = ref(0)
 const height = ref(0)
-/**
- * A press landed since the last hit test. Konva computes what is under the pointer when it
- * processes its own (batched) event, so a hit test run from the native press, before Konva
- * moved its pointer, would look at the previous position.
- */
-let pressFrame = false
-/** The Konva layers of this mount, by name; the hit test of an empty press needs them. */
-const layersByName = new Map<string, any>()
-function rememberLayers(instance: any) {
-  // The names are per mount: the document preview and the editor both have an `objects`
-  // layer, and a preview mounting later must not take the editor's layer away.
-  for (const layer of instance?.getStage?.()?.getLayers?.() ?? []) {
-    if (layer.name?.()) layersByName.set(`${stageRefName}:${layer.name()}`, layer)
-  }
-}
-function objectLayerOf(stage: any): any {
-  return stage?.getLayers?.().find((layer: any) => layer.name?.() === 'objects') ?? null
-}
 
 const interaction = createBoardInteraction({
   // The canvas owns its press and its release; see `listenCanvasRelease`.
@@ -165,16 +156,32 @@ const interaction = createBoardInteraction({
   pointer: () => pointerScreen(),
   emitTransform: (payload) => emit('transform', payload),
   previewDrag: (items) => emit('preview-drag', items),
-  startDrag: (payload) => { lastDragStart = payload },
-  emitGestureStart: () => emit('gesture-start'),
-  emitGestureEnd: () => emit('gesture-end'),
+  startDrag: (payload) => {
+    lastDragStart = payload
+    // A move that is a resize is not a move: its press forgets the drag it started (D1).
+    if (!payload) lastGestureKind = null
+  },
+  emitGestureStart: () => {
+    // The step a move opens (see `emitMoveStart` below as well).
+    lastGestureKind = 'move'
+    emit('gesture-start')
+  },
+  emitGestureEnd: () => {
+    // The gesture that just ended; a press that closes it before its own gesture opens
+    // has nothing of it left (D1).
+    lastGestureKind = null
+    emit('gesture-end')
+  },
   emitCreate: (kind, at) => emit('create', { kind, x: at.x, y: at.y }),
   emitCreateConnector: (payload) => emit('create-connector', payload),
   emitAttachConnector: (payload) => emit('attach-connector', payload),
   emitViewChange: (payload) => emit('view-change', payload),
   // The move step starts with the press (no change until the pointer really moves), so a
   // plain click does not leave an empty undo step.
-  emitMoveStart: () => emit('gesture-start'),
+  emitMoveStart: () => {
+    lastGestureKind = 'move'
+    emit('gesture-start')
+  },
   // The gesture of a press on a shape starts at its press and ends with the pointer
   // release; its changes may arrive after a short pause, so they are not closed at once.
   delaySteps: () => true,
@@ -193,6 +200,22 @@ const {
 
 watch(() => props.selected.join(','), () => interaction.watchSelection())
 
+/** The order the objects layer is in, as the watch below last put it. */
+let drawnOrder = ''
+watch(
+  // The whole list: a board read again gives its rows new keys with the same z, so the order
+  // of the keys is what says the layer was drawn again and has to be put in order.
+  () => props.nodes.map((node) => `${node.localId}:${node.zIndex}`).join(','),
+  (order) => {
+    // `post`: the layer's children of this read exist by then; a canvas that drew again in the
+    // meantime (a child of a row that was not drawn yet) is put in order by the next watch.
+    nextTick(() => {
+      if (drawnOrder !== order) putInDrawOrder()
+    })
+  },
+  { flush: 'post' },
+)
+
 /**
  * The Konva stage of this mounted canvas. A template ref named `stageRef` is shared by
  * every mount of the component (the document preview and the editor, and a later mount),
@@ -202,32 +225,124 @@ function stageNode(): any {
   return stagesByName[stageRefName] ?? null
 }
 
-defineExpose({ lastDragEnd: () => lastMoveScreen, lastDragStart: () => lastDragStart })
-
 onBeforeUnmount(() => {
   delete stagesByName[stageRefName]
 })
 
 /**
- * Konva rounds pointer positions and it only updates them for events it delivers. The
- * native pointer is exact: the stage container's box is subtracted from the client point,
- * which is the same frame Konva uses for the stage's children.
+ * The objects layer of this canvas, in the rows' `zIndex` order. Konva draws the children of a
+ * layer in the order they were added to it, and a list that changes order does not move a
+ * child: the children of the objects layer are put in `zIndex` order here (AC-18: a board read
+ * again sends its rows in row order, and the object sent to the bottom would be drawn on top).
+ * `moveToTop` in that order gives every child the place the rows give it; a layer already in
+ * that order is left alone. Runs after the canvas draws (the children of a reload exist by
+ * then), never during it.
  */
-function worldFromNative(event: MouseEvent): Point | null {
-  // Konva reports positions in the frame of the stage's content: this canvas' scale applied,
-  // before the stage's pan. The board itself keeps world coordinates, so the pan is added
-  // back here; all hit tests then use the same numbers as the stored objects.
-  // The measurement of this mount, not the Konva stage name: two canvases are mounted (the
-  // preview and the editor), and the first native press of a click makes the stage look up
-  // names again before the second press (a drag starts with a second press) is reported.
-  const element = root.value
-  if (!element) return null
-  const rect = element.getBoundingClientRect()
-  setPointerClient({ x: event.clientX, y: event.clientY })
-  return {
-    x: (event.clientX - rect.left) / props.scale + props.pan.x,
-    y: (event.clientY - rect.top) / props.scale + props.pan.y,
+function putInDrawOrder() {
+  const stage = stageNode()
+  const objects = stage?.getLayers?.()
+    .find((layer: any) => layer.getAttr?.('name') === 'objects')
+  if (!objects) return
+  const children = objects.getChildren()
+  // The object a child draws: Konva numbers a child as the list does (`index`), and the list
+  // is in row order (see `nodes`).
+  const rows = props.nodes
+  const placed = [...children].sort((a: any, b: any) => {
+    const nodeA = rows[children.indexOf(a)]
+    const nodeB = rows[children.indexOf(b)]
+    if (!nodeA || !nodeB) return 0
+    const orderA = orderOf(nodeA)
+    const orderB = orderOf(nodeB)
+    return orderA - orderB || String(nodeA.localId).localeCompare(String(nodeB.localId))
+  })
+  ;(window as any).__S1o = ((window as any).__S1o ?? 0) + 1
+  if (placed.every((child: any, index: number) => children[index] === child)) {
+    drawnOrder = placed.map((child: any) => String(child.getAttr?.('key') ?? '')).join(',')
+    return
   }
+  placed.forEach((child: any) => child.moveToTop())
+  objects.batchDraw()
+  drawnOrder = placed.map((child: any) => String(child.getAttr?.('key') ?? '')).join(',')
+}
+
+
+/**
+ * The world point of an event of this canvas, in the frame the stored objects are in. The
+ * stage's content box (the canvas, in its on-page size, for a zoomed browser page) is
+ * subtracted from the page point, and the stage's transform — its scale and its pan — is
+ * undone. `offsetX` is the page point in the frame of the element the event names; a
+ * listener on an ancestor root names the root while the point belongs to the canvas, so
+ * there the page point minus the content box is used. One conversion only: a world point is
+ * never compared with page coordinates anywhere else (D1).
+ */
+/**
+ * The page point of an event in the stage's own pixels: the content box minus the box's place,
+ * corrected for a zoomed browser page. This is the frame Konva's pointer (`getPointerPosition`)
+ * and its hit tests use; the world frame is that point through the stage transform (see
+ * `worldFromNative`). The two differ by the stage's pan and scale: writing a world point as the
+ * stage's pointer puts every press and move at the wrong place as soon as the stage is panned
+ * (se handle missed, hover over the object instead of the handle, D1).
+ */
+function stageFromNative(event: MouseEvent): Point | null {
+  const stage = stageNode()
+  const content = stage?.content as HTMLElement | null | undefined
+  if (!stage || !content) return null
+  const rect = content.getBoundingClientRect()
+  // The page point minus the content box, corrected for a CSS-scaled canvas (a zoomed page
+  // lays the canvas out at another size than its backing store). This is the frame Konva's
+  // hit tests use; the world frame is this point through the stage transform (D1).
+  const inContent = { x: event.clientX - rect.left, y: event.clientY - rect.top }
+  const width = content.clientWidth || rect.width || 1
+  const height = content.clientHeight || rect.height || 1
+  const pointer = {
+    x: inContent.x / (rect.width / width),
+    y: inContent.y / (rect.height / height),
+  }
+  if (!Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return null
+  return pointer
+}
+
+/**
+ * The page point of an event, from the event itself rather than from Konva's pointer: a
+ * `pointermove` and the compatibility `mousemove` that follows it carry the same page point,
+ * while Konva forwards the browser's event on the content of every stage and replaces its
+ * `clientX/Y` with the stage's own `offsetX/Y` (a point in the content of the stage the
+ * forwarder belongs to). Only a content-forwarded event has an `offsetX` that names a point
+ * other than its `clientX`; a native event's own point is the page point.
+ */
+function pagePointOf(event: MouseEvent): Point {
+  const own = event.target as HTMLElement | null
+  const forwarded = own && own.classList?.contains('konvajs-content') && Math.abs(event.offsetX - event.clientX) > 0.75
+  if (!forwarded) return { x: event.clientX, y: event.clientY }
+  const rect = own.getBoundingClientRect()
+  const width = own.clientWidth || rect.width || 1
+  const height = own.clientHeight || rect.height || 1
+  return { x: rect.left + event.offsetX * (rect.width / width), y: rect.top + event.offsetY * (rect.height / height) }
+}
+
+function worldFromNative(event: MouseEvent): Point | null {
+  const stage = stageNode()
+  const content = stage?.content as HTMLElement | null | undefined
+  if (!stage || !content) return null
+  // Konva re-dispatches a move on the window of every stage: the content element under the
+  // pointer is not necessarily this canvas's. The content that holds the point is the one
+  // the page point is measured in.
+  const page = pagePointOf(event)
+  const rect = content.getBoundingClientRect()
+  const overThis = page.x >= rect.left && page.x <= rect.right && page.y >= rect.top && page.y <= rect.bottom
+  setPointerClient({ x: event.clientX, y: event.clientY })
+  if (!overThis) return null
+  const width = content.clientWidth || rect.width || 1
+  const height = content.clientHeight || rect.height || 1
+  const pointer = { x: (page.x - rect.left) / (rect.width / width), y: (page.y - rect.top) / (rect.height / height) }
+  if (!Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return null
+  // One source for every event on this canvas: the page point minus the content box. A press
+  // can enter through both `pointerdown` and Konva's synthesized `mousedown`, and their
+  // `offsetX` differs (a repeat may carry the point relative to another element): the client
+  // point is the one both carry, and it is the frame the stage's own pointer uses.
+  const at = stage.getAbsoluteTransform().copy().invert().point(pointer)
+  if (!at || !Number.isFinite(at.x) || !Number.isFinite(at.y)) return null
+  return { x: Number(at.x), y: Number(at.y) }
 }
 
 const stageConfig = computed(() => ({
@@ -273,6 +388,12 @@ const editingNode = computed(() => {
   if (!props.editingTextId) return null
   return props.nodes.find((node) => node.localId === props.editingTextId) ?? null
 })
+
+/**
+ * The objects in the order they are drawn (`drawOrder`): a board read again sends its rows in
+ * row order, so an object sent to the bottom would be drawn on top after a reload (AC-18).
+ */
+const nodes = computed(() => drawOrder(props.nodes))
 
 function outlineConfig(n: BoardNode) {
   const box = nodeBounds(n)
@@ -368,38 +489,19 @@ function rotateAround(point: Point, center: Point, degree: number): Point {
  * The resize handles of a single object or the frame around a group. A rotated object is
  * dragged by the handles of its unrotated box, which is drawn rotated with the object.
  */
-const resizeHandles = computed(() => {
-  const nodes = selectedNodes.value
-  const box = selectionBounds.value
-  if (!box || multipleSelection.value || interaction.isAttachedLine(nodes[0])) return []
-  const single = !nodes[0] || nodes[0].type !== 'group'
-  const frame = single ? nodeBounds(nodes[0]) : box
-  const midX = frame.x + frame.width / 2
-  const midY = frame.y + frame.height / 2
-  const right = frame.x + frame.width
-  const bottom = frame.y + frame.height
-  const points = [
-    { handle: 'nw' as ResizeHandle, x: frame.x, y: frame.y, wx: frame.x, wy: frame.y },
-    { handle: 'n' as ResizeHandle, x: midX, y: frame.y },
-    { handle: 'ne' as ResizeHandle, x: right, y: frame.y },
-    { handle: 'e' as ResizeHandle, x: right, y: midY },
-    { handle: 'se' as ResizeHandle, x: right, y: bottom, wx: right, wy: bottom },
-    { handle: 's' as ResizeHandle, x: midX, y: bottom },
-    { handle: 'sw' as ResizeHandle, x: frame.x, y: bottom },
-    { handle: 'w' as ResizeHandle, x: frame.x, y: midY },
-  ]
-  // The frame follows the rotation of the object, so the handles sit on its corners.
-  if (single && nodes[0] && nodes[0].rotation) {
-    const center = nodeCenter(nodes[0])
-    return points.map((point) => ({ ...point, ...rotateAround(point, center, nodes[0].rotation) }))
-  }
-  return points
-})
+const resizeHandles = computed(() => resizeHandlePoints(
+  selectedNodes.value,
+  selectionBounds.value,
+  (node) => nodeBounds(node),
+  (node) => nodeCenter(node),
+))
 
 const rotateHandlePosition = computed(() => {
   const box = selectionBounds.value
   if (!box) return null
   const nodes = selectedNodes.value
+  // A locked object shows no rotation handle either (AC-32).
+  if (nodes[0]?.data?.locked) return null
   if (!multipleSelection.value && nodes[0] && nodes[0].type !== 'group' && nodes[0].rotation) {
     const top = { x: nodes[0].x, y: nodes[0].y - ROTATE_HANDLE_OFFSET / props.scale }
     return rotateAround(top, nodeCenter(nodes[0]), nodes[0].rotation)
@@ -409,18 +511,22 @@ const rotateHandlePosition = computed(() => {
 
 function handleConfigAt(point: { handle: ResizeHandle; x: number; y: number }) {
   const target = resizableNode()
+  const size = handleSize.value
   return {
-    x: point.x,
-    y: point.y,
-    width: handleSize.value,
-    height: handleSize.value,
-    offsetX: handleSize.value / 2,
-    offsetY: handleSize.value / 2,
+    // The rect is centred on the point `resizeHandles` reports (the object's corner); see
+    // `handleRectAt` for the Konva `x + width / 2 - offsetX` placement (D1).
+    ...handleRectAt(point, size),
+    // Konva only lets a filled shape take a press: a shape without a fill is hit by its
+    // stroke alone, so a press on the drawn centre of the handle would miss it (D1: only
+    // presses within half a handle of the edge started a resize). The fill is white like the
+    // handle's interior and is painted over the object's edge like the old transparent one.
     fill: '#ffffff',
     stroke: '#3370ff',
     strokeWidth: handleStroke.value,
     cornerRadius: 2 / props.scale,
     rotation: target?.rotation ?? 0,
+    // A selected line's handles are not drawn: its ends are the handles (see the ends below).
+    visible: target?.type !== 'connector',
     name: `handle-${point.handle}`,
     hitStrokeWidth: 0,
     onMousedown: (event: any) => {
@@ -472,71 +578,224 @@ function findNode(localId: string): BoardNode | undefined {
 }
 
 /**
- * A press on a resize handle, from the native event of the stage container. Konva batches
- * two pointer moves that arrive in one event and delivers the press to the node under the
- * *first* move: a press on empty canvas could be taken as a second press on a handle (a
- * marquee left its frame behind) and a press on a handle was handled after a stale move
- * (the box grew by the pointer offset between the handle and the corner). The fill element
- * sees every press and handles the one that really lands on a handle; that press does not
- * reach Konva.
+ * A press on a resize or rotation handle, from the native press of the canvas. The handles
+ * are drawn above the objects and a corner handle sits on the corner of the object, so the
+ * press of the handle is classified before the object's own press; the object under it must
+ * not start a move (D1). The handles and the selection frame are in world coordinates, and
+ * the press is converted once, into the same frame (see `worldFromNative`): a world point is
+ * never compared with a page point, which missed every handle by the canvas' offset.
  */
 function onHandlePress(event: MouseEvent): boolean {
   if (!props.editable || event.button !== 0 || props.tool !== 'select' || !root.value) return false
-  const rect = root.value.getBoundingClientRect()
+  const kindBefore = interaction.interaction.value.kind
+  // The pixels of a handle are screen pixels of this canvas: the stage's own scale, not the
+  // board's zoom alone. A browser page zoom (or the CSS size of the canvas) makes the stage
+  // draw at another scale, and a tolerance of `HANDLE_TOLERANCE / scale` would then miss the
+  // square the handle is drawn in (D1: the se press 6.5px from its centre found no handle).
+  // The stage's own zoom, as the handles and the presses are both drawn in that frame. The
+  // absolute scale of the Konva tree also counts the page's zoom, which would widen the
+  // tolerance of every other press at once (D1).
   const scale = (stageNode()?.scaleX?.() as number | undefined) ?? props.scale
-  const pan = { x: Number(stageNode()?.x?.() ?? props.pan.x), y: Number(stageNode()?.y?.() ?? props.pan.y) }
-  const world = { x: (event.clientX - rect.left - pan.x) / scale, y: (event.clientY - rect.top - pan.y) / scale }
-  const size = HANDLE_SIZE / 2 + 6 / scale
-  const at = (spot: Point) => ({ x: spot.x * scale + pan.x + rect.left, y: spot.y * scale + pan.y + rect.top })
-  const near = (spot: Point) => {
-    const screen = at(spot)
-    return Math.abs(screen.x - event.clientX) <= size && Math.abs(screen.y - event.clientY) <= size
-  }
+  const world = worldFromNative(event)
+  if (!world) return false
+  // A press the object under its corner already took (Konva's handler runs first) is a press
+  // on the object itself, and the same press's canvas copy is the one that recognizes the
+  // handle. It is read as a handle here from the press the object recorded: the pointer has
+  // already moved away from the corner by the time this copy arrives, and the corner has to
+  // be the one the press grabbed (D1). A press elsewhere since then leaves its corner in that
+  // record; it is not this press's corner, and a new press starts from its own point.
+  // The handle is a square of `HANDLE_SIZE` screen pixels around its point; the tolerance
+  // is compared in world units, so half a handle covers the same pixels at any zoom.
+  const size = HANDLE_TOLERANCE / scale
+  // A distance is inside the square when its magnitude does not pass the half size. The
+  // magnitude is made by hand (`distance < 0` is a comparison this canvas can rely on) and
+  // then tested by subtraction: the engine of this canvas is not stable for the
+  // comparison of two non-integer numbers (Chrome 158 reads `53.5 <= 8.5` as true), and a
+  // handle press must not depend on that (`53.5` is outside every handle, D1).
+  const magnitude = (distance: number) => (distance < 0 ? 0 - distance : distance)
+  const within = (distance: number) => !(magnitude(distance) - size > 0)
+  // The world point the handle press is compared with: a press the object under its corner
+  // already took (Konva's handler runs first, for the object that covers the corner) has its
+  // canvas copy arrive after the first moves of its drag, so the copy's own point is no longer
+  // the corner. That press is read from the point the object recorded, but only while the copy
+  // still stands on the object the recorded press selected; a new drag that started since then
+  // begins from its own point (D1).
+  // The recorded press, where the object under the corner took it first: see below.
+  const at = heldPressAt() ?? world
+  const nearAt = (spot: Point) => within(spot.x - at.x) && within(spot.y - at.y)
   const rotate = rotateHandlePosition.value
-  if (rotate && near(rotate)) {
+  if (rotate && nearAt(rotate)) {
     event.preventDefault()
     event.stopPropagation()
     setPointerClient({ x: event.clientX, y: event.clientY })
-    setPointerScreen(world)
+    setPointerScreen(stageFromNative(event))
     setPointerDown(true)
     setPressedByNative(true)
+    hitHandlePress()
     interaction.claimCanvas()
     interaction.onRotateMouseDown(rotatableNode()?.localId ?? '', event)
     return true
   }
-  const point = resizeHandles.value.find(near)
+  // The closest drawn spot wins: the nearest corner of a small selected object is not a
+  // resize of a press on its centre, and that press must drag the object instead (AC-29).
+  const point = nearestHandleAt(resizeHandles.value, at, size)
+  if (import.meta.env?.DEV) {
+    const record = {
+      target: (event.target as HTMLElement | null)?.tagName ?? null,
+      clientX: event.clientX, clientY: event.clientY,
+      world, pressStartedAt: pressStartedAt ? { ...pressStartedAt } : null, heldPressAt: heldPressAt(),
+      se: resizeHandles.value.find((h) => h.handle === 'se') ?? null,
+      nearSe: nearAt(resizeHandles.value.find((h) => h.handle === 'se') ?? world),
+      kindBefore, hit: point?.handle ?? null, size, scale,
+    }
+    ;(window as any).__boardStageD1 = { presses: [...((window as any).__boardStageD1?.presses ?? []), record], clear: () => {} }
+  }
+  if (!point) {
+    // A selected locked object has no handles drawn (AC-32); a press where one of its
+    // handles would be belongs to the object, not to the empty canvas (that would clear
+    // the selection and start a rectangle). The object's own handler then selects it.
+    if (lockedHandleHit(world, scale)) return false
+    // A press on the visible handle spot of an object that is not selected: its handles are
+    // not drawn, but the mouse is over the spot the handle would be (AC-29). This comes
+    // before the corner fallback below, which a press on such a corner would otherwise take.
+    const hidden = unselectedCornerAt(world, scale)
+    if (hidden) {
+      event.preventDefault()
+      event.stopPropagation()
+      setPointerClient({ x: event.clientX, y: event.clientY })
+    setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setPressedByNative(true)
+      setNativePress(true)
+      hitHandlePress()
+      interaction.claimCanvas()
+      interaction.takeHandlePress()
+      interaction.onUnselectedHandle(hidden.localId, hidden.handle, event)
+      return true
+    }
+    // A press on a selected object that arrives in the same event batch as the selection it
+    // made can be read before the handles are drawn: the corner it names is then taken from
+    // the box (the handle's own round spot), so the first entry of that press starts the
+    // resize (D1 repeat).
+    const target = resizableNode()
+    const box = !target || target.type === 'connector' ? selectionBounds.value : nodeBounds(target)
+    // The handle itself: a round spot at the corner, not the square of two bands (whose
+    // diagonal reaches the middle of a box 28px wide or narrower, AC-29). The frame of a
+    // group has its handles drawn already (`point` above); its corners are not a hidden
+    // resize that would take the press of a member inside it (R-a).
+    const cornerSize = HANDLE_SIZE / 2 / scale
+    const corners = !box ? [] : [{ handle: 'nw' as ResizeHandle, x: box.x, y: box.y }, { handle: 'ne' as ResizeHandle, x: box.x + box.width, y: box.y }, { handle: 'sw' as ResizeHandle, x: box.x, y: box.y + box.height }, { handle: 'se' as ResizeHandle, x: box.x + box.width, y: box.y + box.height }]
+    const single = selectedNodes.value.length === 1 && selectedNodes.value[0].type !== 'group'
+    const corner = single ? nearestHandleAt(corners, world, cornerSize) : null
+    if (box && box.width > 0 && box.height > 0 && corner) {
+      event.preventDefault()
+      event.stopPropagation()
+      setPointerClient({ x: event.clientX, y: event.clientY })
+    setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setPressedByNative(true)
+      hitHandlePress()
+      interaction.claimCanvas()
+      interaction.onHandleMouseDown(corner.handle, target?.localId ?? '', event)
+      return true
+    }
+  }
   if (!point) return false
+  // A press on a spot the selected object's own body covers is that object's own press, not
+  // a resize: a small selected box's rounded corner spot hangs over its edge, and the press
+  // there lands on the object (AC-29). A press on another object's corner is still the resize
+  // of the selection frame drawn over it.
+  if (bodyUnder(point)) return false
   event.preventDefault()
   event.stopPropagation()
   setPointerClient({ x: event.clientX, y: event.clientY })
-  setPointerScreen(world)
+  setPointerScreen(stageFromNative(event))
   setPointerDown(true)
   setPressedByNative(true)
+  hitHandlePress()
   interaction.claimCanvas()
   interaction.onHandleMouseDown(point.handle, resizableNode()?.localId ?? '', event)
   return true
 }
 
 /**
+ * Whether a selected object's own body covers a handle spot: a small selected box's corner
+ * spots hang over the object (its rounded spot is drawn over the box's edge), and a press
+ * there is a press on the object. The body is the box without the border of the handle, so
+ * a press on the handle's outer half is still the handle.
+ */
+function bodyUnder(spot: Point): boolean {
+  const inset = HANDLE_SIZE / 4 / props.scale
+  return selectedNodes.value.some((node) => {
+    if (node.type === 'connector' || node.type === 'group') return false
+    const box = selectionBoxOf(node, props.nodes)
+    return spot.x > box.x + inset && spot.x < box.x + box.width - inset
+      && spot.y > box.y + inset && spot.y < box.y + box.height - inset
+  })
+}
+
+/**
+ * One press, one gesture. The object that covers the corner of the selected object takes the
+ * press first (Konva's handler runs before the canvas' native listener), and may open a move;
+ * the canvas then reads the same press as a handle press and opens the resize. The resize is
+ * the gesture of that press: the move is ended here, before it reports a position, and the
+ * event is marked, so Konva's own handle handler does not start a second resize of it.
+ */
+function hitHandlePress() {
+  interaction.dropStartedMove()
+}
+
+/**
+ * The world point of the press that started the open drag, when that press belongs to this
+ * canvas and the object under its corner took it first (Konva's handler runs before the
+ * canvas' native listener). The canvas copy then arrives after the first moves of the drag,
+ * so its own point is no longer the corner: the corner has to be the one the press grabbed
+ * (D1). The record is cleared at every new press and release, so it never names an earlier
+ * gesture.
+ */
+let pressStartedAt: Point | null = null
+/**
+ * The page point of the press this canvas heard last, kept while Konva answers that same
+ * press: its own handlers run after this listener and may read a pointer that has moved
+ * (the object's press then lands on the first move of the drag, D1).
+ */
+let nativePressAt: Point | null = null
+function heldPressAt(): Point | null {
+  if (!pressStartedAt || interaction.interaction.value.kind !== 'move') return null
+  return pressStartedAt
+}
+function lockedHandleHit(world: Point, scale: number): boolean {
+  const size = HANDLE_TOLERANCE / scale
+  const within = (distance: number) => !(Math.abs(distance) - size > 0)
+  return interaction.lockedHandleSpots().some((spot) => within(spot.x - world.x) && within(spot.y - world.y))
+}
+
+/**
  * The point of a Konva pointer event: Konva rounds some positions, so the native position
- * is used. A press on a handle is handled by the native listener of the stage container
- * (`onHandlePress`) before Konva sees it, so this only records positions.
+ * is used. A press on a handle is classified from the native press of the canvas
+ * (`onHandlePress`) before Konva's own handler sees it, so this only records positions.
  */
 function resolvedEvent(event: any): any {
   if (!event) return event
-  const screen = worldFromNative(event.evt)
-  if (screen) setPointerScreen(screen)
+  setPointerScreen(stageFromNative(event.evt))
   return event
 }
 
 /** The world point of the last move of the pointer over this canvas. */
 let lastMoveScreen: Point | null = null
+/**
+ * The page point of the `pointermove` whose compatibility `mousemove` is still to come. The
+ * browser sends one move of the gesture as these two events; the `mousemove` repeats the
+ * point of its `pointermove` (its page point, before Konva rewrites it on a forwarded copy).
+ */
+let lastPointerStep: string | null = null
 /** Where a drag of the selection began, and the objects it moves with their positions then. */
 let lastDragStart: { start: Point; items: { localId: string; patch: { x: number; y: number } }[] } | null = null
 
 function onStageMouseMoveNative(event: MouseEvent) {
   // A move that arrives without the button held no longer belongs to a drag: the browser
   // may deliver one after a release, and it must not move the object again.
+  let progress = true
   if (pointerDown() && event.buttons === 0) {
     // A release that arrived without this canvas hearing it ends a drag only when it belongs
     // to this canvas. A toolbar's own `mouseup` arrives with no buttons as well; it must not
@@ -544,81 +803,212 @@ function onStageMouseMoveNative(event: MouseEvent) {
     if (interaction.interaction.value.kind !== 'none' && !pressedByNative() && !nativePress() && root.value?.contains(event.target as Node)) {
       setPointerDown(false)
       interaction.endInteraction()
+      progress = false
     }
   }
   // Every native move drives the gesture: Konva delivers a move only to the node under the
   // pointer and batches two moves into one, so the stage handler cannot be trusted for a
-  // drag (it may stop after the first move, or deliver a stale one).
+  // drag (it may stop after the first move, or deliver a stale one). Konva's empty press
+  // also sets the pointer down before its own `mousedown` starts the rectangle: no gesture
+  // is open yet, and the move is left to that press (see below). The document's preview
+  // canvas (not editable) hears the same window moves; its own drags are not driven here.
+  // One move drives a gesture once. The browser sends a move as a `pointermove` and then as
+  // the compatibility `mousemove`; the page also hears both on its editor and on the block
+  // preview. The `pointermove` is the source of a pan, a marquee and a connection: its
+  // client point is the page point the user moved to. The compatibility `mousemove` is not a
+  // second step of it (and Konva's copy of a move in `onStageMove` is not one either).
+  if (!progress || !props.editable) return
   if (pointerDown() && interaction.interaction.value.kind !== 'none') {
+    // One move reaches the page several times: as its `pointermove`, as the compatibility
+    // `mousemove`, and again on the window of every stage that re-dispatches the browser's
+    // event on its content (with `clientX/Y` replaced by that stage's own `offsetX/Y`). The
+    // gesture only steps at a world point it has not applied yet (see `onStageMouseMove`), so
+    // every copy of a move is harmless and no copy is needed to identify the real one.
+    // The browser's `pointermove` is a move of the gesture; the compatibility `mousemove`
+    // that follows it repeats the same page point (and is only a fallback for a browser that
+    // sends no pointer events). A pan and a marquee are stepped by one of the two, never both:
+    // the `mousemove` of a step is not a step of its own.
+    if (event.type === 'mousemove' && lastPointerStep === `${event.clientX},${event.clientY}`) return
+    if (event.type === 'pointermove') lastPointerStep = `${event.clientX},${event.clientY}`
     const screen = worldFromNative(event)
-    if (screen) setPointerScreen(screen)
-    lastMoveScreen = screen ?? lastMoveScreen
-
-    // The native handler runs once per move. Konva also reports every move of the press
-    // to the stage (the stage config's `onMousemove`), and that copy arrives right after
-    // this one for the same position: the second call of a position is the same step.
-    interaction.onStageMouseMove(event.shiftKey, screen ?? undefined)
+    console.log('DRIVE', event.type, event.clientX, event.clientY, JSON.stringify(screen), pagePointOf(event).x, interaction.interaction.value.kind)
+    if (!screen) return
+    // The world is read from the event's page point (above), not from the shared screen that
+    // the preview and Konva's copies keep rewriting. The stage's own pointer screen is left
+    // to the press and to the Konva handlers: a move of a pan does not write it.
+    if (interaction.interaction.value.kind !== 'pan' && interaction.interaction.value.kind !== 'marquee') setPointerScreen(stageFromNative(event))
+    lastMoveScreen = screen
+    interaction.onStageMouseMove(event.shiftKey, screen)
   }
 }
 
-function onEmptyPress(event: MouseEvent) {
-  // A press on a resize / rotation handle is handled here, from its exact native position.
-  if (onHandlePress(event)) return
-  if (props.tool !== 'select') {
-    // A drawing tool: the press places the new object. It is taken here, before Konva has
-    // moved its pointer, so the object lands at the click and not where the last press was.
-    if ((event.target as HTMLElement | null)?.tagName !== 'CANVAS' || event.button !== 0 || !props.editable) return
-    const at = worldFromNative(event)
-    if (!at) return
-    event.preventDefault()
-    emit('create', { kind: props.tool, x: at.x, y: at.y })
-    return
+/**
+ * The press of this canvas, from the native `pointerdown` of its root. It runs before Konva
+ * (which hears the same press on its content element, or the synthesized `mousedown`) and
+ * before the browser dispatches the compatibility `mousedown`. One press is classified here
+ * and only here: the end of a connection line first, then a handle of the selection (it sits
+ * on the corner of the selected object), then an object, then the empty canvas. A repeat of
+ * the same press is not classified again (`beginPress`).
+ */
+function onNativePress(event: PointerEvent) {
+  // The point of the press is read where it lands: Konva's own page handlers reach the same
+  // element after this listener and may move the pointer, and the object's press then reads
+  // the first moves of the drag at the corner (D1). The object's handler finds the press here.
+  nativePressAt = { x: event.clientX, y: event.clientY }
+  // A plain copy of a `PointerEvent` loses its accessors (`target` and `preventDefault` are
+  // on the prototype and do not survive the spread), and the press would then be read as
+  // none of this canvas'. The copy names what a press needs.
+  const copy = {
+    type: event.type, button: event.button, clientX: event.clientX, clientY: event.clientY,
+    shiftKey: event.shiftKey, target: event.target,
+    preventDefault: () => event.preventDefault(), stopPropagation: () => event.stopPropagation(),
+  } as unknown as PointerEvent
+  onNativePressClassify(copy as PointerEvent)
+}
+
+function onNativePressClassify(event: PointerEvent) {
+  // A press is this canvas' when it lands on the canvas' own box or on the Konva content
+  // inside it, or when it is the copy of a press of this canvas that the board re-dispatches
+  // to the page (its `target` is null): the canvas whose content holds the point answers it,
+  // and a page press outside the canvas does not (D1: the drawing tool and the object's
+  // press went by the order these copies arrived in).
+  if (event.button !== 0 || !props.editable) return
+  const box = root.value?.getBoundingClientRect()
+  const content = stageNode()?.content as HTMLElement | null | undefined
+  if (!box || box.width <= 0 || box.height <= 0) return
+  const insideBox = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom
+  const pageTarget = event.target instanceof Node
+  if (pageTarget && !(root.value === event.target || root.value?.contains(event.target))) return
+  if (!pageTarget && !insideBox) return
+  if (!content) return
+  // A new press starts a gesture: no move of the previous drag is a move of this one. That is
+  // for the presses this canvas holds; while it holds one (the object under the press took it
+  // a moment earlier in Konva), the same press reaches this listener a second time (Konva also
+  // sends its compatibility `mousedown`), and clearing the record would drop the object's own
+  // press: it then falls through to the empty canvas (AC-18: a press in the overlap cleared the
+  // selection of the object it picked).
+  if (!interaction.pressHandled()) {
+    lastMoveScreen = null
+    pressStartedAt = null
   }
-  // A press on empty canvas has no Konva node to catch it. Konva 9 does not forward the
-  // stage's own `mousedown` from the config, so the canvas element is heard directly. The
-  // native event still bubbles after a shape or a handle handled it (`cancelBubble` only
-  // stops Konva's own chain), so a press that any node of this stage already took is left
-  // alone; the Konva hit test also says whether the press was on empty canvas.
-  if ((event.target as HTMLElement | null)?.tagName !== 'CANVAS' || event.button !== 0) return
   const world = worldFromNative(event)
   if (!world) return
-  pressFrame = true
-  // The pointer listener records where the last press landed; the tests use it to replay a
-  // press that Konva would have sent to the shape, on the coordinates of the desktop drag.
-  // A press that hits an object belongs to the object's own gesture (Konva answers first);
-  // the drag keeps its press position until the pointer is released.
+  // The end of a connection line under the press is grabbed before a handle: the press that
+  // selects a line lands on its end too, and that press must start the drag of the end, not
+  // a resize of the line's frame (AC-17).
+  if (props.tool === 'select' && interaction.connectorEndAt(world)) {
+    event.preventDefault()
+    event.stopPropagation()
+    setPointerClient({ x: event.clientX, y: event.clientY })
+    setPointerScreen(stageFromNative(event))
+    setPointerDown(true)
+    setPressedByNative(true)
+    setNativePress(true)
+    interaction.claimCanvas()
+    interaction.onConnectorEndMouseDown(world)
+    return
+  }
+  // The handle comes first, on every entry of the same press: the first entry may arrive
+  // before the selection that the press made is drawn, and Konva's synthesized `mousedown`
+  // repeats the press on this same root. A repeat that now sees the handle must still resize
+  // (the selection is there by then), not be dropped because the press was already recorded.
+  pressStartedAt = { ...world }
+  if (props.tool === 'select' && onHandlePress(event)) {
+    interaction.takeHandlePress()
+    // The object's own copy of this press (it ran first) may be held open by its own pointer
+    // state: the resize owns this press, and its release ends the resize (D1).
+    if (pressedByNative()) setPressedByNative(false)
+    setPointerDown(true)
+    interaction.claimCanvas()
+    return
+  }
+  // `beginPress` is called only when no handle was hit: it records the press once, and its
+  // `false` keeps the object's own handler from treating Konva's repeat as a new gesture.
+  const fresh = interaction.beginPress(world)
+  if (!fresh) return
+  // A drawing tool places the new object at the exact press, before Konva has moved its
+  // pointer (PRD F-6).
+  if (props.tool !== 'select') {
+    emit('create', { kind: props.tool, x: world.x, y: world.y })
+    return
+  }
+  // A press on an object belongs to the object's own Konva handler (it reads the point this
+  // press recorded); a press on empty canvas starts the selection rectangle.
   if (layerHitAt(world)) return
-  interaction.markPressedAt(world)
-  // A Konva node of this stage took the same press as its own gesture (the object under the
-  // pointer answers first; the stage reports it here too). That gesture already started the
-  // drag, so an empty click is not started on top of it.
+  // The empty press is the pan's (with Space) or the selection rectangle's, and Konva may
+  // answer no press for it at all: every move of this gesture must reach the canvas, so the
+  // press stays recorded until the gesture ends (a move away from it is not "a new press").
   interaction.onEmptyMouseDown(event.shiftKey)
   setPointerDown(true)
-  setPointerScreen(world)
+  setPointerScreen(stageFromNative(event))
   setNativePress(true)
   interaction.claimCanvas()
 }
 
 /**
+ * The compatibility `mousedown` Konva synthesizes for a press it did not answer itself (no
+ * node under the pointer). The press was classified by `onNativePress`; only a press that
+ * did not reach it (a synthesized one) is read here.
+ */
+/**
  * Whether a world point hits a listening node of this canvas (an object or a handle). The
  * board layers are filled with `listening: false`, so only the objects answer.
  */
 function layerHitAt(world: Point): boolean {
-  if (pressFrame) {
-    pressFrame = false
-    // Konva has not seen this press yet: every object that covers the point counts, which
-    // is what its hit test would answer.
-    return props.nodes.some((node) => {
-      const box = node.type === 'connector' ? rectFromPoints(connectorEnds(node).from, connectorEnds(node).to) : nodeBounds(node)
-      const inside = world.x >= box.x - 2 && world.x <= box.x + box.width + 2 && world.y >= box.y - 2 && world.y <= box.y + box.height + 2
-      return inside
-    })
+  // The native press is heard before Konva processes the same press, so Konva's hit test
+  // would still look at the pointer of the previous move; the press is answered from the
+  // objects themselves instead (b14).
+  // Each object is tested on its own rectangle (`nodeBounds`), the frame Konva draws it in:
+  // the box `selectionBoxOf` answers for a group is the view of its selection, not a body
+  // the press can hit. The list is read once, so an object's box and the membership it is
+  // tested with are the same read.
+  const nodes = props.nodes ?? []
+  if (nodes.some((node) => insideObjectBox(node, world) || isLineHit(node, world))) return true
+  // A press inside a group frame on empty canvas would otherwise clear the selection (and
+  // start a rectangle) although the group is selected and its frame is drawn: it belongs to
+  // the selected group, like a press on one of its members (R-a).
+  return (props.selected ?? []).some((localId) => {
+    const node = nodes.find((item) => item.localId === localId)
+    if (!node || node.type !== 'group') return false
+    const box = selectionBoxOf(node, nodes)
+    return !!box && box.width > 0 && box.height > 0
+      && world.x >= box.x && world.x <= box.x + box.width && world.y >= box.y && world.y <= box.y + box.height
+  })
+}
+
+/**
+ * The handle of an object under a press that arrives with no selection drawn: the handles
+ * are drawn only for a selection, but a press on the visible handle spot of an object is the
+ * resize a user asks for (the mouse is over the handle it expects, AC-29). The objects are
+ * searched from the top, and an object's own corners come first: a corner of an object below
+ * another one is covered by it, not drawn.
+ */
+function unselectedCornerAt(world: Point, scale: number): { localId: string; handle: ResizeHandle } | null {
+  if (!props.editable || props.tool !== 'select' || resizeHandles.value.length) return null
+  // The handle's own round spot at the corner of the object (see the corner fallback above).
+  const half = HANDLE_SIZE / 2 / (scale > 0 ? scale : 1)
+  const nodes = props.nodes
+    .filter((node) => node.type !== 'connector' && node.type !== 'group')
+    .sort((a, b) => b.zIndex - a.zIndex)
+    .slice(0, 8)
+  for (const node of nodes) {
+    const box = selectionBoxOf(node, props.nodes)
+    const corners: { handle: ResizeHandle; x: number; y: number }[] = [
+      { handle: 'nw', x: box.x, y: box.y },
+      { handle: 'ne', x: box.x + box.width, y: box.y },
+      { handle: 'sw', x: box.x, y: box.y + box.height },
+      { handle: 'se', x: box.x + box.width, y: box.y + box.height },
+    ]
+    const corner = corners.find((item) => Math.hypot(world.x - item.x, world.y - item.y) <= half)
+    if (!corner) continue
+    // A press inside another object drawn above this one is a press on that object: its
+    // handle is covered, not seen (AC-29).
+    const covered = nodes.some((other) => other.zIndex > node.zIndex
+      && world.x >= other.x && world.x <= other.x + other.width
+      && world.y >= other.y && world.y <= other.y + other.height)
+    return covered ? null : { localId: node.localId, handle: corner.handle }
   }
-  const stage = stageNode()
-  if (!stage) return false
-  const point = { x: (world.x - props.pan.x) * props.scale, y: (world.y - props.pan.y) * props.scale }
-  const objectLayer = layersByName.get(`${stageRefName}:objects`) ?? objectLayerOf(stage)
-  return !!objectLayer?.getIntersection?.(point)
+  return null
 }
 
 // Both canvases mount this component; a press is claimed once, so the flags live in the
@@ -643,10 +1033,22 @@ function onPointerUp(ev?: Event) {
   if (!ev) return
   // Konva may forward its own end event; it is not a release of the pointer.
   if (ev && ev.type !== 'pointerup' && ev.type !== 'pointercancel') return
-  finishPress()
+  // The pointer capture of the last (compatibility) move of a click is still on the canvas:
+  // the release of the click is delivered there, and a move that still leaves is the move
+  // of the page under a pointer the drag already reported.
+  if (lastMoveScreen) lastMoveScreen = { x: Number.NaN, y: Number.NaN }
+  const release = worldFromNative(ev as PointerEvent)
+  // The release lands the drag on the pointer's exact point: the last move the browser
+  // delivered can be rounded (a `mousemove` at 110% is 534.5454 a step short), and the
+  // objects must end where the user let go (AC-13, PRD §11.14.4). A click that never moved
+  // adds no position (`stepMoveTo` takes the press's own point as no move).
+  finishPress(release, release)
 }
 
-function finishPress() {
+function finishPress(release?: Point | null, movedTo?: Point | null) {
+  // The press this canvas kept for Konva's handler is over; a later handler of the page
+  // must not read it as its own press.
+  nativePressAt = null
   // A press on a shape is a native press of this canvas (`nativePress`); a press on a handle
   // claims the shared flag before Konva sees it. A release only ends the gesture it held:
   // the other canvas in the page must not finish it, and a click elsewhere in the page
@@ -656,34 +1058,94 @@ function finishPress() {
   if (pressedByNative()) setPressedByNative(false)
   if (nativePress()) setNativePress(false)
   setPointerDown(false)
-  interaction.endInteraction()
+  // No gesture of this press is left: a click that selected (its press started a drag that
+  // never moved) leaves no record for the next press.
+  if (interaction.interaction.value.kind === 'none') lastDragStart = null
+  interaction.endInteraction(false, release, movedTo)
+  pressStartedAt = null
+  // The press the object took belongs to the gesture that has just ended: a press after it
+  // is a new one, and a handle (or a line end) under it must be classified, not dropped as
+  // the canvas' repeat of the object's press (D1: a click that selected an object left the
+  // spot behind, and every later press on a handle was ignored).
 }
 
 function onWheel(event: WheelEvent) {
-  const screen = worldFromNative(event)
-  if (screen) setPointerScreen(screen)
+  setPointerScreen(stageFromNative(event))
   interaction.onWheel(event)
 }
 
+/**
+ * Konva's copy of a move over the stage. The native listener (`onStageMouseMoveNative`) has
+ * already reported every move of a drag; this copy is the same pointer position again. It is
+ * passed through only when the native listener did not handle the position (a move without a
+ * `buttons` state, or while nothing is down): a second report of the same position is one
+ * step, and feeding a body drag from both paths made the stage read a later position as the
+ * same one and drop the last steps (D1 body drag: +60/+30 was written as +42/+21).
+ */
 function onStageMove(event: any) {
   // Konva only fires moves on the Konva node under the pointer; a short drag inside one
   // object, or over the same empty canvas, still arrives here with a current position.
+  // The document's preview canvas (not editable) hears the same window moves and must not
+  // drive a gesture: only the editor's canvas owns a gesture.
+  if (!props.editable) return
+  const state = interaction.interaction.value
+  // A pan and a marquee of the empty canvas have one driver: the native `pointermove` of the
+  // document. Konva's copy of a move arrives once per stage (the content re-dispatches the
+  // page event) with the stage's own pointer, which is the press point for a press on empty
+  // canvas: it would write the shared pointer and the gesture's start back there. It is left
+  // out before it touches either.
+  if (state.kind === 'pan' || state.kind === 'marquee') return
   const screen = worldFromNative(event?.evt)
   if (screen) {
-    setPointerScreen(screen)
+    setPointerScreen(stageFromNative(event.evt))
+  }
+  // A mouse move with a button down was also heard by the native window listener (it runs
+  // for every move of a drag), and that copy already reported this position: passing it
+  // again would be the same step. A touch or a synthetic move without `buttons` is left to
+  // the stage. Both paths once fed a body drag and a later position was read as the same.
+  const evt = event?.evt
+  if (evt && evt.type === 'mousemove' && evt.buttons !== undefined && evt.buttons !== 0) return
+  // The stage's copy of a move is the same position only for the gestures where Konva adds
+  // no position of its own. A marquee or a pan of the empty canvas is driven by the native
+  // listener alone: the stage's copy of it arrives with the press point when a press lands
+  // on no object, and would step the rectangle (or the view) back to it.
+  if (state.kind === 'move' || state.kind === 'resize' || state.kind === 'rotate') {
+    interaction.onStageMouseMove(event.shiftKey, screen ?? undefined)
   }
 }
 
 function onNodePress(node: BoardNode, event: any) {
-  const screen = worldFromNative(event?.evt)
-  if (screen) {
-    setPointerScreen(screen)
-  }
+  // The object under the press is the live one: a board read again draws its rows under new
+  // keys, and the handler of an old config would move an object the canvas no longer shows.
+  const live = findNode(node.localId)
+  if (live && live !== node) node = live
+  // The press is the one this canvas heard on the root; Konva's copy reaches the object
+  // after its moves, so the press's own point is the one it recorded (D1).
+  const pressEvent = nativePressAt
+    ? { type: event?.evt?.type, clientX: nativePressAt.x, clientY: nativePressAt.y } as MouseEvent
+    : event?.evt
+  worldFromNative(pressEvent)
+  setPointerScreen(stageFromNative(pressEvent))
   interaction.onNodeMouseDown(node, resolvedEvent(event))
   // The pointer listener records where the press landed; that is the state every release
   // clears. A press on a shape is a native press of this canvas as well.
   markPressDown()
 }
+
+// Which gesture this canvas last ran to its end. The editor ends a gesture for every
+// release, and only the drag of objects may replay the positions it remembers (D1: a
+// resize must not be finished with the start of an earlier drag).
+const gestureKindOf = (): 'move' | 'resize' | 'rotate' | null => {
+  const kind = interaction.interaction.value.kind
+  if (kind === 'move' || kind === 'resize' || kind === 'rotate') return kind
+  return lastGestureKind
+}
+let lastGestureKind: 'move' | 'resize' | 'rotate' | null = null
+defineExpose({
+  lastDragEnd: () => lastMoveScreen,
+  lastDragStart: () => lastDragStart,
+  lastGestureKind: gestureKindOf,
+})
 
 function groupConfig(n: BoardNode) {
   // A connection line is drawn straight from its ends. An attached line follows its objects
@@ -720,6 +1182,14 @@ function groupConfig(n: BoardNode) {
     // objects are changed in place (group links, positions), and the canvas does not always
     // rebuild for that. The handlers therefore never close over an old copy.
     onMousedown: (event: any) => onNodePress(findNode(n.localId) ?? n, event),
+    // The object keeps the landing point of the hover too: a press on empty canvas is hit
+    // tested by the engine at the same position just before the canvas classifies it.
+    onMouseover: (event: any) => resolvedEvent(event),
+    onMouseenter: (event: any) => resolvedEvent(event),
+    onMousemove: (event: any) => resolvedEvent(event),
+    onPointerenter: (event: any) => resolvedEvent(event),
+    onPointerover: (event: any) => resolvedEvent(event),
+    onPointermove: (event: any) => resolvedEvent(event),
     onDblclick: (event: any) => onNodeDoubleClick(n, event),
   }
 }
@@ -800,6 +1270,7 @@ function connectorConfig(n: BoardNode) {
     // A thin line is hard to click; the hit area is wider than the line (PRD F-11).
     hitStrokeWidth: 16,
     opacity: opacityOf(n),
+    name: `connector-${n.localId}`,
   }
 }
 
@@ -815,14 +1286,31 @@ function connectorEndConfig(n: BoardNode, end: 'from' | 'to') {
   const ends = connectorEnds(n)
   const box = rectFromPoints(ends.from, ends.to)
   const point = end === 'from' ? ends.from : ends.to
+  // The ends are the handles of a selected line: the press on one is the grab of that end,
+  // from the exact native press of the canvas (`onNativePress`). A selected line does not
+  // resize as a box, so a press on an end must not be answered as the box's handle.
+  const selected = props.selected.includes(n.localId)
+  const name = `connector-end-${end}`
   return {
     x: point.x - box.x,
     y: point.y - box.y,
-    radius: 3.5 / props.scale,
+    // A selected line shows a handle-sized dot, the size of the handles of a box (AC-17).
+    radius: selected ? HANDLE_SIZE / 2 / props.scale : 3.5 / props.scale,
     fill: '#ffffff',
     stroke: strokeOf(n),
     strokeWidth: Math.max(1, strokeWidthOf(n) / props.scale),
-    name: `connector-end-${end}`,
+    name,
+    onMouseDown: selected ? (event: any) => {
+      // The native press of the canvas began this gesture already (it claims the release);
+      // the handler of the end only answers a press that Konva delivered on its own.
+      if (interaction.interaction.value.kind === 'connect') return
+      if (event) event.cancelBubble = true
+      const world = worldFromNative(event?.evt) ?? point
+      setPointerDown(true)
+      setNativePress(true)
+      interaction.claimCanvas()
+      interaction.onConnectorEndMouseDown(world)
+    } : undefined,
   }
 }
 
@@ -913,8 +1401,13 @@ function onBlur() {
 }
 
 let resizeObserver: ResizeObserver | undefined
+/** Stops the native press/wheel listeners of the root this mount attached (see `onMounted`). */
+let rootListeners: (() => void) | null = null
 
 onMounted(() => {
+  if (import.meta.env?.DEV) {
+    ;(globalThis as unknown as { __boardStageMounts?: Map<string, any> }).__boardStageMounts ??= new Map()
+  }
   // The boxes are measured after the canvases of the document stop scrolling behind the
   // overlay; measuring right away was fine before, so this keeps that behaviour.
   resizeObserver = new ResizeObserver(() => {
@@ -949,13 +1442,62 @@ onMounted(() => {
   canvasRelease = listenCanvasRelease(stageRefName, onPointerUp)
   ;(globalThis as unknown as { __boardCanvasMounts?: Map<string, boolean> }).__boardCanvasMounts ??= new Map()
   ;(globalThis as unknown as { __boardCanvasMounts: Map<string, boolean> }).__boardCanvasMounts.set(stageRefName, true)
-  window.addEventListener('mousemove', onStageMouseMoveNative)
+  // The page hears a move once: at the capture phase of the document, before Konva's own
+  // forwarders (each stage listens for `pointermove` / `mousemove` on the window and
+  // re-dispatches it on its content) deliver it again. A menu or a splitter outside the
+  // canvas still reaches this listener, and a move of a remote pointer is no press.
+  document.addEventListener('mousemove', onStageMouseMoveNative, true)
+  // Konva captures the pointer on a press inside the canvas, and a captured pointer stops
+  // the browser from sending the compatibility `mousemove`: every move of the drag then
+  // arrives as a `pointermove` only (D1). Both are heard, and one move is one step
+  // whichever of the two carries it (the repeated position is ignored).
+  document.addEventListener('pointermove', onStageMouseMoveNative, true)
+  // The press is heard on the native `pointerdown` of the canvas root. Konva also listens
+  // for it on its content element (inside the canvas), and later synthesizes the
+  // compatibility `mousedown`; the press is classified once, here, before the object's own
+  // Konva handler hears it.
+  // `onMounted` can run before the template's ref is there (the engine arrives asynchronously
+  // and the board markup is drawn on the next tick): a missing root meant no native press
+  // listener at all, and a press on a handle was left to Konva's object handler as a move (D1).
+  // The subscriber reads the ref when it is set; the listener is removed from that same node.
+  const pressRoot = watch(root, (element, previous) => {
+    previous?.removeEventListener('pointerdown', onNativePress, false)
+    previous?.removeEventListener('wheel', onWheel)
+    element?.addEventListener('pointerdown', onNativePress, false)
+    element?.addEventListener('wheel', onWheel, { passive: false })
+  }, { flush: 'post', immediate: true })
+  rootListeners?.()
+  rootListeners = pressRoot
   root.value?.addEventListener('wheel', onWheel, { passive: false })
   if (import.meta.env.DEV) {
+    ;(window as any).__boardStageD1 = { presses: [], clear() { this.presses = [] } }
     // The browser check maps board coordinates to the real canvas with these numbers.
     // A group lists its members with the row a child's `parentId` uses for it (PRD AC-16:
     // a click inside a group picks the group, and the members are what it stands for).
     ;(window as any).__boardStage = () => ({ stage: stageNode(), root: root.value, width: width.value, height: height.value, selection: [...liveSelection.value], id: stageRefName, delaysSteps: () => true, groupMembers: groupMembersOf })
+    // The measurements of the browser check (handles, the world point of a page point); the
+    // editor never reads this.
+    ;(window as any).__boardDebug = {
+      handles: () => resizeHandles.value.map((p) => ({ handle: p.handle, x: p.x, y: p.y })),
+      handlesAt: (clientX: number, clientY: number) => {
+        const world = worldFromNative({ clientX, clientY } as MouseEvent)
+        return {
+          world,
+          handles: resizeHandles.value.map((p) => ({ handle: p.handle, x: p.x, y: p.y })),
+          kind: interaction.interaction.value.kind,
+        }
+      },
+      world: (clientX: number, clientY: number) => worldFromNative({ clientX, clientY } as MouseEvent),
+      node: (localId: string) => {
+        const node = props.nodes.find((n) => n.localId === localId)
+        return node ? { localId: node.localId, x: node.x, y: node.y, width: node.width, height: node.height, rotation: node.rotation } : null
+      },
+      perspective: (localId: string) => {
+        const node = props.nodes.find((n) => n.localId === localId)
+        return { box: node ? nodeBounds(node) : null, bounds: selectionBounds.value, multiple: multipleSelection.value }
+      },
+      reset: () => { lastDragStart = null; lastGestureKind = null },
+    }
   }
 })
 
@@ -967,8 +1509,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', onBlur)
   canvasRelease?.dispose()
   ;(globalThis as unknown as { __boardCanvasMounts?: Map<string, boolean> }).__boardCanvasMounts?.delete(stageRefName)
-  window.removeEventListener('mousemove', onStageMouseMoveNative)
-  root.value?.removeEventListener('wheel', onWheel)
+  document.removeEventListener('mousemove', onStageMouseMoveNative, true)
+  document.removeEventListener('pointermove', onStageMouseMoveNative, true)
+  rootListeners?.()
+  rootListeners = null
 })
 </script>
 
@@ -983,17 +1527,21 @@ onBeforeUnmount(() => {
     -->
     <!-- The engine arrives asynchronously, so the stage and its layers only render once
          every component exists; an unloaded one would be a null vnode. -->
-    <div class="board-stage__fill" tabindex="-1" @mousedown="onEmptyPress">
+    <div class="board-stage__fill" tabindex="-1">
     <VStage v-if="VStage && VLayer && VGroup && VRect && VEllipse && VLine && VText && VCircle"
             :ref="rememberStage" :config="stageConfig" :style="stageStyle">
       <!-- `@mousedown` on the Stage is only the first one Vue sees on its root (the content
            div); a press on a shape is caught by the Layer below, a press on empty canvas by
            the Stage config handler. Both events are cancelled from bubbling, so a press
            never starts two interactions. -->
-      <VLayer :ref="rememberLayers" :config="{ listening: true, name: 'objects' }">
-        <VGroup v-for="node in nodes" :key="`node-${node.localId}-${node.x}-${node.y}-${node.width}-${node.height}-${node.rotation}-${node.zIndex}`" :config="groupConfig(node)">
+      <!-- The objects layer holds its children in the order they were added to it: Konva does
+           not draw a list in an order it did not have when the children were made. The layer's
+           own order is the rows' `zIndex` (the watch of `nodes` above), so a board read again in row
+           order draws the object sent to the bottom below the one above it (AC-18). -->
+      <VLayer :config="{ listening: true, name: 'objects' }">
+        <VGroup v-for="node in nodes" :key="`node-${node.localId}`" :config="groupConfig(node)">
           <template v-if="node.type === 'connector'">
-            <VLine :config="connectorConfig(node)" :name="`connector-${node.localId}`" />
+            <VLine :config="connectorConfig(node)" />
           </template>
           <template v-else>
             <VRect v-if="node.subtype === 'rect' || node.subtype === 'roundRect' || node.type === 'sticky'"
@@ -1018,12 +1566,19 @@ onBeforeUnmount(() => {
           </template>
         </template>
       </VLayer>
-      <VLayer :key="`selection-layer-${revision}-${selected.join(',')}-${nodes.map((n) => `${n.localId}:${n.x},${n.y},${n.width},${n.height},${n.rotation}`).join(';')}`" :config="{ listening: true }">
-        <VGroup :key="`selection-${revision}-${selected.join(',')}`" :config="{ listening: true }">
+      <!--
+        The handles follow the objects through their configs (the box the selection is read
+        from), not through a rebuilt layer: a new layer is listening only after its first
+        frame, and a press on a handle right after a body drag hit the object under it instead
+        (D1: the same press was a move the second time). The layer is rebuilt on a selection
+        or a reload only.
+      -->
+      <VLayer :config="{ listening: true }">
+        <VGroup :config="{ listening: true }">
           <VRect v-for="node in selectedNodes" :key="`outline-${node.localId}`"
                  :config="outlineConfig(node)" :name="`outline-${node.localId}`" />
           <VRect :config="selectionFrameConfig" name="selection-outline" />
-          <VRect v-for="point in resizeHandles" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
+        <VRect v-for="point in resizeHandles" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
           <VLine :config="rotateStemConfig" />
           <VEllipse :config="rotateHandleConfig" />
         </VGroup>

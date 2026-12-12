@@ -6,8 +6,8 @@
  * object, viewport or not, without the selection frame, handles or any editor UI. The PNG is
  * at twice the world size; the PDF puts the same image on one A4 page.
  */
-import { connectorEnds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextColor, nodeTextPadding,
-  rectFromPoints, stickyColorOf, type BoardNode } from './boardModel'
+import { connectorEnds, GROUP_FRAME, groupContentBounds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextColor,
+  nodeTextPadding, rectFromPoints, stickyColorOf, type BoardNode } from './boardModel'
 
 export const BOARD_EMPTY_MESSAGE = '画板还是空的，请先添加内容再导出'
 export const BOARD_EXPORT_FALLBACK = '［画板］'
@@ -54,6 +54,8 @@ export function exportBoxOf(node: BoardNode): ExportBox {
 
 /** The content bounding box of every object, with padding; `null` for an empty board. */
 export function contentBounds(nodes: readonly BoardNode[], padding = EXPORT_PADDING): ExportBox | null {
+  // A group only draws its members' frame: its own row adds no content of its own (a group
+  // without members is not drawn and makes no picture).
   const boxes = nodes.filter((node) => node.type !== 'group').map(exportBoxOf)
   if (!boxes.length) return null
   const left = Math.min(...boxes.map((box) => box.x))
@@ -95,9 +97,25 @@ function opacityOf(node: BoardNode): number {
   return Number.isFinite(value) ? value : 1
 }
 
-function drawNode(konva: any, layer: any, node: BoardNode): void {
-  if (node.type === 'group') return
+function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNode[]): void {
   const fontFamily = '"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif'
+  if (node.type === 'group') {
+    // The group's visible bottom (see `GROUP_FRAME`): members' box, as drawn on the canvas.
+    const box = groupContentBounds(node, all)
+    layer.add(new konva.Rect({
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      cornerRadius: 8,
+      fill: GROUP_FRAME.fill,
+      stroke: GROUP_FRAME.stroke,
+      strokeWidth: GROUP_FRAME.strokeWidth,
+      dash: [6, 4],
+      listening: false,
+    }))
+    return
+  }
   if (node.type === 'connector') {
     const ends = connectorEnds(node)
     const box = rectFromPoints(ends.from, ends.to)
@@ -187,7 +205,7 @@ export async function renderBoardPng(nodes: readonly BoardNode[], pixelRatio = 2
     stage = new (konva as any).Stage({ container, width, height }) as StageLike
     const layer = new (konva as any).Layer({ x: -box.x, y: -box.y, listening: false })
     ;(stage as any).add(layer)
-    for (const node of [...nodes].sort((a, b) => a.zIndex - b.zIndex)) drawNode(konva, layer, node)
+    for (const node of [...nodes].sort((a, b) => a.zIndex - b.zIndex)) drawNode(konva, layer, node, nodes)
     layer.draw()
     const ratio = exportPixelRatio(box, pixelRatio)
     const dataUrl = stage.toDataURL({ pixelRatio: ratio, mimeType: 'image/png' })

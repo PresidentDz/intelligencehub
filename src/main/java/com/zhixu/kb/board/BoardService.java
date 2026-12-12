@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntFunction;
 
 /**
  * The boards of a page. A board is a block inside a page: it inherits the page's permissions
@@ -36,6 +37,9 @@ public class BoardService {
     public static final int MAX_TITLE = 120;
     public static final int MAX_THEME = 16;
     private static final List<String> NODE_TYPES = List.of("shape", "text", "sticky", "connector", "group");
+    /** The object columns a recovered object is written with (AC-23). */
+    private static final List<String> NODE_COLUMNS = List.of("parent_id", "type", "subtype", "x", "y", "width",
+            "height", "rotation", "z_index", "text", "style", "data");
 
     private final JdbcTemplate jdbc;
     private final PageService pages;
@@ -92,7 +96,10 @@ public class BoardService {
         pages.require(pageId, user, Role.reader);
         return jdbc.queryForList(
                 "SELECT b.id,b.title,b.theme,b.updated_at updatedAt,"
-                        + "(SELECT COUNT(*) FROM board_nodes n WHERE n.board_id=b.id) nodeCount"
+                        // A row kept for a redo (AC-23) is not an object of the board: it is out
+                        // of every reader's sight (see `nodes()`), so it is not counted either.
+                        + "(SELECT COUNT(*) FROM board_nodes n WHERE n.board_id=b.id"
+                        + " AND n.recover_nonce IS NULL) nodeCount"
                         + " FROM boards b WHERE b.page_id=? AND b.deleted_at IS NULL ORDER BY b.id",
                 pageId);
     }
@@ -153,11 +160,14 @@ public class BoardService {
         return rows.isEmpty() ? null : rows.get(0).get("updated_at");
     }
 
-    /** The canvas objects of a board, in draw order. */
+    /**
+     * The canvas objects of a board, in draw order. A row waiting for an undo to be redone is
+     * not one of them: it stays out until the redo recovers it (AC-23).
+     */
     public List<Map<String, Object>> nodes(int boardId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT id,parent_id,type,subtype,x,y,width,height,rotation,z_index,text,style,data"
-                        + " FROM board_nodes WHERE board_id=? ORDER BY z_index,id", boardId);
+                        + " FROM board_nodes WHERE board_id=? AND recover_nonce IS NULL ORDER BY z_index,id", boardId);
         List<Map<String, Object>> nodes = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
             Map<String, Object> node = new LinkedHashMap<>();
@@ -185,16 +195,31 @@ public class BoardService {
      * written; the database has no constraint for it (PRD §6.1).
      */
     public int insertNode(int boardId, Map<String, Object> node, User user) {
+        return insertNode(boardId, node, user, id -> null);
+    }
+
+    /**
+     * Adds one canvas object of a batch. {@code insertedEarlier} names the client ids of the
+     * rows the earlier inserts of the same batch created (a group row and the ends of a copied
+     * connection line are named that way): those ids are rows of this batch, not rows already
+     * in the table, so they resolve to the row the insert created before they are validated.
+     *
+     * @param rowOfBatch the row an earlier insert of the same batch created for a client id,
+     *                   or null when the client id has no insert in the batch
+     */
+    public int insertNode(int boardId, Map<String, Object> node, User user,
+                          IntFunction<Integer> rowOfBatch) {
         String type = text(node.get("type"));
         if (type.isEmpty()) throw ApiException.badRequest("画布对象缺少类型");
         if (!NODE_TYPES.contains(type)) throw ApiException.badRequest("画布对象类型无效");
         assertCapacity(boardId, type);
         String subtype = text(node.get("subtype"));
         Integer parentId = integer(node.get("parentId"));
+        if (parentId != null && parentId < 0) parentId = rowOfBatch.apply(parentId);
         if (parentId != null && !exists(boardId, parentId)) {
             throw ApiException.badRequest("父对象不存在");
         }
-        validateConnector(boardId, type, node.get("data"));
+        validateConnector(boardId, type, node.get("data"), rowOfBatch);
         int zIndex = node.containsKey("zIndex") ? integer(node.get("zIndex")) : 0;
         String content = text(node.get("text"));
         if (content.length() > MAX_TEXT_LENGTH) {
@@ -216,8 +241,14 @@ public class BoardService {
         List<Object> args = new ArrayList<>();
         for (String key : List.of("x", "y", "width", "height", "rotation")) {
             if (!payload.containsKey(key)) continue;
+            Double value = number(payload.get(key));
+            // Rotation 0 and a zero size are legitimate; an absent coordinate on a partial
+            // update (a client that did not see the whole object) is not.
+            if (value == null && !"rotation".equals(key)) {
+                throw ApiException.badRequest("画布对象缺少坐标");
+            }
             sets.add(key + "=?");
-            args.add(number(payload.get(key)));
+            args.add(value == null ? 0.0 : value);
         }
         if (sets.isEmpty()) return false;
         args.add(boardId);
@@ -253,11 +284,29 @@ public class BoardService {
      * changing different keys of one object keep both.
      */
     public boolean updateData(int boardId, int nodeId, Map<String, Object> data) {
+        return updateData(boardId, nodeId, data, id -> null);
+    }
+
+    /**
+     * Merges data into an object of a batch. A connection line end that names an insert of the
+     * same batch is resolved to the row that insert created before it is validated.
+     */
+    public boolean updateData(int boardId, int nodeId, Map<String, Object> data,
+                              IntFunction<Integer> rowOfBatch) {
+        // The object of a batch that is still in this batch is named by its client id: its row
+        // is the one `rowOfBatch` answers, written by the insert in front of this op.
+        if (nodeId < 0) {
+            Integer row = rowOfBatch.apply(nodeId);
+            if (row == null || row <= 0) {
+                throw ApiException.badRequest("连线对象不存在");
+            }
+            nodeId = row;
+        }
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT type,data FROM board_nodes WHERE board_id=? AND id=?", boardId, nodeId);
         if (rows.isEmpty()) return false;
         String type = text(rows.get(0).get("type"));
-        validateConnector(boardId, type, data);
+        validateConnector(boardId, type, data, rowOfBatch);
         Map<String, Object> merged = readObject((String) rows.get(0).get("data"));
         merged.putAll(data);
         return jdbc.update("UPDATE board_nodes SET data=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
@@ -270,11 +319,20 @@ public class BoardService {
      * and the line has to end somewhere. Data of other node types is left alone.
      */
     private void validateConnector(int boardId, String type, Object data) {
+        validateConnector(boardId, type, data, id -> null);
+    }
+
+    private void validateConnector(int boardId, String type, Object data,
+                                   IntFunction<Integer> rowOfBatch) {
         if (!"connector".equals(type)) return;
         if (!(data instanceof Map<?, ?> map)) return;
         for (String key : List.of("fromNodeId", "toNodeId")) {
             if (!map.containsKey(key) || map.get(key) == null) continue;
             Integer id = integer(map.get(key));
+            if (id != null && id < 0) {
+                Integer row = rowOfBatch.apply(id);
+                if (row != null && row.intValue() > 0) continue;
+            }
             if (id == null || !exists(boardId, id)) {
                 throw ApiException.badRequest("连线端点对象不存在");
             }
@@ -303,9 +361,9 @@ public class BoardService {
                 "WITH RECURSIVE t(id, depth) AS ("
                         + "SELECT id, 0 FROM board_nodes WHERE board_id=? AND id IN ("
                         + placeholders(roots.size()) + ")"
-                        + " UNION ALL SELECT n.id, t.depth + 1 FROM board_nodes n JOIN t ON n.parent_id = t.id"
-                        + " WHERE n.board_id=?)"
-                        + " SELECT id, MAX(depth) AS depth FROM t GROUP BY id ORDER BY depth DESC, id DESC",
+                        + " UNION ALL SELECT n.id, t.depth + 1 FROM t JOIN board_nodes n ON n.parent_id = t.id)"
+                        + " SELECT t.id, MAX(t.depth) AS depth FROM t JOIN board_nodes n ON n.id = t.id"
+                        + " WHERE n.board_id=? GROUP BY t.id ORDER BY MAX(t.depth) DESC, t.id DESC",
                 args.toArray());
         Map<Integer, List<Integer>> levels = new LinkedHashMap<>();
         for (Map<String, Object> node : nodes) {
@@ -314,14 +372,146 @@ public class BoardService {
                     .add(((Number) node.get("id")).intValue());
         }
         for (List<Integer> level : levels.values()) {
+            // A row that still waits for a redo is replaced by this remove: the redo it belonged
+            // to is gone (the user made another change).
+            jdbc.update("DELETE FROM board_nodes WHERE id IN (" + placeholders(level.size())
+                            + ") AND recover_nonce IS NOT NULL",
+                    level.toArray());
             jdbc.update("DELETE FROM board_nodes WHERE id IN (" + placeholders(level.size()) + ")",
                     level.toArray());
         }
     }
 
+    /**
+     * Removes objects for an undo (AC-23) that may still be redone. The rows are not deleted: they
+     * stay in {@code board_nodes} under {@code nonce}, marked in the same write, which is how a
+     * batch that leaves a row unmarked replaces a row still waiting for an older undo (the redo it
+     * belonged to was cleared by the change of this batch). {@link #nodes(int)} and
+     * {@link #revive} decide what a reader sees; {@link #remove} replaces rows that still wait.
+     */
+    public void undoRemove(int boardId, List<Integer> nodeIds, String nonce) {
+        List<Integer> rows = subtree(boardId, nodeIds);
+        if (rows.isEmpty()) return;
+        List<Object> args = new ArrayList<>();
+        args.add(nonce);
+        args.add(boardId);
+        args.addAll(rows);
+        jdbc.update("UPDATE board_nodes SET recover_nonce=? WHERE board_id=? AND id IN ("
+                        + placeholders(rows.size()) + ") AND recover_nonce IS NULL",
+                args.toArray());
+    }
+
+    /**
+     * Restores a row that was removed for an undo, with the object the redo sends (the redo writes
+     * the object as it was: a member moved together with its group since then keeps the position
+     * the group has now). The row keeps its id; its id is a row of this board, so it survives a
+     * reload.
+     */
+    public boolean revive(int boardId, int nodeId, Map<String, Object> node, String nonce) {
+        return jdbc.update("UPDATE board_nodes SET " + reviveSets()
+                        + ",recover_nonce=NULL,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=? AND recover_nonce=?",
+                rowsOf(List.of(node), boardId, nodeId, nonce).get(0)) > 0;
+    }
+
+    /**
+     * Writes the object of the row a revive of `updateData`/`transform` in this request names
+     * (the operation is applied as `revive` does, without the stamp); the revive that repeats a
+     * row the request already wrote is not run again.
+     */
+    public int writeRevived(int boardId, List<Map<String, Object>> nodes) {
+        if (nodes.isEmpty()) return 0;
+        List<Object[]> rows = rowsOf(nodes, boardId, 0, "");
+        return nodes.isEmpty() ? 0 : jdbc.batchUpdate("UPDATE board_nodes SET " + reviveSets()
+                + ",recover_nonce=NULL,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?", rows).length;
+    }
+
+    private List<Object[]> rowsOf(List<Map<String, Object>> nodes, int boardId, int nodeId, String nonce) {
+        List<Object[]> rows = new ArrayList<>();
+        for (Map<String, Object> node : nodes) {
+            List<Object> args = reviveArgs(node);
+            args.add(boardId);
+            args.add(node.get("id") instanceof Number id ? id.intValue() : nodeId);
+            if (!nonce.isEmpty()) args.add(nonce);
+            rows.add(args.toArray());
+        }
+        return rows;
+    }
+
+    /** The object columns of a row a revive writes, in the order of {@link #NODE_COLUMNS}. */
+    @SuppressWarnings("unchecked")
+    private List<Object> reviveArgs(Map<String, Object> node) {
+        List<Object> args = new ArrayList<>();
+        for (String column : NODE_COLUMNS) {
+            String key = switch (column) {
+                case "parent_id" -> "parentId";
+                case "z_index" -> "zIndex";
+                default -> column;
+            };
+            Object value = node.get(key);
+            if ("parent_id".equals(column)) {
+                args.add(integer(value));
+            } else if ("type".equals(column) || "subtype".equals(column) || "text".equals(column)) {
+                args.add(text(value));
+            } else if ("style".equals(column) || "data".equals(column)) {
+                args.add(writeObject(value instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of()));
+            } else {
+                Double number = number(value);
+                args.add(number == null ? 0.0 : number);
+            }
+        }
+        return args;
+    }
+
+    private static String reviveSets() {
+        List<String> sets = new ArrayList<>();
+        for (String column : NODE_COLUMNS) sets.add(column + "=?");
+        return String.join(",", sets);
+    }
+
+    /** The rows of the given objects and of every object below them. */
+    private List<Integer> subtree(int boardId, List<Integer> nodeIds) {
+        if (nodeIds.isEmpty()) return List.of();
+        List<Integer> roots = new ArrayList<>(new LinkedHashSet<>(nodeIds));
+        List<Object> args = new ArrayList<>();
+        args.add(boardId);
+        args.addAll(roots);
+        args.add(boardId);
+        List<Map<String, Object>> nodes = jdbc.queryForList(
+                "WITH RECURSIVE t(id) AS ("
+                        + "SELECT id FROM board_nodes WHERE board_id=? AND id IN ("
+                        + placeholders(roots.size()) + ")"
+                        + " UNION ALL SELECT n.id FROM t JOIN board_nodes n ON n.parent_id = t.id)"
+                        + " SELECT t.id FROM t JOIN board_nodes n ON n.id = t.id WHERE n.board_id=?",
+                args.toArray());
+        List<Integer> rows = new ArrayList<>(nodes.size());
+        for (Map<String, Object> node : nodes) rows.add(((Number) node.get("id")).intValue());
+        return rows;
+    }
+
+    /**
+     * Deletes a group row only. An ungroup has moved its members out already, so nothing is
+     * below the row; a row that still has members is left alone (the service refuses to
+     * orphan them) and the members are moved to the root by the ungroup itself.
+     */
+    public void removeGroupRow(int boardId, Integer groupId) {
+        List<Map<String, Object>> below = jdbc.queryForList(
+                "SELECT id FROM board_nodes WHERE board_id=? AND parent_id=?", boardId, groupId);
+        if (!below.isEmpty()) {
+            throw ApiException.badRequest("分组仍有成员，不能删除");
+        }
+        jdbc.update("DELETE FROM board_nodes WHERE board_id=? AND id=? AND type='group'", boardId, groupId);
+    }
+
     /** Moves objects into a group, or out of it when {@code parentId} is null. */
     public void reparent(int boardId, Integer parentId, List<Integer> memberIds) {
-        if (memberIds.isEmpty()) return;
+        // A group is not a member of itself. The client sends the group row among the ends the
+        // members no longer name (the ungroup of the front store collects them by the row),
+        // and a self-parent would keep the row below itself.
+        List<Integer> members = new ArrayList<>();
+        for (Integer id : new LinkedHashSet<>(memberIds)) {
+            if (id != null && !id.equals(parentId)) members.add(id);
+        }
+        if (members.isEmpty()) return;
         if (parentId != null && !exists(boardId, parentId)) {
             throw ApiException.badRequest("父对象不存在");
         }
@@ -334,9 +524,9 @@ public class BoardService {
         List<Object> args = new ArrayList<>();
         args.add(parentId);
         args.add(boardId);
-        for (Integer id : memberIds) args.add(id);
+        for (Integer id : members) args.add(id);
         jdbc.update("UPDATE board_nodes SET parent_id=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id IN ("
-                + placeholders(memberIds.size()) + ")", args.toArray());
+                + placeholders(members.size()) + ")", args.toArray());
     }
 
     public boolean exists(int boardId, int nodeId) {
@@ -361,7 +551,10 @@ public class BoardService {
         } else {
             return;
         }
-        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND type=?",
+        // Rows kept for a redo (AC-23) do not take a place: an undo followed by a redo would
+        // otherwise count the same object twice and keep the user out of the limit.
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND type=? AND recover_nonce IS NULL",
                 Integer.class, boardId, type);
         if (count != null && count >= limit) {
             throw ApiException.badRequest("单张画板最多支持 " + limit + " 个" + label + "，已达上限");

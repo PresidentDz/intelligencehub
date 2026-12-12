@@ -11,9 +11,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -87,20 +90,49 @@ public class BoardCollabService {
                 // insert names the object by the client id the insert carried, whatever
                 // position the insert had in the batch.
                 Map<String, Integer> rows = new HashMap<>();
+                // The row each insert of this batch created, by the client id it carried: an
+                // insert answers with its `clientNodeId`, and the ops after it name its row
+                // by that id (the ends of a line drawn in the same batch, PRD F-11).
+                Map<Integer, Integer> rowOfClient = new HashMap<>();
                 List<Map<String, Object>> result = new ArrayList<>(rawOps.size());
                 // The member links that wait for a group row whose insert has not been
                 // resolved yet (the client named the group by the client id it also sent
                 // as the row of the group's own insert): attached after the batch.
                 List<PendingGroup> pendingGroups = new ArrayList<>();
+                // The revives of this request (AC-23): the loop at the end of the batch confirms a
+                // row the request wrote itself, and restores the rows a lone revive brings back.
+                List<PendingRevive> pendingRevives = new ArrayList<>();
+                // The rows this request already wrote (an insert, or a write of another op): the
+                // insert of a row consumed no nonce; the writes of a revive restore the object of
+                // the row as the rest of the batch has it.
+                Set<Integer> written = new HashSet<>();
                 for (Object raw : rawOps) {
                     seq++;
-                    result.add(applyOp(boardId, raw, user, clientRows, rows, pendingGroups));
+                    Map<String, Object> answer = applyOp(boardId, raw, user, clientRows, rowOfClient, rows,
+                            pendingGroups, pendingRevives, written);
+                    // A later op of this batch may name this insert by the client id it carried
+                    // (the ends of a line and the moves of a copy sent after it). `rowOf` reads
+                    // that answer from `rowOfClient`, not from the name of its insert.
+                    if ("insert".equals(text(answer.get("type")))
+                            && answer.get("payload") instanceof Map<?, ?> out
+                            && out.get("clientNodeId") instanceof Number clientNodeId
+                            && answer.get("nodeId") instanceof Number rowId) {
+                        rowOfClient.put(clientNodeId.intValue(), rowId.intValue());
+                        written.add(rowId.intValue());
+                    } else if (answer.get("nodeId") instanceof Number rowId) {
+                        written.add(rowId.intValue());
+                    } else if (answer.get("payload") instanceof Map<?, ?> out
+                            && out.get("nodeId") instanceof Number rowId) {
+                        written.add(rowId.intValue());
+                    }
+                    result.add(answer);
                 }
                 for (PendingGroup pending : pendingGroups) {
-                    Integer row = rows.get(clientRows.get(pending.clientId()));
+                    Integer row = rowOfClient.get(pending.clientId());
                     if (row == null) throw ApiException.badRequest("分组对象不存在");
                     boards.reparent(boardId, row, pending.members());
                 }
+                advance(boardId, pendingRevives);
                 jdbc.update("UPDATE boards SET op_seq=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                         seq, user.id(), boardId);
                 return result;
@@ -172,12 +204,39 @@ public class BoardCollabService {
         });
     }
 
-    /** Applies one operation to the canvas objects and returns the applied form of it. */
-    @SuppressWarnings("unchecked")
     private record PendingGroup(int clientId, List<Integer> members) {}
 
+    /** A revive that restores a row an earlier undo kept (AC-23). */
+    private record PendingRevive(int nodeId, String nonce, Map<String, Object> node, boolean own) {}
+
+    /**
+     * The revives of one request, after its writes (as `apply` always ran them): a revive of a row
+     * whose object this request wrote is that object back; its nonce was consumed by the request's
+     * own write, so a revive that finds no nonce is not a conflict. A revive of another row that
+     * no longer holds its nonce is a conflict, as it was.
+     */
+    private void advance(int boardId, List<PendingRevive> revives) {
+        List<Map<String, Object>> nodes = new ArrayList<>();
+        for (PendingRevive revive : revives) {
+            if (revive.own()) {
+                // The row is the request's own write: the one op that follows the row (the
+                // transform of the redo), so it sits where the batch put it.
+                nodes.add(revive.node());
+                continue;
+            }
+            if (!boards.revive(boardId, revive.nodeId(), revive.node(), revive.nonce())) {
+                throw ApiException.badRequest("撤销的对象已被其他修改覆盖，无法重做");
+            }
+        }
+        boards.writeRevived(boardId, nodes);
+    }
+
+    /** Applies one operation to the canvas objects and returns the applied form of it. */
+    @SuppressWarnings("unchecked")
     private Map<String, Object> applyOp(int boardId, Object raw, User user, Map<Integer, String> clientRows,
-                                        Map<String, Integer> rows, List<PendingGroup> pendingGroups) {
+                                        Map<Integer, Integer> rowOfClient, Map<String, Integer> rows,
+                                        List<PendingGroup> pendingGroups, List<PendingRevive> pendingRevives,
+                                        Set<Integer> written) {
         if (!(raw instanceof Map<?, ?> map)) throw ApiException.badRequest("画板操作格式无效");
         Map<String, Object> op = (Map<String, Object>) map;
         String type = text(op.get("type"));
@@ -196,33 +255,86 @@ public class BoardCollabService {
                 if (!node.containsKey("zIndex") && payload.containsKey("index")) {
                     node.put("zIndex", payload.get("index"));
                 }
-                Map<String, Object> data = new LinkedHashMap<>();
-                Object rawData = node.get("data");
-                if (rawData instanceof Map<?, ?> dataMap) {
-                    for (Map.Entry<?, ?> entry : dataMap.entrySet()) {
-                        data.put(String.valueOf(entry.getKey()), resolveClientId(String.valueOf(entry.getKey()), entry.getValue(), clientRows, rows));
-                    }
-                    node.put("data", data);
-                }
-                int nodeId = boards.insertNode(boardId, node, user);
-                node.put("id", nodeId);
-                // The id stands for the object the insert carries (`opId`) until the group op
-                // of the same batch names its row.
+                // A line names its ends by their client ids, which are not rows of the table
+                // yet; `rowOf` answers the rows the earlier inserts of this batch created.
+                // The line ends are kept exactly as sent here and resolved after the insert
+                // registered its row: its own client id may be named by its own data, and a
+                // copy may name an end inserted later in the same batch (PRD F-22).
+                int nodeId = boards.insertNode(boardId, node, user, id -> rowOf(clientRows, rowOfClient, rows, id));
+                // The registration has to see the client id the request carried, or a line
+                // named by it would not resolve (PRD F-22).
                 if (clientNodeId != null && clientNodeId < 0) {
                     clientRows.put(clientNodeId, opId);
                 }
                 rows.put(opId, nodeId);
+                Object rawData = node.get("data");
+                if (rawData instanceof Map<?, ?> dataMap) {
+                    Map<String, Object> data = resolveData(dataMap, clientRows, rowOfClient, rows);
+                    if (!data.equals(rawData)) {
+                        node.put("data", data);
+                        if ("connector".equals(text(node.get("type"))) && (data.containsKey("fromNodeId") || data.containsKey("toNodeId"))) {
+                            boards.updateData(boardId, nodeId, data, id -> rowOf(clientRows, rowOfClient, rows, id));
+                        }
+                    }
+                }
+                node.put("id", nodeId);
                 applied.put("nodeId", nodeId);
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("node", node);
                 if (payload.containsKey("index")) out.put("index", payload.get("index"));
-                if (clientNodeId != null) out.put("clientNodeId", clientNodeId);
+                if (clientNodeId != null) {
+                    out.put("clientNodeId", clientNodeId);
+                    // Registered before the ops that follow this one read it (the batch loop does
+                    // the same for the answer it collects): an op after this insert may name it.
+                    rowOfClient.put(clientNodeId, nodeId);
+                }
                 applied.put("payload", out);
+                written.add(nodeId);
             }
             case "remove" -> {
-                List<Integer> nodeIds = integers(payload.get("nodeIds"));
+                // A remove names rows, or the client id of an insert of the same batch when
+                // the client queued the object and its delete together (AC-23). An id without
+                // such an insert is kept as it is, so it cannot delete another board's row.
+                List<Integer> nodeIds = new ArrayList<>();
+                for (Integer id : integers(payload.get("nodeIds"))) {
+                    Integer row = id < 0 ? rowOf(clientRows, rowOfClient, rows, id) : id;
+                    nodeIds.add(row == null ? id : row);
+                }
                 boards.remove(boardId, nodeIds);
                 applied.put("payload", Map.of("nodeIds", nodeIds));
+            }
+            case "undoRemove" -> {
+                // The undo of a new object (AC-23): the rows stay for a redo, out of every reader's
+                // sight until then, and the nonce of the answer names them for the redo.
+                List<Integer> nodeIds = new ArrayList<>();
+                for (Integer id : integers(payload.get("nodeIds"))) {
+                    Integer row = id < 0 ? rowOf(clientRows, rowOfClient, rows, id) : id;
+                    nodeIds.add(row == null ? id : row);
+                }
+                String nonce = UUID.randomUUID().toString().replace("-", "");
+                boards.undoRemove(boardId, nodeIds, nonce);
+                applied.put("payload", Map.of("nodeIds", nodeIds, "nonce", nonce));
+            }
+            case "tryRestore" -> {
+                // The redo of a new object (AC-23): the same row comes back when the undo still
+                // holds it. The row is written after the batch; the answer names it by `nodeId`.
+                Integer nodeId = integer(payload.get("nodeId"));
+                String nonce = text(payload.get("nonce"));
+                if (nodeId == null || nodeId <= 0 || nonce.isEmpty()) {
+                    throw ApiException.badRequest("重做缺少对象或恢复标识");
+                }
+                if (!(payload.get("node") instanceof Map<?, ?> nodeMap)) throw ApiException.badRequest("重做缺少对象");
+                // A second revive of the same row in this request (the store sends the revive it
+                // already had next to the redo's insert): one revive of the row, the row itself.
+                Integer row = rows.values().stream().filter(id -> id == nodeId).findFirst().orElse(null);
+                boolean own = (row != null && row.equals(nodeId)) || written.contains(nodeId);
+                if (pendingRevives.stream().noneMatch(pending -> pending.nodeId() == nodeId)) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> node = new LinkedHashMap<>((Map<String, Object>) nodeMap);
+                    applied.put("nodeId", nodeId);
+                    applied.put("payload", Map.of("nodeId", nodeId, "nonce", nonce, "node", node));
+                    pendingRevives.add(new PendingRevive(nodeId, nonce, node, own));
+                }
             }
             case "transform" -> {
                 int nodeId = nodeId(op);
@@ -248,11 +360,8 @@ public class BoardCollabService {
                 int nodeId = nodeId(op);
                 Object rawData = payload.get("data");
                 if (!(rawData instanceof Map<?, ?> dataMap)) throw ApiException.badRequest("画板操作缺少数据");
-                Map<String, Object> data = new LinkedHashMap<>();
-                for (Map.Entry<?, ?> entry : dataMap.entrySet()) {
-                    data.put(String.valueOf(entry.getKey()), resolveClientId(String.valueOf(entry.getKey()), entry.getValue(), clientRows, rows));
-                }
-                boards.updateData(boardId, nodeId, data);
+                Map<String, Object> data = resolveData(dataMap, clientRows, rowOfClient, rows);
+                boards.updateData(boardId, nodeId, data, id -> rowOf(clientRows, rowOfClient, rows, id));
                 applied.put("nodeId", nodeId);
                 applied.put("payload", Map.of("data", data));
             }
@@ -264,12 +373,19 @@ public class BoardCollabService {
                 applied.put("payload", Map.of("zIndex", zIndex == null ? 0 : zIndex));
             }
             case "group", "ungroup" -> {
-                Integer parentId = "group".equals(type) ? integer(payload.get("parentId")) : null;
-                List<Integer> members = integers(payload.get("memberIds"));
+                Integer parentId = integer(payload.get("parentId"));
+                // Members inserted earlier in this batch are named by their client id (a
+                // connection line copied into a group is a member as well): resolve them.
+                List<Integer> members = new ArrayList<>();
+                for (Integer id : integers(payload.get("memberIds"))) {
+                    Integer row = id < 0 ? rowOf(clientRows, rowOfClient, rows, id) : id;
+                    if (row == null) throw ApiException.badRequest("分组成员对象不存在");
+                    members.add(row);
+                }
                 Integer waiting = null;
                 boolean known = true;
                 if (parentId != null && parentId < 0) {
-                    Integer resolved = rows.get(clientRows.get(parentId));
+                    Integer resolved = rowOfClient.get(parentId);
                     if (resolved != null) {
                         parentId = resolved;
                     } else if ("group".equals(type) && !members.isEmpty()) {
@@ -285,40 +401,29 @@ public class BoardCollabService {
                         if ("group".equals(type)) throw ApiException.badRequest("分组对象不存在");
                         known = false;
                     }
+                } else if ("group".equals(type) && parentId != null
+                        && (!boards.exists(boardId, parentId) || !isGroup(boardId, parentId))) {
+                    // A positive parent that this board does not hold (or that is not a group)
+                    // cannot receive members: answer 400 now instead of letting the batch fail
+                    // later with a server error.
+                    throw ApiException.badRequest("分组对象不存在");
                 }
                 // A `group` whose parent is a row of this board is validated by `reparent`.
-                // A stale name of a group row that is gone is read as "insert it in front of
-                // this op" (an undone ungroup names the row of the group's own new insert).
                 if (!members.isEmpty() && (!"ungroup".equals(type) || known)) {
                     if (waiting != null) pendingGroups.add(new PendingGroup(waiting, members));
-                    else if ("group".equals(type) && parentId != null && parentId > 0 && !boards.exists(boardId, parentId)
-                            && rows.size() == 1) {
-                        // The row is gone and this batch inserted exactly one object: the group
-                        // is the one that insert brought back.
-                        pendingGroups.add(new PendingGroup(clientRows.keySet().iterator().next(), members));
-                    } else {
-                        boards.reparent(boardId, parentId, members);
-                    }
+                    else boards.reparent(boardId, parentId, members);
                 }
                 // An ungroup also removes the group row itself (PRD AC-16): a reload must not
-                // bring the group back as an object. The members are detached first, so the
-                // group has nothing left below it when it is removed.
-                // The group may name its own row (`groupId`, a row of this board or a client id
-                // of an insert of this batch); null for a group still on its way.
+                // bring the group back as an object. The members are detached first and only
+                // then is the group removed, so the group has nothing left below it (PRD §6.1).
                 List<Integer> removed = new ArrayList<>();
                 if ("ungroup".equals(type)) {
-                    // The client names the group by `groupId`; an older client names it by
-                    // `parentId` (the server id or the client id of the group row). Members are
-                    // inserted at the root, so the group row is the only negative id this op
-                    // carries.
-                    Integer groupRow = integer(payload.get("groupId"));
-                    if (groupRow == null) {
-                        Integer named = integer(payload.get("parentId"));
-                        if (named != null && (named < 0 || boards.exists(boardId, named))) groupRow = named;
-                    }
-                    if (groupRow != null && groupRow < 0) groupRow = rows.get(clientRows.get(groupRow));
+                    Integer groupRow = groupRow(payload, boardId, clientRows, rowOfClient, rows);
                     if (groupRow != null && groupRow > 0 && boards.exists(boardId, groupRow)) {
-                        boards.remove(boardId, List.of(groupRow));
+                        // Only the group row is deleted: the members were detached above, and
+                        // rows still below it (a member the client did not name) go to the root
+                        // instead of being removed with the group.
+                        boards.removeGroupRow(boardId, groupRow);
                         removed.add(groupRow);
                     }
                 }
@@ -334,12 +439,60 @@ public class BoardCollabService {
     }
 
     /**
+     * The row of the group an ungroup names. The client sends the row as {@code parentId} and
+     * also as {@code groupId} (a local id, not a row, unless it is a number). A negative id is
+     * a client id of the group insert of the same batch; a positive id that is not a group row
+     * of this board is refused instead of silently kept.
+     */
+    private Integer groupRow(Map<String, Object> payload, int boardId, Map<Integer, String> clientRows,
+                             Map<Integer, Integer> rowOfClient, Map<String, Integer> rows) {
+        Integer row = integer(payload.get("parentId"));
+        if (row != null && row < 0) row = rowOf(clientRows, rowOfClient, rows, row);
+        if (row == null) {
+            Integer named = integer(payload.get("groupId"));
+            if (named != null) {
+                row = named < 0 ? rowOf(clientRows, rowOfClient, rows, named) : named;
+            }
+        }
+        if (row != null && row > 0 && !isGroup(boardId, row)) {
+            throw ApiException.badRequest("分组对象不存在");
+        }
+        return row;
+    }
+
+    /** The row an insert of this batch created for a client id, or null when it has no insert. */
+    private static Integer rowOf(Map<Integer, String> clientRows, Map<Integer, Integer> rowOfClient,
+                                 Map<String, Integer> rows, int clientId) {
+        String opId = clientRows.get(clientId);
+        Integer row = opId == null ? null : rows.get(opId);
+        return row != null ? row : rowOfClient.get(clientId);
+    }
+
+    private boolean isGroup(int boardId, int nodeId) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND id=? AND type='group'",
+                Integer.class, boardId, nodeId);
+        return count != null && count > 0;
+    }
+
+    /** Resolves the ids of an object's data, keeping every other value exactly as it arrived. */
+    private static Map<String, Object> resolveData(Map<?, ?> dataMap, Map<Integer, String> clientRows,
+                                                   Map<Integer, Integer> rowOfClient, Map<String, Integer> rows) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : dataMap.entrySet()) {
+            data.put(String.valueOf(entry.getKey()),
+                    resolveClientId(String.valueOf(entry.getKey()), entry.getValue(), clientRows, rowOfClient, rows));
+        }
+        return data;
+    }
+
+    /**
      * An object id of this batch: a negative client id names the row the matching insert
      * created earlier in the batch. A positive id, null, and a client id without an insert
      * are left as they are, so the service validates them the usual way.
      */
     private static Object resolveClientId(String key, Object value, Map<Integer, String> clientRows,
-                                          Map<String, Integer> rows) {
+                                          Map<Integer, Integer> rowOfClient, Map<String, Integer> rows) {
         // The other data of an object is not made of ids at all (the points of a connection
         // line): only the end keys name rows, so every other value is stored as it arrives
         // (PRD F-11).
@@ -347,7 +500,7 @@ public class BoardCollabService {
         if (!(value instanceof Integer || value instanceof Long || value instanceof Short)) return value;
         int id = ((Number) value).intValue();
         if (id >= 0) return value;
-        Integer row = rows.get(clientRows.get(id));
+        Integer row = rowOf(clientRows, rowOfClient, rows, id);
         return row == null ? value : row;
     }
 

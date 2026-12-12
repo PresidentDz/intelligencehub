@@ -9,14 +9,16 @@
  * (F-10), layers (F-12), undo / redo (F-16) and the sticky colour palette (F-6). The
  * canvas only reports geometry and gestures.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch, watchPostEffect } from 'vue'
 import { useBoardStore } from '../stores/board'
 import BoardStage, { type LayerDirection } from './BoardStage.vue'
 import BoardStylePanel from './BoardStylePanel.vue'
 import BoardComment from './BoardComment.vue'
 import { BOARD_EMPTY_MESSAGE, BOARD_EXPORT_FALLBACK, exportBoardPdf, exportBoardPng, imageFileName, dataUrlToBlob, renderBoardPng } from './BoardExport'
 import { COPY_OFFSET, makeClipboard, pasteOps, planPaste, type BoardClipboard } from './BoardCopyPaste'
+import { withDrawnEnds } from './boardLineCreate'
 import { updateDataOp } from './boardOps'
+import { mapEntries, selectionAfterStep } from './boardInteraction'
 import { ApiError, errorMessage, uploadImage } from '../api'
 import { toast } from '../utils'
 import {
@@ -63,6 +65,10 @@ const doc = computed(() => bs.docs.get(props.boardId))
  */
 const nodes = computed(() => {
   const overrides = dragPreview.value
+  // The objects of the map, not only the document's revision: a reopened board reads its rows
+  // into the map again, and the canvas has to follow the objects it draws when they are set or
+  // deleted (AC-23).
+  void bs.nodesKeyVersion(props.boardId)
   const list = bs.nodesOf(props.boardId)
   if (!overrides) return list
   // A drag is drawn where the pointer is, even before the objects themselves are changed.
@@ -107,6 +113,8 @@ async function endDrag() {
 // follow the objects when they change. `canvasKey` remounts the canvas after a reload: the
 // Konva listeners of the old objects have to go.
 const canvasKey = ref(0)
+/** The step the last history answer recorded, for the command that waits for it. */
+let pendingAnswer: ((step: SettledStep | null) => void) | null = null
 /** The canvas this editor shows; its release position is the end of a drag. */
 const stageView = ref<{ lastDragEnd?: () => { x: number; y: number } | null; lastDragStart?: () => { start: { x: number; y: number }; items: { localId: string; patch: { x: number; y: number } }[] } | null } | null>(null)
 const selection = computed(() => bs.selection)
@@ -216,10 +224,12 @@ function onCreate(payload: { kind: BoardTool; x: number; y: number }) {
 /** A connection line drawn on the canvas; an end can already be attached to an object. */
 function onCreateConnector(payload: { from: Point; fromLocalId: string | null; to: Point; toLocalId: string | null }) {
   if (!props.editable) return
-  const node = createConnectorNode(payload.from, payload.to, nextZIndex())
-  bs.addNode(props.boardId, node)
-  if (payload.fromLocalId) bs.attachConnector(props.boardId, node.localId, 'from', payload.fromLocalId)
-  if (payload.toLocalId) bs.attachConnector(props.boardId, node.localId, 'to', payload.toLocalId)
+  // The ends the canvas drew go on the line's own insert (AC-29): `addNode` sends the line
+  // with no ends, and the two `attachConnector` calls that followed were steps of their own
+  // that only named the objects when they were already on the server.
+  const line = withDrawnEnds(createConnectorNode(payload.from, payload.to, nextZIndex()), payload, nodes.value)
+  bs.insertLine(props.boardId, line, { from: payload.fromLocalId, to: payload.toLocalId })
+  const node = bs.nodeById(props.boardId, line.localId) ?? line
   bs.selection = [node.localId]
 }
 
@@ -361,7 +371,10 @@ function copySelection() {
   // A copied snapshot does not carry the lock: a paste is a new object the user can edit.
   for (const item of snapshot.items) delete item.node.data.locked
   clipboard.value = snapshot
-  toast(`已复制 ${snapshot.items.length} 个对象`)
+  // A copied group is reported by the members and lines it brings (PRD AC-29: A, B and their
+  // line are the three objects of a copied group); the group frame itself is not an object.
+  const count = snapshot.items.filter((item) => item.node.type !== 'group').length
+  toast(`已复制 ${count} 个对象`)
   return true
 }
 
@@ -508,6 +521,8 @@ function groupSelection() {
   // changes right away, as the canvas already shows the group.
   const groupId = bs.groupNodes(props.boardId, selected)
   if (!groupId) return
+  // The selection of a group is the group itself: a member picked again selects its whole
+  // group (AC-16), and a copy of the selection brings the members and lines with it (AC-29).
   bs.selection = [groupId]
   // The group row reaches the server with the members in one batch. A save the user asked
   // for right after the shortcut has the row by then (the toolbar's group button does the
@@ -592,6 +607,15 @@ function syncHistoryButtons() {
 watch(() => [bs.undoCount, bs.redoCount] as const, syncHistoryButtons, { flush: 'post' })
 watch(historyBar, syncHistoryButtons)
 type LayerAction = { direction: LayerDirection; label: string; title: string; key: string }
+watch(() => bs.historyVersion, async (next) => {
+  void next
+  if (!pendingAnswer) return
+  await Promise.resolve()
+  if (!pendingAnswer) return
+  const resolve = pendingAnswer
+  pendingAnswer = null
+  resolve(lastStepIn('redo'))
+})
 const LAYER_ACTIONS: LayerAction[] = [
   { direction: 'up', label: '上移', title: '上移一层（Ctrl/⌘+]）', key: ']' },
   { direction: 'down', label: '下移', title: '下移一层（Ctrl/⌘+[）', key: '[' },
@@ -605,15 +629,24 @@ const LAYER_ACTIONS: LayerAction[] = [
 
 // The local ids of the selection are replaced with the server ids after a reload (see
 // `loadBoard`), so a selection made before a reload names objects that no longer exist.
-watch(() => nodes.value.map((node) => node.localId).join(','), () => {
-  const ids = new Set(nodes.value.map((node) => node.localId))
-  if (selection.value.some((localId) => !ids.has(localId))) {
-    bs.selection = []
-    // The canvas drops listeners that were attached before the objects were replaced, so
-    // that its listeners never act on an object that no longer exists.
-    canvasKey.value += 1
+watchPostEffect(() => {
+  const list = nodes.value
+  const keys = list.map((node) => node.localId).join(',')
+  const ids = new Set(keys ? keys.split(',') : [])
+  const drawn = bs.selectedNodes.map((node) => node.localId)
+  // A reload names the same object by the key of its row (`srv<row>`) where the selection
+  // (and the history's group keys) keep the client id (`g1-…`): the object is still drawn.
+  const byRow = (localId: string) => {
+    const row = /^srv(\d+)$/.exec(localId)?.[1]
+    return row ? list.find((node) => node.serverId === Number(row))?.localId : undefined
   }
+  const chosen = bs.selection
+    .map((localId) => (ids.has(localId) ? localId : byRow(localId) ?? localId))
+    .filter((localId, index) => ids.has(localId) || drawn[index] === localId)
+  if (chosen.length !== bs.selection.length) bs.selection = chosen
 })
+
+
 
 function setTool(next: BoardTool) {
   if (!props.editable) return
@@ -643,16 +676,138 @@ function isTypingTarget(target: EventTarget | null): boolean {
 
 async function undo() {
   if (!props.editable) return
-  closeText()
-  await bs.undo(props.boardId)
-  syncHistoryButtons()
+  await runHistoryCommand('undo')
 }
 
 async function redo() {
   if (!props.editable) return
+  await runHistoryCommand('redo')
+}
+
+/**
+ * One undo / redo of the editor. The store's `undo` / `redo` change the objects and the
+ * history, not the selection. The step the command settled is read when the answer records
+ * it (the history version of that answer, not the one the command wrote while its ops were
+ * still on the wire); an undone ungroup then selects the group it brought back, and an
+ * ungroup redo or a delete leaves no selection on an object that is gone (R-a, PRD §11.12.2,
+ * §11.17.6). A user command that takes no step keeps the selection as it was.
+ */
+async function runHistoryCommand(side: 'undo' | 'redo') {
   closeText()
-  await bs.redo(props.boardId)
+  const before = [...bs.selection]
+  const version = bs.historyVersion
+  // The step the command is about to take: the top of the list it takes from, before it moves.
+  const sourceStep = lastStepIn(side === 'undo' ? 'undo' : 'redo')
+  const source = sourceStep?.step?.id ?? null
+  const answered = new Promise<SettledStep | null>((resolve) => { pendingAnswer = resolve })
+  try {
+    if (side === 'undo') await bs.undo(props.boardId)
+    else await bs.redo(props.boardId)
+    if (bs.historyVersion !== version) {
+      await answered
+      // The step the command took (again the top of its own list), and the step that talks
+      // about the group it brought back: an undo lands its inverse on top of the undo list
+      // (the insert and `group` of an undone ungroup), a redo lands the ungroup it replays
+      // there. `taken` alone is enough for the function, this is its explicit inverse.
+      const taken = historyStepIn(side, source) ?? sourceStep ?? lastStepIn(side)
+      const landed = side === 'redo'
+        ? taken
+        : historyList('undo').find((item) => restoresGroupOf(item, taken)) ?? lastStepIn('undo')
+      settleSelectionAfterStep(taken, landed, before)
+    }
+  } finally {
+    pendingAnswer = null
+  }
   syncHistoryButtons()
+}
+
+/** The step a command settled: the one it took from its list, found on the list it now has. */
+function historyStepIn(side: 'undo' | 'redo', id: number | null): SettledStep | null {
+  const doc = bs.docs.get(props.boardId) as unknown as { history?: { undo?: unknown[]; redo?: unknown[] } } | undefined
+  if (!doc || id == null) return null
+  const history = (toRaw(doc) as unknown as { history?: { undo?: unknown[]; redo?: unknown[] } }).history
+  // An undo's step is pushed as plain data (`toRaw`) and a redo's is pushed as the proxy it
+  // replayed: both are read through the entries, not by a method taken from a proxy.
+  for (const [key, value] of mapEntries(history?.[side] ? new Map(history[side].map((step, index) => [`${index}`, step as SettledStep])) : new Map<string, SettledStep>())) {
+    void key
+    if (value.step?.id === id) return value
+  }
+  return null
+}
+
+/**
+ * Whether `step` is the undo of the ungroup `undone`: it inserts a group and links the
+ * members to it (`group` op), and both name the group the ungroup took off the canvas (the
+ * ungroup's own id, its `prior.group`, the key of its copy, or the row it removed). A step
+ * that inserts a plain object ungrouped the same way is not that group.
+ */
+function restoresGroupOf(step: SettledStep, undone: SettledStep | null): boolean {
+  const ungroups = (undone?.forward ?? []).filter((op) => op.type === 'ungroup')
+  if (!ungroups.length || !step.forward.some((op) => op.type === 'group')) return false
+  const keys = new Set<string>()
+  for (const op of ungroups) {
+    for (const key of [op.localId, op.prior?.group, (op.prior as { copy?: unknown } | undefined)?.copy]) {
+      if (typeof key === 'string' && key.length) keys.add(key)
+    }
+    const row = Number((op.prior?.rows as number[] | undefined)?.[0] ?? op.payload?.groupId)
+    if (Number.isFinite(row) && row > 0) keys.add(`srv${row}`)
+  }
+  const names = (op: SettledStep['forward'][number]) => [
+    op.localId,
+    op.prior?.group,
+    (op.prior as { copy?: unknown } | undefined)?.copy,
+    (op.prior as { rows?: number[] } | undefined)?.rows?.[0] != null ? `srv${(op.prior as { rows?: number[] }).rows![0]}` : undefined,
+    (op.payload?.node as { id?: unknown } | undefined)?.id,
+  ]
+  return step.forward.some((op) => names(op).some((key) => key != null && keys.has(String(key))))
+}
+
+
+type SettledStep = {
+  step?: { id?: number }
+  forward: readonly {
+    type: string
+    localId?: string
+    payload?: { node?: { id?: unknown }; groupId?: unknown; nodeIds?: string[] }
+    prior?: { group?: string; copy?: string; rows?: number[] }
+  }[]
+}
+
+/** A history list of the board as it is now (the list a proxy gave can be a copy). */
+function historyList(side: 'undo' | 'redo'): SettledStep[] {
+  const doc = bs.docs.get(props.boardId) as unknown as { history?: { undo?: unknown[]; redo?: unknown[] } } | undefined
+  if (!doc) return []
+  const raw = toRaw(doc) as unknown as { history?: { undo?: unknown[]; redo?: unknown[] } }
+  const list = (raw.history?.[side] ?? doc.history?.[side] ?? []) as SettledStep[]
+  return [...(Array.isArray(list) ? list : [])]
+}
+
+/** The last step of a history list of the board, read now (`toRaw` skips proxy copies). */
+function lastStepIn(side: 'undo' | 'redo'): SettledStep | null {
+  const doc = bs.docs.get(props.boardId) as unknown as { history?: { undo?: unknown[]; redo?: unknown[] } } | undefined
+  if (!doc) return null
+  const list = [...((toRaw(doc) as unknown as { history?: { undo?: unknown[]; redo?: unknown[] } }).history?.[side] ?? doc.history?.[side] ?? [])] as SettledStep[]
+  return list[list.length - 1] ?? null
+}
+
+
+
+/**
+ * R-a: an undone ungroup selects the group it brought back, so the frame with its eight
+ * handles is drawn at once (PRD §11.12.2, §11.17.6). An ungroup redo or a delete leaves no
+ * selection on an object that is gone. The store's `undo` / `redo` change the objects but
+ * not the selection (they may be called without an editor); the editor settles it here.
+ */
+function settleSelectionAfterStep(
+  step: { forward: readonly { type: string; localId?: string }[] } | null | undefined,
+  inverse: { forward: readonly { type: string; localId?: string }[] } | null | undefined,
+  before: string[],
+) {
+  if (!step) return
+  const doc = bs.docs.get(props.boardId)
+  if (!doc) return
+  const next = selectionAfterStep(step, { nodes: doc.nodes }, before, inverse ?? undefined)
+  if (next.join(',') !== bs.selection.join(',')) bs.selection = next
 }
 
 /** Every object of the board, locked ones included, for a copy (Ctrl+A). */
@@ -683,10 +838,12 @@ function onKeyDown(event: KeyboardEvent) {
     selectAllObjects()
     return
   }
-  // Esc closes the editor (PRD F-2, AC-3); a text being edited closes with Escape on its own.
+  // Esc is layered (PRD F-2, AC-3): a selection goes first and the editor stays; only the next
+  // Esc, with nothing selected, closes it. A text being edited closes with Escape on its own.
   if (event.key === 'Escape') {
     event.preventDefault()
-    close()
+    if (selection.value.length) setSelection([])
+    else close()
     return
   }
   const mod = event.metaKey || event.ctrlKey
