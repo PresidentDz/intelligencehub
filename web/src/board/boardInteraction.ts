@@ -351,6 +351,13 @@ export function resizeHandlePoints(
   // group's frame is the frame of its members; an object's is its own box.
   const frame = node.type === 'connector' || node.type === 'group' ? selection : boundsOf(node)
   const points = sidePoints(frame)
+  // A drawn line has two ends: the handles of a line are the two dots on its ends, not the
+  // eight squares of a box. Dragging them moves that end of the line.
+  if (node.subtype === 'line') {
+    const ends = points.filter((point) => point.handle === 'nw' || point.handle === 'se')
+    if (node.rotation) return ends.map((point) => ({ handle: point.handle, ...rotatePoint(point, centerOf(node), node.rotation) }))
+    return ends
+  }
   if (node.rotation) return points.map((point) => ({ handle: point.handle, ...rotatePoint(point, centerOf(node), node.rotation) }))
   return points
 }
