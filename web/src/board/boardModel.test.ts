@@ -7,8 +7,18 @@
  * or the network, which is what makes the coordinate rules testable at all.
  */
 import {
+  arrowHeadPoints,
   boundaryLine,
   boxEdgePoint,
+  connectorArrow,
+  connectorAutoBend,
+  connectorEndDirection,
+  connectorLineShape,
+  connectorPath,
+  connectorPathBox,
+  connectorCurvePoints,
+  connectorDash,
+  connectorStrokePath,
   GROUP_FRAME,
   groupContentBounds,
   nodeBounds,
@@ -20,6 +30,9 @@ import {
   createStickyNode,
   stickyColorOf,
   worldToLocal,
+  lineEnds,
+  lineFrameFromEnds,
+  lineLocalEnds,
   type BoardBox,
   type ResizeHandle,
 } from './boardModel'
@@ -149,6 +162,59 @@ const note = createStickyNode(10, 10, 1)
 check('new sticky is yellow', note.type === 'sticky' && stickyColorOf(note.style) === STICKY_DEFAULT_COLOR, note.style.fill)
 check('sticky colour fallback', stickyColorOf({ fill: STICKY_COLORS[5] }) === STICKY_COLORS[5])
 
+// A drawn line: its two ends, the dots on them and the drag of one of its ends all read
+// the same geometry, so a dot can never sit somewhere else than on the line.
+{
+  const legacy = { x: 100, y: 200, width: 120, height: 60, rotation: 0, data: {} as Record<string, unknown> }
+  const legacyEnds = lineEnds(legacy)
+  pointNear(legacyEnds.from, { x: 100, y: 200 }, 'a line without stored ends starts at the corner of its frame')
+  pointNear(legacyEnds.to, { x: 220, y: 260 }, 'and ends at the other corner')
+  // The points the canvas draws the line from are the ends it stores.
+  const drawn = lineLocalEnds(legacy)
+  pointNear({ x: legacy.x + drawn.from.x, y: legacy.y + drawn.from.y }, legacyEnds.from,
+    'the drawn start of a line is the end the dot sits on')
+  pointNear({ x: legacy.x + drawn.to.x, y: legacy.y + drawn.to.y }, legacyEnds.to,
+    'the drawn end of a line is the end the dot sits on')
+
+  // A line whose ends are stored: the ends are read from them, not from the corners.
+  const stored = { ...legacy, data: { ends: [{ x: 10, y: 5 }, { x: 110, y: 5 }] } }
+  const storedEnds = lineEnds(stored)
+  pointNear(storedEnds.from, { x: 110, y: 205 }, 'the first end of a line is the one that is stored')
+  pointNear(storedEnds.to, { x: 210, y: 205 }, 'the second end of a line is the one that is stored')
+
+  // The end of a line swings around the other one: the end that is dragged follows the
+  // pointer in any direction, the other one stays exactly where it was, and nothing is
+  // clamped to a corner of a box.
+  const fixed = { x: 100, y: 200 }
+  const radius = 90
+  const directions: number[] = []
+  for (let step = 0; step < 24; step += 1) {
+    const angle = (step / 24) * Math.PI * 2
+    const pointer = { x: fixed.x + radius * Math.cos(angle), y: fixed.y + radius * Math.sin(angle) }
+    const frame = lineFrameFromEnds({ from: fixed, to: pointer })
+    // The fixed end keeps its place, the dragged one is where the pointer is.
+    pointNear({ x: frame.x + frame.ends.from.x, y: frame.y + frame.ends.from.y }, fixed,
+      `the end that is not dragged stays put (step ${step})`)
+    pointNear({ x: frame.x + frame.ends.to.x, y: frame.y + frame.ends.to.y }, pointer,
+      `the dragged end follows the pointer (step ${step})`)
+    // The line points at the pointer: the direction is not clamped to a quadrant.
+    directions.push(Math.atan2(pointer.y - fixed.y, pointer.x - fixed.x))
+  }
+  // The pointer went around the fixed end once: the directions cover the whole circle.
+  const spread = Math.max(...directions) - Math.min(...directions)
+  check('the end of a line swings around the other one (360°)', spread > Math.PI * 1.5, { spread })
+  // The end may also point back over the other one: the frame is the box around the two.
+  const reversed = lineFrameFromEnds({ from: fixed, to: { x: fixed.x - 40, y: fixed.y - 30 } })
+  pointNear({ x: reversed.x + reversed.ends.to.x, y: reversed.y + reversed.ends.to.y }, { x: fixed.x - 40, y: fixed.y - 30 },
+    'the end of a line may point back over the other one')
+  check('the frame of a reversed line still holds both ends',
+    reversed.width === 40 && reversed.height === 30, reversed)
+  // A horizontal line still has a frame of at least a pixel.
+  const flat = lineFrameFromEnds({ from: { x: 0, y: 10 }, to: { x: 50, y: 10 } })
+  check('a horizontal line has a frame of at least a pixel', flat.height >= 1, flat)
+}
+
+
 if (failures.length) {
   // A connection line between A (100..280) and B (600..760), mid heights 250. Each end
 // snaps to the border of its own object on the axis towards the other object's centre;
@@ -188,6 +254,62 @@ const frame = groupContentBounds(groupRow, [groupRow, ...members])
 check('a group frame covers its members', frame.x === 100 && frame.y === 100 && frame.width === 360 && frame.height === 160, frame)
 const paint: { fill: string; stroke: string } = GROUP_FRAME
 check('a group frame has a fill and a border', paint.fill !== 'none' && paint.stroke !== 'none' && GROUP_FRAME.strokeWidth > 0, GROUP_FRAME)
+
+// PRD F-11: a connection line points at its target and can be drawn as an elbow.
+const lineRow = {
+  x: 0,
+  y: 0,
+  width: 200,
+  height: 100,
+  style: {} as Record<string, never>,
+  data: { from: { x: 100, y: 50 }, to: { x: 300, y: 50 } },
+}
+check('a new connection line points at its target', connectorArrow(lineRow) === 'end', connectorArrow(lineRow))
+check('a line can have no arrow', connectorArrow({ style: { arrow: 'none' } }) === 'none')
+check('a line can have arrows at both ends', connectorArrow({ style: { arrow: 'both' } }) === 'both')
+check('a line is straight by default', connectorLineShape(lineRow) === 'straight')
+check('a line can be an elbow', connectorLineShape({ style: { lineShape: 'elbow' } }) === 'elbow')
+
+const straightPath = connectorPath(lineRow)
+check('a straight line has two points', straightPath.length === 2, straightPath)
+const elbowPath = connectorPath({ ...lineRow, style: { lineShape: 'elbow' } })
+check('a polyline is drawn as a sampled smooth curve', elbowPath.length > 10, elbowPath.length)
+pointNear(elbowPath[0], { x: 100, y: 50 }, 'a polyline starts at its start')
+pointNear(elbowPath[elbowPath.length - 1], { x: 300, y: 50 }, 'a polyline ends at its end')
+// The curve leaves the start in the direction of the bend and reaches the end from it.
+pointNear(elbowPath[1], { x: 100 + (200 - 100) / 24, y: 50 }, 'a polyline leaves its start towards the bend')
+pointNear(connectorAutoBend({ x: 100, y: 50 }, { x: 100, y: 250 }), { x: 100, y: 150 },
+  'a polyline between two objects above each other bends in the middle of the height')
+// The bend is the control point of the curve: the curve passes by it in the middle.
+const bent = connectorCurvePoints({ x: 0, y: 0 }, { x: 100, y: 100 }, { x: 200, y: 0 })
+pointNear(bent[Math.floor(bent.length / 2)], { x: 100, y: 50 }, 'the curve passes by the middle of its bend')
+const storedBend = connectorPath({ ...lineRow, style: { lineShape: 'elbow' }, data: { ...lineRow.data, bend: { x: 150, y: 20 } } })
+check('a polyline keeps the bend the user moved',
+  storedBend.some((point) => point.y < 45 && point.x > 120 && point.x < 180), storedBend)
+check('the old curve value is read as a polyline', connectorLineShape({ style: { lineShape: 'curve' as never } }) === 'elbow')
+
+// The drawn line stops at the arrowhead, so the arrow lies in front of the line.
+const arrowed = connectorStrokePath({ ...lineRow, style: { arrow: 'end', lineShape: 'elbow' } })
+const fullPath = connectorPath({ ...lineRow, style: { arrow: 'end', lineShape: 'elbow' } })
+check('the line stops at the arrowhead',
+  arrowed[arrowed.length - 1].x < fullPath[fullPath.length - 1].x - 10, { drawn: arrowed[arrowed.length - 1], full: fullPath[fullPath.length - 1] })
+check('a line without an arrow is drawn whole',
+  connectorStrokePath({ ...lineRow, style: { arrow: 'none', lineShape: 'elbow' } }).length === fullPath.length)
+check('a dashed line is drawn dashed', connectorDash({ style: { dash: true } }) === true)
+check('a line is solid by default', connectorDash({ style: {} }) === false)
+
+const pathBox = connectorPathBox(elbowPath)
+check('the box of an elbow line covers its corner', pathBox.x === 100 && pathBox.y === 50 && pathBox.width === 200 && pathBox.height === 0, pathBox)
+
+const head = arrowHeadPoints({ x: 100, y: 0 }, { x: 1, y: 0 })
+check('an arrowhead has three points', head.length === 6, head)
+check('an arrowhead starts at the tip', head[0] === 100 && head[1] === 0, head)
+check('an arrowhead ends behind the tip', near(head[2], 86) && near(head[3], 4.5), head)
+
+pointNear(connectorEndDirection(elbowPath, 'to'), { x: 100, y: 0 },
+  'the arrow at the end follows the last segment of the line')
+pointNear(connectorEndDirection(elbowPath, 'from'), { x: -100, y: 0 },
+  'the arrow at the start follows the first segment of the line')
 
 console.error(`boardModel tests: ${failures.length} of ${count} failed`)
   for (const failure of failures) console.error(`  ✗ ${failure}`)

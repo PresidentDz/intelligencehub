@@ -245,8 +245,8 @@ function beginGesture() {
 
 function onTransform(payload: {
   localId: string
-  patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }>
-  items?: { localId: string; patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }> }[]
+  patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }> & { data?: Record<string, unknown> }
+  items?: { localId: string; patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }> & { data?: Record<string, unknown> } }[]
   skipIds?: string[]
 }) {
   if (!props.editable) return
@@ -316,12 +316,28 @@ function removeSelection() {
 const selectedObjects = computed(() => nodes.value.filter((node) => selection.value.includes(node.localId)))
 
 /** A style key applied to every selected object that has it (PRD F-21, AC-28). */
+/**
+ * The style keys every kind of object accepts. The panel shows all of them; a key that
+ * does not apply to the object at hand is not written to it.
+ */
+const STYLE_KEYS: Record<string, string[]> = {
+  shape: ['fill', 'stroke', 'strokeWidth', 'opacity', 'color', 'fontSize', 'textAlign', 'bold'],
+  sticky: ['fill', 'stroke', 'strokeWidth', 'opacity', 'color', 'fontSize', 'textAlign', 'bold'],
+  text: ['opacity', 'color', 'fontSize', 'textAlign', 'bold'],
+  connector: ['stroke', 'strokeWidth', 'opacity', 'arrow', 'lineShape', 'dash'],
+  group: ['opacity'],
+}
+
 function applyStyle(style: Record<string, unknown>) {
   if (!props.editable) return
   focusCanvas()
   for (const node of selectedObjects.value) {
     if (node.data?.locked) continue
-    bs.setNodeStyle(props.boardId, node.localId, style)
+    // The arrow and the shape of a line are its own settings: a shape has no arrow.
+    const allowed = STYLE_KEYS[node.type] ?? []
+    const own = Object.fromEntries(Object.entries(style).filter(([key]) => allowed.includes(key)))
+    if (!Object.keys(own).length) continue
+    bs.setNodeStyle(props.boardId, node.localId, own)
   }
 }
 
@@ -968,6 +984,12 @@ onMounted(() => {
         tool: tool.value,
         selection: [...store.selection],
         selectionNodes: picked.map((node) => ({ localId: node.localId, x: node.x, y: node.y, width: node.width, height: node.height, type: node.type, parentId: node.parentId })),
+        // The drawn lines with their ends: the ends are the geometry the canvas draws the
+        // line and its two dots from.
+        lines: nodes.filter((node) => node.subtype === 'line').map((node) => ({
+          localId: node.localId, x: node.x, y: node.y, width: node.width, height: node.height,
+          rotation: node.rotation, ends: node.data?.ends ?? null,
+        })),
         canvas: canvas ? { x: canvas.x, y: canvas.y, width: canvas.width, height: canvas.height } : null,
         rotateHandle: rotate ? { x: rotate.x(), y: rotate.y() } : null,
         handleCount: handles.length,

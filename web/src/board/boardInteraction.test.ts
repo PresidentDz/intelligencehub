@@ -7,7 +7,7 @@
  * to select the object again.
  */
 import assert from 'node:assert/strict'
-import { createBoardInteraction, handleRectAt, nearestHandleAt, pressHitsNode, pressTargetAt, resizeHandlePoints, selectionAfterStep } from './boardInteraction'
+import { createBoardInteraction, handleRectAt, lineEndPick, nearestHandleAt, pressHitsNode, pressTargetAt, resizeHandlePoints, selectionAfterStep } from './boardInteraction'
 import { createShapeNode, newLocalId, type BoardNode } from './boardModel'
 import { setPointerScreen } from './boardViewport'
 
@@ -791,3 +791,41 @@ console.log('boardInteraction: press handling ok')
   h.interaction.endInteraction()
   h.interaction.setSpace(false)
 }
+
+// A drawn line: its ends are dragged with the pointer, the other end stays where it is, and
+// a second press on the end that is picked releases the selection.
+{
+  const line = node({ localId: 'line1', subtype: 'line', x: 100, y: 200, width: 120, height: 60 })
+  const h = harness([line])
+  h.interaction.setSelection([line.localId])
+  // The canvas finds the end of the line under the press and hands the press to it.
+  h.interaction.beginPress({ x: 220, y: 260 })
+  h.setPointer({ x: 220, y: 260 })
+  h.interaction.onHandleMouseDown('se', line.localId, { evt: { preventDefault() {} }, cancelBubble: false })
+  // The end is dragged over the other one: the line may point in any direction.
+  h.move({ x: 220, y: 140 })
+  const patch = h.transforms.at(-1)?.patch
+  assert.ok(patch, 'the drag of an end writes a patch')
+  assert.equal(patch.x, 100, 'the frame of the line follows its ends')
+  assert.equal(patch.y, 140, 'the frame of the line follows its ends')
+  assert.equal(patch.width, 120, 'the frame of the line is the box around its ends')
+  assert.equal(patch.height, 60, 'the frame of the line is the box around its ends')
+  assert.deepEqual(patch.data?.ends, [{ x: 0, y: 60 }, { x: 120, y: 0 }],
+    'the ends of the line are written with its frame: the fixed one stayed, the dragged one moved')
+  h.release({ x: 220, y: 140 })
+  assert.deepEqual(h.selection(), [line.localId], 'the drag of an end keeps the line selected')
+
+  // A second press on the end that is picked releases the selection.
+  h.interaction.beginPress({ x: 220, y: 140 })
+  h.setPointer({ x: 220, y: 140 })
+  h.interaction.onHandleMouseDown('se', line.localId, { evt: { preventDefault() {} }, cancelBubble: false })
+  h.release({ x: 220, y: 140 })
+  assert.deepEqual(h.selection(), [], 'a second press on the picked end releases the selection')
+  assert.equal(h.interaction.activeLineEnd.value, null, 'and the pick of the end is gone')
+}
+
+// The pick of an end of a line is a toggle: the same end picked twice releases it.
+assert.deepEqual(lineEndPick(null, 'a', 0), { next: { localId: 'a', index: 0 }, toggleOff: false })
+assert.deepEqual(lineEndPick({ localId: 'a', index: 0 }, 'a', 0), { next: null, toggleOff: true })
+assert.deepEqual(lineEndPick({ localId: 'a', index: 0 }, 'a', 1), { next: { localId: 'a', index: 1 }, toggleOff: false })
+assert.deepEqual(lineEndPick({ localId: 'a', index: 0 }, 'b', 0), { next: { localId: 'b', index: 0 }, toggleOff: false })
