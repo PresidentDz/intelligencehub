@@ -1,7 +1,9 @@
 import { mergeAttributes, Node } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import Image from '@tiptap/extension-image'
-import { TaskItem, TaskList } from '@tiptap/extension-list'
+import { TaskList } from '@tiptap/extension-list'
+import { TaskItem } from './taskItem'
+import { TaskListBehavior } from './taskList'
 import {
   TableKit,
   Table as BaseTable,
@@ -110,6 +112,12 @@ const Table = BaseTable.extend({
   addAttributes() {
     return {
       ...this.parent?.(),
+      serial: {
+        default: false,
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-serial') === 'true',
+        renderHTML: (attributes: Record<string, any>) =>
+          attributes.serial ? { 'data-serial': 'true' } : {},
+      },
       stickyHeader: {
         default: 'none',
         parseHTML: (element: HTMLElement) => {
@@ -173,7 +181,16 @@ export const schemaExtensions = [
   BoardNode,
   Image.configure({ inline: true, resize: { enabled: true, alwaysPreserveAspectRatio: true } }),
   TaskList,
-  TaskItem.configure({ nested: true }),
+  TaskItem.configure({
+    nested: true,
+    a11y: {
+      checkboxLabel: (node, checked) => {
+        const text = node.firstChild?.textContent.trim() || '空任务'
+        return `${checked ? '取消完成' : '完成任务'}：${text}`
+      },
+    },
+  }),
+  TaskListBehavior,
   TableKit.configure({
     table: false,
     tableCell: false,

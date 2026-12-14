@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, nextTick, watch } from 'vue'
 import { api, errorMessage } from '../api'
-import { sameTextAnchor } from '../commentAnchors'
+import { commentThreadCount, sameTextAnchor } from '../commentAnchors'
 import { commentDraftKey, listCommentDrafts } from '../commentDrafts'
 import { COMMENT_LIKE_EMOJI } from '../commentLikeEmoji'
 import { useAuth } from '../stores/auth'
@@ -93,11 +93,8 @@ const showMentionMenu = computed(() => mentionStart.value >= 0 && mentionUsers.v
 const visibleComments = computed(() => comments.value.filter((comment) => props.mode === 'anchor'
   ? comment.anchorStart != null && comment.anchorEnd != null && !!comment.quote
   : comment.anchorStart == null && comment.anchorEnd == null && !comment.quote))
-function threadCount(comment: Comment): number {
-  return 1 + (comment.replies ?? []).reduce((total, reply) => total + threadCount(reply), 0)
-}
-const visibleCommentCount = computed(() => visibleComments.value.reduce((total, comment) => total + threadCount(comment), 0))
-const totalCommentCount = computed(() => comments.value.reduce((total, comment) => total + threadCount(comment), 0))
+const visibleCommentCount = computed(() => visibleComments.value.reduce((total, comment) => total + commentThreadCount(comment), 0))
+const totalCommentCount = computed(() => comments.value.reduce((total, comment) => total + commentThreadCount(comment), 0))
 const replyingTo = computed(() => replyingToId.value == null ? null : findComment(comments.value, replyingToId.value))
 const ANCHORED_GAP = 16
 const SAME_LINE_TOLERANCE = 4

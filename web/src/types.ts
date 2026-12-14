@@ -105,7 +105,7 @@ export interface PageReader {
 
 export interface NotificationItem {
   id: number
-  /** 'mention' for an article-body mention, 'comment' for a comment/reply mention. */
+  /** 'mention' for an article-body mention, 'comment' for a comment/reply, 'task' for a checklist reminder. */
   type: 'mention' | 'comment' | string
   occurrence: number
   commentId?: number | null
