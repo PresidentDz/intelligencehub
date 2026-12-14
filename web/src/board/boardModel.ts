@@ -854,6 +854,99 @@ export function nodeFontSize(node: BoardNode): number {
   return Number.isFinite(size) && size > 0 ? size : 14
 }
 
+/**
+ * The ends of a drawn line (a shape of the subtype `line`).
+ *
+ * A line is not a box: its two ends may point in any direction, and one end may even
+ * point "back" over the other one. The ends are therefore stored on their own
+ * (`data.ends`, in the line's own frame: offsets from its origin) and the box of the
+ * line is only the frame around them. The canvas draws the line, the two dots on its
+ * ends and the drag of one of its ends from this one geometry, so a dot can never
+ * drift away from the line it belongs to.
+ */
+export interface LineEnds {
+  /** The first end of the line, in the line's own frame. */
+  from: Point
+  /** The second end of the line, in the line's own frame. */
+  to: Point
+}
+
+/** The smallest frame a line can have: a horizontal line still needs a pixel of height. */
+export const LINE_MIN_SIZE = 1
+
+/** Whether a canvas object is a drawn line (and not a connection line). */
+export function isLineShape(node: Pick<BoardNode, 'type' | 'subtype'>): boolean {
+  return node.type === 'shape' && node.subtype === 'line'
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+/**
+ * The ends of a drawn line in the line's own frame (offsets from its origin).
+ *
+ * A line that was made before the ends were stored on their own has its ends on the
+ * corners of its box: the line was the diagonal of its frame.
+ */
+export function lineLocalEnds(node: Pick<BoardNode, 'width' | 'height' | 'data'>): LineEnds {
+  const stored = (node.data ?? {}).ends
+  if (Array.isArray(stored) && stored.length === 2) {
+    const first = stored[0] as Partial<Point> | undefined
+    const second = stored[1] as Partial<Point> | undefined
+    if (first && second) {
+      return {
+        from: { x: numberOr(first.x, 0), y: numberOr(first.y, 0) },
+        to: { x: numberOr(second.x, node.width), y: numberOr(second.y, node.height) },
+      }
+    }
+  }
+  return { from: { x: 0, y: 0 }, to: { x: node.width, y: node.height } }
+}
+
+/**
+ * The ends of a drawn line in world coordinates (the rotation of the line applied).
+ * These are the points the line is drawn between and the points its two dots sit on.
+ */
+export function lineEnds(node: BoardBox & { rotation?: number; data?: Record<string, unknown> }): LineEnds {
+  const local = lineLocalEnds(node as Pick<BoardNode, 'width' | 'height' | 'data'>)
+  const rotation = node.rotation ?? 0
+  const center = { x: node.x + node.width / 2, y: node.y + node.height / 2 }
+  const toWorld = (point: Point): Point => {
+    const at = { x: node.x + point.x, y: node.y + point.y }
+    return rotation ? rotatePoint(at, center, rotation) : at
+  }
+  return { from: toWorld(local.from), to: toWorld(local.to) }
+}
+
+/**
+ * The frame of a line and the ends in that frame, for two ends given in world
+ * coordinates. The frame is the box around the two ends; it is never smaller than a
+ * pixel, so a horizontal line still has a frame to be selected with.
+ */
+export function lineFrameFromEnds(ends: { from: Point; to: Point }): {
+  x: number
+  y: number
+  width: number
+  height: number
+  ends: LineEnds
+} {
+  const x = Math.min(ends.from.x, ends.to.x)
+  const y = Math.min(ends.from.y, ends.to.y)
+  const width = Math.max(LINE_MIN_SIZE, Math.abs(ends.to.x - ends.from.x))
+  const height = Math.max(LINE_MIN_SIZE, Math.abs(ends.to.y - ends.from.y))
+  return {
+    x,
+    y,
+    width,
+    height,
+    ends: {
+      from: { x: ends.from.x - x, y: ends.from.y - y },
+      to: { x: ends.to.x - x, y: ends.to.y - y },
+    },
+  }
+}
+
 /** The colour a node renders its text with. */
 export function nodeTextColor(node: BoardNode): string {
   return node.style.color || '#1f2329'

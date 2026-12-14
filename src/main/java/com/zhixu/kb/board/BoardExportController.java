@@ -131,6 +131,30 @@ public class BoardExportController {
             drawConnector(g, node, byId, stroke == null ? Color.GRAY : stroke);
             return;
         }
+        if ("line".equals(subtype)) {
+            // A drawn line is drawn between the two ends it stores: the same ends the canvas
+            // draws it from, so the export looks like the board.
+            double[][] ends = lineEnds(node, x, y, w, h);
+            // The frame of a line turns around its centre, like every other object.
+            double rotation = num(node.get("rotation"));
+            if (rotation != 0) {
+                double cx = x + w / 2;
+                double cy = y + h / 2;
+                double rad = Math.toRadians(rotation);
+                for (double[] end : ends) {
+                    double dx = end[0] - cx;
+                    double dy = end[1] - cy;
+                    end[0] = cx + dx * Math.cos(rad) - dy * Math.sin(rad);
+                    end[1] = cy + dx * Math.sin(rad) + dy * Math.cos(rad);
+                }
+            }
+            if (stroke != null) {
+                g.setColor(stroke);
+                g.setStroke(new BasicStroke((float) Math.max(1, strokeWidth), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g.draw(new Line2D.Double(ends[0][0], ends[0][1], ends[1][0], ends[1][1]));
+            }
+            return;
+        }
         java.awt.Shape shape = switch (subtype) {
             case "ellipse", "circle" -> new Ellipse2D.Double(x, y, w, h);
             case "diamond" -> polygon(new double[]{x + w / 2, x + w, x + w / 2, x},
@@ -367,5 +391,29 @@ public class BoardExportController {
 
     private static double num(Object raw) {
         return raw instanceof Number n ? n.doubleValue() : 0;
+    }
+
+    /**
+     * The two ends of a drawn line: the ones it stores (offsets from its own origin), or
+     * the corners of its frame for a line that was made before the ends were stored.
+     */
+    private static double[][] lineEnds(Map<String, Object> node, double x, double y, double w, double h) {
+        Object data = node.get("data");
+        if (data instanceof Map<?, ?> map && map.get("ends") instanceof List<?> list && list.size() == 2) {
+            double[][] ends = new double[2][2];
+            for (int index = 0; index < 2; index++) {
+                Object end = list.get(index);
+                if (!(end instanceof Map<?, ?> point)) return corners(x, y, w, h);
+                ends[index][0] = x + num(point.get("x"));
+                ends[index][1] = y + num(point.get("y"));
+            }
+            return ends;
+        }
+        return corners(x, y, w, h);
+    }
+
+    /** The corners of the frame of a line: the line was the diagonal of its frame. */
+    private static double[][] corners(double x, double y, double w, double h) {
+        return new double[][]{{x, y}, {x + w, y + h}};
     }
 }

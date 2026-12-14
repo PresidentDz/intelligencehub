@@ -21,7 +21,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { Component } from 'vue'
 import { loadEngine } from './boardEngine'
-import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, type GeometryPatch } from './boardInteraction'
+import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, setPressPoint, type GeometryPatch } from './boardInteraction'
 import { pointerDown, pointerScreen, setPointerClient, setPointerDown, setPointerScreen } from './boardViewport'
 import BoardTextOverlay from './BoardTextOverlay.vue'
 import {
@@ -35,6 +35,7 @@ import {
   connectorPath,
   connectorPathBox,
   connectorStrokePath,
+  lineLocalEnds,
   nodeBounds,
   nodeCenter,
   nodeFontSize,
@@ -531,11 +532,17 @@ const rotateHandlePosition = computed(() => {
 /** The dot on the end of a drawn line; dragging it moves that end. */
 function lineEndHandleConfig(point: { handle: ResizeHandle; x: number; y: number }) {
   const size = HANDLE_SIZE / props.scale
+  // The dot of the end that was picked last is filled: the pick is visible, and a second
+  // press on it releases the selection.
+  const picked = interaction.activeLineEnd.value
+  const node = resizableNode()
+  const isPicked = !!picked && !!node && picked.localId === node.localId
+    && picked.index === (point.handle === 'se' ? 1 : 0)
   return {
     x: point.x,
     y: point.y,
     radius: size / 2,
-    fill: '#ffffff',
+    fill: isPicked ? '#3370ff' : '#ffffff',
     stroke: '#3370ff',
     strokeWidth: handleStroke.value,
     name: `handle-${point.handle}`,
@@ -634,6 +641,10 @@ function onHandlePress(event: MouseEvent): boolean {
   const scale = (stageNode()?.scaleX?.() as number | undefined) ?? props.scale
   const world = worldFromNative(event)
   if (!world) return false
+  // The press of a handle is recorded, so every handler of it reads the point of this
+  // press and not the point of an earlier one: the end of a line is grabbed where the
+  // pointer is, not where the last press of the canvas was.
+  setPressPoint(world)
   // A press the object under its corner already took (Konva's handler runs first) is a press
   // on the object itself, and the same press's canvas copy is the one that recognizes the
   // handle. It is read as a handle here from the press the object recorded: the pointer has
@@ -867,7 +878,6 @@ function onStageMouseMoveNative(event: MouseEvent) {
     if (event.type === 'mousemove' && lastPointerStep === `${event.clientX},${event.clientY}`) return
     if (event.type === 'pointermove') lastPointerStep = `${event.clientX},${event.clientY}`
     const screen = worldFromNative(event)
-    console.log('DRIVE', event.type, event.clientX, event.clientY, JSON.stringify(screen), pagePointOf(event).x, interaction.interaction.value.kind)
     if (!screen) return
     // The world is read from the event's page point (above), not from the shared screen that
     // the preview and Konva's copies keep rewriting. The stage's own pointer screen is left
@@ -951,9 +961,10 @@ function onNativePressClassify(event: PointerEvent) {
   pressStartedAt = { ...world }
   if (props.tool === 'select' && onHandlePress(event)) {
     interaction.takeHandlePress()
-    // The object's own copy of this press (it ran first) may be held open by its own pointer
-    // state: the resize owns this press, and its release ends the resize (D1).
-    if (pressedByNative()) setPressedByNative(false)
+    // The handle press is a press of this canvas: the release of the pointer ends the
+    // resize it started. Without it the resize stayed open until the next move of the
+    // pointer, and a click on a handle (a click on the end of a line) was never finished.
+    setPressedByNative(true)
     setPointerDown(true)
     interaction.claimCanvas()
     return
@@ -1280,8 +1291,11 @@ function ellipseConfig(n: BoardNode) {
 }
 
 function lineConfig(n: BoardNode) {
+  // The line is drawn between the two ends it stores: the same ends its dots sit on, so
+  // a dot can never sit somewhere else than on the line it belongs to.
+  const ends = lineLocalEnds(n)
   return {
-    points: [0, 0, n.width, n.height],
+    points: [ends.from.x, ends.from.y, ends.to.x, ends.to.y],
     stroke: strokeOf(n),
     strokeWidth: strokeWidthOf(n),
     lineCap: 'round',

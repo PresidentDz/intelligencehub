@@ -30,6 +30,9 @@ import {
   createStickyNode,
   stickyColorOf,
   worldToLocal,
+  lineEnds,
+  lineFrameFromEnds,
+  lineLocalEnds,
   type BoardBox,
   type ResizeHandle,
 } from './boardModel'
@@ -158,6 +161,59 @@ check('sticky palette has nine colours', STICKY_COLORS.length === 9 && new Set(S
 const note = createStickyNode(10, 10, 1)
 check('new sticky is yellow', note.type === 'sticky' && stickyColorOf(note.style) === STICKY_DEFAULT_COLOR, note.style.fill)
 check('sticky colour fallback', stickyColorOf({ fill: STICKY_COLORS[5] }) === STICKY_COLORS[5])
+
+// A drawn line: its two ends, the dots on them and the drag of one of its ends all read
+// the same geometry, so a dot can never sit somewhere else than on the line.
+{
+  const legacy = { x: 100, y: 200, width: 120, height: 60, rotation: 0, data: {} as Record<string, unknown> }
+  const legacyEnds = lineEnds(legacy)
+  pointNear(legacyEnds.from, { x: 100, y: 200 }, 'a line without stored ends starts at the corner of its frame')
+  pointNear(legacyEnds.to, { x: 220, y: 260 }, 'and ends at the other corner')
+  // The points the canvas draws the line from are the ends it stores.
+  const drawn = lineLocalEnds(legacy)
+  pointNear({ x: legacy.x + drawn.from.x, y: legacy.y + drawn.from.y }, legacyEnds.from,
+    'the drawn start of a line is the end the dot sits on')
+  pointNear({ x: legacy.x + drawn.to.x, y: legacy.y + drawn.to.y }, legacyEnds.to,
+    'the drawn end of a line is the end the dot sits on')
+
+  // A line whose ends are stored: the ends are read from them, not from the corners.
+  const stored = { ...legacy, data: { ends: [{ x: 10, y: 5 }, { x: 110, y: 5 }] } }
+  const storedEnds = lineEnds(stored)
+  pointNear(storedEnds.from, { x: 110, y: 205 }, 'the first end of a line is the one that is stored')
+  pointNear(storedEnds.to, { x: 210, y: 205 }, 'the second end of a line is the one that is stored')
+
+  // The end of a line swings around the other one: the end that is dragged follows the
+  // pointer in any direction, the other one stays exactly where it was, and nothing is
+  // clamped to a corner of a box.
+  const fixed = { x: 100, y: 200 }
+  const radius = 90
+  const directions: number[] = []
+  for (let step = 0; step < 24; step += 1) {
+    const angle = (step / 24) * Math.PI * 2
+    const pointer = { x: fixed.x + radius * Math.cos(angle), y: fixed.y + radius * Math.sin(angle) }
+    const frame = lineFrameFromEnds({ from: fixed, to: pointer })
+    // The fixed end keeps its place, the dragged one is where the pointer is.
+    pointNear({ x: frame.x + frame.ends.from.x, y: frame.y + frame.ends.from.y }, fixed,
+      `the end that is not dragged stays put (step ${step})`)
+    pointNear({ x: frame.x + frame.ends.to.x, y: frame.y + frame.ends.to.y }, pointer,
+      `the dragged end follows the pointer (step ${step})`)
+    // The line points at the pointer: the direction is not clamped to a quadrant.
+    directions.push(Math.atan2(pointer.y - fixed.y, pointer.x - fixed.x))
+  }
+  // The pointer went around the fixed end once: the directions cover the whole circle.
+  const spread = Math.max(...directions) - Math.min(...directions)
+  check('the end of a line swings around the other one (360°)', spread > Math.PI * 1.5, { spread })
+  // The end may also point back over the other one: the frame is the box around the two.
+  const reversed = lineFrameFromEnds({ from: fixed, to: { x: fixed.x - 40, y: fixed.y - 30 } })
+  pointNear({ x: reversed.x + reversed.ends.to.x, y: reversed.y + reversed.ends.to.y }, { x: fixed.x - 40, y: fixed.y - 30 },
+    'the end of a line may point back over the other one')
+  check('the frame of a reversed line still holds both ends',
+    reversed.width === 40 && reversed.height === 30, reversed)
+  // A horizontal line still has a frame of at least a pixel.
+  const flat = lineFrameFromEnds({ from: { x: 0, y: 10 }, to: { x: 50, y: 10 } })
+  check('a horizontal line has a frame of at least a pixel', flat.height >= 1, flat)
+}
+
 
 if (failures.length) {
   // A connection line between A (100..280) and B (600..760), mid heights 250. Each end

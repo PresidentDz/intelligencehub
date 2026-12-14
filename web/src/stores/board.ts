@@ -44,6 +44,7 @@ import {
   reorderOp,
   toWireOps,
   applyLocalOp,
+  inverseDataPatch,
   transformOp,
   updateDataOp,
   updateStyleOp,
@@ -347,7 +348,13 @@ function rawField<T>(target: object, key: string): T | undefined {
   return inner ? ((inner as Record<string, unknown>)[key] as T | undefined) : undefined
 }
 
-type TransformPatch = Partial<Pick<BoardNode, 'x' | 'y' | 'width' | 'height' | 'rotation' | 'zIndex'>>
+type TransformPatch = Partial<Pick<BoardNode, 'x' | 'y' | 'width' | 'height' | 'rotation' | 'zIndex'>> & {
+  /**
+   * The type-private data of the object the patch moves (the ends of a drawn line). It is
+   * written by an `updateData` operation of its own, in the same step as the geometry.
+   */
+  data?: Record<string, unknown>
+}
 
 function newClientId(): string {
   return `board-${Math.random().toString(36).slice(2, 10)}`
@@ -1274,7 +1281,12 @@ export const useBoardStore = defineStore('board', () => {
         if (!node) return
         const data = op.payload.data as Record<string, unknown> | undefined ?? {}
         if (op.prior == null) op.prior = { data: JSON.parse(JSON.stringify(node.data ?? {})) }
-        node.data = { ...node.data, ...data }
+        const merged = { ...node.data, ...data }
+        // A `remove` op takes the named keys away (the undo of a change that added a key:
+        // the `ends` of a drawn line). A merge cannot take a key away.
+        const remove = op.payload.remove as string[] | undefined ?? []
+        for (const key of remove) delete merged[key]
+        node.data = merged
         break
       }
       case 'reorder': {
@@ -2111,7 +2123,14 @@ export const useBoardStore = defineStore('board', () => {
     for (const key of ['x', 'y', 'width', 'height', 'rotation', 'zIndex'] as const) {
       if (typeof patch[key] === 'number') prior[key] = node[key]
     }
-    enqueue(doc, transformOp(localId, patch, prior), { delayed })
+    const { data, ...geometry } = patch
+    enqueue(doc, transformOp(localId, geometry, prior), { delayed })
+    // The ends of a drawn line travel with its geometry: they are written by an
+    // `updateData` of their own, in the step of the geometry, so one drag is one step.
+    if (data && Object.keys(data).length) {
+      const before = JSON.parse(JSON.stringify(node.data ?? {})) as Record<string, unknown>
+      enqueue(doc, updateDataOp(localId, data, before), { delayed })
+    }
     // The ends of the lines on this object follow the box the op just wrote (AC-17), in the
     // step of that op: the queue's last op is it, and its step sends both in one batch.
     const written = doc.pending.at(-1)
@@ -2882,9 +2901,15 @@ export const useBoardStore = defineStore('board', () => {
       return [updateStyleOp(op.localId, then, doc.nodes.get(op.localId)?.style as Record<string, unknown> | undefined)]
     }
     if (kind === 'updateData') {
-      const then = op.prior?.data as Record<string, unknown> | undefined
-      if (!then) return []
-      return [updateDataOp(op.localId, then, doc.nodes.get(op.localId)?.data as Record<string, unknown> | undefined)]
+      const prior = op.prior?.data as Record<string, unknown> | undefined
+      if (!prior) return []
+      const applied = op.payload.data as Record<string, unknown> | undefined ?? {}
+      // The value of every key the change wrote goes back to what it was, and a key the
+      // change added (the `ends` of a drawn line) is taken away: a merge cannot take a key
+      // away.
+      const { data, remove } = inverseDataPatch(applied, prior)
+      if (!Object.keys(data).length && !remove.length) return []
+      return [updateDataOp(op.localId, data, doc.nodes.get(op.localId)?.data as Record<string, unknown> | undefined, { remove })]
     }
     void takeRows
     return []

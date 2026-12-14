@@ -193,14 +193,28 @@ export function inverseOp(op: LocalOp, before: ReadonlyMap<string, unknown>): Lo
     }
     case 'updateData': {
       const applied = op.payload.data as Record<string, unknown> | undefined
-      const prior = (op.prior?.data as Record<string, unknown> | undefined) ?? {}
+      const prior = op.prior?.data as Record<string, unknown> | undefined
       const data: Record<string, unknown> = {}
-      for (const key of Object.keys(applied ?? {})) {
-        const node = valueIn(before, op.localId) as { data?: Record<string, unknown> } | undefined
-        const previous = key in prior ? prior[key] : node?.data?.[key]
-        if (previous !== undefined) data[key] = previous
+      const remove: string[] = []
+      if (prior) {
+        // The data before the change is a whole snapshot of the object (`updateDataOp`): a key
+        // it holds goes back to the value it had, a key it does not hold was added by the
+        // change and is taken away again (a merge cannot take a key away).
+        for (const key of Object.keys(applied ?? {})) {
+          if (key in prior) data[key] = prior[key]
+          else remove.push(key)
+        }
+      } else {
+        // Without a prior (a step recorded before the ends were stored) the value the object
+        // holds is the best that is known: it is written back unchanged.
+        for (const key of Object.keys(applied ?? {})) {
+          const node = valueIn(before, op.localId) as { data?: Record<string, unknown> } | undefined
+          const previous = node?.data?.[key]
+          if (previous !== undefined) data[key] = previous
+        }
       }
-      return Object.keys(data).length ? updateDataOp(op.localId, data) : null
+      if (!Object.keys(data).length && !remove.length) return null
+      return updateDataOp(op.localId, data, undefined, { remove })
     }
     case 'reorder': {
       const node = valueIn(before, op.localId) as { zIndex?: number } | undefined

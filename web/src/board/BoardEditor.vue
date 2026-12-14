@@ -245,8 +245,8 @@ function beginGesture() {
 
 function onTransform(payload: {
   localId: string
-  patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }>
-  items?: { localId: string; patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }> }[]
+  patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }> & { data?: Record<string, unknown> }
+  items?: { localId: string; patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }> & { data?: Record<string, unknown> } }[]
   skipIds?: string[]
 }) {
   if (!props.editable) return
@@ -984,6 +984,12 @@ onMounted(() => {
         tool: tool.value,
         selection: [...store.selection],
         selectionNodes: picked.map((node) => ({ localId: node.localId, x: node.x, y: node.y, width: node.width, height: node.height, type: node.type, parentId: node.parentId })),
+        // The drawn lines with their ends: the ends are the geometry the canvas draws the
+        // line and its two dots from.
+        lines: nodes.filter((node) => node.subtype === 'line').map((node) => ({
+          localId: node.localId, x: node.x, y: node.y, width: node.width, height: node.height,
+          rotation: node.rotation, ends: node.data?.ends ?? null,
+        })),
         canvas: canvas ? { x: canvas.x, y: canvas.y, width: canvas.width, height: canvas.height } : null,
         rotateHandle: rotate ? { x: rotate.x(), y: rotate.y() } : null,
         handleCount: handles.length,
