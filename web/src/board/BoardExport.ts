@@ -8,7 +8,7 @@
  */
 import { arrowHeadPoints, connectorArrow, connectorDash, connectorEndDirection, connectorPath, connectorPathBox, connectorStrokePath, GROUP_FRAME,
   groupContentBounds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextColor,
-  nodeTextPadding, stickyColorOf, type BoardNode } from './boardModel'
+  lineLocalEnds, nodeTextPadding, stickyColorOf, type BoardNode } from './boardModel'
 
 export const BOARD_EMPTY_MESSAGE = '画板还是空的，请先添加内容再导出'
 export const BOARD_EXPORT_FALLBACK = '［画板］'
@@ -174,7 +174,13 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
   if (node.subtype === 'ellipse') {
     group.add(new konva.Ellipse({ x: node.width / 2, y: node.height / 2, radiusX: node.width / 2, radiusY: node.height / 2, ...common }))
   } else if (node.subtype === 'line') {
-    group.add(new konva.Line({ points: [0, 0, node.width, node.height], lineCap: 'round', stroke: common.stroke, strokeWidth: common.strokeWidth, opacity: common.opacity, listening: false }))
+    // The line is exported between the ends it stores: the same ends the canvas draws it
+    // from, so the export looks like the board.
+    const ends = lineLocalEnds(node)
+    group.add(new konva.Line({
+      points: [ends.from.x, ends.from.y, ends.to.x, ends.to.y],
+      lineCap: 'round', stroke: common.stroke, strokeWidth: common.strokeWidth, opacity: common.opacity, listening: false,
+    }))
   } else if (node.subtype === 'diamond') {
     const w = node.width
     const h = node.height

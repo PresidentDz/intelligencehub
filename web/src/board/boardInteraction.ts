@@ -28,15 +28,40 @@ import {
   unionBox,
   resizeBox,
   normalizeAngle,
+  isLineShape,
+  lineEnds,
+  lineFrameFromEnds,
   type BoardBox,
   type BoardNode,
   type BoardRect,
   type BoardTool,
+  type LineEnds,
   type Point,
   type ResizeHandle,
 } from './boardModel'
 
-export type GeometryPatch = Partial<Pick<BoardNode, 'x' | 'y' | 'width' | 'height' | 'rotation'>>
+export type GeometryPatch = Partial<Pick<BoardNode, 'x' | 'y' | 'width' | 'height' | 'rotation'>> & {
+  /**
+   * The type-private data of the object the patch moves (the ends of a drawn line). It is
+   * written by an `updateData` operation of its own, in the same step as the geometry.
+   */
+  data?: Record<string, unknown>
+}
+
+/**
+ * The pick of an end of a drawn line.
+ *
+ * Picking an end shows it as picked; picking the end that is already picked releases the
+ * selection. The pick is a toggle, and the release happens where the pointer is.
+ */
+export function lineEndPick(
+  active: { localId: string; index: number } | null,
+  localId: string,
+  index: number,
+): { next: { localId: string; index: number } | null; toggleOff: boolean } {
+  const toggleOff = !!active && active.localId === localId && active.index === index
+  return { next: toggleOff ? null : { localId, index }, toggleOff }
+}
 
 /** A step of the board history as the selection settlement reads it (see `selectionAfterStep`). */
 export interface SelectionStep {
@@ -347,17 +372,21 @@ export function resizeHandlePoints(
   const node = nodes[0]
   // A locked object has no handles (AC-32).
   if (node.data?.locked) return []
+  // A drawn line has two ends and nothing else: the dots on its ends are the handles,
+  // and they sit on the ends the line is drawn between. They are read from the same
+  // geometry the canvas draws the line from, so a dot can never drift away from the
+  // line it belongs to.
+  if (isLineShape(node)) {
+    const ends = lineEnds(node)
+    return [
+      { handle: 'nw', x: ends.from.x, y: ends.from.y },
+      { handle: 'se', x: ends.to.x, y: ends.to.y },
+    ]
+  }
   // A selected line's handles are drawn on its ends (its box is the selection frame); a
   // group's frame is the frame of its members; an object's is its own box.
   const frame = node.type === 'connector' || node.type === 'group' ? selection : boundsOf(node)
   const points = sidePoints(frame)
-  // A drawn line has two ends: the handles of a line are the two dots on its ends, not the
-  // eight squares of a box. Dragging them moves that end of the line.
-  if (node.subtype === 'line') {
-    const ends = points.filter((point) => point.handle === 'nw' || point.handle === 'se')
-    if (node.rotation) return ends.map((point) => ({ handle: point.handle, ...rotatePoint(point, centerOf(node), node.rotation) }))
-    return ends
-  }
   if (node.rotation) return points.map((point) => ({ handle: point.handle, ...rotatePoint(point, centerOf(node), node.rotation) }))
   return points
 }
@@ -452,6 +481,23 @@ type Interaction =
       startSize: BoardBox
       /** The rotation of a box that is resized alone (the common box is not rotated). */
       rotation?: number
+      /**
+       * The ends of a drawn line, when the drag moves one of them. A line has no box to
+       * resize: one of its ends follows the pointer and the other one stays where it is,
+       * in any direction (the end may even swing over the other one).
+       */
+      line?: {
+        /** The ends of the line when the drag began, in world coordinates. */
+        ends: LineEnds
+        /** Which end the press grabbed: 0 is the first end, 1 the second one. */
+        index: number
+        /** The offset between the pointer and the grabbed end when the press happened. */
+        grab: Point
+        /** The press was a second one on the end that was picked: it releases the selection. */
+        toggleOff: boolean
+      }
+      /** Whether the drag has changed the object yet. */
+      changed?: boolean
       /** The objects a common-box resize changes, with their boxes at its start. */
       handleObjects?: { localId: string; box: BoardBox }[]
       /** The objects whose size was written when the handle was pressed. */
@@ -701,6 +747,12 @@ export function createBoardInteraction(host: BoardInteractionHost) {
 
   /** The line drawn while a connection end is dragged to a new object. */
   const pendingConnector = ref<{ from: Point; to: Point } | null>(null)
+  /**
+   * The end of a drawn line the user picked last (the dot on it is shown as picked). A
+   * second press on the same end releases the selection: the pick is a toggle, not a
+   * one-way door.
+   */
+  const activeLineEnd = ref<{ localId: string; index: number } | null>(null)
   /** The selection this canvas reported last; see `watchSelection`. */
   const localSelection = ref<string[]>(host.selected() ? [...host.selected()] : [])
   const spaceDown = ref(false)
@@ -722,6 +774,9 @@ export function createBoardInteraction(host: BoardInteractionHost) {
   function setSelection(next: string[]): void {
     localSelection.value = next
     reported = next.join(',')
+    // The end of a line that was picked belongs to a selection: when the selection goes,
+    // the pick goes with it.
+    if (activeLineEnd.value && !next.includes(activeLineEnd.value.localId)) activeLineEnd.value = null
     host.setSelection(next)
   }
 
@@ -1518,6 +1573,15 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       if (state.localId) {
         const node = findNode(state.localId)
         if (!node || node.type === 'group') return
+        // A drawn line is moved by its ends, not by a box: the end under the pointer
+        // follows it and the other end stays where it is.
+        if (state.line) {
+          const patch = lineResizePatch(state, world)
+          if (!patch) return
+          state.changed = true
+          host.emitTransform({ localId: state.localId, patch })
+          return
+        }
         // The whole box is written at the press (see `onHandleMouseDown`), and every move of
         // the gesture that changes it writes one box. The release is the last box: it adds
         // no step of its own when the box is already there, and the store folds a step of
@@ -1620,6 +1684,13 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     lastMove = null
     pressTakenByHandle = false
     if (state.kind === 'marquee') finishMarquee(state)
+    // A second press on the end of a line that was already picked releases the selection:
+    // the press that did not move the line is a click on the end, and the selection goes
+    // where the pointer is.
+    if (state.kind === 'resize' && state.line?.toggleOff && !state.changed) {
+      activeLineEnd.value = null
+      setSelection([])
+    }
     // The editor ends a gesture for every release it hears: the move a handle press converted
     // closed its gesture at the start, and a resize that never moved opened no step, so this
     // press still has to close what the editor holds (D1). A resize that reported its box
@@ -1704,6 +1775,42 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     return resizeBox(origin, state.handle, local, keepRatio)
   }
 
+  /**
+   * The geometry a drag of one end of a drawn line produces.
+   *
+   * The end under the pointer follows it (the offset it was grabbed with is kept), the
+   * other end stays exactly where it was, and the line may point in any direction: the
+   * end may swing over the other one and around it, as often as the pointer goes. The
+   * frame of the line is the box around its two ends, and the ends themselves are
+   * written with it, so the canvas keeps drawing the line from the ends it stores.
+   */
+  function lineResizePatch(state: Extract<Interaction, { kind: 'resize' }>, world?: Point | null): GeometryPatch | null {
+    const line = state.line
+    if (!line) return null
+    const pointer = world ?? host.pointer()
+    if (!pointer) return null
+    host.emitGestureStart()
+    const dragged = { x: pointer.x + line.grab.x, y: pointer.y + line.grab.y }
+    const fixed = line.index === 0 ? line.ends.to : line.ends.from
+    const ends = line.index === 0 ? { from: dragged, to: fixed } : { from: fixed, to: dragged }
+    const frame = lineFrameFromEnds(ends)
+    return {
+      x: frame.x,
+      y: frame.y,
+      width: frame.width,
+      height: frame.height,
+      // The line keeps the ends it has; the rotation of its frame is not needed to draw
+      // it and would only move the end that has to stay where it is.
+      rotation: 0,
+      data: {
+        ends: [
+          { x: frame.ends.from.x, y: frame.ends.from.y },
+          { x: frame.ends.to.x, y: frame.ends.to.y },
+        ],
+      },
+    }
+  }
+
 
   function onHandleMouseDown(handle: ResizeHandle, localId: string, event: any) {
     if (event) event.cancelBubble = true
@@ -1776,8 +1883,24 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     // handle leaves no empty step. The box itself is written by the first move, with the
     // whole geometry, so the step's prior is the box before the drag (AC-14).
     const rotation = node?.rotation ?? 0
+    // A drawn line has no box to resize: its handles are the two dots on its ends, and a
+    // press on one of them moves that end. The other end stays where it is, and the moved
+    // end follows the pointer in any direction (it may even swing over the other one).
+    let line: Extract<Interaction, { kind: 'resize' }>['line']
+    if (node && isLineShape(node)) {
+      const ends = lineEnds(node)
+      const index = handle === 'se' ? 1 : 0
+      const end = index === 0 ? ends.from : ends.to
+      const grab = world ? { x: world.x - end.x, y: world.y - end.y } : { x: 0, y: 0 }
+      // A second press on the end that is already picked releases the selection: the pick
+      // is a toggle, and the release happens where the pointer is.
+      const pick = lineEndPick(activeLineEnd.value, node.localId, index)
+      activeLineEnd.value = pick.next
+      line = { ends, index, grab, toggleOff: pick.toggleOff }
+    }
     interaction.value = {
       kind: 'resize', localId, handle, origin, rotation, startSize: { ...origin },
+      line,
       handleObjects: localId ? undefined : resizeObjects(),
       handleLocalIds: localId ? [localId] : resizeObjects().map((object) => object.localId),
     }
@@ -1938,6 +2061,8 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     membersForDrag,
     attachTargetAt,
     showEndpoints: computed(() => selectedNodes.value.some((node) => node.type === 'connector')),
+    /** The end of a drawn line the user picked last; its dot is shown as picked. */
+    activeLineEnd,
     watchSelection,
     setSelection,
     onNodeMouseDown,

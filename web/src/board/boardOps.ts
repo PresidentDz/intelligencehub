@@ -46,7 +46,9 @@ export interface LocalOp {
    *
    * - `transform`: the geometry that the op replaces.
    * - `updateText`: the previous text.
-   * - `updateStyle` / `updateData`: the delivered keys before they were written.
+   * - `updateStyle`: the delivered keys before they were written.
+   * - `updateData`: the whole `data` of the object before the change (a snapshot, so the
+   *   undo knows which keys the change added).
    * - `reorder`: the previous zIndex.
    * - `group` / `ungroup`: `{"parentId": <previous parent of each member>}`, keyed by
    *   member local id.
@@ -205,12 +207,43 @@ export function updateStyleOp(localId: string, style: Record<string, unknown>, p
 /**
  * Type-private data (the endpoints of a connection line, the member list of a group). An
  * `updateData` merges the delivered keys into the stored `data` JSON, exactly like
- * `updateStyle` merges into `style`.
+ * `updateStyle` merges into `style`. The keys named in `remove` are taken away from the
+ * stored data: a merge cannot do that, and the undo of a change that added a key (the
+ * `ends` of a drawn line) has to.
  */
-export function updateDataOp(localId: string, data: Record<string, unknown>, prior?: Record<string, unknown>): LocalOp {
+export function updateDataOp(
+  localId: string,
+  data: Record<string, unknown>,
+  prior?: Record<string, unknown>,
+  options?: { remove?: string[] },
+): LocalOp {
   const op: LocalOp = { opId: newOpId(), type: 'updateData', localId, payload: { data: { ...data } } }
+  // `remove` takes the named keys away from the stored data, so a key the change added
+  // (the `ends` of a drawn line) is gone again when the change is undone. A merge cannot
+  // take a key away.
+  if (options?.remove?.length) op.payload.remove = [...options.remove]
   if (prior) op.prior = { data: { ...prior } }
   return op
+}
+
+/**
+ * The data an `updateData` is undone with. `prior` is the whole data of the object before
+ * the change: a key it holds goes back to the value it had, a key it does not hold was added
+ * by the change and is taken away again (a merge cannot take a key away).
+ */
+export function inverseDataPatch(
+  applied: Record<string, unknown> | undefined,
+  prior: Record<string, unknown> | undefined,
+): { data: Record<string, unknown>; remove: string[] } {
+  const data: Record<string, unknown> = {}
+  const remove: string[] = []
+  if (prior) {
+    for (const key of Object.keys(applied ?? {})) {
+      if (key in prior) data[key] = prior[key]
+      else remove.push(key)
+    }
+  }
+  return { data, remove }
 }
 
 export function reorderOp(localId: string, zIndex: number, before?: number): LocalOp {

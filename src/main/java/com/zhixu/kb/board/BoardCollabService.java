@@ -360,10 +360,14 @@ public class BoardCollabService {
                 int nodeId = nodeId(op);
                 Object rawData = payload.get("data");
                 if (!(rawData instanceof Map<?, ?> dataMap)) throw ApiException.badRequest("画板操作缺少数据");
+                // The keys named in `remove` are taken away from the stored data (the undo of
+                // a change that added a key); the list is echoed, so the other clients write
+                // it the same way.
+                List<String> remove = strings(payload.get("remove"));
                 Map<String, Object> data = resolveData(dataMap, clientRows, rowOfClient, rows);
-                boards.updateData(boardId, nodeId, data, id -> rowOf(clientRows, rowOfClient, rows, id));
+                boards.updateData(boardId, nodeId, data, id -> rowOf(clientRows, rowOfClient, rows, id), remove);
                 applied.put("nodeId", nodeId);
-                applied.put("payload", Map.of("data", data));
+                applied.put("payload", remove.isEmpty() ? Map.of("data", data) : Map.of("data", data, "remove", remove));
             }
             case "reorder" -> {
                 int nodeId = nodeId(op);
@@ -530,6 +534,18 @@ public class BoardCollabService {
         for (Object item : list) {
             Integer id = integer(item);
             if (id != null) result.add(id);
+        }
+        return result;
+    }
+
+    /** The names of the keys an operation takes away (`updateData` with a `remove`). */
+    private static List<String> strings(Object value) {
+        if (value == null) return List.of();
+        if (!(value instanceof List<?> list)) throw ApiException.badRequest("画板操作参数无效");
+        List<String> result = new ArrayList<>(list.size());
+        for (Object item : list) {
+            String key = text(item);
+            if (!key.isBlank()) result.add(key);
         }
         return result;
     }
