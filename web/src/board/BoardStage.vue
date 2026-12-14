@@ -31,10 +31,7 @@ import {
   connectorArrow,
   connectorDash,
   connectorEnds,
-  connectorEndDirection,
-  connectorPath,
-  connectorPathBox,
-  connectorStrokePath,
+  connectorGeometry,
   lineLocalEnds,
   nodeBounds,
   nodeCenter,
@@ -1198,10 +1195,10 @@ function groupConfig(n: BoardNode) {
   // A connection line is drawn straight from its ends. An attached line follows its objects
   // while they move, so it is positioned at the top-left of its ends, not at its stored box.
   if (n.type === 'connector') {
-    const box = connectorPathBox(connectorPath(n))
+    const geometry = connectorGeometry(n)
     return {
-      x: box.x,
-      y: box.y,
+      x: geometry.origin.x,
+      y: geometry.origin.y,
       rotation: 0,
       // A locked object (F-25) still answers a press so it can be selected and then unlocked;
       // the interaction refuses every drag of it.
@@ -1307,10 +1304,12 @@ function lineConfig(n: BoardNode) {
 
 function connectorConfig(n: BoardNode) {
   // The line stops at the arrowhead, so the arrow lies in front of the line.
-  const path = connectorStrokePath(n)
-  const box = connectorPathBox(path)
+  const geometry = connectorGeometry(n)
+  // The line and its arrowheads are drawn in the group of the line, so their points are
+  // relative to the same origin: the line ends exactly at the base of the arrowhead.
+  const origin = geometry.origin
   // A straight line has two points, a polyline the points of its smooth bend.
-  const points = path.flatMap((point) => [point.x - box.x, point.y - box.y])
+  const points = geometry.stroke.flatMap((point) => [point.x - origin.x, point.y - origin.y])
   return {
     points,
     // A dashed line is drawn with dashes of eight and gaps of six.
@@ -1332,18 +1331,14 @@ function connectorConfig(n: BoardNode) {
  * of the line, so the line keeps pointing at the object it is attached to.
  */
 function connectorArrowConfigs(n: BoardNode): { points: number[]; name: string }[] {
-  const arrow = connectorArrow(n)
-  if (arrow === 'none') return []
-  const path = connectorPath(n)
-  const box = connectorPathBox(path)
-  const ends: ('from' | 'to')[] = arrow === 'both' ? ['from', 'to'] : ['to']
-  return ends.map((end) => {
-    const tip = end === 'to' ? path[path.length - 1] : path[0]
-    const direction = connectorEndDirection(path, end)
-    const raw = arrowHeadPoints(tip, direction)
+  const geometry = connectorGeometry(n)
+  if (!geometry.heads.length) return []
+  const origin = geometry.origin
+  return geometry.heads.map((head) => {
+    const raw = arrowHeadPoints(head.tip, head.direction)
     // The triangle is placed in the group of the line, so its points are relative to it.
-    const points = raw.map((value, index) => (index % 2 === 0 ? value - box.x : value - box.y))
-    return { points, name: `connector-arrow-${end}-${n.localId}` }
+    const points = raw.map((value, index) => (index % 2 === 0 ? value - origin.x : value - origin.y))
+    return { points, name: `connector-arrow-${head.end}-${n.localId}` }
   })
 }
 

@@ -452,32 +452,119 @@ export function connectorDash(node: { style?: BoardStyle }): boolean {
  * arrow does not lie under the line but in front of it.
  */
 export function connectorStrokePath(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): Point[] {
-  const path = connectorPath(node)
-  const arrow = connectorArrow(node)
-  let drawn = path
-  if (arrow === 'end' || arrow === 'both') drawn = trimEnd(drawn, ARROW_LENGTH)
-  if (arrow === 'both') drawn = trimStart(drawn, ARROW_LENGTH)
-  return drawn
+  return connectorGeometry(node).stroke
 }
 
-/** The line without its last `length` units. */
-function trimEnd(path: Point[], length: number): Point[] {
-  if (path.length < 2) return path
+/** One arrowhead of a connection line: its tip, the middle of its base and its direction. */
+export interface ConnectorHead {
+  end: 'from' | 'to'
+  tip: Point
+  base: Point
+  direction: Point
+}
+
+/** Everything needed to draw a connection line: the origin of its group, the line and its arrows. */
+export interface ConnectorGeometry {
+  /** The top-left of the box of the whole line: the origin of its group on the canvas. */
+  origin: Point
+  /** The drawn line, in absolute coordinates; it stops at the base of an arrowhead. */
+  stroke: Point[]
+  /** The arrowheads of the line. */
+  heads: ConnectorHead[]
+}
+
+/** The length of a polyline. */
+function pathLength(path: Point[]): number {
+  let total = 0
+  for (let index = 1; index < path.length; index += 1) {
+    total += Math.hypot(path[index].x - path[index - 1].x, path[index].y - path[index - 1].y)
+  }
+  return total
+}
+
+/** The point at `distance` units along the polyline, counted from its start. */
+function pointAtArc(path: Point[], distance: number): { point: Point; index: number } {
+  let rest = distance
+  for (let index = 1; index < path.length; index += 1) {
+    const segment = Math.hypot(path[index].x - path[index - 1].x, path[index].y - path[index - 1].y)
+    if (rest <= segment) {
+      const ratio = segment === 0 ? 0 : rest / segment
+      return {
+        point: {
+          x: path[index - 1].x + (path[index].x - path[index - 1].x) * ratio,
+          y: path[index - 1].y + (path[index].y - path[index - 1].y) * ratio,
+        },
+        index,
+      }
+    }
+    rest -= segment
+  }
   const last = path[path.length - 1]
-  const before = path[path.length - 2]
-  const norm = Math.hypot(last.x - before.x, last.y - before.y) || 1
-  const back = Math.min(length, norm)
-  return [...path.slice(0, -1), { x: last.x - ((last.x - before.x) / norm) * back, y: last.y - ((last.y - before.y) / norm) * back }]
+  return { point: { x: last.x, y: last.y }, index: path.length - 1 }
 }
 
-/** The line without its first `length` units. */
-function trimStart(path: Point[], length: number): Point[] {
-  if (path.length < 2) return path
-  const first = path[0]
-  const next = path[1]
-  const norm = Math.hypot(first.x - next.x, first.y - next.y) || 1
-  const cut = Math.min(length, norm)
-  return [{ x: first.x + ((first.x - next.x) / norm) * cut, y: first.y + ((first.y - next.y) / norm) * cut }, ...path.slice(1)]
+/** A point as a unit vector; a point without length points to the right. */
+function unitVector(vector: Point): Point {
+  const norm = Math.hypot(vector.x, vector.y)
+  if (!norm) return { x: 1, y: 0 }
+  return { x: vector.x / norm, y: vector.y / norm }
+}
+
+/** Whether two points are the same, within a fraction of a pixel. */
+function samePoint(a: Point, b: Point): boolean {
+  return Math.hypot(a.x - b.x, a.y - b.y) < 1e-6
+}
+
+/**
+ * The geometry of a connection line: the group it is drawn in, the line itself and its
+ * arrowheads.
+ *
+ * The line, the arrowheads and the group all use the very same origin, so the line ends
+ * exactly at the middle of the base of its arrowhead: no gap, and the line never lies
+ * over the arrow. The line is cut by its length along the line, not by the length of its
+ * last piece, so a smooth bend is cut as far as a straight line.
+ */
+export function connectorGeometry(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): ConnectorGeometry {
+  const path = connectorPath(node)
+  const box = connectorPathBox(path)
+  const origin = { x: box.x, y: box.y }
+  const arrow = connectorArrow(node)
+  const heads: ConnectorHead[] = []
+  if (arrow === 'end' || arrow === 'both') {
+    const tip = path[path.length - 1]
+    const direction = unitVector(connectorEndDirection(path, 'to'))
+    heads.push({ end: 'to', tip, direction, base: { x: tip.x - direction.x * ARROW_LENGTH, y: tip.y - direction.y * ARROW_LENGTH } })
+  }
+  if (arrow === 'both') {
+    const tip = path[0]
+    const direction = unitVector(connectorEndDirection(path, 'from'))
+    // The base of the arrowhead is `ARROW_LENGTH` behind its tip, in the direction the
+    // arrowhead points: at the start of the line that is inside the line, so the line
+    // stops there and never sticks out past the tip.
+    heads.push({ end: 'from', tip, direction, base: { x: tip.x - direction.x * ARROW_LENGTH, y: tip.y - direction.y * ARROW_LENGTH } })
+  }
+
+  const total = pathLength(path)
+  const stroke: Point[] = []
+  const fromHead = heads.find((head) => head.end === 'from')
+  const toHead = heads.find((head) => head.end === 'to')
+  // A line shorter than the arrowheads is drawn whole; there is nothing to cut.
+  const fromCut = fromHead && total > ARROW_LENGTH * 2 ? pointAtArc(path, ARROW_LENGTH) : null
+  const toCut = toHead && total > ARROW_LENGTH ? pointAtArc(path, total - ARROW_LENGTH) : null
+  const first = fromCut ? fromCut.index : 0
+  const last = toCut ? toCut.index : path.length - 1
+  if (fromHead && fromCut) {
+    stroke.push(fromHead.base)
+    if (!samePoint(fromHead.base, fromCut.point)) stroke.push(fromCut.point)
+  }
+  for (let index = first; index < last; index += 1) stroke.push(path[index])
+  if (toCut) {
+    stroke.push(toCut.point)
+    if (toHead && !samePoint(toCut.point, toHead.base)) stroke.push(toHead.base)
+  } else {
+    stroke.push(path[path.length - 1])
+  }
+  return { origin, stroke, heads }
 }
 
 /** The direction of the line at one of its ends (the last or the first segment). */

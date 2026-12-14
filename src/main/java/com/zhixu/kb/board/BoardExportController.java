@@ -259,79 +259,101 @@ public class BoardExportController {
         g.setStroke(dashed ? new BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 10f,
                 new float[]{8f, 6f}, 0f) : new BasicStroke(width));
         String arrowStyle = style.get("arrow") == null ? "end" : String.valueOf(style.get("arrow"));
-        double[][] ends = ends(x1, y1, x2, y2, style, data, arrowStyle);
-        Path2D.Double line = path(ends[0][0], ends[0][1], ends[1][0], ends[1][1], style, data);
-        g.draw(line);
-        double[] last = lastPoint(x1, y1, x2, y2, style, data);
-        double[] beforeLast = beforeLastPoint(x1, y1, x2, y2, style, data);
-        if (!"none".equals(arrowStyle)) {
-            arrowHead(g, last[0], last[1], beforeLast[0], beforeLast[1], color);
-            if ("both".equals(arrowStyle)) {
-                double[] step = firstStep(x1, y1, x2, y2, style, data);
-                arrowHead(g, x1, y1, step[0], step[1], color);
-            }
+        // The line, its arrowheads and the box they are drawn in share one origin, so the
+        // exported line ends exactly at the base of the arrowhead, like on the canvas.
+        double[][] points = linePoints(x1, y1, x2, y2, style, data);
+        double total = pathLength(points);
+        double[] tipTo = points[points.length - 1];
+        double[] dirTo = unit(tipTo[0] - points[points.length - 2][0], tipTo[1] - points[points.length - 2][1]);
+        double[] baseTo = new double[]{tipTo[0] - dirTo[0] * ARROW_LENGTH, tipTo[1] - dirTo[1] * ARROW_LENGTH};
+        double[] tipFrom = points[0];
+        double[] dirFrom = unit(tipFrom[0] - points[1][0], tipFrom[1] - points[1][1]);
+        double[] baseFrom = new double[]{tipFrom[0] - dirFrom[0] * ARROW_LENGTH, tipFrom[1] - dirFrom[1] * ARROW_LENGTH};
+        boolean arrowEnd = "end".equals(arrowStyle) || "both".equals(arrowStyle);
+        boolean arrowBoth = "both".equals(arrowStyle);
+        // The drawn line stops at the base of its arrowhead; the cut follows the length of
+        // the line, so a smooth bend is cut as far as a straight line.
+        java.util.List<double[]> stroke = new java.util.ArrayList<>();
+        int first = 0;
+        int last = points.length - 1;
+        if (arrowBoth && total > ARROW_LENGTH * 2) {
+            double[] cut = pointAtArc(points, ARROW_LENGTH);
+            stroke.add(baseFrom);
+            if (Math.hypot(cut[0] - baseFrom[0], cut[1] - baseFrom[1]) > 1e-6) stroke.add(cut);
+            first = (int) cut[2];
         }
-    }
-
-    /** The line without the part under an arrowhead, like the canvas draws it. */
-    private static double[][] ends(double x1, double y1, double x2, double y2, Map<?, ?> style, Map<?, ?> data,
-            String arrow) {
-        double length = 14;
-        double[][] result = new double[][]{{x1, y1}, {x2, y2}};
-        if ("end".equals(arrow) || "both".equals(arrow)) {
-            double[] before = beforeLastPoint(x1, y1, x2, y2, style, data);
-            double dx = x2 - before[0];
-            double dy = y2 - before[1];
-            double norm = Math.hypot(dx, dy);
-            if (norm > 0) result[1] = new double[]{x2 - dx / norm * Math.min(length, norm), y2 - dy / norm * Math.min(length, norm)};
+        if (arrowEnd && total > ARROW_LENGTH) last = (int) pointAtArc(points, total - ARROW_LENGTH)[2];
+        for (int index = first; index < last; index++) stroke.add(points[index]);
+        if (arrowEnd && total > ARROW_LENGTH) {
+            double[] cut = pointAtArc(points, total - ARROW_LENGTH);
+            stroke.add(cut);
+            if (Math.hypot(cut[0] - baseTo[0], cut[1] - baseTo[1]) > 1e-6) stroke.add(baseTo);
+        } else {
+            stroke.add(points[points.length - 1]);
         }
-        if ("both".equals(arrow)) {
-            double[] step = firstStep(x1, y1, x2, y2, style, data);
-            double dx = x1 - step[0];
-            double dy = y1 - step[1];
-            double norm = Math.hypot(dx, dy);
-            if (norm > 0) result[0] = new double[]{x1 + dx / norm * Math.min(length, norm), y1 + dy / norm * Math.min(length, norm)};
-        }
-        return result;
-    }
-
-    /** The drawn line of a connection line: straight or a polyline that bends like a curve. */
-    private static Path2D.Double path(double x1, double y1, double x2, double y2, Map<?, ?> style, Map<?, ?> data) {
         Path2D.Double line = new Path2D.Double();
-        line.moveTo(x1, y1);
+        line.moveTo(stroke.get(0)[0], stroke.get(0)[1]);
+        for (int index = 1; index < stroke.size(); index++) line.lineTo(stroke.get(index)[0], stroke.get(index)[1]);
+        g.draw(line);
+        if (arrowEnd) arrowHead(g, tipTo[0], tipTo[1], dirTo[0], dirTo[1], color);
+        if (arrowBoth) arrowHead(g, tipFrom[0], tipFrom[1], dirFrom[0], dirFrom[1], color);
+    }
+
+    /** How many points the smooth bend of a polyline is drawn with. */
+    private static final int CURVE_STEPS = 24;
+    /** The length of an arrowhead, and the part of the line it covers. */
+    private static final double ARROW_LENGTH = 14;
+    /** The width of an arrowhead. */
+    private static final double ARROW_WIDTH = 10;
+
+    /** The points of a connection line: two for a straight line, the sampled bend for a polyline. */
+    private static double[][] linePoints(double x1, double y1, double x2, double y2, Map<?, ?> style, Map<?, ?> data) {
         String shape = style.get("lineShape") == null ? "straight" : String.valueOf(style.get("lineShape"));
-        if ("straight".equals(shape)) {
-            line.lineTo(x2, y2);
-            return line;
+        if ("straight".equals(shape)) return new double[][]{{x1, y1}, {x2, y2}};
+        double[] bend = bendOf(x1, y1, x2, y2, style, data);
+        double[][] points = new double[CURVE_STEPS + 1][];
+        for (int step = 0; step <= CURVE_STEPS; step++) {
+            double t = step / (double) CURVE_STEPS;
+            double rest = 1 - t;
+            points[step] = new double[]{
+                    rest * rest * x1 + 2 * rest * t * bend[0] + t * t * x2,
+                    rest * rest * y1 + 2 * rest * t * bend[1] + t * t * y2};
         }
-        double[] bend = point(data.get("bend"));
-        if (bend == null) {
-            double dx = Math.abs(x2 - x1);
-            double dy = Math.abs(y2 - y1);
-            bend = dx >= dy ? new double[]{(x1 + x2) / 2, y1} : new double[]{x1, (y1 + y2) / 2};
+        return points;
+    }
+
+    /** The length of a polyline. */
+    private static double pathLength(double[][] points) {
+        double total = 0;
+        for (int index = 1; index < points.length; index++) {
+            total += Math.hypot(points[index][0] - points[index - 1][0], points[index][1] - points[index - 1][1]);
         }
-        // The polyline bends like a curve: the canvas draws it smooth, so the export does too.
-        line.quadTo(bend[0], bend[1], x2, y2);
-        return line;
+        return total;
     }
 
-    /** The end of the line, where the arrowhead sits. */
-    private static double[] lastPoint(double x1, double y1, double x2, double y2, Map<?, ?> style, Map<?, ?> data) {
-        return new double[]{x2, y2};
+    /** The point at `distance` units along the polyline, and the index of its piece. */
+    private static double[] pointAtArc(double[][] points, double distance) {
+        double rest = distance;
+        for (int index = 1; index < points.length; index++) {
+            double segment = Math.hypot(points[index][0] - points[index - 1][0], points[index][1] - points[index - 1][1]);
+            if (rest <= segment) {
+                double ratio = segment == 0 ? 0 : rest / segment;
+                return new double[]{
+                        points[index - 1][0] + (points[index][0] - points[index - 1][0]) * ratio,
+                        points[index - 1][1] + (points[index][1] - points[index - 1][1]) * ratio,
+                        index};
+            }
+            rest -= segment;
+        }
+        double[] last = points[points.length - 1];
+        return new double[]{last[0], last[1], points.length - 1};
     }
 
-    /** The point before the end of the line: the direction of the arrowhead follows it. */
-    private static double[] beforeLastPoint(double x1, double y1, double x2, double y2, Map<?, ?> style, Map<?, ?> data) {
-        String shape = style.get("lineShape") == null ? "straight" : String.valueOf(style.get("lineShape"));
-        if ("straight".equals(shape)) return new double[]{x1, y1};
-        return bendOf(x1, y1, x2, y2, style, data);
-    }
-
-    /** The point after the start of the line: the direction of the arrowhead follows it. */
-    private static double[] firstStep(double x1, double y1, double x2, double y2, Map<?, ?> style, Map<?, ?> data) {
-        String shape = style.get("lineShape") == null ? "straight" : String.valueOf(style.get("lineShape"));
-        if ("straight".equals(shape)) return new double[]{x2, y2};
-        return bendOf(x1, y1, x2, y2, style, data);
+    /** A vector of length one; a vector without length points to the right. */
+    private static double[] unit(double dx, double dy) {
+        double norm = Math.hypot(dx, dy);
+        if (norm == 0) return new double[]{1, 0};
+        return new double[]{dx / norm, dy / norm};
     }
 
     /** The corner of an elbow or a curve: the one the user moved, or the automatic one. */
@@ -344,13 +366,11 @@ public class BoardExportController {
     }
 
     /** The triangle of an arrowhead: the tip on the end of the line, the base behind it. */
-    private static void arrowHead(Graphics2D g, double ax, double ay, double bx, double by, Color color) {
-        double dx = ax - bx;
-        double dy = ay - by;
+    private static void arrowHead(Graphics2D g, double ax, double ay, double dx, double dy, Color color) {
         double norm = Math.hypot(dx, dy);
         if (norm == 0) return;
-        double length = 14;
-        double width = 9;
+        double length = ARROW_LENGTH;
+        double width = ARROW_WIDTH;
         double ux = dx / norm;
         double uy = dy / norm;
         double baseX = ax - ux * length;

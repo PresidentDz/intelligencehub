@@ -7,6 +7,7 @@
  * or the network, which is what makes the coordinate rules testable at all.
  */
 import {
+  ARROW_LENGTH,
   arrowHeadPoints,
   boundaryLine,
   boxEdgePoint,
@@ -18,6 +19,7 @@ import {
   connectorPathBox,
   connectorCurvePoints,
   connectorDash,
+  connectorGeometry,
   connectorStrokePath,
   GROUP_FRAME,
   groupContentBounds,
@@ -305,6 +307,58 @@ const head = arrowHeadPoints({ x: 100, y: 0 }, { x: 1, y: 0 })
 check('an arrowhead has three points', head.length === 6, head)
 check('an arrowhead starts at the tip', head[0] === 100 && head[1] === 0, head)
 check('an arrowhead ends behind the tip', near(head[2], 86) && near(head[3], 4.5), head)
+
+// The line, its arrowheads and the group they are drawn in share one origin, and the line
+// ends exactly at the middle of the base of the arrowhead: no gap, no line over the arrow.
+function distance(a: { x: number; y: number }, b: { x: number; y: number }): number {
+  return Math.hypot(a.x - b.x, a.y - b.y)
+}
+
+for (const shape of ['straight', 'elbow'] as const) {
+  for (const arrow of ['end', 'both', 'none'] as const) {
+    const node = { ...lineRow, style: { lineShape: shape, arrow } }
+    const geometry = connectorGeometry(node)
+    const label = `a ${shape} line with the arrow ${arrow}`
+    if (arrow === 'none') {
+      check(`${label} is drawn whole`, geometry.stroke.length === connectorPath(node).length, geometry.stroke.length)
+      check(`${label} has no arrowhead`, geometry.heads.length === 0, geometry.heads)
+      continue
+    }
+    const toHead = geometry.heads.find((head) => head.end === 'to')
+    check(`${label} has an arrowhead at its end`, !!toHead, geometry.heads)
+    if (!toHead) continue
+    const end = geometry.stroke[geometry.stroke.length - 1]
+    check(`${label} ends at the middle of the base of its arrowhead`,
+      distance(end, toHead.base) < 0.01, { end, base: toHead.base, gap: distance(end, toHead.base) })
+    // The line does not reach past the base of the arrowhead.
+    const beyond = { x: toHead.tip.x - toHead.direction.x * (ARROW_LENGTH + 0.5), y: toHead.tip.y - toHead.direction.y * (ARROW_LENGTH + 0.5) }
+    check(`${label} does not run past the arrowhead`, distance(end, beyond) > 0.01, { end, beyond })
+    // The line and the arrowhead are drawn from the same origin.
+    const pathBox = connectorPathBox(connectorPath(node))
+    check(`${label} is drawn from the origin of its group`,
+      geometry.origin.x === pathBox.x && geometry.origin.y === pathBox.y, { origin: geometry.origin, box: pathBox })
+    if (arrow === 'both') {
+      const fromHead = geometry.heads.find((head) => head.end === 'from')
+      check(`${label} has an arrowhead at its start`, !!fromHead, geometry.heads)
+      if (!fromHead) continue
+      const start = geometry.stroke[0]
+      check(`${label} starts at the middle of the base of its arrowhead`,
+        distance(start, fromHead.base) < 0.01, { start, base: fromHead.base, gap: distance(start, fromHead.base) })
+    }
+  }
+}
+
+// A smooth bend is cut by the length of the line, not by the length of its last piece.
+const smoothNode = { ...lineRow, style: { lineShape: 'elbow' as const, arrow: 'end' as const },
+  data: { from: { x: 0, y: 0 }, to: { x: 400, y: 200 }, bend: { x: 100, y: 200 } } }
+const smoothGeometry = connectorGeometry(smoothNode)
+const smoothHead = smoothGeometry.heads[0]
+const smoothEnd = smoothGeometry.stroke[smoothGeometry.stroke.length - 1]
+check('a smooth bend is cut as far as the arrowhead',
+  distance(smoothEnd, smoothHead.base) < 0.01, { end: smoothEnd, base: smoothHead.base })
+check('a smooth bend is cut by the length of the line, not of its last piece',
+  connectorStrokePath(smoothNode).length >= connectorPath(smoothNode).length - 1,
+  { drawn: connectorStrokePath(smoothNode).length, full: connectorPath(smoothNode).length })
 
 pointNear(connectorEndDirection(elbowPath, 'to'), { x: 100, y: 0 },
   'the arrow at the end follows the last segment of the line')
