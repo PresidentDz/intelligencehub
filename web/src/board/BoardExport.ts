@@ -6,7 +6,7 @@
  * object, viewport or not, without the selection frame, handles or any editor UI. The PNG is
  * at twice the world size; the PDF puts the same image on one A4 page.
  */
-import { arrowHeadPoints, connectorArrow, connectorDash, connectorEndDirection, connectorPath, connectorPathBox, connectorStrokePath, GROUP_FRAME,
+import { arrowHeadPoints, connectorDash, connectorGeometry, connectorPath, connectorPathBox, GROUP_FRAME,
   groupContentBounds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextColor,
   lineLocalEnds, nodeTextPadding, stickyColorOf, type BoardNode } from './boardModel'
 
@@ -117,13 +117,14 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
     return
   }
   if (node.type === 'connector') {
-    const path = connectorPath(node)
-    const drawn = connectorStrokePath(node)
-    const box = connectorPathBox(path)
-    const points = drawn.flatMap((point) => [point.x - box.x, point.y - box.y])
+    // The line, its arrowheads and the box they are drawn in share one origin, so the
+    // exported line ends exactly at the base of the arrowhead, like on the canvas.
+    const geometry = connectorGeometry(node)
+    const origin = geometry.origin
+    const points = geometry.stroke.flatMap((point) => [point.x - origin.x, point.y - origin.y])
     layer.add(new konva.Line({
-      x: box.x,
-      y: box.y,
+      x: origin.x,
+      y: origin.y,
       points,
       dash: connectorDash(node) ? [8, 6] : [],
       stroke: strokeOf(node),
@@ -133,20 +134,12 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
       opacity: opacityOf(node),
       listening: false,
     }))
-    const arrow = connectorArrow(node)
-    const heads: Array<{ tip: { x: number; y: number }; direction: { x: number; y: number } }> = []
-    if (arrow === 'end' || arrow === 'both') {
-      heads.push({ tip: path[path.length - 1], direction: connectorEndDirection(path, 'to') })
-    }
-    if (arrow === 'both') {
-      heads.push({ tip: path[0], direction: connectorEndDirection(path, 'from') })
-    }
-    for (const head of heads) {
+    for (const head of geometry.heads) {
       layer.add(new konva.Line({
-        x: box.x,
-        y: box.y,
+        x: origin.x,
+        y: origin.y,
         points: arrowHeadPoints(head.tip, head.direction).map((value, index) =>
-          (index % 2 === 0 ? value - box.x : value - box.y)),
+          (index % 2 === 0 ? value - origin.x : value - origin.y)),
         closed: true,
         fill: strokeOf(node),
         strokeWidth: 0,
