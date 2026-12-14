@@ -47,14 +47,16 @@ export interface SavedFile {
   boardImages?: { rendered: number; fallback: number }
 }
 
-export function saveBlob(blob: Blob, filename: string, note: SaveNote = {}): SavedFile {
-  if (note.boardImages) {
-    (globalThis as unknown as { __boardPageExport?: unknown }).__boardPageExport = {
-      file: filename,
-      size: blob.size,
-      ...note.boardImages,
-    }
+function recordBoardExport(filename: string, size: number, boardImages: { rendered: number; fallback: number }): void {
+  (globalThis as unknown as { __boardPageExport?: unknown }).__boardPageExport = {
+    file: filename,
+    size,
+    ...boardImages,
   }
+}
+
+export function saveBlob(blob: Blob, filename: string, note: SaveNote = {}): SavedFile {
+  if (note.boardImages) recordBoardExport(filename, blob.size, note.boardImages)
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -64,6 +66,62 @@ export function saveBlob(blob: Blob, filename: string, note: SaveNote = {}): Sav
   a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
   return { partial: (note.boardImages?.fallback ?? 0) > 0, ...(note.boardImages ? { boardImages: note.boardImages } : {}) }
+}
+
+interface SaveFileHandle {
+  name: string
+  createWritable(): Promise<{
+    write(data: Blob): Promise<void>
+    close(): Promise<void>
+  }>
+}
+
+type ShowSaveFilePicker = (options?: { suggestedName?: string }) => Promise<SaveFileHandle>
+
+export interface SaveTarget {
+  filename: string
+  /** True when the browser asked the user for a location; false means the default download folder. */
+  askLocation: boolean
+  write(blob: Blob, note?: SaveNote): Promise<void>
+}
+
+export function downloadTarget(filename: string): SaveTarget {
+  return {
+    filename,
+    askLocation: false,
+    write: async (blob, note) => {
+      await saveBlob(blob, filename, note)
+    },
+  }
+}
+
+/**
+ * Opens the system save dialog when the browser supports the File System Access API. The
+ * dialog is opened before any async export work, while the click still counts as a user
+ * gesture. Browsers without the API, or a denied picker, fall back to a normal download.
+ */
+export async function chooseSaveTarget(filename: string): Promise<SaveTarget | null> {
+  const picker = (window as Window & { showSaveFilePicker?: ShowSaveFilePicker }).showSaveFilePicker
+  if (!picker) return downloadTarget(filename)
+  try {
+    const handle = await picker.call(window, { suggestedName: filename })
+    return {
+      filename: handle.name || filename,
+      askLocation: true,
+      write: async (blob, note) => {
+        if (note?.boardImages) recordBoardExport(handle.name || filename, blob.size, note.boardImages)
+        const writable = await handle.createWritable()
+        try {
+          await writable.write(blob)
+        } finally {
+          await writable.close()
+        }
+      },
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return null
+    return downloadTarget(filename)
+  }
 }
 
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i

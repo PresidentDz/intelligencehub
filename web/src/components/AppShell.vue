@@ -274,13 +274,20 @@ async function pinSpace(space: { id: number }) {
         </button>
         <button class="btn ghost small" @click="logout">退出</button>
       </div>
-      <button v-if="!sidebarOpen" class="sidebar-expand" title="展开侧栏" aria-label="展开侧栏" @click="sidebarOpen = true">
+    </aside>
+
+    <div v-if="!sidebarOpen" class="sidebar-collapsed-bar">
+      <RouterLink :to="{ name: 'home' }" class="collapsed-brand" title="知序">
+        <span class="brand-mark">知</span>
+        <span class="collapsed-brand-name">知序</span>
+      </RouterLink>
+      <button class="icon-btn collapsed-expand" title="展开侧栏" aria-label="展开侧栏" @click="sidebarOpen = true">
         <svg class="app-icon" width="17" height="17" viewBox="0 0 20 20" aria-hidden="true">
           <rect x="3" y="3.5" width="14" height="13" rx="2" />
           <path d="M8 3.5v13" />
         </svg>
       </button>
-    </aside>
+    </div>
 
     <main class="main">
       <RouterView :key="route.params.key ? `p${route.params.key}-${spaces.pageEpoch}` : route.fullPath" />

@@ -1,17 +1,28 @@
 import { inlineImages } from './binary'
 
 /**
- * Renders an article as a PDF in the browser. Each chunk of the document is rasterised with
- * html2canvas and laid out on A4 pages with jsPDF, which keeps Chinese text and complex
- * editor styling intact without embedding a CJK font. Chunks are capped so a long page never
- * exceeds the browser's canvas height limit.
+ * Renders an article as one continuous PDF page in the browser. The whole document is
+ * rasterised with html2canvas at up to 300 DPI and written with jsPDF, which keeps Chinese
+ * text and complex editor styling intact without embedding a CJK font and never splits
+ * content across pages.
  */
 
 const PAGE_WIDTH = 595.28
-const PAGE_HEIGHT = 841.89
 const MARGIN = 40
 const RENDER_WIDTH = 794
-const MAX_CHUNK_HEIGHT = 2600
+const RENDER_PADDING = 48
+const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2
+const RENDER_CONTENT_WIDTH = RENDER_WIDTH - RENDER_PADDING * 2
+/** PDF 1.6 caps a page at 14,400 units; leave a little headroom for the margins. */
+const MAX_PAGE_HEIGHT = 14_400
+/** Browsers reject canvases above roughly 32k pixels in either direction. */
+const MAX_CANVAS_DIMENSION = 32_000
+/** Cap the pixel budget so a long page does not exhaust memory while rasterising. */
+const MAX_CANVAS_AREA = 48_000_000
+/** Aim at print-grade text instead of the default ~195 DPI bitmap. */
+const TARGET_DPI = 300
+/** Rendered CSS pixels per PDF inch at scale 1 (the page is mapped onto A4 width). */
+const BASE_DPI = 72 * RENDER_CONTENT_WIDTH / CONTENT_WIDTH
 
 /**
  * The server's HTML whitelist drops <label>/<input>, so rendering the stored task list
@@ -66,41 +77,24 @@ async function renderMermaid(root: HTMLElement): Promise<void> {
   }
 }
 
-function newChunk(): HTMLElement {  const chunk = document.createElement('div')
-  chunk.className = 'doc-body pdf-chunk'
-  chunk.style.display = 'flow-root'
-  chunk.style.width = '100%'
-  return chunk
+function newPage(): HTMLElement {
+  const page = document.createElement('div')
+  page.className = 'pdf-page'
+  page.style.display = 'flow-root'
+  page.style.width = '100%'
+  return page
 }
 
-/** Groups top-level blocks so each html2canvas call stays within a safe canvas size. */
-function buildChunks(root: HTMLElement): HTMLElement[] {
-  const blocks = Array.from(root.children)
-  const chunks: HTMLElement[] = []
-  let current = newChunk()
-  root.appendChild(current)
-  chunks.push(current)
-  for (const block of blocks) {
-    current.appendChild(block)
-    if (current.getBoundingClientRect().height >= MAX_CHUNK_HEIGHT && current.childElementCount > 1) {
-      current = newChunk()
-      root.appendChild(current)
-      chunks.push(current)
-    }
-  }
-  if (!current.childElementCount) {
-    current.remove()
-    chunks.pop()
-  }
-  return chunks
-}
+export type PdfProgress = (detail: string, progress?: number) => void
 
 export interface PdfRenderOptions {
   /** Takes over the board placeholders of the article before it is drawn (§6.6). */
   boardImages?: (article: HTMLElement) => Promise<unknown>
+  onProgress?: PdfProgress
 }
 
 export async function pdfFromHtml(title: string, contentHtml: string, options: PdfRenderOptions = {}): Promise<Blob> {
+  const onProgress = options.onProgress
   const [{ jsPDF }, html2canvasModule] = await Promise.all([import('jspdf'), import('html2canvas')])
   const html2canvas = html2canvasModule.default
 
@@ -110,12 +104,24 @@ export async function pdfFromHtml(title: string, contentHtml: string, options: P
     'left:-10000px',
     'top:0',
     `width:${RENDER_WIDTH}px`,
-    'padding:48px',
+    `padding:${RENDER_PADDING}px`,
     'box-sizing:border-box',
     'background:#ffffff',
     'pointer-events:none',
     'z-index:-1',
   ].join(';')
+  const style = document.createElement('style')
+  style.textContent = `
+    .pdf-export-body .pdf-page > :first-child { margin-top: 0 !important; }
+    .pdf-export-body .pdf-page > * + * { margin-top: 0.5em; }
+    .pdf-export-body table { width: 100% !important; max-width: 100% !important; table-layout: fixed; }
+    .pdf-export-body col { width: auto !important; }
+    .pdf-export-body th, .pdf-export-body td {
+      position: static !important; top: auto !important; left: auto !important;
+      z-index: auto !important; min-width: 0 !important;
+    }
+  `
+  host.appendChild(style)
   const article = document.createElement('div')
   article.className = 'doc-body pdf-export-body'
   const heading = document.createElement('h1')
@@ -127,63 +133,65 @@ export async function pdfFromHtml(title: string, contentHtml: string, options: P
   document.body.appendChild(host)
 
   try {
+    onProgress?.('正在准备文档…', 0.04)
     await renderMermaid(article)
     if (options.boardImages) await options.boardImages(article)
     await inlineImages(article)
     if (document.fonts?.ready) await document.fonts.ready
 
-    const pdf = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait', compress: true })
+    onProgress?.('正在计算页面…', 0.12)
+    const page = newPage()
+    while (article.firstChild) page.appendChild(article.firstChild)
+    article.appendChild(page)
+    const pageHeightPx = page.getBoundingClientRect().height
+    const naturalContentHeight = pageHeightPx * CONTENT_WIDTH / RENDER_CONTENT_WIDTH
+    let pageHeight = naturalContentHeight + MARGIN * 2
+    let imageHeight = naturalContentHeight
+    let imageWidth = CONTENT_WIDTH
+    if (pageHeight > MAX_PAGE_HEIGHT) {
+      imageHeight = MAX_PAGE_HEIGHT - MARGIN * 2
+      imageWidth = CONTENT_WIDTH * imageHeight / naturalContentHeight
+      pageHeight = MAX_PAGE_HEIGHT
+    }
+    const pdf = new jsPDF({
+      unit: 'pt',
+      format: [PAGE_WIDTH, pageHeight],
+      // jsPDF swaps custom formats to satisfy the named orientation; a short document must
+      // still keep the A4 width instead of turning into a narrow portrait page.
+      orientation: pageHeight < PAGE_WIDTH ? 'landscape' : 'portrait',
+      compress: true,
+    })
     pdf.setProperties({ title: title.trim() || '无标题' })
-    const contentWidth = PAGE_WIDTH - MARGIN * 2
-    let y = MARGIN
-
-    const chunks = buildChunks(article)
-    for (const chunk of chunks) {
-      const canvas = await html2canvas(chunk, {
-        scale: 2,
-        backgroundColor: '#ffffff',
-        logging: false,
-        useCORS: true,
-        windowWidth: RENDER_WIDTH,
-      })
-      const image = canvas.toDataURL('image/jpeg', 0.92)
-      const height = canvas.height * contentWidth / canvas.width
-
-      // Avoid starting a page with only a few points of a chunk.
-      if (y > MARGIN && PAGE_HEIGHT - MARGIN - y < 80) {
-        pdf.addPage()
-        y = MARGIN
-      }
-      let left = height
-      let offset = 0
-      while (left > 0.5) {
-        const space = PAGE_HEIGHT - MARGIN - y
-        if (space <= 1) {
-          pdf.addPage()
-          y = MARGIN
-          continue
-        }
-        pdf.addImage(image, 'JPEG', MARGIN, y - offset, contentWidth, height)
-        const take = Math.min(left, space)
-        left -= take
-        offset += take
-        y += take
-        if (left > 0.5) {
-          pdf.addPage()
-          y = MARGIN
-        }
-      }
-    }
-
-    const pages = pdf.getNumberOfPages()
-    pdf.setFont('helvetica', 'normal')
-    pdf.setFontSize(9)
-    pdf.setTextColor(150)
-    for (let page = 1; page <= pages; page++) {
-      pdf.setPage(page)
-      pdf.text(`${page} / ${pages}`, PAGE_WIDTH / 2, PAGE_HEIGHT - 20, { align: 'center' })
-    }
-    return pdf.output('blob')
+    // Keep the raster below browser canvas limits; the image is mapped to the page size.
+    // Text is embedded as a bitmap, so render close to 300 DPI where memory allows.
+    const rasterScale = Math.min(
+      TARGET_DPI / BASE_DPI,
+      MAX_CANVAS_DIMENSION / Math.max(pageHeightPx, 1),
+      Math.sqrt(MAX_CANVAS_AREA / Math.max(RENDER_CONTENT_WIDTH * pageHeightPx, 1)),
+    )
+    onProgress?.('正在渲染整页…', 0.15)
+    const canvas = await html2canvas(page, {
+      scale: Math.max(rasterScale, 0.2),
+      backgroundColor: '#ffffff',
+      logging: false,
+      useCORS: true,
+      windowWidth: RENDER_WIDTH,
+    })
+    // JPEG keeps the export fast and compact; the extra raster resolution is what makes
+    // glyphs crisp on screen and in print.
+    const image = canvas.toDataURL('image/jpeg', 0.94)
+    pdf.addImage(
+      image,
+      'JPEG',
+      MARGIN + (CONTENT_WIDTH - imageWidth) / 2,
+      MARGIN,
+      imageWidth,
+      imageHeight,
+    )
+    onProgress?.('正在生成 PDF 文件…', 0.93)
+    const blob = pdf.output('blob')
+    onProgress?.('导出完成', 1)
+    return blob
   } finally {
     host.remove()
   }
