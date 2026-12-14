@@ -6,8 +6,9 @@
  * object, viewport or not, without the selection frame, handles or any editor UI. The PNG is
  * at twice the world size; the PDF puts the same image on one A4 page.
  */
-import { connectorEnds, GROUP_FRAME, groupContentBounds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextColor,
-  nodeTextPadding, rectFromPoints, stickyColorOf, type BoardNode } from './boardModel'
+import { arrowHeadPoints, connectorArrow, connectorDash, connectorEndDirection, connectorPath, connectorPathBox, connectorStrokePath, GROUP_FRAME,
+  groupContentBounds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextColor,
+  lineLocalEnds, nodeTextPadding, stickyColorOf, type BoardNode } from './boardModel'
 
 export const BOARD_EMPTY_MESSAGE = '画板还是空的，请先添加内容再导出'
 export const BOARD_EXPORT_FALLBACK = '［画板］'
@@ -44,8 +45,7 @@ interface StageLike {
 /** The box an object occupies for an export, rotation included. */
 export function exportBoxOf(node: BoardNode): ExportBox {
   if (node.type === 'connector') {
-    const ends = connectorEnds(node)
-    const box = rectFromPoints(ends.from, ends.to)
+    const box = connectorPathBox(connectorPath(node))
     // A straight line has no area: the content box keeps a few pixels around it.
     return { x: box.x - 1, y: box.y - 1, width: box.width + 2, height: box.height + 2 }
   }
@@ -117,12 +117,15 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
     return
   }
   if (node.type === 'connector') {
-    const ends = connectorEnds(node)
-    const box = rectFromPoints(ends.from, ends.to)
+    const path = connectorPath(node)
+    const drawn = connectorStrokePath(node)
+    const box = connectorPathBox(path)
+    const points = drawn.flatMap((point) => [point.x - box.x, point.y - box.y])
     layer.add(new konva.Line({
       x: box.x,
       y: box.y,
-      points: [ends.from.x - box.x, ends.from.y - box.y, ends.to.x - box.x, ends.to.y - box.y],
+      points,
+      dash: connectorDash(node) ? [8, 6] : [],
       stroke: strokeOf(node),
       strokeWidth: strokeWidthOf(node),
       lineCap: 'round',
@@ -130,6 +133,27 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
       opacity: opacityOf(node),
       listening: false,
     }))
+    const arrow = connectorArrow(node)
+    const heads: Array<{ tip: { x: number; y: number }; direction: { x: number; y: number } }> = []
+    if (arrow === 'end' || arrow === 'both') {
+      heads.push({ tip: path[path.length - 1], direction: connectorEndDirection(path, 'to') })
+    }
+    if (arrow === 'both') {
+      heads.push({ tip: path[0], direction: connectorEndDirection(path, 'from') })
+    }
+    for (const head of heads) {
+      layer.add(new konva.Line({
+        x: box.x,
+        y: box.y,
+        points: arrowHeadPoints(head.tip, head.direction).map((value, index) =>
+          (index % 2 === 0 ? value - box.x : value - box.y)),
+        closed: true,
+        fill: strokeOf(node),
+        strokeWidth: 0,
+        opacity: opacityOf(node),
+        listening: false,
+      }))
+    }
     return
   }
   const group = new konva.Group({
@@ -150,7 +174,13 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
   if (node.subtype === 'ellipse') {
     group.add(new konva.Ellipse({ x: node.width / 2, y: node.height / 2, radiusX: node.width / 2, radiusY: node.height / 2, ...common }))
   } else if (node.subtype === 'line') {
-    group.add(new konva.Line({ points: [0, 0, node.width, node.height], lineCap: 'round', stroke: common.stroke, strokeWidth: common.strokeWidth, opacity: common.opacity, listening: false }))
+    // The line is exported between the ends it stores: the same ends the canvas draws it
+    // from, so the export looks like the board.
+    const ends = lineLocalEnds(node)
+    group.add(new konva.Line({
+      points: [ends.from.x, ends.from.y, ends.to.x, ends.to.y],
+      lineCap: 'round', stroke: common.stroke, strokeWidth: common.strokeWidth, opacity: common.opacity, listening: false,
+    }))
   } else if (node.subtype === 'diamond') {
     const w = node.width
     const h = node.height

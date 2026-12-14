@@ -21,13 +21,21 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { Component } from 'vue'
 import { loadEngine } from './boardEngine'
-import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, type GeometryPatch } from './boardInteraction'
+import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, setPressPoint, type GeometryPatch } from './boardInteraction'
 import { pointerDown, pointerScreen, setPointerClient, setPointerDown, setPointerScreen } from './boardViewport'
 import BoardTextOverlay from './BoardTextOverlay.vue'
 import {
   BOARD_FONT_FAMILY,
   TEXT_LINE_HEIGHT,
+  arrowHeadPoints,
+  connectorArrow,
+  connectorDash,
   connectorEnds,
+  connectorEndDirection,
+  connectorPath,
+  connectorPathBox,
+  connectorStrokePath,
+  lineLocalEnds,
   nodeBounds,
   nodeCenter,
   nodeFontSize,
@@ -405,9 +413,20 @@ function outlineConfig(n: BoardNode) {
     stroke: '#3370ff',
     strokeWidth: 1 / props.scale,
     dash: [4 / props.scale, 3 / props.scale],
+    // A connection line and a drawn line have no box of their own: their ends are their
+    // handles, so the frame and its eight squares would only be in the way of the line.
+    visible: n.type !== 'connector' && n.subtype !== 'line',
     listening: false,
   }
 }
+
+/** True when the selection is one drawn line (its two ends are its handles). */
+const singleLineShape = computed(() =>
+  selectedNodes.value.length === 1 && selectedNodes.value[0].subtype === 'line')
+
+/** True when the selection is nothing but connection lines. */
+const onlyConnectors = computed(() =>
+  selectedNodes.value.length > 0 && selectedNodes.value.every((node) => node.type === 'connector'))
 
 /** The style of the pointer over the canvas. */
 const cursorStyle = computed(() => {
@@ -463,7 +482,7 @@ function groupMembersOf(localId: string) {
 
 /** The frame around several objects: they share one box around all of them. */
 const selectionFrameConfig = computed(() => {
-  if (!multipleSelection.value) return {}
+  if (!multipleSelection.value || onlyConnectors.value) return {}
   const box = selectionBounds.value
   if (!box) return {}
   return {
@@ -489,7 +508,7 @@ function rotateAround(point: Point, center: Point, degree: number): Point {
  * The resize handles of a single object or the frame around a group. A rotated object is
  * dragged by the handles of its unrotated box, which is drawn rotated with the object.
  */
-const resizeHandles = computed(() => resizeHandlePoints(
+const resizeHandles = computed(() => onlyConnectors.value ? [] : resizeHandlePoints(
   selectedNodes.value,
   selectionBounds.value,
   (node) => nodeBounds(node),
@@ -497,6 +516,7 @@ const resizeHandles = computed(() => resizeHandlePoints(
 ))
 
 const rotateHandlePosition = computed(() => {
+  if (onlyConnectors.value || singleLineShape.value) return null
   const box = selectionBounds.value
   if (!box) return null
   const nodes = selectedNodes.value
@@ -508,6 +528,29 @@ const rotateHandlePosition = computed(() => {
   }
   return { x: box.x + box.width / 2, y: box.y - ROTATE_HANDLE_OFFSET / props.scale }
 })
+
+/** The dot on the end of a drawn line; dragging it moves that end. */
+function lineEndHandleConfig(point: { handle: ResizeHandle; x: number; y: number }) {
+  const size = HANDLE_SIZE / props.scale
+  // The dot of the end that was picked last is filled: the pick is visible, and a second
+  // press on it releases the selection.
+  const picked = interaction.activeLineEnd.value
+  const node = resizableNode()
+  const isPicked = !!picked && !!node && picked.localId === node.localId
+    && picked.index === (point.handle === 'se' ? 1 : 0)
+  return {
+    x: point.x,
+    y: point.y,
+    radius: size / 2,
+    fill: isPicked ? '#3370ff' : '#ffffff',
+    stroke: '#3370ff',
+    strokeWidth: handleStroke.value,
+    name: `handle-${point.handle}`,
+    hitStrokeWidth: 0,
+    onMousedown: (event: any) =>
+      interaction.onHandleMouseDown(point.handle, resizableNode()?.localId ?? '', resolvedEvent(event)),
+  }
+}
 
 function handleConfigAt(point: { handle: ResizeHandle; x: number; y: number }) {
   const target = resizableNode()
@@ -598,6 +641,10 @@ function onHandlePress(event: MouseEvent): boolean {
   const scale = (stageNode()?.scaleX?.() as number | undefined) ?? props.scale
   const world = worldFromNative(event)
   if (!world) return false
+  // The press of a handle is recorded, so every handler of it reads the point of this
+  // press and not the point of an earlier one: the end of a line is grabbed where the
+  // pointer is, not where the last press of the canvas was.
+  setPressPoint(world)
   // A press the object under its corner already took (Konva's handler runs first) is a press
   // on the object itself, and the same press's canvas copy is the one that recognizes the
   // handle. It is read as a handle here from the press the object recorded: the pointer has
@@ -831,7 +878,6 @@ function onStageMouseMoveNative(event: MouseEvent) {
     if (event.type === 'mousemove' && lastPointerStep === `${event.clientX},${event.clientY}`) return
     if (event.type === 'pointermove') lastPointerStep = `${event.clientX},${event.clientY}`
     const screen = worldFromNative(event)
-    console.log('DRIVE', event.type, event.clientX, event.clientY, JSON.stringify(screen), pagePointOf(event).x, interaction.interaction.value.kind)
     if (!screen) return
     // The world is read from the event's page point (above), not from the shared screen that
     // the preview and Konva's copies keep rewriting. The stage's own pointer screen is left
@@ -915,9 +961,10 @@ function onNativePressClassify(event: PointerEvent) {
   pressStartedAt = { ...world }
   if (props.tool === 'select' && onHandlePress(event)) {
     interaction.takeHandlePress()
-    // The object's own copy of this press (it ran first) may be held open by its own pointer
-    // state: the resize owns this press, and its release ends the resize (D1).
-    if (pressedByNative()) setPressedByNative(false)
+    // The handle press is a press of this canvas: the release of the pointer ends the
+    // resize it started. Without it the resize stayed open until the next move of the
+    // pointer, and a click on a handle (a click on the end of a line) was never finished.
+    setPressedByNative(true)
     setPointerDown(true)
     interaction.claimCanvas()
     return
@@ -1151,8 +1198,7 @@ function groupConfig(n: BoardNode) {
   // A connection line is drawn straight from its ends. An attached line follows its objects
   // while they move, so it is positioned at the top-left of its ends, not at its stored box.
   if (n.type === 'connector') {
-    const ends = connectorEnds(n)
-    const box = rectFromPoints(ends.from, ends.to)
+    const box = connectorPathBox(connectorPath(n))
     return {
       x: box.x,
       y: box.y,
@@ -1245,8 +1291,11 @@ function ellipseConfig(n: BoardNode) {
 }
 
 function lineConfig(n: BoardNode) {
+  // The line is drawn between the two ends it stores: the same ends its dots sit on, so
+  // a dot can never sit somewhere else than on the line it belongs to.
+  const ends = lineLocalEnds(n)
   return {
-    points: [0, 0, n.width, n.height],
+    points: [ends.from.x, ends.from.y, ends.to.x, ends.to.y],
     stroke: strokeOf(n),
     strokeWidth: strokeWidthOf(n),
     lineCap: 'round',
@@ -1257,12 +1306,15 @@ function lineConfig(n: BoardNode) {
 }
 
 function connectorConfig(n: BoardNode) {
-  const ends = connectorEnds(n)
-  const box = rectFromPoints(ends.from, ends.to)
-  const from = { x: ends.from.x - box.x, y: ends.from.y - box.y }
-  const to = { x: ends.to.x - box.x, y: ends.to.y - box.y }
+  // The line stops at the arrowhead, so the arrow lies in front of the line.
+  const path = connectorStrokePath(n)
+  const box = connectorPathBox(path)
+  // A straight line has two points, a polyline the points of its smooth bend.
+  const points = path.flatMap((point) => [point.x - box.x, point.y - box.y])
   return {
-    points: [from.x, from.y, to.x, to.y],
+    points,
+    // A dashed line is drawn with dashes of eight and gaps of six.
+    dash: connectorDash(n) ? [8, 6] : [],
     stroke: strokeOf(n),
     strokeWidth: strokeWidthOf(n),
     lineCap: 'round',
@@ -1274,11 +1326,39 @@ function connectorConfig(n: BoardNode) {
   }
 }
 
+/**
+ * The arrowheads of a connection line: at the end (the target of the line), at both
+ * ends or at none. The head is drawn as a filled triangle whose tip is on the end
+ * of the line, so the line keeps pointing at the object it is attached to.
+ */
+function connectorArrowConfigs(n: BoardNode): { points: number[]; name: string }[] {
+  const arrow = connectorArrow(n)
+  if (arrow === 'none') return []
+  const path = connectorPath(n)
+  const box = connectorPathBox(path)
+  const ends: ('from' | 'to')[] = arrow === 'both' ? ['from', 'to'] : ['to']
+  return ends.map((end) => {
+    const tip = end === 'to' ? path[path.length - 1] : path[0]
+    const direction = connectorEndDirection(path, end)
+    const raw = arrowHeadPoints(tip, direction)
+    // The triangle is placed in the group of the line, so its points are relative to it.
+    const points = raw.map((value, index) => (index % 2 === 0 ? value - box.x : value - box.y))
+    return { points, name: `connector-arrow-${end}-${n.localId}` }
+  })
+}
+
 /** The group of the end dots: the same top-left the line group is placed at. */
 function connectorEndsGroupConfig(n: BoardNode) {
   const ends = connectorEnds(n)
   const box = rectFromPoints(ends.from, ends.to)
   return { x: box.x, y: box.y, listening: false }
+}
+
+/** True when an arrowhead sits on that end: the dot would hide the arrow. */
+function connectorEndHasArrow(n: BoardNode, end: 'from' | 'to'): boolean {
+  const arrow = connectorArrow(n)
+  if (arrow === 'both') return true
+  return arrow === 'end' && end === 'to'
 }
 
 /** The dots that show the two ends of a connection line. */
@@ -1542,6 +1622,10 @@ onBeforeUnmount(() => {
         <VGroup v-for="node in nodes" :key="`node-${node.localId}`" :config="groupConfig(node)">
           <template v-if="node.type === 'connector'">
             <VLine :config="connectorConfig(node)" />
+            <VLine v-for="head in connectorArrowConfigs(node)" :key="head.name"
+                   :config="{ points: head.points, closed: true, fill: strokeOf(node),
+                              stroke: strokeOf(node), strokeWidth: 1, opacity: opacityOf(node),
+                              listening: false, name: head.name }" />
           </template>
           <template v-else>
             <VRect v-if="node.subtype === 'rect' || node.subtype === 'roundRect' || node.type === 'sticky'"
@@ -1560,8 +1644,8 @@ onBeforeUnmount(() => {
                  placed at the top-left of its ends (see `groupConfig`), so a dot has to be
                  placed there too or it would show at the ends plus that offset. -->
             <VGroup :config="connectorEndsGroupConfig(node)">
-              <VCircle :config="connectorEndConfig(node, 'from')" />
-              <VCircle :config="connectorEndConfig(node, 'to')" />
+              <VCircle v-if="!connectorEndHasArrow(node, 'from')" :config="connectorEndConfig(node, 'from')" />
+              <VCircle v-if="!connectorEndHasArrow(node, 'to')" :config="connectorEndConfig(node, 'to')" />
             </VGroup>
           </template>
         </template>
@@ -1578,7 +1662,8 @@ onBeforeUnmount(() => {
           <VRect v-for="node in selectedNodes" :key="`outline-${node.localId}`"
                  :config="outlineConfig(node)" :name="`outline-${node.localId}`" />
           <VRect :config="selectionFrameConfig" name="selection-outline" />
-        <VRect v-for="point in resizeHandles" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
+        <VRect v-for="point in resizeHandles" v-if="!singleLineShape" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
+          <VCircle v-for="point in resizeHandles" v-if="singleLineShape" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="lineEndHandleConfig(point)" />
           <VLine :config="rotateStemConfig" />
           <VEllipse :config="rotateHandleConfig" />
         </VGroup>

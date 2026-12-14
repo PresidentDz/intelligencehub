@@ -293,6 +293,16 @@ public class BoardService {
      */
     public boolean updateData(int boardId, int nodeId, Map<String, Object> data,
                               IntFunction<Integer> rowOfBatch) {
+        return updateData(boardId, nodeId, data, rowOfBatch, List.of());
+    }
+
+    /**
+     * Writes the data of an object. The keys are merged into the stored data; the keys named
+     * in `remove` are taken away, so a key a change added (the `ends` of a drawn line) is
+     * gone again when it is undone.
+     */
+    public boolean updateData(int boardId, int nodeId, Map<String, Object> data,
+                              IntFunction<Integer> rowOfBatch, List<String> remove) {
         // The object of a batch that is still in this batch is named by its client id: its row
         // is the one `rowOfBatch` answers, written by the insert in front of this op.
         if (nodeId < 0) {
@@ -309,6 +319,7 @@ public class BoardService {
         validateConnector(boardId, type, data, rowOfBatch);
         Map<String, Object> merged = readObject((String) rows.get(0).get("data"));
         merged.putAll(data);
+        for (String key : remove) merged.remove(key);
         return jdbc.update("UPDATE board_nodes SET data=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
                 writeObject(merged), boardId, nodeId) > 0;
     }

@@ -72,6 +72,22 @@ check('undo of a style change', undoStyle[0].type === 'updateStyle' && (undoStyl
 const undoData = inverseStep([updateDataOp('c', { fromNodeId: 9 }, { fromNodeId: null })], new Map(), new Map())
 check('undo of a data change', undoData[0].type === 'updateData' && (undoData[0].payload.data as { fromNodeId: number | null }).fromNodeId === null, undoData)
 
+// The undo of a data change that ADDED a key takes the key away again: a merge cannot do
+// that, so the inverse names the key in `remove` (the `ends` of a drawn line, PRD F-11).
+const endsBefore = new Map<string, unknown>([['l', node({ data: {} })]])
+const undoEnds = inverseStep([updateDataOp('l', { ends: [{ x: 0, y: 0 }, { x: 404, y: 192 }] }, {})], endsBefore, new Map())
+check('undo of a data change that added a key takes the key away',
+  undoEnds[0].type === 'updateData'
+  && (undoEnds[0].payload.remove as string[] | undefined ?? []).join() === 'ends'
+  && !('ends' in (undoEnds[0].payload.data as Record<string, unknown>)), undoEnds)
+// A key the object already had goes back to the value it had, and it is not taken away.
+const endsAfter = new Map<string, unknown>([['l', node({ data: { ends: [{ x: 0, y: 0 }, { x: 404, y: 192 }] } })]])
+const undoEndsBack = inverseStep([updateDataOp('l', { ends: [{ x: 0, y: 0 }, { x: 604, y: 492 }] }, { ends: [{ x: 0, y: 0 }, { x: 404, y: 192 }] })], endsAfter, new Map())
+check('undo of a data change that changed a key writes the old value back',
+  undoEndsBack[0].type === 'updateData'
+  && !((undoEndsBack[0].payload.remove as string[] | undefined ?? []).length)
+  && JSON.stringify((undoEndsBack[0].payload.data as { ends?: unknown }).ends) === JSON.stringify([{ x: 0, y: 0 }, { x: 404, y: 192 }]), undoEndsBack)
+
 // A new object disappears; a group disappears as one object (its members go with it).
 const group = node({ type: 'group', subtype: 'group' })
 const undoInsert = inverseStep([{ opId: 'i1', type: 'insert', localId: 'a', payload: {}, prior: undefined }], new Map(), new Map())
