@@ -1,0 +1,16 @@
+{
+  "name": "zhixu-kb-cli",
+  "version": "1.0.0",
+  "private": true,
+  "description": "知序知识库终端客户端",
+  "type": "module",
+  "bin": {
+    "kb": "./bin/kb.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
