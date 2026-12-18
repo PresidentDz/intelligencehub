@@ -75,33 +75,29 @@ public class BoardCleanupService {
 
     /** Deletes the canvas objects of the given boards, the members of a group before the group. */
     private void deleteNodes(List<Integer> boardIds) {
-        String in = placeholders(boardIds.size());
-        List<Object> args = new ArrayList<>();
-        args.addAll(boardIds);
-        args.addAll(boardIds);
-        // The depth of every object below its root; the deepest level is deleted first.
-        List<Map<String, Object>> nodes = jdbc.queryForList(
-                "WITH RECURSIVE t(id, depth) AS ("
-                        + "SELECT id, 0 FROM board_nodes WHERE board_id IN (" + in + ") AND parent_id IS NULL"
-                        + " UNION ALL "
-                        + "SELECT n.id, t.depth + 1 FROM board_nodes n JOIN t ON n.parent_id = t.id"
-                        + " WHERE n.board_id IN (" + in + "))"
-                        + " SELECT id, depth FROM t ORDER BY depth DESC, id DESC",
-                args.toArray());
-        Map<Integer, List<Integer>> levels = new LinkedHashMap<>();
-        for (Map<String, Object> node : nodes) {
-            int depth = ((Number) node.get("depth")).intValue();
-            levels.computeIfAbsent(depth, key -> new ArrayList<>())
-                    .add(((Number) node.get("id")).intValue());
+        // The depth of every object below its root; the deepest level is deleted first. The walk
+        // of one board starts at its top-level objects and runs on ids: a list of roots ("id IN"
+        // on an id) made the range optimizer of MySQL 8.0.27 walk nothing for a large id, so
+        // the root of a board is named by its board instead, with one argument for each "?".
+        for (Integer boardId : boardIds) {
+            List<Map<String, Object>> nodes = jdbc.queryForList(
+                    "WITH RECURSIVE t(id, depth) AS ("
+                            + "SELECT id, 0 FROM board_nodes WHERE board_id=? AND parent_id IS NULL"
+                            + " UNION ALL SELECT n.id, t.depth + 1 FROM t JOIN board_nodes n ON n.parent_id = t.id)"
+                            + " SELECT t.id, MAX(t.depth) AS depth FROM t JOIN board_nodes n ON n.id = t.id"
+                            + " WHERE n.board_id=? GROUP BY t.id ORDER BY MAX(t.depth) DESC, t.id DESC",
+                    boardId, boardId);
+            Map<Integer, List<Integer>> levels = new LinkedHashMap<>();
+            for (Map<String, Object> node : nodes) {
+                int depth = ((Number) node.get("depth")).intValue();
+                levels.computeIfAbsent(depth, key -> new ArrayList<>())
+                        .add(((Number) node.get("id")).intValue());
+            }
+            for (List<Integer> level : levels.values()) {
+                jdbc.update("DELETE FROM board_nodes WHERE id IN (" + placeholders(level.size()) + ")",
+                        level.toArray());
+            }
         }
-        for (List<Integer> level : levels.values()) {
-            jdbc.update("DELETE FROM board_nodes WHERE id IN (" + placeholders(level.size()) + ")",
-                    level.toArray());
-        }
-        // Anything the walk did not reach (an object whose group is missing) goes last, the
-        // members before their group, because a member always has the larger id.
-        jdbc.update("DELETE FROM board_nodes WHERE board_id IN (" + in + ") ORDER BY id DESC",
-                boardIds.toArray());
     }
 
     private static String placeholders(int count) {

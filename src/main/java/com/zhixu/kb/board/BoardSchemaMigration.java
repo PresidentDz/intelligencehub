@@ -30,6 +30,11 @@ public class BoardSchemaMigration implements ApplicationRunner {
         if (!missing("boards") && !hasColumn("boards", "deleted_with_page")) {
             jdbc.execute("ALTER TABLE boards ADD COLUMN deleted_with_page TINYINT NOT NULL DEFAULT 0");
         }
+        // A delete made for an undo keeps its rows until the user redoes something else, makes
+        // another change or reloads (AC-23: a redo restores the same row): they wait under a nonce.
+        if (!missing("board_nodes") && !hasColumn("board_nodes", "recover_nonce")) {
+            jdbc.execute("ALTER TABLE board_nodes ADD COLUMN recover_nonce VARCHAR(32) NULL");
+        }
     }
 
     private boolean missing(String table) {

@@ -10,6 +10,7 @@ import { useAuth } from '../stores/auth'
 import { useNotifications } from '../stores/notifications'
 import { useShortcuts } from '../stores/shortcuts'
 import { useBoardStore } from '../stores/board'
+import { boardIdOfComment, pagePanelComments } from '../board/BoardComment'
 import type { Comment, CommentAnchor, PageDetail, PageLiker, PageReader, TextAnchor, TocHeading } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
@@ -24,7 +25,7 @@ import HistoryPanel from '../components/HistoryPanel.vue'
 import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
-import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip } from '../transfer/exporter'
+import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip, type PageExportResult } from '../transfer/exporter'
 import { chooseSaveTarget, safeName } from '../transfer/files'
 import { subscribePage } from '../live/sharedLiveClient'
 
@@ -1704,6 +1705,12 @@ function onCommentClick(commentId: number) {
   }
   const comment = comments.value.find((item) => item.id === commentId)
   if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
+  // A whole-board comment is listed in the page panel as the board it belongs to; it has no
+  // text range, so it goes through the card path that locates the board (PRD AC-26).
+  if (boardIdOfPanelComment(comment) != null) {
+    onCommentCardActivate(commentId)
+    return
+  }
   activeComment.value = {
     id: commentId,
     request: ++commentFocusRequest,
@@ -1724,6 +1731,8 @@ function onCommentCardActivate(commentId: number, highlight = true) {
   }
   const comment = comments.value.find((item) => item.id === commentId)
   if (!comment || comment.anchorStart == null || comment.anchorEnd == null || !comment.quote) return
+  // A whole-board comment has no text range to highlight: its card locates the board (AC-26).
+  locateBoardOfCard(commentId)
   activeComment.value = {
     id: commentId,
     request: ++commentFocusRequest,
@@ -1936,11 +1945,9 @@ function onCommentsLoaded(loadedComments: Comment[], engagementVersion?: number)
     lastEngagementVersion = engagementVersion
     if (page.value) page.value.engagementVersion = engagementVersion
   }
-  comments.value = loadedComments
-  if (activeComment.value && !findComment(loadedComments, activeComment.value.id)) {
-    activeComment.value = null
-  }
   commentAnchors.value = loadedComments.flatMap((comment) => {
+    // A whole-board comment (F-20) belongs to a board, not to a text range of the body.
+    if ((comment.anchorScope as string | null | undefined) === 'board') return []
     if (comment.anchorScope === 'title'
       || comment.anchorStart == null
       || comment.anchorEnd == null
@@ -1953,6 +1960,17 @@ function onCommentsLoaded(loadedComments: Comment[], engagementVersion?: number)
       quote: comment.quote,
     }]
   })
+  // A whole-board comment is listed in the page panel as the board it is attached to (F-20).
+  const boardIds = new Set(loadedComments.map((comment) => boardIdOfComment(comment)).filter((id): id is number => id != null))
+  const boardTitles = new Map<number, string>()
+  for (const id of boardIds) {
+    const known = boardStore.docs.get(id)?.title
+    boardTitles.set(id, known || '画板')
+  }
+  comments.value = pagePanelComments(loadedComments, (boardId) => boardTitles.get(boardId) ?? `#${boardId}`)
+  if (activeComment.value && !findComment(loadedComments, activeComment.value.id)) {
+    activeComment.value = null
+  }
   scheduleTitleVisuals()
   scheduleCommentMarginMarkers()
 }
@@ -2064,20 +2082,23 @@ async function exportPage(kind: ExportKind) {
       if (exportState.value) exportState.value.progress = 1
       toast(target.askLocation ? 'Markdown 已保存' : 'Markdown 已开始下载')
     } else if (kind === 'pdf') {
-      await exportPagePdf(page.value.spacePublicId, page.value.publicId, (detail, progress) => {
+      const result = await exportPagePdf(page.value.spacePublicId, page.value.publicId, (detail, progress) => {
         if (!exportState.value) return
         exportState.value.detail = detail
         if (progress != null) exportState.value.progress = progress
       }, target)
+      if (exportState.value) exportState.value.progress = 1
       toast(target.askLocation ? 'PDF 已保存' : 'PDF 已开始下载')
+      reportPartialExport(result)
     } else {
       if (exportState.value) {
         exportState.value.detail = '正在生成 Word 文档…'
         exportState.value.progress = 0.5
       }
-      await exportPageDocx(page.value.spacePublicId, page.value.publicId, target)
+      const result = await exportPageDocx(page.value.spacePublicId, page.value.publicId, target)
       if (exportState.value) exportState.value.progress = 1
       toast(target.askLocation ? 'Word 已保存' : 'Word 已开始下载')
+      reportPartialExport(result)
     }
     if (exportState.value) {
       exportState.value.detail = '导出完成'
@@ -2092,6 +2113,16 @@ async function exportPage(kind: ExportKind) {
   }
 }
 
+/**
+ * A downloaded file that misses a board is announced, never passed off as a complete export
+ * (PRD §6.6, EXT-1): the board is shown as 「［画板］」 in the file, and the user is told to
+ * open the board once (an empty board has nothing to draw) and export again.
+ */
+function reportPartialExport(result: PageExportResult): void {
+  if (!result.partial) return
+  toast(`导出完成，但有 ${result.fallback} 个画板未能渲染，文件中以「［画板］」占位；请打开该画板确认有内容后重试`, 'error')
+}
+
 /** Whether the user may edit at all (permission and no unresolved conflict). */
 const canModify = computed(() => !!page.value && page.value.myRole !== 'reader' && status.value !== 'conflict')
 /** Whether the editor is actually in edit mode for this tab (read mode disables autosave). */
@@ -2104,6 +2135,72 @@ const canEdit = computed(() => canModify.value && !readMode.value)
 function closeBoard(): void {
   openBoardId.value = null
   emitBoardExit()
+}
+
+/**
+ * Inserts a board PNG into the document right after the board block it was exported from
+ * (PRD F-24, AC-31). The upload already happened in the editor; this only adds the image.
+ */
+function insertBoardImage(boardId: number, image: { url: string; width: number; height: number; alt: string }): boolean {
+  if (!editorRef.value) return false
+  return editorRef.value.insertImageAfterBoard(boardId, { src: image.url, alt: image.alt || '画板' }) ?? false
+}
+
+/** The board editor asks whether its picture reached the article; only then it says so. */
+function insertOpenBoardImage(image: { url: string; width: number; height: number; alt: string }): boolean {
+  return openBoardId.value != null ? insertBoardImage(openBoardId.value, image) : false
+}
+
+/** A board comment was posted / edited / deleted in the editor; the page's list follows (F-20). */
+let boardHighlightTimer: ReturnType<typeof setTimeout> | undefined
+
+/**
+ * A whole-board comment of the page panel: scroll the page to that board and mark it for a
+ * moment (PRD AC-26). The board has no text range, so the block itself is the target.
+ */
+function locateBoardOfCard(commentId: number): void {
+  // The page panel lists a whole-board comment as the board it belongs to (`pagePanelComments`):
+  // the card has no text range, so the board id is read from that listing, not from the
+  // stored anchor (whose scope the panel has rewritten).
+  const comment = comments.value.find((item) => item.id === commentId)
+  const panelBoardId = comment ? boardIdOfPanelComment(comment) : null
+  const anchorBoardId = comment ? boardIdOfComment(comment) : null
+  const boardId = panelBoardId ?? anchorBoardId
+  if (boardId == null) return
+  void nextTick(() => {
+    const block = document.querySelector<HTMLElement>(`[data-type="board"][data-board-id="${boardId}"]`)
+    if (!block) {
+      toast('没有找到这条评论所在的画板', 'error')
+      return
+    }
+    highlightBoardBlock(block)
+  })
+}
+
+/** The board a card of the page panel stands for (see `pagePanelComments`). */
+function boardIdOfPanelComment(comment: Comment): number | null {
+  const start = Number(comment.anchorStart)
+  if (!Number.isFinite(start) || start < 1_000_000) return null
+  const boardId = start - 1_000_000
+  return Number.isInteger(boardId) && boardId > 0 ? boardId : null
+}
+
+/** Scrolls the board into the middle of the view and marks it for a moment (AC-26). */
+function highlightBoardBlock(block: HTMLElement): void {
+  block.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  block.classList.add('board-block-located')
+  clearTimeout(boardHighlightTimer)
+  boardHighlightTimer = setTimeout(() => block.classList.remove('board-block-located'), 2400)
+}
+
+async function onBoardCommentsChanged(): Promise<void> {
+  const id = pageId.value
+  if (id == null) return
+  try {
+    onCommentsLoaded((await api.get<{ comments: Comment[] }>(`/pages/${id}/comments`)).comments)
+  } catch {
+    // The page's comment panel loads them again when it is opened.
+  }
 }
 /** Documents with a step version are edited through Operational Transformation, not autosave. */
 const collabMode = computed(() => !!page.value && page.value.collabVersion != null)
@@ -3498,6 +3595,8 @@ onBeforeRouteLeave(async () => {
     <ImportDialog v-if="importOpen" :space-key="page.spacePublicId" :parent="{ id: page.id, title }" @close="importOpen = false" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
          does not re-render the document editor. -->
-    <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :editable="canEdit" @exit="closeBoard" />
+    <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"
+                 @exit="closeBoard" :insert-image="insertOpenBoardImage"
+                 @comments-changed="onBoardCommentsChanged" />
   </div>
 </template>

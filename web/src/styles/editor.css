@@ -849,6 +849,12 @@
   background: var(--bg);
   user-select: none;
 }
+/* A whole-board comment locates its board with this mark for a moment (PRD AC-26). */
+.doc-body .board-block.board-block-located {
+  border-color: var(--primary, #3370ff);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary, #3370ff) 22%, transparent);
+  transition: box-shadow 160ms ease, border-color 160ms ease;
+}
 .doc-body .board-block-head {
   display: flex;
   align-items: center;

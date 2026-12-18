@@ -307,6 +307,7 @@ CREATE TABLE IF NOT EXISTS board_nodes(
   text MEDIUMTEXT NOT NULL,
   style JSON NOT NULL,                       -- fill / stroke / strokeWidth / opacity / fontSize / textAlign / bold ...
   data JSON NOT NULL,                        -- 类型私有：连线端点、便签颜色、分组成员顺序 ...
+  recover_nonce VARCHAR(32) NULL,            -- 本次写入将删除的对象的恢复标识（撤销）；NULL 表示正常删除
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY board_nodes_board (board_id, z_index),
   KEY board_nodes_parent (parent_id),

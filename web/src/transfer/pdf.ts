@@ -87,11 +87,14 @@ function newPage(): HTMLElement {
 
 export type PdfProgress = (detail: string, progress?: number) => void
 
-export async function pdfFromHtml(
-  title: string,
-  contentHtml: string,
-  onProgress?: PdfProgress,
-): Promise<Blob> {
+export interface PdfRenderOptions {
+  /** Takes over the board placeholders of the article before it is drawn (§6.6). */
+  boardImages?: (article: HTMLElement) => Promise<unknown>
+  onProgress?: PdfProgress
+}
+
+export async function pdfFromHtml(title: string, contentHtml: string, options: PdfRenderOptions = {}): Promise<Blob> {
+  const onProgress = options.onProgress
   const [{ jsPDF }, html2canvasModule] = await Promise.all([import('jspdf'), import('html2canvas')])
   const html2canvas = html2canvasModule.default
 
@@ -132,6 +135,7 @@ export async function pdfFromHtml(
   try {
     onProgress?.('正在准备文档…', 0.04)
     await renderMermaid(article)
+    if (options.boardImages) await options.boardImages(article)
     await inlineImages(article)
     if (document.fonts?.ready) await document.fonts.ready
 
