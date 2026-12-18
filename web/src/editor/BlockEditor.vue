@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
-import type { Selection, Transaction } from '@tiptap/pm/state'
+import type { EditorState, Selection, Transaction } from '@tiptap/pm/state'
 import { Step } from '@tiptap/pm/transform'
 import {
   addColumnAfter,
@@ -28,6 +28,7 @@ import { SlashCommands } from './slashCommands'
 import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
+import { historyAvailability } from './articleHistory'
 import { flatOffsetWithin, flatSize, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
@@ -77,6 +78,8 @@ const emit = defineEmits<{
   collabSaved: [saved: { revision: number; updatedAt?: string }]
   /** The local step history is too far behind; the page must reload the stored body. */
   collabReset: []
+  /** Whether the body editor's local undo/redo stacks have an entry (PRD article-undo F-3). */
+  historyChange: [state: { canUndo: boolean; canRedo: boolean }]
 }>()
 
 interface CollabPayload {
@@ -282,6 +285,23 @@ const CollabBridge = Extension.create({
     if (transaction.docChanged) scheduleCollabSend()
   },
 })
+
+/**
+ * ProseMirror history state mirrored to the page header buttons. The header lives in
+ * PageView, so the editor reports every change of the two stack depths. Remote collaboration
+ * transactions carry `addToHistory: false` (prosemirror-collab), so only this editor's own
+ * steps ever move these values.
+ */
+const historyCanUndo = ref(false)
+const historyCanRedo = ref(false)
+
+function syncHistoryState(current: { state: EditorState } | null | undefined, force = false): void {
+  const next = historyAvailability(current?.state)
+  if (!force && next.canUndo === historyCanUndo.value && next.canRedo === historyCanRedo.value) return
+  historyCanUndo.value = next.canUndo
+  historyCanRedo.value = next.canRedo
+  emit('historyChange', next)
+}
 
 const commentAnchorsKey = new PluginKey<DecorationSet>('commentAnchors')
 const editorRoot = ref<HTMLElement>()
@@ -3461,6 +3481,11 @@ const editor = useEditor({
       return true
     },
   },
+  onTransaction: ({ editor: current }) => {
+    // Selection-only changes leave both depths untouched; the equality check keeps the
+    // header from re-rendering while typing moves the caret.
+    syncHistoryState(current)
+  },
   onUpdate: ({ editor }) => {
     editorRevision.value++
     scheduleTableStickyOffsets()
@@ -3496,6 +3521,7 @@ const editor = useEditor({
     editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? []))
     markMyMentions()
     observeMentions(editor.view.dom)
+    syncHistoryState(editor, true)
   },
 })
 
@@ -4102,7 +4128,10 @@ watch(() => props.content, (html) => {
     // The replacement resets the selection; do not broadcast that as a caret move.
     suppressCursor = true
     try {
-      editor.value.commands.setContent(html, { emitUpdate: false })
+      // Replacing the body from outside (remote draft, saved revision) is not a local edit:
+      // it must not become an undoable step in this editor's history.
+      editor.value.chain().setMeta('addToHistory', false)
+        .setContent(html, { emitUpdate: false }).run()
       editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
       markMyMentions()
       scheduleTableStickyOffsets()
@@ -4182,6 +4211,29 @@ function focusEnd() {
 
 function focusStart() {
   editor.value?.commands.focus('start')
+}
+
+/**
+ * Undoes / redoes the latest local edit (PRD article-undo F-1/F-4). The header buttons call
+ * these; the keyboard shortcuts are ProseMirror's own keymap from UndoRedo. Focusing the body
+ * puts the caret back where the history step restores it (F-5).
+ */
+function undoBody(): boolean {
+  const current = editor.value
+  if (!current || !current.isEditable || !bodyEditable.value || openBoardId.value != null || collabReset) return false
+  current.view.focus()
+  const changed = current.commands.undo()
+  syncHistoryState(current)
+  return changed
+}
+
+function redoBody(): boolean {
+  const current = editor.value
+  if (!current || !current.isEditable || !bodyEditable.value || openBoardId.value != null || collabReset) return false
+  current.view.focus()
+  const changed = current.commands.redo()
+  syncHistoryState(current)
+  return changed
 }
 
 function setCellBg(color: string | null) {
@@ -4346,6 +4398,8 @@ function revealMention(userId: number, occurrence: number): boolean {
 defineExpose({
   focusEnd,
   focusStart,
+  undo: undoBody,
+  redo: redoBody,
   focusAnchor,
   anchorTop,
   cursorForAnchor,

@@ -1614,3 +1614,6 @@ input:focus, select:focus, textarea:focus {
   .article-comment-section { margin-top: 40px; }
   .article-likers { max-width: 100%; }
 }
+
+/* Article editor undo / redo pair in the page header (PRD article-undo F-1). */
+.header-history { display: inline-flex; align-items: center; gap: 2px; }

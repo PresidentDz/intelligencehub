@@ -2129,6 +2129,34 @@ const canModify = computed(() => !!page.value && page.value.myRole !== 'reader' 
 const canEdit = computed(() => canModify.value && !readMode.value)
 
 /**
+ * Whether the body editor's local undo/redo stacks can be used (PRD article-undo F-3).
+ * BlockEditor reports the two depths after every transaction; a remounted editor starts
+ * with empty stacks.
+ */
+const historyCanUndo = ref(false)
+const historyCanRedo = ref(false)
+
+function onEditorHistory(state: { canUndo: boolean; canRedo: boolean }): void {
+  historyCanUndo.value = state.canUndo
+  historyCanRedo.value = state.canRedo
+}
+
+function undoArticle(): void {
+  if (!canEdit.value || openBoardId.value != null) return
+  editorRef.value?.undo()
+}
+
+function redoArticle(): void {
+  if (!canEdit.value || openBoardId.value != null) return
+  editorRef.value?.redo()
+}
+
+watch(editorKey, () => {
+  historyCanUndo.value = false
+  historyCanRedo.value = false
+})
+
+/**
  * Closes the full screen board editor (PRD F-2). The document gets the caret back, so the
  * user continues where they left off (PRD AC-3).
  */
@@ -3344,6 +3372,23 @@ onBeforeRouteLeave(async () => {
 
           <span class="header-divider" aria-hidden="true"></span>
 
+          <div v-if="canEdit && openBoardId == null" class="header-history" role="group" aria-label="撤销重做">
+            <button type="button" class="icon-btn header-icon" aria-label="撤销" title="撤销（Ctrl/⌘+Z）"
+                    :disabled="!historyCanUndo" @click="undoArticle">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M4.5 8.5h7a3.5 3.5 0 0 1 0 7H7" />
+                <path d="M8 5 4.5 8.5 8 12" />
+              </svg>
+            </button>
+            <button type="button" class="icon-btn header-icon" aria-label="重做" title="重做（Ctrl/⌘+Shift+Z / Ctrl+Y）"
+                    :disabled="!historyCanRedo" @click="redoArticle">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M15.5 8.5h-7a3.5 3.5 0 0 0 0 7H13" />
+                <path d="M12 5l3.5 3.5L12 12" />
+              </svg>
+            </button>
+          </div>
+
           <button class="icon-btn header-icon" :class="{ on: panel === 'comments' }" title="评论" @click="toggleComments">
             <svg viewBox="0 0 20 20" aria-hidden="true">
               <rect x="3.5" y="4" width="13" height="9" rx="2" />
@@ -3514,7 +3559,8 @@ onBeforeRouteLeave(async () => {
                        :page-id="page.id" :client-id="liveClientId" :collab-version="page.collabVersion" :title="title" :icon="icon"
                        @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection"
                        @image-comment="onImageComment" @comment-click="onCommentClick"
-                       @collab-saved="onCollabSaved" @collab-reset="resetCollab" />
+                       @collab-saved="onCollabSaved" @collab-reset="resetCollab"
+                       @history-change="onEditorHistory" />
           <div class="article-like-row" :class="{ 'is-liking': articleLikeAnimation === 'like' }">
             <div class="article-like-circle-wrap">
               <span v-for="burst in articleLikeBursts" :key="burst.id"
