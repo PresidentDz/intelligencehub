@@ -32,7 +32,7 @@ import {
   type ExportBackground, type ExportSizeKey,
 } from './BoardExport'
 import { COPY_OFFSET, makeClipboard, pasteOps, planPaste, type BoardClipboard } from './BoardCopyPaste'
-import { withDrawnEnds } from './boardLineCreate'
+import { connectorCreatedState, withDrawnEnds } from './boardLineCreate'
 import {
   readBrushSettingsPref, readGridPref, readPreciseSelectionPref, readQuickCreatePref, readShowSizePref, readShowToolbarPref,
   writeBrushSettingsPref, writeGridPref, writePreciseSelectionPref, writeQuickCreatePref, writeShowSizePref, writeShowToolbarPref,
@@ -46,7 +46,7 @@ import {
   type BrushSettings,
 } from './boardBrush'
 import { planInsertShapeAtEnd, planSplitConnector } from './boardShapeInsert'
-import { planQuickCreate, type QuickCreateDirection } from './boardQuickCreate'
+import { QUICK_CREATE_TOOLBAR_GAP, canQuickCreate, planQuickCreate, type QuickCreateDirection } from './boardQuickCreate'
 import { transformOp, updateDataOp, updateStyleOp, updateSubtypeOp, updateTextOp, type LocalOp } from './boardOps'
 import { mapEntries, selectionAfterStep } from './boardInteraction'
 import { isShapeId, isShapeTool, shapeCreateBox, shapeSvgPath, type ShapeId } from './shapes'
@@ -950,10 +950,14 @@ function onCreateConnector(payload: {
     toPort: payload.toPort ?? null,
   })
   const node = bs.nodeById(props.boardId, line.localId) ?? line
-  bs.selection = [node.localId]
+  // F-32: drawing a connection line returns the tool to select (the line stays selected);
+  // a release on empty canvas still opens the insert-shape panel (F-39).
+  const post = connectorCreatedState(node.localId, payload.toLocalId)
+  bs.selection = post.selection
+  setTool(post.tool)
   // PRD F-39: a connector released on empty canvas pops the insert-shape panel at the drop
   // point. The connector already exists as a free-ended line; Esc / an outside click keeps it.
-  if (!payload.toLocalId) {
+  if (post.openInsertShape) {
     openInsertShape({ mode: 'connector-end', connectorId: node.localId, end: 'to', at: payload.to })
   } else {
     closeInsertShape()
@@ -1689,6 +1693,19 @@ const objectToolbarAnchor = computed<ToolbarAnchor | null>(() => {
   const node = objectToolbarNode.value
   if (!node) return null
   return anchorOfBox(nodeBounds(node))
+})
+
+/**
+ * The object toolbar clears the quick create dots while they are shown: a dot sits 14.5 CSS px
+ * outside the frame and its hover button grows to 12 CSS px, so the default 8 px gap would
+ * cover the top / bottom dot and steal its clicks. The same gap is used when the toolbar
+ * flips below the frame.
+ */
+const objectToolbarGap = computed(() => {
+  const node = objectToolbarNode.value
+  if (!node || !quickCreateVisible.value || tool.value !== 'select' || !canEditMode.value) return undefined
+  if (editingTextId.value || editingLabelId.value || tableEdit.value) return undefined
+  return canQuickCreate(node) ? QUICK_CREATE_TOOLBAR_GAP : undefined
 })
 
 const multiToolbarAnchor = computed<ToolbarAnchor | null>(() => {
@@ -3238,6 +3255,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
       <!-- Floating toolbars of a single shape / text box / note (F-23..F-25, F-27) and of a
            multi-selection (F-28); the right-hand property sidebar is retired (F-29). -->
       <BoardObjectToolbar v-if="canEditMode && objectToolbarNode" :node="objectToolbarNode" :anchor="objectToolbarAnchor"
+                          :gap="objectToolbarGap"
                           :open="objectToolbarOpen && tool === 'select' && !editingLabelId" :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
                           @close="objectToolbarOpen = false" @update-style="applyStylePatch"
                           @change-shape="changeShapeSubtype" @more="onObjectToolbarMore" />

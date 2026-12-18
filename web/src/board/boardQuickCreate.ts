@@ -29,12 +29,34 @@ export type QuickCreateDirection = ConnectorPort
 
 /** Diameter 10 CSS px: radius 5 CSS px. */
 export const QUICK_CREATE_DOT_RADIUS = 5
+/** Resting dot colour (light blue). */
+export const QUICK_CREATE_DOT_FILL = '#BECDF9'
+/** Hovered dot becomes a blue button with a white direction arrow. */
+export const QUICK_CREATE_HOVER_FILL = '#436FF6'
+/** Hover button radius: diameter 24 CSS px. */
+export const QUICK_CREATE_HOVER_RADIUS = 12
+/** Arrow colour inside the hovered button. */
+export const QUICK_CREATE_ARROW_COLOR = '#FFFFFF'
+/** Arrow tip-to-tail length, in CSS px (Feishu measures about 9 px). */
+export const QUICK_CREATE_ARROW_LENGTH = 9
+/** Arrow head width, in CSS px. */
+export const QUICK_CREATE_ARROW_HEAD_WIDTH = 7.5
+/** Arrow head depth (tip back to the wings), in CSS px. */
+export const QUICK_CREATE_ARROW_HEAD_DEPTH = 3.5
+/** Arrow stroke width, in CSS px. */
+export const QUICK_CREATE_ARROW_STROKE_WIDTH = 1.75
 /** The centre of a dot sits 14.5 CSS px outside the side midpoint of the selection frame. */
 export const QUICK_CREATE_DOT_OFFSET = 14.5
 /** The gap between the original object and the new one, in world units (A-5). */
 export const QUICK_CREATE_GAP = 60
 /** Click tolerance around a dot centre, in CSS px. */
 export const QUICK_CREATE_HIT_RADIUS = 4
+/**
+ * Distance in CSS px between the selection frame and the object floating toolbar while the
+ * quick create dots are shown. A hovered dot button reaches 14.5 + 12 = 26.5 CSS px from
+ * the frame, so 28 keeps the toolbar (above or below) clear of the top / bottom dot.
+ */
+export const QUICK_CREATE_TOOLBAR_GAP = 28
 
 /** Whether a single selected object offers quick create dots. */
 export function canQuickCreate(node: BoardNode): boolean {
@@ -75,6 +97,93 @@ export function quickCreateDotAt(
     if (!best || distance < best.distance) best = { direction, distance }
   }
   return best?.direction ?? null
+}
+
+/**
+ * The direction of the quick create dot under a world point for hovering (Feishu parity).
+ * A resting dot is hovered within its visible radius (5 CSS px). Once hovered, the button
+ * grows to 12 CSS px, so the pointer stays on it while it moves inside that button. A
+ * different dot under the pointer wins first, so moving straight from one dot to another
+ * switches without waiting to leave the old button.
+ */
+export function quickCreateHoverDotAt(
+  node: BoardNode,
+  world: Point,
+  scale: number,
+  current: QuickCreateDirection | null = null,
+): QuickCreateDirection | null {
+  const fresh = quickCreateDotAt(node, world, scale, QUICK_CREATE_DOT_RADIUS)
+  if (fresh) return fresh
+  if (!current) return null
+  const dot = quickCreateDotPoint(node, current, scale)
+  const tolerance = QUICK_CREATE_HOVER_RADIUS / (scale > 0 ? scale : 1)
+  return Math.hypot(world.x - dot.x, world.y - dot.y) <= tolerance + 1e-9 ? current : null
+}
+
+/**
+ * The direction of the quick create dot a press at `world` hits. A resting dot is hit within
+ * its visible radius (5 CSS px). A hovered dot is a 24 CSS px button and its whole 12 CSS px
+ * radius creates, not only its centre. Any dot directly under the press wins over the
+ * hovered one, so a press on another dot still picks that dot.
+ */
+export function quickCreateClickDotAt(
+  node: BoardNode,
+  world: Point,
+  scale: number,
+  hovered: QuickCreateDirection | null = null,
+): QuickCreateDirection | null {
+  return quickCreateHoverDotAt(node, world, scale, hovered)
+}
+
+/** The resting or hovered look of a quick create dot: radius in CSS px and fill. */
+export function quickCreateDotAppearance(
+  direction: QuickCreateDirection,
+  hovered: boolean,
+): { direction: QuickCreateDirection; radius: number; fill: string; hovered: boolean } {
+  return hovered
+    ? { direction, radius: QUICK_CREATE_HOVER_RADIUS, fill: QUICK_CREATE_HOVER_FILL, hovered }
+    : { direction, radius: QUICK_CREATE_DOT_RADIUS, fill: QUICK_CREATE_DOT_FILL, hovered }
+}
+
+export interface QuickCreateArrowGeometry {
+  /** Shaft line as flat [x0, y0, x1, y1] world coordinates. */
+  shaft: number[]
+  /** Arrow head chevron as flat [x0, y0, x1, y1, x2, y2] world coordinates. */
+  head: number[]
+  /** Arrow tip (points outward, away from the selected object), world coordinates. */
+  tip: Point
+  /** Arrow tail, world coordinates. */
+  tail: Point
+}
+
+/**
+ * The white arrow drawn inside a hovered quick create button, pointing outward in the
+ * direction of the dot (top ↑, right →, bottom ↓, left ←; rotated with the object like the
+ * dots are). Sizes are in CSS px so the arrow keeps its screen size at any zoom.
+ */
+export function quickCreateArrowGeometry(
+  center: Point,
+  direction: QuickCreateDirection,
+  scale: number,
+  rotation = 0,
+): QuickCreateArrowGeometry {
+  const normal = connectorPortDirection(direction, rotation)
+  const perp = { x: -normal.y, y: normal.x }
+  const unit = 1 / (scale > 0 ? scale : 1)
+  const half = (QUICK_CREATE_ARROW_LENGTH / 2) * unit
+  const tip = { x: center.x + normal.x * half, y: center.y + normal.y * half }
+  const tail = { x: center.x - normal.x * half, y: center.y - normal.y * half }
+  const back = QUICK_CREATE_ARROW_HEAD_DEPTH * unit
+  const wingHalf = (QUICK_CREATE_ARROW_HEAD_WIDTH / 2) * unit
+  const wing = { x: tip.x - normal.x * back, y: tip.y - normal.y * back }
+  const left = { x: wing.x - perp.x * wingHalf, y: wing.y - perp.y * wingHalf }
+  const right = { x: wing.x + perp.x * wingHalf, y: wing.y + perp.y * wingHalf }
+  return {
+    shaft: [tail.x, tail.y, tip.x, tip.y],
+    head: [left.x, left.y, tip.x, tip.y, right.x, right.y],
+    tip,
+    tail,
+  }
 }
 
 /**

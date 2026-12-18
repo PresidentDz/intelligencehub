@@ -152,7 +152,7 @@ function fillOf(node: BoardNode): string {
 }
 
 function strokeOf(node: BoardNode): string {
-  return node.style.stroke ?? '#1a73e8'
+  return node.style.stroke ?? '#000000'
 }
 
 function strokeWidthOf(node: BoardNode): number {

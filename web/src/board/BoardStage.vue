@@ -36,7 +36,19 @@ import {
   type BrushPaintMode,
   type BrushSettings,
 } from './boardBrush'
-import { QUICK_CREATE_DOT_RADIUS, canQuickCreate, quickCreateDotAt, quickCreateDotsFor, type QuickCreateDirection } from './boardQuickCreate'
+import {
+  QUICK_CREATE_ARROW_COLOR,
+  QUICK_CREATE_ARROW_STROKE_WIDTH,
+  QUICK_CREATE_HOVER_RADIUS,
+  canQuickCreate,
+  quickCreateArrowGeometry,
+  quickCreateClickDotAt,
+  quickCreateDotAppearance,
+  quickCreateDotPoint,
+  quickCreateDotsFor,
+  quickCreateHoverDotAt,
+  type QuickCreateDirection,
+} from './boardQuickCreate'
 import { pointerDown, pointerScreen, setPointerClient, setPointerDown, setPointerScreen } from './boardViewport'
 import type { SearchHighlight } from './boardSearch'
 import BoardTextOverlay from './BoardTextOverlay.vue'
@@ -656,16 +668,72 @@ const quickCreateDots = computed(() => {
   return quickCreateDotsFor(node, props.scale)
 })
 
+/** The world point of the last move over the canvas, for the quick create hover state. */
+const quickHoverWorld = ref<Point | null>(null)
+/** The quick create dot the pointer currently hovers (Feishu parity), if any. */
+const quickHoverDirection = ref<QuickCreateDirection | null>(null)
+
+function updateQuickHover(world: Point | null) {
+  quickHoverWorld.value = world
+  const node = quickCreateNode.value
+  if (!world || !node || props.editingTextId || props.editingLabelId || props.tableEdit) {
+    quickHoverDirection.value = null
+    return
+  }
+  quickHoverDirection.value = quickCreateHoverDotAt(node, world, props.scale, quickHoverDirection.value)
+}
+
+/**
+ * The hovered quick create direction, revalidated against the node and pointer so a
+ * selection change or a zoom never leaves a stale hover button on screen.
+ */
+const quickCreateHoveredDirection = computed<QuickCreateDirection | null>(() => {
+  const node = quickCreateNode.value
+  const world = quickHoverWorld.value
+  const direction = quickHoverDirection.value
+  if (!node || !world || !direction) return null
+  if (props.editingTextId || props.editingLabelId || props.tableEdit) return null
+  const dot = quickCreateDotPoint(node, direction, props.scale)
+  const tolerance = QUICK_CREATE_HOVER_RADIUS / (props.scale > 0 ? props.scale : 1)
+  if (Math.hypot(world.x - dot.x, world.y - dot.y) > tolerance + 1e-9) return null
+  return direction
+})
+
+function onStageMouseLeave() {
+  hoveredId.value = null
+  updateQuickHover(null)
+}
+
 function quickCreateDotConfig(dot: { direction: QuickCreateDirection; x: number; y: number }) {
+  const hovered = quickCreateHoveredDirection.value === dot.direction
+  const look = quickCreateDotAppearance(dot.direction, hovered)
   return {
     x: dot.x,
     y: dot.y,
-    radius: QUICK_CREATE_DOT_RADIUS / props.scale,
-    fill: '#BECDF9',
+    radius: look.radius / props.scale,
+    fill: look.fill,
     stroke: undefined,
     strokeWidth: 0,
     listening: false,
     name: `quick-create-${dot.direction}`,
+  }
+}
+
+function quickCreateArrowConfig(dot: { direction: QuickCreateDirection; x: number; y: number }, part: 'shaft' | 'head') {
+  const geometry = quickCreateArrowGeometry(
+    { x: dot.x, y: dot.y },
+    dot.direction,
+    props.scale,
+    quickCreateNode.value?.rotation ?? 0,
+  )
+  return {
+    points: part === 'shaft' ? geometry.shaft : geometry.head,
+    stroke: QUICK_CREATE_ARROW_COLOR,
+    strokeWidth: QUICK_CREATE_ARROW_STROKE_WIDTH / props.scale,
+    lineCap: 'round',
+    lineJoin: 'round',
+    listening: false,
+    name: `quick-create-arrow-${dot.direction}-${part}`,
   }
 }
 
@@ -678,6 +746,7 @@ const cursorStyle = computed(() => {
     return 'crosshair'
   }
   if (props.tool !== 'select') return 'crosshair'
+  if (quickCreateHoveredDirection.value) return 'pointer'
   return 'default'
 })
 
@@ -1272,6 +1341,11 @@ function onStageMouseMoveNative(event: MouseEvent) {
       }
       hoveredId.value = hovered
     }
+    // Quick create dots hover state (Feishu parity): tracked only while no gesture is active,
+    // on the select tool with a single quick-creatable selection; a press still goes through
+    // the unchanged A-12 hit order.
+    if (hoverWorld && hoverKind === 'none' && props.tool === 'select') updateQuickHover(hoverWorld)
+    else updateQuickHover(null)
   }
   if (pointerDown() && interaction.interaction.value.kind !== 'none') {
     // One move reaches the page several times: as its `pointermove`, as the compatibility
@@ -1442,7 +1516,7 @@ function onNativePressClassify(event: PointerEvent) {
   // or the empty canvas (PRD A-12). They are drawn outside the object's box.
   if (interactiveEdit.value && props.tool === 'select' && quickCreateNode.value) {
     const quickNode = quickCreateNode.value
-    const direction = quickCreateDotAt(quickNode, world, scale)
+    const direction = quickCreateClickDotAt(quickNode, world, scale, quickCreateHoveredDirection.value)
     if (direction) {
       event.preventDefault()
       event.stopPropagation()
@@ -1928,7 +2002,7 @@ function fillOf(n: BoardNode): string {
 }
 
 function strokeOf(n: BoardNode): string {
-  return n.style.stroke ?? '#1a73e8'
+  return n.style.stroke ?? '#000000'
 }
 
 function strokeWidthOf(n: BoardNode): number {
@@ -2703,7 +2777,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="board-stage" :style="{ cursor: cursorStyle, ...gridStyle }" @mouseleave="hoveredId = null"
+  <div ref="root" class="board-stage" :style="{ cursor: cursorStyle, ...gridStyle }" @mouseleave="onStageMouseLeave"
        @contextmenu="onRootContextMenu">
     <!--
       The move is a native DOM listener: Konva delivers `mousemove` only to the Konva node
@@ -2798,9 +2872,16 @@ onBeforeUnmount(() => {
           <!-- Connection points of the hovered / selected objects (PRD F-38). -->
           <VCircle v-for="dot in connectorPortDots" :key="`port-${dot.localId}-${dot.port}`"
                    :config="connectorPortDotConfig(dot)" />
-          <!-- Quick create dots of the single selected object (PRD F-40). -->
-          <VCircle v-for="dot in quickCreateDots" :key="`quick-${dot.direction}-${selected.join(',')}`"
-                   :config="quickCreateDotConfig(dot)" />
+          <!-- Quick create dots of the single selected object (PRD F-40). A hovered dot is a
+               blue button with a white outward arrow (Feishu parity); the other three stay
+               light-blue resting dots. -->
+          <template v-for="dot in quickCreateDots" :key="`quick-${dot.direction}-${selected.join(',')}`">
+            <VCircle :config="quickCreateDotConfig(dot)" />
+            <template v-if="quickCreateHoveredDirection === dot.direction">
+              <VLine :config="quickCreateArrowConfig(dot, 'shaft')" />
+              <VLine :config="quickCreateArrowConfig(dot, 'head')" />
+            </template>
+          </template>
           <VRect v-for="(config, index) in tableSelectionConfigs" :key="`table-selection-${index}`" :config="config" />
           <VCircle v-for="dot in tableHandleDots" :key="`table-handle-${dot.axis}-${dot.index}`" :config="tableHandleConfig(dot)" />
         <VRect v-for="point in resizeHandles" v-if="!singleLineShape" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
