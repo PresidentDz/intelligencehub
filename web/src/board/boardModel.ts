@@ -629,6 +629,75 @@ export function connectorEnds(node: BoardBox & { data?: Record<string, unknown> 
 }
 
 /**
+ * Where one end of a connection line sits on the object it is attached to. A drawn line
+ * stores its position along the stroke (`t`, 0 at `from`, 1 at `to`); every other object
+ * stores a point normalised to its box (`u`, `v`, 0..1 on each axis). Moving, rotating or
+ * resizing the object therefore carries the end to the same spot on the object instead of
+ * sliding it along the outline to face the other end again.
+ */
+export interface ConnectorAnchor {
+  t?: number
+  u?: number
+  v?: number
+}
+
+type AnchorTarget = BoardBox & Pick<BoardNode, 'type' | 'subtype' | 'rotation' | 'data'>
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value))
+}
+
+/** The anchor of a world point on an object, for the key of one end of a connection line. */
+export function connectorAnchorFor(target: AnchorTarget, point: Point): ConnectorAnchor {
+  if (target.type === 'shape' && target.subtype === 'line') {
+    const ends = lineEnds(target)
+    const dx = ends.to.x - ends.from.x
+    const dy = ends.to.y - ends.from.y
+    const lengthSquared = dx * dx + dy * dy
+    const t = lengthSquared === 0
+      ? 0
+      : clamp01(((point.x - ends.from.x) * dx + (point.y - ends.from.y) * dy) / lengthSquared)
+    return { t }
+  }
+  const center = { x: target.x + target.width / 2, y: target.y + target.height / 2 }
+  const local = target.rotation ? rotatePoint(point, center, -target.rotation) : point
+  return {
+    u: target.width ? clamp01((local.x - target.x) / target.width) : 0.5,
+    v: target.height ? clamp01((local.y - target.y) / target.height) : 0.5,
+  }
+}
+
+/** The world point of an anchor on an object, in the object's current geometry. */
+export function anchorPointOn(target: AnchorTarget, anchor: ConnectorAnchor): Point {
+  if (target.type === 'shape' && target.subtype === 'line') {
+    const ends = lineEnds(target)
+    const t = clamp01(Number.isFinite(anchor.t) ? (anchor.t as number) : 0)
+    return {
+      x: ends.from.x + (ends.to.x - ends.from.x) * t,
+      y: ends.from.y + (ends.to.y - ends.from.y) * t,
+    }
+  }
+  const u = clamp01(Number.isFinite(anchor.u) ? (anchor.u as number) : 0.5)
+  const v = clamp01(Number.isFinite(anchor.v) ? (anchor.v as number) : 0.5)
+  const point = { x: target.x + target.width * u, y: target.y + target.height * v }
+  const center = { x: target.x + target.width / 2, y: target.y + target.height / 2 }
+  return target.rotation ? rotatePoint(point, center, target.rotation) : point
+}
+
+/** The anchor stored on one end of a connection line, or null when the row has none. */
+export function connectorAnchorOf(node: { data?: Record<string, unknown> }, end: 'from' | 'to'): ConnectorAnchor | null {
+  const raw = node.data?.[`${end}Anchor`]
+  if (!raw || typeof raw !== 'object') return null
+  const value = raw as { t?: unknown; u?: unknown; v?: unknown }
+  const t = Number(value.t)
+  if (value.t != null && Number.isFinite(t)) return { t }
+  const u = Number(value.u)
+  const v = Number(value.v)
+  if (value.u != null && value.v != null && Number.isFinite(u) && Number.isFinite(v)) return { u, v }
+  return null
+}
+
+/**
  * Moves the ends attached to `target` onto its border (PRD F-11, AC-17). An attached end
  * sits where the line towards the other end crosses the border of the object. The objects
  * are needed to read the stored ends again, because a line can be attached at both ends.
@@ -642,13 +711,15 @@ export function connectorEndNodeId(node: { data?: Record<string, unknown> }, end
 export function boundaryLine(
   from: Point,
   to: Point,
-  objects: readonly { box: BoardRect; id: number }[],
+  objects: readonly { box: BoardRect; id: number; outline?: BoxOutline }[],
   fromId: number | null,
   toId: number | null,
 ): { from: Point; to: Point } {
   const center = (box: BoardRect) => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 })
-  const fromBox = fromId == null ? undefined : objects.find((item) => item.id === fromId)?.box
-  const toBox = toId == null ? undefined : objects.find((item) => item.id === toId)?.box
+  const fromObject = fromId == null ? undefined : objects.find((item) => item.id === fromId)
+  const toObject = toId == null ? undefined : objects.find((item) => item.id === toId)
+  const fromBox = fromObject?.box
+  const toBox = toObject?.box
   let start = from
   let end = to
   // Each attached end aims at the *centre* of the object on the other side. Feeding the
@@ -656,9 +727,107 @@ export function boundaryLine(
   // first: both ends of A→B then collapsed onto one point after A moved.
   const towardStart = fromBox ? center(fromBox) : from
   const towardEnd = toBox ? center(toBox) : to
-  if (fromBox) start = boxEdgePoint(fromBox, towardEnd, center(fromBox))
-  if (toBox) end = boxEdgePoint(toBox, towardStart, center(toBox))
+  if (fromBox) start = boxEdgePoint(fromBox, towardEnd, center(fromBox), fromObject?.outline)
+  if (toBox) end = boxEdgePoint(toBox, towardStart, center(toBox), toObject?.outline)
   return { from: start, to: end }
+}
+
+/**
+ * What a shape is drawn as, for the point where a connection line meets it. Without this
+ * the edge is the border of the box around the object, which is wrong for an ellipse, a
+ * diamond or a drawn line: their stroke lies inside that box.
+ */
+export interface BoxOutline {
+  type?: BoardNodeType
+  subtype?: string
+  rotation?: number
+  data?: Record<string, unknown>
+}
+
+/** Whether a shape has an outline of its own inside the box around it. */
+function hasOwnOutline(outline: BoxOutline | undefined): boolean {
+  return outline?.type === 'shape' && (outline.subtype === 'line' || outline.subtype === 'ellipse' || outline.subtype === 'diamond')
+}
+
+/** The point of a segment closest to another point. */
+function closestPointOnSegment(from: Point, to: Point, point: Point): Point {
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  const lengthSquared = dx * dx + dy * dy
+  if (lengthSquared === 0) return { ...from }
+  const ratio = Math.min(1, Math.max(0, ((point.x - from.x) * dx + (point.y - from.y) * dy) / lengthSquared))
+  return { x: from.x + dx * ratio, y: from.y + dy * ratio }
+}
+
+/** Where the segment `from` → `toward` crosses an ellipse inscribed in the box. */
+function ellipseEdgePoint(box: BoardBox, toward: Point, from: Point): Point {
+  const cx = box.x + box.width / 2
+  const cy = box.y + box.height / 2
+  const rx = box.width / 2
+  const ry = box.height / 2
+  if (rx <= 0 || ry <= 0) return from
+  const dx = toward.x - from.x
+  const dy = toward.y - from.y
+  const ox = from.x - cx
+  const oy = from.y - cy
+  const a = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry)
+  const b = 2 * ((ox * dx) / (rx * rx) + (oy * dy) / (ry * ry))
+  const c = (ox * ox) / (rx * rx) + (oy * oy) / (ry * ry) - 1
+  if (a === 0) return from
+  const discriminant = b * b - 4 * a * c
+  if (discriminant < 0) return boxEdgePoint(box, toward, from)
+  const root = Math.sqrt(discriminant)
+  const roots = [(-b - root) / (2 * a), (-b + root) / (2 * a)].filter((t) => t >= 0 && t <= 1).sort((x, y) => x - y)
+  if (!roots.length) return boxEdgePoint(box, toward, from)
+  return { x: from.x + dx * roots[0], y: from.y + dy * roots[0] }
+}
+
+/** Where the segment `from` → `toward` crosses the diamond inscribed in the box. */
+function diamondEdgePoint(box: BoardBox, toward: Point, from: Point): Point {
+  const cx = box.x + box.width / 2
+  const cy = box.y + box.height / 2
+  const points: Point[] = [
+    { x: cx, y: box.y },
+    { x: box.x + box.width, y: cy },
+    { x: cx, y: box.y + box.height },
+    { x: box.x, y: cy },
+  ]
+  const dx = toward.x - from.x
+  const dy = toward.y - from.y
+  let best: Point | null = null
+  let bestT = Infinity
+  for (let index = 0; index < points.length; index += 1) {
+    const a = points[index]
+    const b = points[(index + 1) % points.length]
+    const ex = b.x - a.x
+    const ey = b.y - a.y
+    const denominator = dx * ey - dy * ex
+    if (Math.abs(denominator) < 1e-9) continue
+    const t = ((a.x - from.x) * ey - (a.y - from.y) * ex) / denominator
+    const u = ((a.x - from.x) * dy - (a.y - from.y) * dx) / denominator
+    if (t < 0 || t > 1 || u < 0 || u > 1) continue
+    if (t < bestT) {
+      bestT = t
+      best = { x: from.x + dx * t, y: from.y + dy * t }
+    }
+  }
+  return best ?? boxEdgePoint(box, toward, from)
+}
+
+/**
+ * The point where a connection line meets a shape: where the ray from `from` towards
+ * `toward` leaves the outline the shape is actually drawn with. A drawn line has no
+ * inside, so its end attaches to the point of the stroke nearest `toward` (the other end
+ * of the connection) instead of the border of its frame, which left a visible gap.
+ */
+function shapeEdgePoint(box: BoardBox, toward: Point, from: Point, outline: BoxOutline): Point {
+  if (outline.subtype === 'line') {
+    const ends = lineEnds({ ...box, rotation: outline.rotation ?? 0, data: outline.data })
+    return closestPointOnSegment(ends.from, ends.to, toward)
+  }
+  if (outline.subtype === 'ellipse') return ellipseEdgePoint(box, toward, from)
+  if (outline.subtype === 'diamond') return diamondEdgePoint(box, toward, from)
+  return boxEdgePoint(box, toward, from)
 }
 
 /**
@@ -668,7 +837,8 @@ export function boundaryLine(
  * through the first side it crosses. Geometry is in the box's own frame, so a rotated
  * object is handled by the caller converting the points first.
  */
-export function boxEdgePoint(box: BoardBox, toward: Point, from: Point): Point {
+export function boxEdgePoint(box: BoardBox, toward: Point, from: Point, outline?: BoxOutline): Point {
+  if (outline && hasOwnOutline(outline)) return shapeEdgePoint(box, toward, from, outline)
   const left = box.x
   const top = box.y
   const right = box.x + box.width

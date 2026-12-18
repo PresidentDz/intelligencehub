@@ -425,6 +425,10 @@ const singleLineShape = computed(() =>
 const onlyConnectors = computed(() =>
   selectedNodes.value.length > 0 && selectedNodes.value.every((node) => node.type === 'connector'))
 
+/** Selected connection lines get their own blue highlight and endpoint handles. */
+const selectedConnectorNodes = computed(() =>
+  selectedNodes.value.filter((node) => node.type === 'connector'))
+
 /** The style of the pointer over the canvas. */
 const cursorStyle = computed(() => {
   if (interaction.spaceDown.value) return 'grab'
@@ -936,10 +940,22 @@ function onNativePressClassify(event: PointerEvent) {
   }
   const world = worldFromNative(event)
   if (!world) return
+  // A handle of the selected object comes before the end of a connection line that is not
+  // selected: a connector attached to the end of a drawn line (or the corner of a shape)
+  // puts its end at the very point the handle sits on. The press must drag the handle of
+  // the selected object, so the attached connection follows; grabbing the connection end
+  // instead detached it from the object the user was editing.
+  const end = props.tool === 'select' ? interaction.connectorEndAt(world) : null
+  const connectorSelected = !!end && props.selected.includes(end.connectorId)
+  const scale = (stageNode()?.scaleX?.() as number | undefined) ?? props.scale
+  const handleSize = HANDLE_TOLERANCE / scale
+  const rotate = rotateHandlePosition.value
+  const onSelectedHandle = !!nearestHandleAt(resizeHandles.value, world, handleSize)
+    || (!!rotate && Math.abs(rotate.x - world.x) <= handleSize && Math.abs(rotate.y - world.y) <= handleSize)
   // The end of a connection line under the press is grabbed before a handle: the press that
   // selects a line lands on its end too, and that press must start the drag of the end, not
   // a resize of the line's frame (AC-17).
-  if (props.tool === 'select' && interaction.connectorEndAt(world)) {
+  if (end && (connectorSelected || !onSelectedHandle)) {
     event.preventDefault()
     event.stopPropagation()
     setPointerClient({ x: event.clientX, y: event.clientY })
@@ -1325,6 +1341,61 @@ function connectorConfig(n: BoardNode) {
   }
 }
 
+function connectorSelectionHaloConfig(n: BoardNode) {
+  const geometry = connectorGeometry(n)
+  return {
+    points: geometry.stroke.flatMap((point) => [point.x, point.y]),
+    stroke: '#3370ff',
+    strokeWidth: Math.max(strokeWidthOf(n), 2) + 8 / props.scale,
+    opacity: 0.16,
+    lineCap: 'round',
+    lineJoin: 'round',
+    listening: false,
+    name: `connector-selected-halo-${n.localId}`,
+  }
+}
+
+function connectorSelectionLineConfig(n: BoardNode) {
+  const geometry = connectorGeometry(n)
+  return {
+    points: geometry.stroke.flatMap((point) => [point.x, point.y]),
+    stroke: '#3370ff',
+    strokeWidth: Math.max(strokeWidthOf(n) + 1 / props.scale, 2.5 / props.scale),
+    dash: connectorDash(n) ? [8, 6] : [],
+    lineCap: 'round',
+    lineJoin: 'round',
+    listening: false,
+    name: `connector-selected-line-${n.localId}`,
+  }
+}
+
+function connectorSelectionHeadConfigs(n: BoardNode) {
+  const geometry = connectorGeometry(n)
+  return geometry.heads.map((head) => ({
+    points: arrowHeadPoints(head.tip, head.direction),
+    closed: true,
+    fill: '#3370ff',
+    stroke: '#3370ff',
+    strokeWidth: 1 / props.scale,
+    listening: false,
+    name: `connector-selected-arrow-${head.end}-${n.localId}`,
+  }))
+}
+
+function connectorSelectionEndConfigs(n: BoardNode) {
+  const ends = connectorEnds(n)
+  return (['from', 'to'] as const).map((end) => ({
+    x: ends[end].x,
+    y: ends[end].y,
+    radius: HANDLE_SIZE / 2 / props.scale,
+    fill: '#ffffff',
+    stroke: '#3370ff',
+    strokeWidth: handleStroke.value,
+    listening: false,
+    name: `connector-selected-end-${end}-${n.localId}`,
+  }))
+}
+
 /**
  * The arrowheads of a connection line: at the end (the target of the line), at both
  * ends or at none. The head is drawn as a filled triangle whose tip is on the end
@@ -1654,6 +1725,14 @@ onBeforeUnmount(() => {
       -->
       <VLayer :config="{ listening: true }">
         <VGroup :config="{ listening: true }">
+          <template v-for="node in selectedConnectorNodes" :key="`connector-selected-${node.localId}`">
+            <VLine :config="connectorSelectionHaloConfig(node)" />
+            <VLine :config="connectorSelectionLineConfig(node)" />
+            <VLine v-for="head in connectorSelectionHeadConfigs(node)" :key="head.name"
+                   :config="head" />
+            <VCircle v-for="end in connectorSelectionEndConfigs(node)" :key="end.name"
+                     :config="end" />
+          </template>
           <VRect v-for="node in selectedNodes" :key="`outline-${node.localId}`"
                  :config="outlineConfig(node)" :name="`outline-${node.localId}`" />
           <VRect :config="selectionFrameConfig" name="selection-outline" />

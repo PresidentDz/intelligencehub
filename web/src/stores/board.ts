@@ -25,11 +25,15 @@ import {
   createGroupNode,
   newTempId,
   boxEdgePoint,
+  anchorPointOn,
+  connectorAnchorFor,
+  connectorAnchorOf,
   connectorEnds,
   connectorEndNodeId,
   nodeFromServer,
   selectionBoxOf,
   unionBox,
+  type ConnectorAnchor,
   type BoardNode,
   type Point,
 } from '../board/boardModel'
@@ -510,6 +514,29 @@ export const useBoardStore = defineStore('board', () => {
       const raw = toRaw(node)
       doc.nodes.set(raw.localId, raw)
       if (raw.serverId != null) rememberRow(doc, raw.localId, raw.serverId)
+    }
+    ensureConnectorAnchors(nodes.map((node) => toRaw(node)))
+  }
+
+  /**
+   * Gives connection lines read from the server the anchor of each attached end: the point
+   * the row already points at, written relative to the object it sits on. Rows saved before
+   * anchors existed get the same treatment from their stored end, so the first move of the
+   * object keeps the arrow at that spot instead of sliding it along the outline.
+   */
+  function ensureConnectorAnchors(nodes: readonly BoardNode[]): void {
+    const byRow = new Map<number, BoardNode>()
+    for (const node of nodes) if (node.serverId != null) byRow.set(node.serverId, node)
+    for (const node of nodes) {
+      if (node.type !== 'connector') continue
+      const ends = connectorEnds(node)
+      for (const end of ['from', 'to'] as const) {
+        const row = connectorEndNodeId(node, end)
+        if (row == null || connectorAnchorOf(node, end)) continue
+        const target = byRow.get(row)
+        if (!target) continue
+        node.data = { ...(node.data ?? {}), [`${end}Anchor`]: connectorAnchorFor(target, ends[end]) }
+      }
     }
   }
 
@@ -1168,6 +1195,10 @@ export const useBoardStore = defineStore('board', () => {
   }
 
   function enqueue(doc: BoardDoc, op: LocalOp, options: { delayed?: boolean; step?: HistoryStep } = {}): void {
+    // Rows loaded before anchors existed (or a document kept in memory across an update)
+    // have no anchor yet: read the point they currently sit on before the transform moves
+    // the object, so even the first move keeps the arrow at that exact spot.
+    prepareAnchorsForTransform(doc, op)
     const { delayed = false, step: given } = options
     const step = given ?? (delayed ? openSteps.get(toRaw(doc)) ?? null : null)
     if (step) {
@@ -1187,6 +1218,34 @@ export const useBoardStore = defineStore('board', () => {
     doc.opCount += 1
     doc.pending.push(...wires)
     requestFlush(doc)
+  }
+
+  /**
+   * Gives the attached ends of connection lines an anchor from the object's geometry before
+   * a transform is applied, for rows that do not carry one yet. The previous geometry comes
+   * from the transform's `prior` when it has it (a drag preview of one move), and otherwise
+   * from the object itself, which is still at its old place before the op is applied.
+   */
+  function prepareAnchorsForTransform(doc: BoardDoc, op: LocalOp): void {
+    if (op.type !== 'transform') return
+    const node = doc.nodes.get(op.localId)
+    if (!node || node.type === 'connector' || node.type === 'group') return
+    const row = serverIdOf(doc, op.localId) ?? rowOf(doc, op.localId)
+    if (row == null) return
+    const prior = (op.prior ?? {}) as Record<string, unknown>
+    const before = { ...node } as BoardNode
+    for (const key of ['x', 'y', 'width', 'height', 'rotation'] as const) {
+      if (typeof prior[key] === 'number') before[key] = prior[key] as number
+    }
+    for (const connector of doc.nodes.values()) {
+      if (connector.type !== 'connector') continue
+      for (const end of ['from', 'to'] as const) {
+        if (connectorEndNodeId(connector, end) !== row) continue
+        if (connectorAnchorOf(connector, end)) continue
+        const point = connectorEnds(connector)[end]
+        connector.data = { ...(connector.data ?? {}), [`${end}Anchor`]: connectorAnchorFor(before, point) }
+      }
+    }
   }
 
   /** A group made on the canvas also sends the insert of its own row, in the same batch. */
@@ -1570,6 +1629,9 @@ export const useBoardStore = defineStore('board', () => {
         // N5: a point (`from` / `to`) is coordinates, not a row: `Number(point)` is NaN.
         if (typeof value !== 'number') continue
         const id = Number(value)
+        // Positive ids are rows that are already stored; only negative ids are client ids
+        // that have to wait for the insert of their object in this batch or an answer.
+        if (id >= 0) continue
         if (plannedInserts.some((insert) => planned.get(insert) === id)) continue
         if (rowOfClient(id) == null) return true
       }
@@ -2393,9 +2455,16 @@ export const useBoardStore = defineStore('board', () => {
       // From the object's centre towards the other end: the edge the line leaves through.
       const center = { x: target.x + target.width / 2, y: target.y + target.height / 2 }
       // From the centre towards the other end: the box side the line leaves through.
-      data[end] = boxEdgePoint(target, end === 'from' ? ends.to : ends.from, center)
+      const attached = boxEdgePoint(target, end === 'from' ? ends.to : ends.from, center, target)
+      data[end] = attached
+      // The anchor keeps the end at this spot on the object when the object is moved,
+      // rotated or resized later.
+      data[`${end}Anchor`] = connectorAnchorFor(target, attached)
     } else if (point) {
       data[end] = { x: Math.round(point.x * 100) / 100, y: Math.round(point.y * 100) / 100 }
+      data[`${end}Anchor`] = null
+    } else {
+      data[`${end}Anchor`] = null
     }
     pushLocalOp(doc, step, updateDataOp(localId, data, prior))
     for (const [id, next] of lineUpdatesOf(doc, [localId])) {
@@ -2407,8 +2476,13 @@ export const useBoardStore = defineStore('board', () => {
   function lineUpdatesOf(doc: BoardDoc, moved: string[]): [string, { from: Point; to: Point }][] {
     const movedRows = new Set(moved.map((localId) => rowOf(doc, localId)).filter((id): id is number => id != null))
     if (!movedRows.size) return []
-    const objects = [...doc.nodes.values()].map((node) => ({ box: { x: node.x, y: node.y, width: node.width, height: node.height }, id: serverIdOf(doc, node.localId) ?? rowOf(doc, node.localId) ?? -1 }))
-    const updates: [string, { from: Point; to: Point }][] = []
+    const objects = [...doc.nodes.values()].map((node) => ({
+      box: { x: node.x, y: node.y, width: node.width, height: node.height },
+      id: serverIdOf(doc, node.localId) ?? rowOf(doc, node.localId) ?? -1,
+      outline: node,
+    }))
+    type LineUpdate = { from: Point; to: Point; fromAnchor?: ConnectorAnchor; toAnchor?: ConnectorAnchor }
+    const updates: [string, LineUpdate][] = []
     for (const connector of doc.nodes.values()) {
       if (connector.type !== 'connector') continue
       const fromId = connectorEndNodeId(connector, 'from')
@@ -2419,20 +2493,37 @@ export const useBoardStore = defineStore('board', () => {
       const from = connectorEnds(connector).from
       const to = connectorEnds(connector).to
       let line = { from, to }
+      let fromAnchor: ConnectorAnchor | undefined
+      let toAnchor: ConnectorAnchor | undefined
       // An end aims at the other end as it is now. When both ends moved (a group drag,
       // AC-29) both ends aim at each other's stored end read after the move (a line just
       // drawn connects the two points the user drew on the objects). An end whose object did
       // not move keeps its stored point.
       if (linked) {
-        const other = toId != null && movedRows.has(toId) ? line.to : to
-        line.from = boxEdgePointFrom(objects, fromId, other, line.from)
+        const target = objects.find((item) => item.id === fromId)?.outline
+        const anchor = connectorAnchorOf(connector, 'from')
+        if (target && anchor) {
+          line.from = anchorPointOn(target, anchor)
+        } else {
+          const other = toId != null && movedRows.has(toId) ? line.to : to
+          line.from = boxEdgePointFrom(objects, fromId, other, line.from)
+          if (target) fromAnchor = connectorAnchorFor(target, line.from)
+        }
       }
       if (linkedTo) {
-        const other = fromId != null && movedRows.has(fromId) ? line.from : line.from
-        line.to = boxEdgePointFrom(objects, toId, other, line.to)
+        const target = objects.find((item) => item.id === toId)?.outline
+        const anchor = connectorAnchorOf(connector, 'to')
+        if (target && anchor) {
+          line.to = anchorPointOn(target, anchor)
+        } else {
+          const other = fromId != null && movedRows.has(fromId) ? line.from : from
+          line.to = boxEdgePointFrom(objects, toId, other, line.to)
+          if (target) toAnchor = connectorAnchorFor(target, line.to)
+        }
       }
-      if (line.from.x === from.x && line.from.y === from.y && line.to.x === to.x && line.to.y === to.y) continue
-      updates.push([connector.localId, line])
+      if (line.from.x === from.x && line.from.y === from.y && line.to.x === to.x && line.to.y === to.y
+        && !fromAnchor && !toAnchor) continue
+      updates.push([connector.localId, { ...line, ...(fromAnchor ? { fromAnchor } : {}), ...(toAnchor ? { toAnchor } : {}) }])
     }
     return updates
   }
@@ -2443,13 +2534,13 @@ export const useBoardStore = defineStore('board', () => {
    * other end (`fallback` when the object is not on the canvas). Both ends of a line between
    * the same two objects read the other's stored point, so they aim at each other's centres.
    */
-  function boxEdgePointFrom(objects: { box: { x: number; y: number; width: number; height: number }; id: number }[], row: number, otherEnd: Point, fallback: Point): Point {
+  function boxEdgePointFrom(objects: { box: { x: number; y: number; width: number; height: number }; id: number; outline?: BoardNode }[], row: number, otherEnd: Point, fallback: Point): Point {
     const object = objects.find((item) => item.id === row)
     if (!object) return fallback
     const center = { x: object.box.x + object.box.width / 2, y: object.box.y + object.box.height / 2 }
     // `boxEdgePoint` casts from `from` towards `toward`: the centre is where the line leaves
     // the object, `otherEnd` the point it aims at (AC-17, AC-29).
-    return boxEdgePoint(object.box, otherEnd, center)
+    return boxEdgePoint(object.box, otherEnd, center, object.outline)
   }
 
   /**

@@ -233,9 +233,9 @@ function onCreateConnector(payload: { from: Point; fromLocalId: string | null; t
   bs.selection = [node.localId]
 }
 
-function onAttachConnector(payload: { connectorId: string; end: 'from' | 'to'; targetId: string | null }) {
+function onAttachConnector(payload: { connectorId: string; end: 'from' | 'to'; targetId: string | null; point?: Point | null }) {
   if (!props.editable) return
-  bs.attachConnector(props.boardId, payload.connectorId, payload.end, payload.targetId)
+  bs.attachConnector(props.boardId, payload.connectorId, payload.end, payload.targetId, payload.point)
 }
 
 /** A resize or a rotation: the canvas does not start a move step, so the editor does. */
@@ -1153,34 +1153,38 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     @group-selection="groupSelection"
                     @ungroup-selection="ungroupSelection"
                     @layer="moveLayer" />
-        <BoardStylePanel v-if="editable && selectedObjects.length" :nodes="selectedObjects" :sticky-only="!!selectedSticky" @change="applyStyle" />
-        <div v-if="selectedSticky" class="board-palette" role="group" aria-label="便签颜色"
-             :data-current-color="stickyColorOf(selectedSticky.style)">
-          <button v-for="color in STICKY_COLORS" :key="color" type="button" class="board-swatch"
-                  :class="{ 'is-on': stickyColorOf(selectedSticky.style) === color }"
-                  :style="{ background: color }" :title="STICKY_COLOR_LABEL[color] ?? color"
-                  :aria-label="`便签颜色：${STICKY_COLOR_LABEL[color] ?? color}`"
-                  :aria-pressed="stickyColorOf(selectedSticky.style) === color ? 'true' : 'false'"
-                  :data-color="color" @click="setStickyColor(color)" />
-          <span class="board-palette-label">{{ STICKY_COLOR_LABEL[stickyColorOf(selectedSticky.style)] }}</span>
-        </div>
         <BoardComment v-if="commentsOpen" :page-id="pageId" :board-id="boardId" :title="title" :editable="editable"
                       @close="commentsOpen = false" @comments-changed="emit('comments-changed')" />
-      </div>
-    </div>
-    <div class="board-editor-controls">
-      <button type="button" class="board-control" :class="{ 'is-on': gridVisible }"
-              title="网格背景" :aria-pressed="gridVisible ? 'true' : 'false'" @click="gridVisible = !gridVisible">网格</button>
-      <div class="board-zoom">
-        <button type="button" class="board-zoom-step" title="缩小" @click="zoomBy(1 / 1.1)">－</button>
-        <button type="button" class="board-zoom-value" title="缩放" @click="zoomMenuOpen = !zoomMenuOpen">{{ percent }}</button>
-        <button type="button" class="board-zoom-step" title="放大" @click="zoomBy(1.1)">＋</button>
-        <div v-if="zoomMenuOpen" class="board-zoom-menu">
-          <button type="button" @click="zoomTo(1)">缩放至 100%</button>
-          <button type="button" @click="zoomTo(0.5)">缩放至 50%</button>
-          <button type="button" @click="zoomTo(2)">缩放至 200%</button>
+        <div class="board-editor-controls">
+          <button type="button" class="board-control" :class="{ 'is-on': gridVisible }"
+                  title="网格背景" :aria-pressed="gridVisible ? 'true' : 'false'" @click="gridVisible = !gridVisible">网格</button>
+          <div class="board-zoom">
+            <button type="button" class="board-zoom-step" title="缩小" @click="zoomBy(1 / 1.1)">－</button>
+            <button type="button" class="board-zoom-value" title="缩放" @click="zoomMenuOpen = !zoomMenuOpen">{{ percent }}</button>
+            <button type="button" class="board-zoom-step" title="放大" @click="zoomBy(1.1)">＋</button>
+            <div v-if="zoomMenuOpen" class="board-zoom-menu">
+              <button type="button" @click="zoomTo(1)">缩放至 100%</button>
+              <button type="button" @click="zoomTo(0.5)">缩放至 50%</button>
+              <button type="button" @click="zoomTo(2)">缩放至 200%</button>
+            </div>
+          </div>
         </div>
       </div>
+      <BoardStylePanel v-if="editable && selectedObjects.length" :nodes="selectedObjects" :sticky-only="!!selectedSticky" @change="applyStyle">
+        <template #sticky>
+          <div v-if="selectedSticky" class="board-palette" role="group" aria-label="便签颜色"
+               :data-current-color="stickyColorOf(selectedSticky.style)">
+            <span class="board-palette-title">便签颜色</span>
+            <button v-for="color in STICKY_COLORS" :key="color" type="button" class="board-swatch"
+                    :class="{ 'is-on': stickyColorOf(selectedSticky.style) === color }"
+                    :style="{ background: color }" :title="STICKY_COLOR_LABEL[color] ?? color"
+                    :aria-label="`便签颜色：${STICKY_COLOR_LABEL[color] ?? color}`"
+                    :aria-pressed="stickyColorOf(selectedSticky.style) === color ? 'true' : 'false'"
+                    :data-color="color" @click="setStickyColor(color)" />
+            <span class="board-palette-label">{{ STICKY_COLOR_LABEL[stickyColorOf(selectedSticky.style)] }}</span>
+          </div>
+        </template>
+      </BoardStylePanel>
     </div>
   </div>
 </template>
@@ -1284,20 +1288,19 @@ function captureStageDataURL(pixelRatio = 2): string | null {
 .board-editor-history .board-control:disabled {
   opacity: 0.4;
 }
-/* The palette of a selected note, over the canvas (PRD F-6, AC-11). */
+/* The palette of a selected note, docked in the property sidebar (PRD F-6, AC-11). */
 .board-palette {
-  position: absolute;
-  left: 12px;
-  top: 12px;
-  z-index: 6;
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: repeat(5, 22px);
   gap: 6px;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: #fff;
-  box-shadow: 0 2px 8px rgba(31, 35, 41, 0.12);
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.board-palette-title {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-3);
 }
 .board-swatch {
   width: 22px;
@@ -1311,8 +1314,8 @@ function captureStageDataURL(pixelRatio = 2): string | null {
   outline-offset: 1px;
 }
 .board-palette-label {
-  margin-left: 2px;
-  font-size: 12px;
+  grid-column: 1 / -1;
+  font-size: 11px;
   color: var(--text-2);
 }
 </style>

@@ -12,6 +12,9 @@ import {
   boundaryLine,
   boxEdgePoint,
   connectorArrow,
+  connectorAnchorFor,
+  connectorAnchorOf,
+  anchorPointOn,
   connectorAutoBend,
   connectorEndDirection,
   connectorLineShape,
@@ -157,6 +160,61 @@ pointNear(boxEdgePoint(b, { x: 50, y: 50 }, { x: 350, y: 50 }), { x: 300, y: 50 
 pointNear(boxEdgePoint(a, { x: 50, y: 500 }, { x: 50, y: 50 }), { x: 50, y: 100 }, 'boxEdgePoint: bottom side')
 // Diagonal lines leave through the top-left corner of a square.
 pointNear(boxEdgePoint(a, { x: -100, y: -100 }, { x: 50, y: 50 }), { x: 0, y: 0 }, 'boxEdgePoint: corner')
+
+// A connection to a drawn line lands on the stroke itself, not on the border of its box.
+const diagonalLine = {
+  x: 500, y: 300, width: 200, height: 220,
+  data: { ends: [{ x: 0, y: 0 }, { x: 200, y: 220 }] },
+}
+pointNear(
+  boxEdgePoint(diagonalLine, { x: 700, y: 300 }, { x: 600, y: 410 }, { type: 'shape', subtype: 'line', rotation: 0, data: diagonalLine.data }),
+  { x: 500 + (40000 / 88400) * 200, y: 300 + (40000 / 88400) * 220 },
+  'boxEdgePoint: a connector to a drawn line sits on the line, not on its box',
+)
+pointNear(
+  boxEdgePoint(diagonalLine, { x: 250, y: 300 }, { x: 600, y: 410 }, { type: 'shape', subtype: 'line', rotation: 0, data: diagonalLine.data }),
+  { x: 500, y: 300 },
+  'boxEdgePoint: a connector beyond the line end attaches to the near end of the line',
+)
+
+// An ellipse and a diamond are smaller than their boxes; the end sits on their outlines.
+const shapeBox: BoardBox = { x: 0, y: 0, width: 100, height: 100 }
+pointNear(boxEdgePoint(shapeBox, { x: 200, y: 50 }, { x: 50, y: 50 }, { type: 'shape', subtype: 'ellipse' }),
+  { x: 100, y: 50 }, 'boxEdgePoint: ellipse right side')
+pointNear(boxEdgePoint(shapeBox, { x: 150, y: 150 }, { x: 50, y: 50 }, { type: 'shape', subtype: 'ellipse' }),
+  { x: 50 + 50 * Math.SQRT1_2, y: 50 + 50 * Math.SQRT1_2 }, 'boxEdgePoint: ellipse diagonal')
+pointNear(boxEdgePoint(shapeBox, { x: 150, y: 150 }, { x: 50, y: 50 }, { type: 'shape', subtype: 'diamond' }),
+  { x: 75, y: 75 }, 'boxEdgePoint: diamond diagonal')
+
+// A connection end stays at the same spot on its object: moving, rotating or resizing the
+// object carries the end with it instead of sliding it to face the other end again.
+{
+  const target = { x: 100, y: 200, width: 200, height: 100, rotation: 0, data: {} as Record<string, unknown> }
+  const anchor = connectorAnchorFor({ ...target, type: 'shape', subtype: 'rect' }, { x: 150, y: 200 })
+  pointNear(anchorPointOn({ ...target, x: 400, y: 500, type: 'shape', subtype: 'rect' }, anchor),
+    { x: 450, y: 500 }, 'an anchored end moves with its object')
+  pointNear(anchorPointOn({ ...target, width: 400, type: 'shape', subtype: 'rect' }, anchor),
+    { x: 200, y: 200 }, 'an anchored end keeps its proportional spot when the object is resized')
+  const turned = connectorAnchorFor({ ...target, rotation: 90, type: 'shape', subtype: 'rect' }, { x: 200, y: 350 })
+  check('a rotated object stores the anchor in its own frame',
+    near(turned.u ?? -1, 1) && near(turned.v ?? -1, 0.5), turned)
+  pointNear(anchorPointOn({ ...target, rotation: 90, type: 'shape', subtype: 'rect' }, turned),
+    { x: 200, y: 350 }, 'an anchored end turns with its object')
+  // A drawn line stores the position along its stroke; dragging one end keeps it there.
+  const lineTarget = {
+    x: 0, y: 0, width: 200, height: 100, rotation: 0,
+    data: { ends: [{ x: 0, y: 0 }, { x: 200, y: 100 }] },
+  }
+  const lineAnchor = connectorAnchorFor({ ...lineTarget, type: 'shape', subtype: 'line' }, { x: 50, y: 25 })
+  check('a drawn line stores the position along the stroke', near(lineAnchor.t ?? -1, 0.25), lineAnchor)
+  pointNear(anchorPointOn({ ...lineTarget, x: 100, y: 50, type: 'shape', subtype: 'line' }, lineAnchor),
+    { x: 150, y: 75 }, 'a line anchor follows the moved line')
+  pointNear(anchorPointOn({ ...lineTarget, width: 400, height: 200, type: 'shape', subtype: 'line',
+    data: { ends: [{ x: 0, y: 0 }, { x: 400, y: 200 }] } }, lineAnchor),
+    { x: 100, y: 50 }, 'a line anchor keeps its place along a changed line')
+  check('a connector row reads back its stored anchor',
+    JSON.stringify(connectorAnchorOf({ data: { toAnchor: { u: 1, v: 0.5 } } }, 'to')) === JSON.stringify({ u: 1, v: 0.5 }))
+}
 
 // AC-11: nine colours, a new note is yellow.
 check('sticky palette has nine colours', STICKY_COLORS.length === 9 && new Set(STICKY_COLORS).size === 9, STICKY_COLORS)

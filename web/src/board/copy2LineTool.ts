@@ -56,6 +56,11 @@ async function throughStore() {
         for (const key of ['fromNodeId', 'toNodeId']) if (data[key] != null) data[key] = named(data[key])
         rows.push({ ...node, id: created.get(Number(op.payload.clientNodeId)), data })
       }
+      for (const op of body.ops) {
+        if (op.type !== 'updateData') continue
+        const row = rows.find((item) => Number(item.id) === Number(op.nodeId))
+        if (row) row.data = { ...(row.data as Record<string, unknown>), ...(op.payload.data as Record<string, unknown>) }
+      }
       const applied = body.ops.map((op) => {
         if (op.type !== 'insert') return op
         const id = created.get(Number(op.payload.clientNodeId))
@@ -75,10 +80,10 @@ async function throughStore() {
 const drawn = (from: Point, to: Point, ends: { from: string | null; to: string | null }) =>
   withDrawnEnds(createConnectorNode(from, to, 3), { from, to, fromLocalId: ends.from, toLocalId: ends.to }, [])
 
-// The retired path, kept as the AC-29 evidence: A and B have their rows, the line goes in
-// through `addNode`, and the two links come after it. The line's insert leaves in a batch of
-// its own (each create is a step, and `addNode` flushes it), so it names no ends, and the
-// links that follow are queued after it without naming its row: the stored row has neither.
+// The former editor path: A and B have their rows, the line goes in through `addNode`, and
+// the two links come after it. The line's insert leaves in a batch of its own (each create
+// is a step), so it names no ends. The links then wait for the line's row and are sent once
+// that row is known, so the stored row still ends on A and B.
 const retired = await throughStore()
 try {
   const a = retired.store.docs.get(1)!.nodes.get('srv1')!
@@ -93,11 +98,11 @@ try {
   const ops = retired.posted.flatMap((body) => body.ops)
   const lineInsert = ops.find((op) => op.type === 'insert' && (op.payload.node as { type?: string }).type === 'connector')!
   const wireData = (lineInsert.payload.node as { data: Record<string, unknown> }).data
-  assert.deepEqual([wireData.fromNodeId, wireData.toNodeId], [null, null], 'the retired path sends no ends')
-  assert.equal(ops.filter((op) => op.type === 'updateData').length, 0, 'the retired path sends no links')
+  assert.deepEqual([wireData.fromNodeId, wireData.toNodeId], [null, null], 'the separate create insert names no ends')
+  assert.equal(ops.filter((op) => op.type === 'updateData').length, 2, 'the links are sent after the line row is known')
   const stored = retired.rows.find((row) => row.type === 'connector') as { data: Record<string, unknown> } | undefined
   assert.ok(stored, 'the line has a row')
-  assert.deepEqual([stored!.data.fromNodeId, stored!.data.toNodeId], [null, null], 'the retired path stores no ends')
+  assert.deepEqual([stored!.data.fromNodeId, stored!.data.toNodeId], [1, 2], 'the stored line still ends on A and B')
   retired.store.stopBoard(1)
 } finally {
   retired.restore()

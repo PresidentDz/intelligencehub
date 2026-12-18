@@ -8,7 +8,7 @@
  * names an object that waits for its row by the client id of its insert, in the same step,
  * so the line is readable as soon as the batch is written.
  */
-import { boxEdgePoint, nodeCenter, type BoardNode, type Point } from './boardModel'
+import { boxEdgePoint, connectorAnchorFor, nodeCenter, type BoardNode, type Point } from './boardModel'
 
 export interface DrawnLineEnds {
   /** The object the start was drawn on (a local id of the canvas), or null. */
@@ -45,15 +45,18 @@ export function withDrawnEnds(
   const toObject = objectOf(ends.to)
   const from = fromObject
     ? boxEdgePoint({ x: fromObject.x, y: fromObject.y, width: fromObject.width, height: fromObject.height },
-      toObject ? nodeCenter(toObject) : payload.to, nodeCenter(fromObject))
+      toObject ? nodeCenter(toObject) : payload.to, nodeCenter(fromObject), fromObject)
     : { ...payload.from }
   const to = toObject
     ? boxEdgePoint({ x: toObject.x, y: toObject.y, width: toObject.width, height: toObject.height },
-      fromObject ? nodeCenter(fromObject) : payload.from, nodeCenter(toObject))
+      fromObject ? nodeCenter(fromObject) : payload.from, nodeCenter(toObject), toObject)
     : { ...payload.to }
+  // The anchor keeps an attached end at the same spot on its object when that object moves.
+  const fromAnchor = fromObject ? connectorAnchorFor(fromObject, from) : null
+  const toAnchor = toObject ? connectorAnchorFor(toObject, to) : null
   return line.data === undefined || line.data === null
-    ? { ...line, data: { fromNodeId: null, toNodeId: null, from, to } }
+    ? { ...line, data: { fromNodeId: null, toNodeId: null, from, to, fromAnchor, toAnchor } }
     : (line.data.fromNodeId === undefined && line.data.toNodeId === undefined)
-      ? { ...line, data: { ...line.data, fromNodeId: null, toNodeId: null, from, to } }
-      : { ...line, data: { ...line.data, from, to } }
+      ? { ...line, data: { ...line.data, fromNodeId: null, toNodeId: null, from, to, fromAnchor, toAnchor } }
+      : { ...line, data: { ...line.data, from, to, fromAnchor, toAnchor } }
 }
