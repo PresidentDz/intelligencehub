@@ -24,6 +24,7 @@ import {
   type NumberingDefinition,
   type ParagraphChild,
 } from 'docx'
+import type { JSONContent } from '@tiptap/core'
 import { htmlToDoc } from './markdown'
 import { loadImage } from './binary'
 
@@ -374,8 +375,48 @@ async function blocksOf(node: DocNode, ctx: Context): Promise<Block[]> {
   }
 }
 
-export async function docxFromHtml(title: string, contentHtml: string): Promise<Blob> {
+export interface DocxRenderOptions {
+  /** Turns the board placeholders into images (or fallback text) before conversion (§6.6). */
+  prepare?: (root: HTMLElement) => Promise<void>
+}
+
+/** `htmlToDoc`, but image sources stay in the document instead of being dropped as base64. */
+function docWithDataImages(html: string): JSONContent {
+  const root = document.createElement('div')
+  root.innerHTML = html
+  const images = Array.from(root.querySelectorAll('img'))
+  images.forEach((img, index) => {
+    img.setAttribute('data-image-src', img.getAttribute('src') ?? '')
+    img.setAttribute('data-image-alt', img.getAttribute('alt') ?? '')
+    img.setAttribute('src', `__board-image-${index}__`)
+  })
+  const doc = htmlToDoc(root.innerHTML) as { content?: JSONContent[] }
+  const keep = (node: JSONContent | undefined) => {
+    if (!node) return
+    if (node.type === 'image' && typeof node.attrs?.src === 'string') {
+      const match = /^__board-image-(\d+)__$/.exec(node.attrs.src)
+      const img = match ? images[Number(match[1])] : undefined
+      if (img) node.attrs = { ...node.attrs, src: img.getAttribute('data-image-src'), alt: img.getAttribute('data-image-alt') }
+    }
+    ;(node.content ?? []).forEach(keep)
+  }
+  keep(doc as JSONContent)
+  return doc as JSONContent
+}
+
+export async function docxFromHtml(title: string, contentHtml: string, options: DocxRenderOptions = {}): Promise<Blob> {
   const documentJson = htmlToDoc(contentHtml) as DocNode
+  if (options.prepare) {
+    // The Word conversion reads a DOM tree; the same preparation the PDF export does (a
+    // board drawn to an image, or 「［画板］」 when it cannot be drawn) happens on this copy.
+    const root = document.createElement('div')
+    root.innerHTML = contentHtml || ''
+    await options.prepare(root)
+    // The image node in the editor schema does not parse `data:` URLs, and a board is drawn
+    // as a data URL on purpose: this copy keeps the board images as node JSON (§6.6, EXT-1).
+    const converted = docWithDataImages(root.innerHTML) as { content?: JSONContent[] }
+    ;(documentJson as { content?: JSONContent[] }).content = converted.content
+  }
   const numbering: NumberingDefinition[] = []
   let orderedCount = 0
   const ctx: Context = {

@@ -33,7 +33,30 @@ export async function readText(file: File): Promise<string> {
   }
 }
 
-export function saveBlob(blob: Blob, filename: string) {
+/**
+ * What a page export did with its boards (`rendered` images, `fallback` placeholders). A
+ * fallback says that part of the page is not in the file, so the download is reported as
+ * partial and the caller shows it (PRD §6.6, EXT-1).
+ */
+export interface SaveNote {
+  boardImages?: { rendered: number; fallback: number }
+}
+
+export interface SavedFile {
+  partial: boolean
+  boardImages?: { rendered: number; fallback: number }
+}
+
+function recordBoardExport(filename: string, size: number, boardImages: { rendered: number; fallback: number }): void {
+  (globalThis as unknown as { __boardPageExport?: unknown }).__boardPageExport = {
+    file: filename,
+    size,
+    ...boardImages,
+  }
+}
+
+export function saveBlob(blob: Blob, filename: string, note: SaveNote = {}): SavedFile {
+  if (note.boardImages) recordBoardExport(filename, blob.size, note.boardImages)
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -42,6 +65,7 @@ export function saveBlob(blob: Blob, filename: string) {
   a.click()
   a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return { partial: (note.boardImages?.fallback ?? 0) > 0, ...(note.boardImages ? { boardImages: note.boardImages } : {}) }
 }
 
 interface SaveFileHandle {
@@ -58,14 +82,16 @@ export interface SaveTarget {
   filename: string
   /** True when the browser asked the user for a location; false means the default download folder. */
   askLocation: boolean
-  write(blob: Blob): Promise<void>
+  write(blob: Blob, note?: SaveNote): Promise<void>
 }
 
 export function downloadTarget(filename: string): SaveTarget {
   return {
     filename,
     askLocation: false,
-    write: async (blob) => saveBlob(blob, filename),
+    write: async (blob, note) => {
+      await saveBlob(blob, filename, note)
+    },
   }
 }
 
@@ -82,7 +108,8 @@ export async function chooseSaveTarget(filename: string): Promise<SaveTarget | n
     return {
       filename: handle.name || filename,
       askLocation: true,
-      write: async (blob) => {
+      write: async (blob, note) => {
+        if (note?.boardImages) recordBoardExport(handle.name || filename, blob.size, note.boardImages)
         const writable = await handle.createWritable()
         try {
           await writable.write(blob)

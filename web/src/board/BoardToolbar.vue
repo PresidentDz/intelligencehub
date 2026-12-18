@@ -25,13 +25,15 @@ const tools: ToolItem[] = [
   { tool: 'ellipse', label: '圆形', shortcut: 'O' },
   { tool: 'diamond', label: '菱形', shortcut: 'D' },
   { tool: 'line', label: '直线', shortcut: '' },
+  { tool: 'connector', label: '连线', shortcut: '' },
+  { tool: 'sticky', label: '便签', shortcut: '' },
   { tool: 'text', label: '文本', shortcut: 'T' },
 ]
 </script>
 
 <template>
   <div class="board-toolbar" role="toolbar" aria-label="画板工具">
-    <button v-for="item in tools" :key="item.tool" type="button" class="board-tool"
+    <button v-for="item in tools" :key="item.tool" type="button" class="board-tool" :data-tool="item.tool"
             :class="{ 'is-active': tool === item.tool }"
             :title="item.shortcut ? `${item.label} (${item.shortcut})` : item.label"
             :aria-label="item.label" :aria-pressed="tool === item.tool"
@@ -54,6 +56,15 @@ const tools: ToolItem[] = [
         </template>
         <template v-else-if="item.tool === 'line'">
           <path d="M3.5 14.5L16.5 5.5" />
+        </template>
+        <template v-else-if="item.tool === 'connector'">
+          <circle cx="4.5" cy="15" r="1.6" />
+          <circle cx="15.5" cy="5" r="1.6" />
+          <path d="M5.6 13.9L14.4 6.1" />
+        </template>
+        <template v-else-if="item.tool === 'sticky'">
+          <path d="M4 4.5h12v8.5l-3.5 3H4z" />
+          <path d="M12.5 16v-3h3.5" />
         </template>
         <template v-else>
           <path d="M4 4.5h12M10 4.5v11M7 15.5h6" />

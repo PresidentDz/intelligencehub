@@ -27,7 +27,12 @@ let enginePromise: Promise<BoardEngine> | null = null
 /** Loads the engine once and reuses it afterwards. */
 export function loadEngine(): Promise<BoardEngine> {
   enginePromise ??= (async () => {
-    const [konvaModule, vueKonva] = await Promise.all([import('konva'), import('vue-konva')])
+    const [konvaModule, vueKonva] = await Promise.all([
+      // The same instance vue-konva itself imports: a second instance of Konva would keep
+      // its own stage list and its own pointer state.
+      import('konva/lib/Core'),
+      import('vue-konva'),
+    ])
     const konva = ((konvaModule as unknown as { default?: typeof import('konva') }).default
       ?? konvaModule) as typeof import('konva')
     return {

@@ -801,6 +801,27 @@ function selectBoardNode(editor: Editor, boardId: number) {
 }
 
 /**
+ * Puts an image right after a board block of this document (PRD F-24, AC-31). The board PNG
+ * was uploaded by the caller; the image is a normal image block, so it saves and exports with
+ * the page. A board block that is no longer in the document gets the image at the caret.
+ */
+function insertImageAfterBoard(boardId: number, attrs: { src: string; alt: string }): boolean {
+  const current = editor.value
+  if (!current) return false
+  let after = -1
+  current.state.doc.descendants((node, pos) => {
+    if (after < 0 && node.type.name === 'board' && Number(node.attrs.boardId) === boardId) after = pos + node.nodeSize
+    return after < 0
+  })
+  const pos = after >= 0 ? after : current.state.selection.to
+  if (!attrs.src) {
+    // Nothing to draw (empty board or a failed render): the article keeps a text placeholder.
+    return current.chain().focus().insertContentAt(pos, { type: 'paragraph', content: [{ type: 'text', text: attrs.alt || '［画板］' }] }).run()
+  }
+  return current.chain().focus().insertContentAt(pos, { type: 'image', attrs }).run()
+}
+
+/**
  * Whether the body of the document may be edited. This only follows the permission of the
  * page: whether a board is open right now is handled by {@link enterBoard} and
  * {@link exitBoard}, because a change of this value re-renders the editor, and the Tiptap
@@ -4334,6 +4355,7 @@ defineExpose({
   collabVersionNow,
   collabHasPending,
   flushCollab,
+  insertImageAfterBoard,
 })
 </script>
 
