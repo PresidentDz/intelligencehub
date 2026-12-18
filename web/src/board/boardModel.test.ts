@@ -6,6 +6,7 @@
  * dependency: `npm run test:board` (see `scripts/run-tests.mjs`). They never touch the DOM
  * or the network, which is what makes the coordinate rules testable at all.
  */
+import { readFileSync } from 'node:fs'
 import {
   ARROW_LENGTH,
   arrowHeadPoints,
@@ -112,14 +113,25 @@ import {
 } from './shapes'
 import { hoverConnectableAt, isConnectableTarget, snapPortAt } from './boardConnectorSnap'
 import {
+  QUICK_CREATE_ARROW_COLOR,
+  QUICK_CREATE_ARROW_LENGTH,
+  QUICK_CREATE_ARROW_STROKE_WIDTH,
+  QUICK_CREATE_DOT_FILL,
   QUICK_CREATE_DOT_OFFSET,
   QUICK_CREATE_DOT_RADIUS,
   QUICK_CREATE_GAP,
+  QUICK_CREATE_HOVER_FILL,
+  QUICK_CREATE_HOVER_RADIUS,
+  QUICK_CREATE_TOOLBAR_GAP,
   canQuickCreate,
   planQuickCreate,
+  quickCreateArrowGeometry,
+  quickCreateClickDotAt,
+  quickCreateDotAppearance,
   quickCreateDotAt,
   quickCreateDotPoint,
   quickCreateDotsFor,
+  quickCreateHoverDotAt,
   quickCreateNodeOf,
 } from './boardQuickCreate'
 import { planInsertShapeAtEnd, planSplitConnector } from './boardShapeInsert'
@@ -453,6 +465,22 @@ check('every panel shape default is 120×80 (A-1)',
   SHAPE_IDS.every((id) => SHAPE_DEFAULTS[id as keyof typeof SHAPE_DEFAULTS].width === 120
     && SHAPE_DEFAULTS[id as keyof typeof SHAPE_DEFAULTS].height === 80
     && shapeDef(id).width === 120 && shapeDef(id).height === 80))
+
+// The default outline of the 25 panel shapes and the legacy line is black; the default
+// fill and stroke width keep their previous values.
+check('SHAPE_IDS lists the 25 panel shapes', SHAPE_IDS.length === 25, SHAPE_IDS.length)
+for (const kind of SHAPE_KINDS) {
+  const created = createShapeNode(kind, 0, 0, 1)
+  check(`${kind}: default stroke is black`, created.style.stroke === '#000000', created.style.stroke)
+  check(`${kind}: default fill is unchanged`,
+    created.style.fill === SHAPE_DEFAULTS[kind].fill && created.style.fill === shapeDef(kind).fill,
+    { created: created.style.fill, expected: SHAPE_DEFAULTS[kind].fill })
+  check(`${kind}: default stroke width is 2`, created.style.strokeWidth === 2, created.style.strokeWidth)
+}
+check('shape default fills stay e8f0fe / ffffff and the line stays transparent',
+  createShapeNode('roundRect', 0, 0, 1).style.fill === '#e8f0fe'
+  && createShapeNode('rect', 0, 0, 1).style.fill === '#ffffff'
+  && createShapeNode('line', 0, 0, 1).style.fill === 'transparent')
 
 function segmentDistance(point: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }): number {
   const dx = b.x - a.x
@@ -890,6 +918,106 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
   check('an unsaved original links through a waiting updateData', pendingPlan.ops.length === 3
     && pendingPlan.ops[2].type === 'updateData' && (pendingPlan.ops[2].payload.data as { fromNodeId?: number }).fromNodeId === -5
     && (pendingPlan.connector.data as { fromNodeId?: number | null }).fromNodeId === null)
+}
+
+{
+  // T4 (Feishu parity): quick create dot hover state, hover hit test and direction arrow.
+  const shape = createShapeNode('roundRect', 100, 100, 1)
+  check('quick create dot look: resting is 5px #BECDF9, hovered is 12px #436FF6',
+    QUICK_CREATE_DOT_RADIUS === 5 && QUICK_CREATE_DOT_FILL === '#BECDF9'
+    && QUICK_CREATE_HOVER_RADIUS === 12 && QUICK_CREATE_HOVER_FILL === '#436FF6')
+  for (const direction of ['top', 'right', 'bottom', 'left'] as const) {
+    const resting = quickCreateDotAppearance(direction, false)
+    const hovered = quickCreateDotAppearance(direction, true)
+    check(`quick create ${direction} dot appearance switches on hover`,
+      resting.radius === 5 && resting.fill === '#BECDF9' && !resting.hovered
+      && hovered.radius === 12 && hovered.fill === '#436FF6' && hovered.hovered)
+  }
+  const rightDot = quickCreateDotPoint(shape, 'right', 1)
+  const topDot = quickCreateDotPoint(shape, 'top', 1)
+  check('hover hit matches the dot under the pointer (5 CSS px radius)',
+    quickCreateHoverDotAt(shape, rightDot, 1) === 'right'
+    && quickCreateHoverDotAt(shape, { x: rightDot.x, y: rightDot.y - 4.5 }, 1) === 'right'
+    && quickCreateHoverDotAt(shape, { x: rightDot.x, y: rightDot.y - 5.5 }, 1) === null
+    && quickCreateHoverDotAt(shape, { x: 160, y: 140 }, 1) === null)
+  check('hover hit stays on a hovered button while the pointer is inside its 12 CSS px circle',
+    quickCreateHoverDotAt(shape, { x: rightDot.x, y: rightDot.y - 11 }, 1, 'right') === 'right'
+    && quickCreateHoverDotAt(shape, { x: rightDot.x, y: rightDot.y - 13 }, 1, 'right') === null
+    && quickCreateHoverDotAt(shape, topDot, 1, 'right') === 'top')
+  const rightHoverDot = quickCreateDotPoint(shape, 'right', 2)
+  check('hover hysteresis is fixed in screen pixels at any zoom',
+    quickCreateHoverDotAt(shape, { x: rightHoverDot.x, y: rightHoverDot.y - 5.5 }, 2, 'right') === 'right'
+    && quickCreateHoverDotAt(shape, { x: rightHoverDot.x, y: rightHoverDot.y - 6.5 }, 2, 'right') === null)
+  const center = { x: 10, y: 20 }
+  const expectArrow = (direction: 'top' | 'right' | 'bottom' | 'left', nx: number, ny: number) => {
+    const arrow = quickCreateArrowGeometry(center, direction, 1)
+    const half = QUICK_CREATE_ARROW_LENGTH / 2
+    return near(arrow.tip.x, center.x + nx * half) && near(arrow.tip.y, center.y + ny * half)
+      && near(arrow.tail.x, center.x - nx * half) && near(arrow.tail.y, center.y - ny * half)
+      && near(arrow.shaft[0], arrow.tail.x) && near(arrow.shaft[1], arrow.tail.y)
+      && near(arrow.shaft[2], arrow.tip.x) && near(arrow.shaft[3], arrow.tip.y)
+      && arrow.head.length === 6
+      && arrow.head[2] === arrow.tip.x && arrow.head[3] === arrow.tip.y
+      // The chevron wings sit behind the tip (on the tail side).
+      && (arrow.head[0] - arrow.tip.x) * nx + (arrow.head[1] - arrow.tip.y) * ny < 0
+      && (arrow.head[4] - arrow.tip.x) * nx + (arrow.head[5] - arrow.tip.y) * ny < 0
+  }
+  check('arrow points up for the top dot', expectArrow('top', 0, -1))
+  check('arrow points right for the right dot', expectArrow('right', 1, 0))
+  check('arrow points down for the bottom dot', expectArrow('bottom', 0, 1))
+  check('arrow points left for the left dot', expectArrow('left', -1, 0))
+  check('arrow is white and keeps its screen size at 2x zoom',
+    QUICK_CREATE_ARROW_COLOR === '#FFFFFF' && QUICK_CREATE_ARROW_STROKE_WIDTH > 0
+    && (() => {
+      const a1 = quickCreateArrowGeometry(center, 'right', 1)
+      const a2 = quickCreateArrowGeometry(center, 'right', 2)
+      return near(a2.tip.x - center.x, (a1.tip.x - center.x) / 2)
+        && near(a2.head[1] - center.y, (a1.head[1] - center.y) / 2)
+    })())
+  check('arrow rotates with a rotated object like its dots',
+    (() => {
+      const arrow = quickCreateArrowGeometry(center, 'top', 1, 90)
+      return near(arrow.tip.x, center.x + QUICK_CREATE_ARROW_LENGTH / 2) && near(arrow.tip.y, center.y)
+    })())
+  // T4 rework: clicking the whole 24 CSS px hover button creates, and the resting dot uses
+  // its visible 5 CSS px radius.
+  check('resting quick create click uses the visible 5 CSS px dot radius',
+    quickCreateClickDotAt(shape, rightDot, 1) === 'right'
+    && quickCreateClickDotAt(shape, { x: rightDot.x + 4.9, y: rightDot.y }, 1) === 'right'
+    && quickCreateClickDotAt(shape, { x: rightDot.x + 5.1, y: rightDot.y }, 1) === null)
+  check('hovered quick create button creates anywhere inside its 12 CSS px radius',
+    quickCreateClickDotAt(shape, { x: rightDot.x + 7, y: rightDot.y }, 1, 'right') === 'right'
+    && quickCreateClickDotAt(shape, { x: rightDot.x + 11.5, y: rightDot.y }, 1, 'right') === 'right'
+    && quickCreateClickDotAt(shape, { x: rightDot.x + 12.5, y: rightDot.y }, 1, 'right') === null
+    && quickCreateClickDotAt(shape, rightDot, 1, null) === 'right')
+  check('the hover click radius keeps its screen size at 2x zoom',
+    quickCreateClickDotAt(shape, { x: rightHoverDot.x + 5.5, y: rightHoverDot.y }, 2, 'right') === 'right'
+    && quickCreateClickDotAt(shape, { x: rightHoverDot.x + 6.5, y: rightHoverDot.y }, 2, 'right') === null)
+  check('clicking another dot directly wins over a stale hovered direction',
+    quickCreateClickDotAt(shape, topDot, 1, 'right') === 'top'
+    && quickCreateClickDotAt(shape, { x: 160, y: 140 }, 1, 'right') === null)
+  check('object toolbar gap clears the hovered quick create button above and below the frame',
+    QUICK_CREATE_TOOLBAR_GAP >= QUICK_CREATE_DOT_OFFSET + QUICK_CREATE_HOVER_RADIUS
+    && QUICK_CREATE_TOOLBAR_GAP === 28)
+  // Wiring regression: the press path uses the hover-aware click hit after the handles
+  // (A-12), and the object toolbar is given the wider gap that clears the dots.
+  const stageSource = readFileSync(new URL('./BoardStage.vue', import.meta.url), 'utf8')
+  const pressStart = stageSource.indexOf('function onNativePressClassify(')
+  const pressEnd = stageSource.indexOf('\nfunction ', pressStart + 10)
+  const pressBody = stageSource.slice(pressStart, pressEnd > 0 ? pressEnd : undefined)
+  const handleAt = pressBody.indexOf('onHandlePress(event)')
+  const quickAt = pressBody.indexOf('quickCreateClickDotAt(quickNode, world, scale, quickCreateHoveredDirection.value)')
+  check('quick create press hit follows the selection handles (A-12) and passes the hovered direction',
+    pressStart > 0 && handleAt > 0 && quickAt > handleAt)
+  const editorSource = readFileSync(new URL('./BoardEditor.vue', import.meta.url), 'utf8')
+  const objectToolbarSource = readFileSync(new URL('./BoardObjectToolbar.vue', import.meta.url), 'utf8')
+  const floatingSource = readFileSync(new URL('./BoardFloatingToolbar.vue', import.meta.url), 'utf8')
+  check('object toolbar receives the quick-create gap and floating toolbar applies it above and below',
+    editorSource.includes(':gap="objectToolbarGap"')
+    && editorSource.includes('return canQuickCreate(node) ? QUICK_CREATE_TOOLBAR_GAP : undefined')
+    && objectToolbarSource.includes(':anchor="anchor" :gap="gap"')
+    && floatingSource.includes('anchor.top - props.gap - height.value')
+    && floatingSource.includes('anchor.bottom + props.gap'))
 }
 
 {

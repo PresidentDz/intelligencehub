@@ -52,9 +52,12 @@ const props = withDefaults(defineProps<{
   node: BoardNode
   anchor: ToolbarAnchor | null
   open: boolean
+  /** Distance from the selection frame to the toolbar; the editor widens it to clear the
+   *  quick create dots (Feishu parity). */
+  gap?: number
   editable?: boolean
   dismissOnEscape?: boolean
-}>(), { editable: true, dismissOnEscape: true })
+}>(), { gap: 8, editable: true, dismissOnEscape: true })
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -83,7 +86,7 @@ const fillColor = computed<string | null>(() => {
   return isNoColor(raw) ? null : String(raw)
 })
 const borderStyle = computed<BoardStrokeStyle>(() => nodeStrokeStyle(props.node))
-const borderStroke = computed(() => String(props.node.style?.stroke ?? '#1A73E8'))
+const borderStroke = computed(() => String(props.node.style?.stroke ?? '#000000'))
 const borderWidth = computed(() => {
   const value = Number(style.value.strokeWidth)
   return Number.isFinite(value) && value > 0 ? value : 2
@@ -150,7 +153,7 @@ function openMore(event: MouseEvent) {
 </script>
 
 <template>
-  <BoardFloatingToolbar :open="open && !!anchor && editable !== false" :anchor="anchor"
+  <BoardFloatingToolbar :open="open && !!anchor && editable !== false" :anchor="anchor" :gap="gap"
                         :dismiss-on-escape="dismissOnEscape !== false" :dismiss-on-outside="false"
                         @close="emit('close')">
     <div ref="root" class="object-toolbar" data-object-toolbar :data-node-type="node.type" :data-object-id="node.localId">
@@ -344,7 +347,7 @@ function openMore(event: MouseEvent) {
   background: linear-gradient(to top right, transparent calc(50% - 1px), #d25d5a calc(50% - 1px),
     #d25d5a calc(50% + 1px), transparent calc(50% + 1px)), #fff;
 }
-.otb-ring { width: 16px; height: 16px; border: 2px solid #1a73e8; border-radius: 4px; display: block; box-sizing: border-box; }
+.otb-ring { width: 16px; height: 16px; border: 2px solid #000000; border-radius: 4px; display: block; box-sizing: border-box; }
 .otb-ring.is-none { border-style: dashed; }
 .otb-font-a { font-size: 15px; font-weight: 600; line-height: 1; }
 .otb-font-bar { width: 14px; height: 3px; border-radius: 1px; align-self: flex-end; margin-bottom: 7px; margin-left: -10px; }

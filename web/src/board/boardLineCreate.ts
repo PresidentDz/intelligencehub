@@ -16,6 +16,7 @@ import {
   nodeCenter,
   portPointOn,
   type BoardNode,
+  type BoardTool,
   type ConnectorPort,
   type Point,
 } from './boardModel'
@@ -95,4 +96,28 @@ export function withDrawnEnds(
     : (line.data.fromNodeId === undefined && line.data.toNodeId === undefined)
       ? { ...line, data: { ...line.data, fromNodeId: null, toNodeId: null, ...extra } }
       : { ...line, data: { ...line.data, ...extra } }
+}
+
+/** The editor state after a drawn connection line has been inserted. */
+export interface ConnectorCreatedState {
+  /** The new line is the selection. */
+  selection: string[]
+  /** The drawing tool goes back to select (F-32), like after a shape is drawn. */
+  tool: BoardTool
+  /** A release on empty canvas still opens the insert-shape panel (F-39). */
+  openInsertShape: boolean
+}
+
+/**
+ * F-32 after a connection line: drawing one line returns the editor to the select tool so
+ * the connector button stops being active and the next canvas press selects instead of
+ * drawing another line. The line stays selected and a free end keeps the insert-shape
+ * panel; both are reported here so the editor does not have to special-case each end.
+ */
+export function connectorCreatedState(lineLocalId: string, toLocalId: string | null | undefined): ConnectorCreatedState {
+  return {
+    selection: [lineLocalId],
+    tool: 'select',
+    openInsertShape: !toLocalId,
+  }
 }

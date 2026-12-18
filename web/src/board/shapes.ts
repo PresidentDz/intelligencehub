@@ -66,7 +66,7 @@ export interface ShapeDef {
   textPadding: number
 }
 
-const DEFAULT_STROKE = '#1a73e8'
+const DEFAULT_STROKE = '#000000'
 const DEFAULT_FILL = '#e8f0fe'
 const DEFAULT_WIDTH = 120
 const DEFAULT_HEIGHT = 80

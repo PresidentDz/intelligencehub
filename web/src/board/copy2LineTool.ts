@@ -12,11 +12,12 @@
  * `artifacts/copy2-endpoints/logs/copy2LineTool-offline.log`.
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import { createPinia, setActivePinia } from 'pinia'
 import { boardHistories, useBoardStore } from '../stores/board'
 import { createConnectorNode, type Point } from './boardModel'
-import { withDrawnEnds } from './boardLineCreate'
+import { connectorCreatedState, withDrawnEnds } from './boardLineCreate'
 import type { WireOp } from './boardOps'
 
 type Wire = WireOp & { type: string; payload: Record<string, unknown>; nodeId?: number }
@@ -153,6 +154,46 @@ try {
   editor.store.stopBoard(1)
 } finally {
   editor.restore()
+}
+
+// F-32 after a drawn connection line: the editor returns to the select tool, the new line
+// stays selected, and a release on empty canvas still opens the insert-shape panel (F-39).
+{
+  const attached = connectorCreatedState('line-1', 'srv2')
+  assert.equal(attached.tool, 'select', 'an attached line returns the tool to select')
+  assert.deepEqual(attached.selection, ['line-1'], 'the new line is the selection')
+  assert.equal(attached.openInsertShape, false, 'an attached line opens no insert-shape panel')
+  for (const tool of ['connector', 'connectorPolyline', 'connectorCurve']) {
+    // The route does not matter: every connection-line tool ends the same way.
+    const free = connectorCreatedState(`line-${tool}`, null)
+    assert.equal(free.tool, 'select', `${tool}: a free-ended line also returns to select`)
+    assert.deepEqual(free.selection, [`line-${tool}`], `${tool}: the line stays selected`)
+    assert.equal(free.openInsertShape, true, `${tool}: a release on empty canvas still opens the insert-shape panel`)
+  }
+}
+
+// The editor wires that state after the insert (source guard: the Node tests cannot mount
+// the `.vue` component). `onCreate` already resets the straight line; the brush must not.
+{
+  const source = readFileSync(new URL('./BoardEditor.vue', import.meta.url), 'utf8')
+  const connectorStart = source.indexOf('function onCreateConnector(')
+  const connectorEnd = source.indexOf('\nfunction onAttachConnector(', connectorStart)
+  assert.ok(connectorStart >= 0 && connectorEnd > connectorStart, 'BoardEditor has onCreateConnector')
+  const connectorBody = source.slice(connectorStart, connectorEnd)
+  assert.ok(connectorBody.includes('connectorCreatedState('), 'onCreateConnector plans the post-create state')
+  assert.ok(connectorBody.indexOf('setTool(post.tool)') > connectorBody.indexOf('bs.insertLine('), 'the tool returns to select after the single insertLine step')
+  assert.ok(connectorBody.indexOf('openInsertShape(') > connectorBody.indexOf('setTool(post.tool)'), 'the insert-shape panel opens after the tool reset is applied')
+
+  const createStart = source.indexOf('function onCreate(')
+  const createBody = source.slice(createStart, connectorStart)
+  const shapeBranch = createBody.slice(createBody.indexOf('SHAPE_DEFAULTS'))
+  assert.ok(shapeBranch.includes("tool.value = 'select'"), 'a drawn straight line (shape branch) returns to select')
+  assert.ok(!/tool\.value = 'select'[\s\S]*brush/.test(createBody), 'the brush is not reset by onCreate')
+
+  const freehandStart = source.indexOf('function onCreateFreehand(')
+  const freehandEnd = source.indexOf('\n}', freehandStart)
+  const freehandBody = source.slice(freehandStart, freehandEnd)
+  assert.ok(!/setTool\(|tool\.value/.test(freehandBody), 'the brush keeps drawing after a stroke (F-58)')
 }
 
 console.log('copy2 line tool tests: passed')

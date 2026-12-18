@@ -225,7 +225,7 @@ export const SHAPE_SHORTCUT: Partial<Record<BoardShapeKind, string>> = Object.fr
   SHAPE_DEFINITIONS.filter((def) => def.shortcut).map((def) => [def.id, def.shortcut!.toLowerCase()]),
 )
 
-const DEFAULT_STROKE = '#1a73e8'
+const DEFAULT_STROKE = '#000000'
 
 export interface ShapeDefaults {
   width: number
