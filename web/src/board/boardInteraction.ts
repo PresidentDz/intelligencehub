@@ -1860,7 +1860,10 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     // two ends there would otherwise be told apart by order alone (D1, AC-17).
     // A selected line shows its handles on its own ends: the handle under the exact press
     // A line shows its resize handles on its two ends: the exact press is the grab point.
-    const end = world ? connectorEndAt(world) : null
+    // Only the selected connection line drags its own end here. A drawn line or a shape
+    // that has a connection attached at its handle still resizes/moves its own end.
+    const selectedIsConnector = !localId || node?.type === 'connector'
+    const end = selectedIsConnector && world ? connectorEndAt(world) : null
     if (end) {
         const connector = findNode(end.connectorId)
         if (connector) {

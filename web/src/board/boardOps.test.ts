@@ -294,6 +294,13 @@ async function connectorThroughStore() {
     assert.deepEqual(drawn.data.fromNodeId, 1)
     assert.deepEqual(drawn.data.toNodeId, 2)
     assert.deepEqual(drawn.data.to, { x: 700, y: 350 }, 'the end snaps onto the edge of B')
+    // A line stored before anchors existed (no `fromAnchor` / `toAnchor`) must keep its end
+    // at the same spot on the object on its very first move, not slide it to face A again.
+    delete drawn.data.fromAnchor
+    delete drawn.data.toAnchor
+    const localLine = store.docs.get(1)!.nodes.get(line.localId)!
+    delete localLine.data.fromAnchor
+    delete localLine.data.toAnchor
     // Move B +100/+40: the stored end follows the edge of B, in the same batch as the move.
     posted.length = 0
     store.patchNode(1, b.localId, { x: 800, y: 340 }, true)
@@ -303,16 +310,13 @@ async function connectorThroughStore() {
     assert.deepEqual([moved.x, moved.y], [800, 340])
     const followed = connectorRow()
     assert.equal(followed.data.toNodeId, 2, 'the line is still linked to B')
-    // B is 800..960 / 340..440, its centre (880, 390); the line comes from (460, 350).
-    // The end aims at A's centre (380, 350): the left edge of B is met at (800, 382.38).
-    // The end leaves B's left edge (x = 800) on the ray from A's centre (380, 350) to B's
-    // centre (880, 390): y = 390 - 40 * (100 / 500) = 382.
-    const edge = { x: 800, y: 382 }
+    // B was 700..860 / 300..400 and the end pointed at the middle of its left edge
+    // (700, 350): a fixed spot on the object. B is now 800..960 / 340..440, so the same
+    // spot is the middle of its left edge (800, 390); it must not slide to face A again.
+    const edge = { x: 800, y: 390 }
     const end = followed.data.to as { x: number; y: number }
     assert.ok(end.x >= edge.x && end.x <= edge.x + 0.02, `the end sits on the left edge of B: ${end.x}`)
-    // Within the hundredth the board stores: 382 <= y <= 382.02.
-    const diffY = Number((end.y - edge.y).toFixed(3))
-    assert.ok(diffY === 0.381, 'the end sits on the left edge of B: ' + diffY)
+    assert.ok(Math.abs(end.y - edge.y) < 0.02, `the end keeps its fixed spot on B: ${end.y}`)
     assert.deepEqual(followed.data.fromNodeId, 1, 'the other end keeps its object')
     // Drag the to end onto empty canvas near B: the end is the release point, not A.
     posted.length = 0
@@ -326,6 +330,16 @@ async function connectorThroughStore() {
     const releaseOp = posted.flat().find((op) => op.type === 'updateData')
     assert.ok(releaseOp, 'the release is stored')
     assert.deepEqual(store.docs.get(1)!.pending, [])
+    // Drag the free end back onto B: a row that is already stored must not wait for a
+    // client insert that never comes (the end has to be sent and stay linked).
+    posted.length = 0
+    store.attachConnector(1, line.localId, 'to', b.localId)
+    await store.flushNow(1, true)
+    assert.equal(posted.length, 1, 'reattaching an end to a stored object sends its update')
+    const reattached = connectorRow()
+    assert.equal(reattached.data.toNodeId, 2, 'the end is linked to the stored row of B')
+    const reattachedEnd = reattached.data.to as { x: number; y: number }
+    assert.ok(reattachedEnd.x <= 800.02 && reattachedEnd.x >= 799.98, 'the reattached end snaps to B edge')
     store.stopBoard(1)
     return { store }
   } finally {
