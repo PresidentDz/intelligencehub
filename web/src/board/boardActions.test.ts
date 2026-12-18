@@ -139,6 +139,18 @@ function fakeServer(rows: Row[]) {
         applied.push({ ...op, payload: { parentId: op.type === 'group' ? parentId : null, memberIds: members } })
         continue
       }
+      if (op.type === 'remove') {
+        const ids = (payload.nodeIds as number[] | undefined ?? []).map((id) => resolve(id, created))
+          .filter((id): id is number => id != null)
+        for (const id of ids) {
+          const at = rows.findIndex((item) => item.id === id)
+          if (at < 0) continue
+          rows.splice(at, 1)
+          db.remove(id)
+        }
+        if (ids.length) applied.push({ ...op, payload: { ...payload, nodeIds: ids } })
+        continue
+      }
       if (op.type === 'undoRemove') {
         const ids = (payload.nodeIds as number[] | undefined ?? []).map((id) => resolve(id, created))
           .filter((id): id is number => id != null)
@@ -327,10 +339,11 @@ await withServer([node(1, 300), node(2, 700)], async (server, store) => {
 
 // Redo of the undo (Ctrl+Y / the redo button): an ungroup again, and a second undo restores
 // the group without leaving a second one behind.
-await withServer([node(1, 300), node(2, 700), { ...node(3, 0), type: 'group', subtype: 'group', width: 560, parentId: null }], async (server, store) => {
-  const rows = server.rows
-  rows[0].parentId = 3
-  rows[1].parentId = 3
+await withServer([
+  { ...node(1, 300), parentId: 3 },
+  { ...node(2, 700), parentId: 3 },
+  { ...node(3, 0), type: 'group', subtype: 'group', width: 560, parentId: null },
+], async (server, store) => {
   store.ungroupNodes(1, ['srv3'])
   await store.flushNow(1, true)
   assert.equal(groups(server).length, 0)
@@ -353,6 +366,70 @@ await withServer([node(1, 300), node(2, 700), { ...node(3, 0), type: 'group', su
   assert.equal(groups(server).length, 1, 'the second undo rebuilds the group once')
   assert.ok(shapes(server).every((row) => row.parentId === groups(server)[0].id), 'both members point at it')
   assert.notEqual(groups(server)[0].id, rebuilt, 'the rebuilt group is the new row, not a stale copy')
+})
+
+// D2: a group loaded from the server (no tempId) is ungrouped with unrelated top-level
+// objects around; the ungroup names only its real members and the undo puts only them back.
+await withServer([
+  { ...node(1, 300), parentId: 5 },
+  { ...node(2, 700), parentId: 5 },
+  node(3, 900),
+  node(4, 1100),
+  { ...node(5, 0), type: 'group', subtype: 'group', width: 560, parentId: null },
+], async (server, store) => {
+  store.ungroupNodes(1, ['srv5'])
+  await store.flushNow(1, true)
+  const ungroup = server.posts.flatMap((post) => post.ops).filter((op) => op.type === 'ungroup').at(-1)
+  assert.ok(ungroup, 'the ungroup is sent')
+  assert.deepEqual([...(ungroup!.payload.memberIds as number[])].sort((a, b) => a - b), [1, 2], 'the ungroup names only the group members, not the other top-level objects')
+  assert.deepEqual(shapes(server).map((row) => [row.id, row.parentId]), [[1, null], [2, null], [3, null], [4, null]], 'every object stays top-level after the ungroup')
+  assert.equal(groups(server).length, 0, 'the group row is removed')
+
+  await store.undo(1)
+  await store.flushNow(1, true)
+  const rebuilt = groups(server)
+  assert.equal(rebuilt.length, 1, 'one undo rebuilds the group')
+  const groupRow = rebuilt[0].id
+  const parentOf = (id: number) => server.rows.find((row) => row.id === id)?.parentId ?? null
+  assert.deepEqual([parentOf(1), parentOf(2)], [groupRow, groupRow], 'the two members point at the rebuilt group')
+  assert.deepEqual([parentOf(3), parentOf(4)], [null, null], 'unrelated top-level objects are not pulled into the group')
+  const shown = store.docs.get(1)!
+  assert.equal(shown.nodes.get('srv1')?.parentId, groupRow, 'the canvas links member A to the rebuilt group')
+  assert.equal(shown.nodes.get('srv2')?.parentId, groupRow, 'the canvas links member B to the rebuilt group')
+  assert.equal(shown.nodes.get('srv3')?.parentId, null, 'the canvas keeps C top-level')
+  assert.equal(shown.nodes.get('srv4')?.parentId, null, 'the canvas keeps D top-level')
+})
+
+// D4: cut -> undo inserts the object under a new row while the canvas key stays `srv<old>`;
+// deleting or cutting it again must name the new row, not the stale row in the key.
+await withServer([node(1, 300), node(2, 700)], async (server, store) => {
+  store.removeNodes(1, ['srv1'])
+  await store.flushNow(1, true)
+  const cut = server.posts.flatMap((post) => post.ops).filter((op) => op.type === 'remove').at(-1)
+  assert.deepEqual(cut?.payload.nodeIds, [1], 'the cut names the stored row once')
+  assert.ok(!server.rows.some((row) => row.id === 1), 'the cut removes the row on the server')
+
+  await store.undo(1)
+  await store.flushNow(1, true)
+  const restored = server.rows.find((row) => row.x === 300)
+  assert.ok(restored, 'the undo inserts the object as a new row')
+  assert.notEqual(restored!.id, 1, 'the restored row has a new id')
+  assert.equal(store.docs.get(1)!.nodes.get('srv1')?.serverId, restored!.id, 'the canvas key still resolves to the new row')
+
+  const deleteAt = server.posts.length
+  store.removeNodes(1, ['srv1'])
+  await store.flushNow(1, true)
+  const removed = server.posts.slice(deleteAt).flatMap((post) => post.ops).filter((op) => op.type === 'remove')
+  assert.equal(removed.length, 1, 'the second remove is sent')
+  assert.deepEqual(removed[0].payload.nodeIds, [restored!.id], 'the remove names the restored row, not the stale row in srv<old> (and no duplicate id)')
+  assert.ok(!server.rows.some((row) => row.id === restored!.id), 'the restored row is removed on the server')
+  assert.deepEqual(shapes(server).map((row) => row.id), [2], 'only the other object remains')
+
+  await store.undo(1)
+  await store.flushNow(1, true)
+  const restoredAgain = server.rows.find((row) => row.x === 300)
+  assert.ok(restoredAgain, 'the undo of the second cut brings the object back')
+  assert.equal(shapes(server).filter((row) => row.x === 300).length, 1, 'no duplicate object is stored')
 })
 
 // AC-29 ③: A, B and the line grouped, then one Ctrl+Z. `BoardService.remove` deletes every

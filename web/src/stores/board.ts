@@ -30,10 +30,17 @@ import {
   connectorAnchorOf,
   connectorEnds,
   connectorEndNodeId,
+  connectorPortAnchor,
+  connectorPortDirection,
+  connectorPortDirectionOf,
+  connectorPortOf,
+  portPointOn,
+  nodeBounds,
   nodeFromServer,
   selectionBoxOf,
   unionBox,
   type ConnectorAnchor,
+  type ConnectorPort,
   type BoardNode,
   type Point,
 } from '../board/boardModel'
@@ -52,6 +59,7 @@ import {
   transformOp,
   updateDataOp,
   updateStyleOp,
+  updateSubtypeOp,
   updateTextOp,
   type LocalOp,
   type StepRef,
@@ -65,6 +73,9 @@ export const OP_FLUSH_DELAY = 150
 function negate(tempId: number | null): number | null {
   return tempId == null ? null : -tempId
 }
+
+/** The data keys of a connection line that name rows (negative values are client ids). */
+const CONNECTOR_END_DATA_KEYS = new Set(['fromNodeId', 'toNodeId'])
 
 /** The steps a board remembers. The oldest one is dropped when the list is full. */
 export const HISTORY_LIMIT = 100
@@ -104,6 +115,12 @@ export interface HistoryStep {
    * the redo reads it for the `tryRestore` of that row (AC-23).
    */
   undoAnswer?: { rows: number[]; nonce: string }
+  /**
+   * The undo answers of a step that created several objects (a quick create: the object and
+   * its connector), one per kept row: the redo restores each object under its own row with
+   * that row's nonce (AC-23, AC-40).
+   */
+  undoAnswers?: Record<string, { row: number; nonce: string }>
 }
 
 export interface BoardHistory {
@@ -190,6 +207,11 @@ interface BoardDoc {
   endDragInCreate: HistoryStep | null
   /** Set between the press of a drawing tool and the insert it makes (D-2). */
   creating?: boolean
+  /**
+   * Text boxes that exist only on the canvas until the first character is typed (PRD F-45):
+   * an empty text box that loses focus is dropped without ever reaching the server.
+   */
+  draftIds: Set<string>
   /**
    * The document whose history the editor kept when it closed (see `openBoard`). It is
    * stored through the document itself, so a copy of this module reads the same value.
@@ -397,6 +419,7 @@ function createBoardDoc(boardId: number): BoardDoc {
     refused: false,
     batches: 0,
     endDragInCreate: null,
+    draftIds: new Set(),
   }
   // Pinia wraps an object assigned into `reactive` as a plain object (and keeps a stale
   // copy of some of its fields); these stay outside the proxy. `toRaw` reads them.
@@ -496,6 +519,11 @@ export const useBoardStore = defineStore('board', () => {
     return current
   }
 
+  /** The plain document behind the reactive proxy (drafts live next to the history). */
+  function rawDocOf(doc: BoardDoc): BoardDoc {
+    return (toRaw(doc) as BoardDoc) ?? doc
+  }
+
   function replaceNodes(doc: BoardDoc, nodes: BoardNode[]): void {
     // A new map, assigned: the clear and the re-fill are then one change the views can see.
     // R5-N1: a new map starts from the rows the document knows, so the keys of the objects
@@ -505,6 +533,7 @@ export const useBoardStore = defineStore('board', () => {
     // editor) follows this map itself, so it draws the rows the read has and an undo done
     // before the close draws none (AC-23).
     doc.nodes = reactive(new Map())
+    rawDocOf(doc).draftIds.clear()
     // R5-N1: filled in place, like the objects: a new Map here becomes a second proxy of its own,
     // and a write through one proxy (`rememberRow`) was not read back through the one the
     // inverse reads (`localIdOfRow`), so a reopened `srv<row>` key had no row to follow.
@@ -522,21 +551,48 @@ export const useBoardStore = defineStore('board', () => {
    * Gives connection lines read from the server the anchor of each attached end: the point
    * the row already points at, written relative to the object it sits on. Rows saved before
    * anchors existed get the same treatment from their stored end, so the first move of the
-   * object keeps the arrow at that spot instead of sliding it along the outline.
+   * object keeps the arrow at that spot instead of sliding it along the outline. A row with
+   * an explicit port also gets its end, anchor and outward direction synced with the port on
+   * the target's current geometry (rotation included).
    */
   function ensureConnectorAnchors(nodes: readonly BoardNode[]): void {
     const byRow = new Map<number, BoardNode>()
     for (const node of nodes) if (node.serverId != null) byRow.set(node.serverId, node)
+    const near = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y) < 1e-6
     for (const node of nodes) {
       if (node.type !== 'connector') continue
       const ends = connectorEnds(node)
+      const data: Record<string, unknown> = { ...(node.data ?? {}) }
+      let changed = false
       for (const end of ['from', 'to'] as const) {
         const row = connectorEndNodeId(node, end)
-        if (row == null || connectorAnchorOf(node, end)) continue
-        const target = byRow.get(row)
-        if (!target) continue
-        node.data = { ...(node.data ?? {}), [`${end}Anchor`]: connectorAnchorFor(target, ends[end]) }
+        const target = row == null ? undefined : byRow.get(row)
+        const port = connectorPortOf(node, end)
+        if (port && target) {
+          const point = portPointOn(target, port)
+          const anchor = connectorPortAnchor(port)
+          const dir = connectorPortDirection(port, target.rotation ?? 0)
+          if (!near(ends[end], point)) {
+            data[end] = point
+            changed = true
+          }
+          if (!connectorAnchorOf(node, end)) {
+            data[`${end}Anchor`] = anchor
+            changed = true
+          }
+          const storedDir = data[`${end}PortDir`] as Partial<Point> | null | undefined
+          if (!storedDir || typeof storedDir.x !== 'number' || typeof storedDir.y !== 'number'
+            || Math.hypot(storedDir.x - dir.x, storedDir.y - dir.y) > 1e-6) {
+            data[`${end}PortDir`] = dir
+            changed = true
+          }
+          continue
+        }
+        if (row == null || connectorAnchorOf(node, end) || !target) continue
+        data[`${end}Anchor`] = connectorAnchorFor(target, ends[end])
+        changed = true
       }
+      if (changed) node.data = data
     }
   }
 
@@ -1162,7 +1218,8 @@ export const useBoardStore = defineStore('board', () => {
     // (AC-14). A report that moved nothing opens no step at all.
     const undo = historyOf(doc).undo
     const previous = undo.length > 1 ? undo[undo.length - 2] : undefined
-    if (previous && step.forward.every((op) => op.type === 'transform' && !('width' in op.payload) && !('height' in op.payload))
+    if (previous && step.forward.every((op) => op.type === 'transform' && !('width' in op.payload)
+      && !('height' in op.payload) && !('rotation' in op.payload))
       && previous.forward.some((op) => op.type === 'transform' && ('width' in op.payload || 'height' in op.payload))) {
       undo.pop()
       const merged = new Map(previous.forward.map((op) => [op.localId, op]))
@@ -1204,6 +1261,12 @@ export const useBoardStore = defineStore('board', () => {
     if (step) {
       pushLocalOp(doc, step, op)
       refreshFollowingConnectors(doc, followedBy(doc, op, step), step)
+      // G-6: a member's new box moves the group row with it, in the same undo step.
+      if (op.type === 'transform') syncGroupFrames(doc, op.localId, (groupOp) => {
+        groupOp.step = step.step
+        step.forward.push(groupOp)
+        plainDoc(doc).pending.push(groupOp)
+      })
       doc.opCount += 1
       requestFlush(doc)
       return
@@ -1214,10 +1277,62 @@ export const useBoardStore = defineStore('board', () => {
     applyLocal(doc, op)
     op.step = own.step
     own.forward.push(op)
+    doc.pending.push(...wires)
+    if (op.type === 'transform') syncGroupFrames(doc, op.localId, (groupOp) => {
+      groupOp.step = own.step
+      own.forward.push(groupOp)
+      doc.pending.push(...toWireOpsFromBoardOps(doc, groupOp))
+    })
     pushStep(doc, own)
     doc.opCount += 1
-    doc.pending.push(...wires)
     requestFlush(doc)
+  }
+
+  /**
+   * G-6: the rows of the groups a moved member belongs to keep the box of the members.
+   * A group row's own x/y/width/height are what the library and the reload read; the canvas
+   * draws the frame from the members, so a stale group row disagreed with the frame after a
+   * drag, resize or a member's own transform. Every ancestor group is recomputed from its
+   * members (connectors are not part of the frame), bottom-up, and its transform is applied
+   * and handed to `attach` so it joins the same undo step as the change that triggered it.
+   */
+  function syncGroupFrames(doc: BoardDoc, changedLocalId: string, attach: (op: LocalOp) => void): void {
+    const namesGroup = (group: BoardNode, parent: string | number | null): boolean => {
+      if (parent == null) return false
+      if (group.localId === parent) return true
+      const key = Number(parent)
+      if (!Number.isFinite(key)) return false
+      return (group.serverId != null && (key === group.serverId || key === -group.serverId))
+        || (group.tempId != null && (key === group.tempId || key === -group.tempId))
+    }
+    let current: BoardNode | undefined = doc.nodes.get(changedLocalId)
+    if (!current || current.type === 'group' || current.type === 'connector') return
+    const seen = new Set<string>()
+    while (current && current.parentId != null && seen.size < 64) {
+      const child: BoardNode = current
+      const group = [...doc.nodes.values()].find((other) => other.type === 'group'
+        && other.localId !== child.localId && namesGroup(other, child.parentId))
+      if (!group || seen.has(group.localId)) break
+      seen.add(group.localId)
+      const members = [...doc.nodes.values()].filter((member) => member.localId !== group.localId
+        && member.type !== 'connector' && namesGroup(group, member.parentId))
+      if (members.length) {
+        const box = unionBox(members.map((member) => nodeBounds(member)))
+        const patch: { x?: number; y?: number; width?: number; height?: number } = {}
+        if (Math.abs(box.x - group.x) > 1e-6) patch.x = box.x
+        if (Math.abs(box.y - group.y) > 1e-6) patch.y = box.y
+        if (Math.abs(box.width - group.width) > 1e-6) patch.width = box.width
+        if (Math.abs(box.height - group.height) > 1e-6) patch.height = box.height
+        if (Object.keys(patch).length) {
+          const groupOp = transformOp(group.localId, patch, {
+            x: group.x, y: group.y, width: group.width, height: group.height,
+          })
+          applyLocal(doc, groupOp)
+          attach(groupOp)
+        }
+      }
+      current = group
+    }
   }
 
   /**
@@ -1333,6 +1448,13 @@ export const useBoardStore = defineStore('board', () => {
         const style = op.payload.style as Record<string, unknown> | undefined ?? {}
         if (op.prior == null) op.prior = { style: JSON.parse(JSON.stringify(node.style ?? {})) }
         node.style = { ...node.style, ...style }
+        break
+      }
+      case 'updateSubtype': {
+        const node = doc.nodes.get(op.localId)
+        if (!node) return
+        if (op.prior == null) op.prior = { subtype: node.subtype }
+        node.subtype = String(op.payload.subtype ?? node.subtype)
         break
       }
       case 'updateData': {
@@ -1599,10 +1721,12 @@ export const useBoardStore = defineStore('board', () => {
         return memberIds.some((localId) => serverIdOf(doc, localId) == null && !plannedInserts.some((item) => item.localId === localId) && plannedTempOf(doc, localId) == null)
       }
       // A client id of an insert in this batch is what the server resolves; any other
-      // negative id (a row that is not there) would be refused for the whole batch.
+      // negative id (a row that is not there) would be refused for the whole batch. Only the
+      // connection-line end keys name rows: other negative numbers are data (a flip's
+      // scaleX = -1, coordinates) and must not be read as ids.
       const stray = (id: unknown) => typeof id === 'number' && id < 0 && !batchClientIds.has(id)
       if (stray(op.nodeId)) return true
-      return Object.values(payload.data ?? {}).some((value) => stray(Number(value)))
+      return Object.entries(payload.data ?? {}).some(([key, value]) => CONNECTOR_END_DATA_KEYS.has(key) && stray(Number(value)))
     }
     const rowOfClient = (clientId: number): number | null => {
       for (const node of doc.nodes.values()) if (node.tempId === clientId && node.serverId != null) return node.serverId
@@ -1625,8 +1749,9 @@ export const useBoardStore = defineStore('board', () => {
     }
     const waitsForRow = (op: LocalOp): boolean => {
       if (op.type !== 'updateData') return false
-      for (const value of Object.values(op.payload.data as Record<string, unknown> ?? {})) {
-        // N5: a point (`from` / `to`) is coordinates, not a row: `Number(point)` is NaN.
+      for (const [key, value] of Object.entries(op.payload.data as Record<string, unknown> ?? {})) {
+        // Only the connection ends name rows; a negative number elsewhere is data (flip).
+        if (!CONNECTOR_END_DATA_KEYS.has(key)) continue
         if (typeof value !== 'number') continue
         const id = Number(value)
         // Positive ids are rows that are already stored; only negative ids are client ids
@@ -1949,7 +2074,18 @@ export const useBoardStore = defineStore('board', () => {
       // the step it took back keeps the answer here for the redo it plans next
       // (`redoStepOfUndo`). The answer is written on the raw step, not through a proxy.
       const source = pendingUndoEntry
-      if (source) (toRaw(source) as HistoryStep).undoAnswer = { rows: [...rows], nonce: kept ? nonce : '' }
+      if (source) {
+        const rawStep = toRaw(source) as HistoryStep
+        rawStep.undoAnswer = { rows: [...rows], nonce: kept ? nonce : '' }
+        // A batch of several `undoRemove` ops (a quick create's object and connector) answers
+        // each op with its own rows and nonce: keep every answer by its row, so the redo
+        // restores each object under its own row (AC-40).
+        const answers = { ...(rawStep.undoAnswers ?? {}) }
+        for (const row of rows) {
+          if (row > 0) answers[String(row)] = { row, nonce: kept ? nonce : '' }
+        }
+        rawStep.undoAnswers = answers
+      }
       for (const step of [...historyOf(doc).undo, ...historyOf(doc).redo]) {
         for (const item of step.forward) {
           if (item.opId !== op.opId) continue
@@ -2136,7 +2272,11 @@ export const useBoardStore = defineStore('board', () => {
    * line by the client id its insert carries. The ends are put on the edges of their
    * objects, as a link the canvas drops.
    */
-  function addConnector(boardId: number, node: BoardNode, ends: { from?: string | null; to?: string | null }): string {
+  function addConnector(
+    boardId: number,
+    node: BoardNode,
+    ends: { from?: string | null; to?: string | null; fromPort?: ConnectorPort | null; toPort?: ConnectorPort | null },
+  ): string {
     const doc = ensureDoc(boardId)
     // A line the editor drew before its objects answered names them by their client id in
     // its own insert (AC-29): the server resolves the client ids of the same batch, so the
@@ -2165,8 +2305,8 @@ export const useBoardStore = defineStore('board', () => {
       requestFlush(doc)
       return node.localId
     }
-    if (ends.from) linkConnector(doc, step, node.localId, 'from', ends.from)
-    if (ends.to) linkConnector(doc, step, node.localId, 'to', ends.to)
+    if (ends.from) linkConnector(doc, step, node.localId, 'from', ends.from, undefined, ends.fromPort ?? null)
+    if (ends.to) linkConnector(doc, step, node.localId, 'to', ends.to, undefined, ends.toPort ?? null)
     pushStep(doc, step)
     requestFlush(doc)
     return node.localId
@@ -2211,25 +2351,113 @@ export const useBoardStore = defineStore('board', () => {
     const doc = ensureDoc(boardId)
     const node = doc.nodes.get(localId)
     if (!node || node.text === text) return
+    // A draft text box is not an object of the board yet: its text waits on the canvas until
+    // the insert is committed (`commitDraftNode`), so an empty one can be dropped unsent.
+    if (rawDocOf(doc).draftIds.has(localId)) {
+      node.text = text
+      doc.revision += 1
+      return
+    }
     enqueue(doc, updateTextOp(localId, text, node.text))
+  }
+
+  /**
+   * Merges data keys into an object's type-private data (a table's cells / merges / styles).
+   * `delayed` joins the open gesture step, so a whole cell edit is one undo step.
+   */
+  function setNodeData(boardId: number, localId: string, data: Record<string, unknown>, delayed = false): void {
+    const doc = ensureDoc(boardId)
+    const node = doc.nodes.get(localId)
+    if (!node) return
+    const before = JSON.parse(JSON.stringify(node.data ?? {})) as Record<string, unknown>
+    enqueue(doc, updateDataOp(localId, data, before), { delayed })
   }
 
   function setNodeStyle(boardId: number, localId: string, style: Record<string, unknown>): void {
     const doc = ensureDoc(boardId)
     const node = doc.nodes.get(localId)
     if (!node) return
+    if (rawDocOf(doc).draftIds.has(localId)) {
+      node.style = { ...node.style, ...style }
+      doc.revision += 1
+      return
+    }
     const before: Record<string, unknown> = {}
     for (const key of Object.keys(style)) before[key] = (node.style as Record<string, unknown>)[key]
     enqueue(doc, updateStyleOp(localId, style, before))
   }
 
+  /** True when the text box has not been written to the server yet (PRD F-45). */
+  function isDraftNode(boardId: number, localId: string): boolean {
+    const doc = docs.get(boardId)
+    return !!doc && rawDocOf(doc).draftIds.has(localId)
+  }
+
+  /** Puts an empty text box on the canvas only: no insert op until it gets content. */
+  function addDraftNode(boardId: number, node: BoardNode): string {
+    const doc = ensureDoc(boardId)
+    const copy = JSON.parse(JSON.stringify(node)) as BoardNode
+    const raw = rawDocOf(doc)
+    raw.draftIds.add(copy.localId)
+    doc.nodes.set(copy.localId, copy)
+    doc.revision += 1
+    return copy.localId
+  }
+
+  /** Resizes a draft box on the canvas only (a text box grows as it is typed). */
+  function setDraftHeight(boardId: number, localId: string, height: number): void {
+    const doc = ensureDoc(boardId)
+    const node = doc.nodes.get(localId)
+    if (!node || !rawDocOf(doc).draftIds.has(localId)) return
+    if (node.height === height) return
+    node.height = height
+    doc.revision += 1
+  }
+
+  /** Updates the text of a draft box without a wire op (before its insert). */
+  function setDraftText(boardId: number, localId: string, text: string): void {
+    const doc = ensureDoc(boardId)
+    const node = doc.nodes.get(localId)
+    if (!node || !rawDocOf(doc).draftIds.has(localId)) return
+    if (node.text === text) return
+    node.text = text
+    doc.revision += 1
+  }
+
+  /** Drops an empty draft box: it never reached the server, so no row is left (PRD F-45). */
+  function discardDraftNode(boardId: number, localId: string): void {
+    const doc = docs.get(boardId)
+    if (!doc) return
+    const raw = rawDocOf(doc)
+    if (!raw.draftIds.delete(localId)) return
+    doc.nodes.delete(localId)
+    doc.revision += 1
+  }
+
+  /** Turns a draft box into a real object: one insert step carrying its current text. */
+  function commitDraftNode(boardId: number, localId: string, text?: string): string {
+    const doc = ensureDoc(boardId)
+    const raw = rawDocOf(doc)
+    if (!raw.draftIds.has(localId)) return localId
+    const node = doc.nodes.get(localId)
+    raw.draftIds.delete(localId)
+    if (!node) return localId
+    if (text !== undefined) node.text = text
+    const copy = JSON.parse(JSON.stringify(toRaw(node))) as BoardNode
+    enqueue(doc, insertOp(copy))
+    return localId
+  }
+
   function removeNodes(boardId: number, localIds: string[]): void {
     const doc = ensureDoc(boardId)
+    const drafts = localIds.filter((localId) => rawDocOf(doc).draftIds.has(localId))
+    for (const localId of drafts) discardDraftNode(boardId, localId)
+    localIds = localIds.filter((localId) => !drafts.includes(localId))
     const present = localIds.filter((localId) => doc.nodes.has(localId))
     // A row the undo of a new object keeps (`undoRemove`, AC-23) is not drawn: an object
     // that no longer had a server row (`serverIds` names it) is still the row the undo
-    // holds, and a remove has to name it.
-    const held = localIds.filter((localId) => rowsOf(doc, localId).some((row) => row > 0))
+    // holds, and a remove has to name it. An object that is drawn is already in `present`.
+    const held = localIds.filter((localId) => !present.includes(localId) && rowsOf(doc, localId).some((row) => row > 0))
     if (!present.length && !held.length) return
     const copies = Object.fromEntries(present.map((localId) => [localId, cloneNode(doc.nodes.get(localId)!, localId)]))
     // The remove is sent by rows: any object of the board that is drawn under one of them is
@@ -2363,11 +2591,16 @@ export const useBoardStore = defineStore('board', () => {
       if (parentId == null) continue
       // The rows the members point at: the row of the group once the server answered it,
       // or the negated client id while the group insert is still on its way.
-      const memberRows = new Set<number | null>([parentId])
-      if (group.serverId != null) memberRows.add(negate(group.tempId))
+      const memberRows = new Set<number>([parentId])
+      // A group loaded from the server has no temp id: only add a negated temp id when
+      // there is one, never null (which would match every top-level object).
+      if (group.serverId != null && group.tempId != null) {
+        const negated = negate(group.tempId)
+        if (negated != null) memberRows.add(negated)
+      }
       if (group.tempId != null) memberRows.add(group.tempId)
       const members = objects
-        .filter((node) => node.localId !== group.localId && memberRows.has(node.parentId ?? null))
+        .filter((node) => node.localId !== group.localId && node.parentId != null && memberRows.has(node.parentId))
         .map((node) => node.localId)
       const rows = rowsOf(doc, group.localId)
       const key = localIdOfRow(doc, group.serverId) ?? group.localId
@@ -2412,12 +2645,19 @@ export const useBoardStore = defineStore('board', () => {
    * the other end of the line follows its own object in the same step, read after this end
    * is written (it must not be put back on the object it left).
    */
-  function attachConnector(boardId: number, localId: string, end: 'from' | 'to', targetId: string | null, point?: Point | null): void {
+  function attachConnector(
+    boardId: number,
+    localId: string,
+    end: 'from' | 'to',
+    targetId: string | null,
+    point?: Point | null,
+    port?: ConnectorPort | null,
+  ): void {
     const doc = ensureDoc(boardId)
     // The links and the ends that follow them are one batch with the op they belong with
     // (see `flush`), so none of them waits for an answer of its own.
     const step = linkedStep(doc)
-    linkConnector(doc, step, localId, end, targetId, point)
+    linkConnector(doc, step, localId, end, targetId, point, port)
     pushStep(doc, step)
     requestFlush(doc)
   }
@@ -2438,7 +2678,15 @@ export const useBoardStore = defineStore('board', () => {
   }
 
   /** Writes one end of a line into `step`: where it is released, and the object it is on. */
-  function linkConnector(doc: BoardDoc, step: HistoryStep, localId: string, end: 'from' | 'to', targetId: string | null, point?: Point | null): void {
+  function linkConnector(
+    doc: BoardDoc,
+    step: HistoryStep,
+    localId: string,
+    end: 'from' | 'to',
+    targetId: string | null,
+    point?: Point | null,
+    port?: ConnectorPort | null,
+  ): void {
     // A caller that names the line by its row (`srv12`) means the object of the canvas that
     // holds that row: the release of an end must not be dropped for the name it used.
     const connector = namedNode(doc, localId)
@@ -2451,7 +2699,14 @@ export const useBoardStore = defineStore('board', () => {
     // The row of an object of this document (an object the server has not answered yet is
     // named by a client id). A released end on empty canvas keeps its place.
     data[`${end}NodeId`] = target ? rowOf(doc, target.localId) : null
-    if (target) {
+    if (target && port) {
+      // PRD F-38: an explicit connection point on the target; the anchor keeps the old
+      // readers on the same spot and the direction is kept for port-aware routing.
+      data[end] = portPointOn(target, port)
+      data[`${end}Anchor`] = connectorPortAnchor(port)
+      data[`${end}Port`] = port
+      data[`${end}PortDir`] = connectorPortDirection(port, target.rotation ?? 0)
+    } else if (target) {
       // From the object's centre towards the other end: the edge the line leaves through.
       const center = { x: target.x + target.width / 2, y: target.y + target.height / 2 }
       // From the centre towards the other end: the box side the line leaves through.
@@ -2460,11 +2715,17 @@ export const useBoardStore = defineStore('board', () => {
       // The anchor keeps the end at this spot on the object when the object is moved,
       // rotated or resized later.
       data[`${end}Anchor`] = connectorAnchorFor(target, attached)
+      data[`${end}Port`] = null
+      data[`${end}PortDir`] = null
     } else if (point) {
       data[end] = { x: Math.round(point.x * 100) / 100, y: Math.round(point.y * 100) / 100 }
       data[`${end}Anchor`] = null
+      data[`${end}Port`] = null
+      data[`${end}PortDir`] = null
     } else {
       data[`${end}Anchor`] = null
+      data[`${end}Port`] = null
+      data[`${end}PortDir`] = null
     }
     pushLocalOp(doc, step, updateDataOp(localId, data, prior))
     for (const [id, next] of lineUpdatesOf(doc, [localId])) {
@@ -2473,7 +2734,7 @@ export const useBoardStore = defineStore('board', () => {
   }
 
   /** The `data` of the ends of the lines attached to `moved`, read from the stored state. */
-  function lineUpdatesOf(doc: BoardDoc, moved: string[]): [string, { from: Point; to: Point }][] {
+  function lineUpdatesOf(doc: BoardDoc, moved: string[]): [string, Record<string, unknown>][] {
     const movedRows = new Set(moved.map((localId) => rowOf(doc, localId)).filter((id): id is number => id != null))
     if (!movedRows.size) return []
     const objects = [...doc.nodes.values()].map((node) => ({
@@ -2481,7 +2742,15 @@ export const useBoardStore = defineStore('board', () => {
       id: serverIdOf(doc, node.localId) ?? rowOf(doc, node.localId) ?? -1,
       outline: node,
     }))
-    type LineUpdate = { from: Point; to: Point; fromAnchor?: ConnectorAnchor; toAnchor?: ConnectorAnchor }
+    type LineUpdate = {
+      from: Point
+      to: Point
+      fromAnchor?: ConnectorAnchor
+      toAnchor?: ConnectorAnchor
+      fromPortDir?: Point
+      toPortDir?: Point
+    }
+    const near = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y) < 1e-6
     const updates: [string, LineUpdate][] = []
     for (const connector of doc.nodes.values()) {
       if (connector.type !== 'connector') continue
@@ -2490,40 +2759,68 @@ export const useBoardStore = defineStore('board', () => {
       const linked = fromId != null && movedRows.has(fromId)
       const linkedTo = toId != null && movedRows.has(toId)
       if (!linked && !linkedTo) continue
-      const from = connectorEnds(connector).from
-      const to = connectorEnds(connector).to
+      const stored = connectorEnds(connector)
+      const from = stored.from
+      const to = stored.to
       let line = { from, to }
       let fromAnchor: ConnectorAnchor | undefined
       let toAnchor: ConnectorAnchor | undefined
+      let fromPortDir: Point | undefined
+      let toPortDir: Point | undefined
+      let changed = false
       // An end aims at the other end as it is now. When both ends moved (a group drag,
       // AC-29) both ends aim at each other's stored end read after the move (a line just
       // drawn connects the two points the user drew on the objects). An end whose object did
       // not move keeps its stored point.
       if (linked) {
         const target = objects.find((item) => item.id === fromId)?.outline
+        const port = connectorPortOf(connector, 'from')
         const anchor = connectorAnchorOf(connector, 'from')
-        if (target && anchor) {
+        if (target && port) {
+          // An explicit connection point follows the object's box and rotation (F-38).
+          line.from = portPointOn(target, port)
+          fromAnchor = connectorPortAnchor(port)
+          fromPortDir = connectorPortDirection(port, target.rotation ?? 0)
+          const storedDir = connectorPortDirectionOf(connector, 'from')
+          changed = changed || !near(stored.from, line.from) || !storedDir || !near(storedDir, fromPortDir)
+        } else if (target && anchor) {
           line.from = anchorPointOn(target, anchor)
+          changed = changed || !near(stored.from, line.from)
         } else {
           const other = toId != null && movedRows.has(toId) ? line.to : to
           line.from = boxEdgePointFrom(objects, fromId, other, line.from)
           if (target) fromAnchor = connectorAnchorFor(target, line.from)
+          changed = changed || !near(stored.from, line.from)
         }
       }
       if (linkedTo) {
         const target = objects.find((item) => item.id === toId)?.outline
+        const port = connectorPortOf(connector, 'to')
         const anchor = connectorAnchorOf(connector, 'to')
-        if (target && anchor) {
+        if (target && port) {
+          line.to = portPointOn(target, port)
+          toAnchor = connectorPortAnchor(port)
+          toPortDir = connectorPortDirection(port, target.rotation ?? 0)
+          const storedDir = connectorPortDirectionOf(connector, 'to')
+          changed = changed || !near(stored.to, line.to) || !storedDir || !near(storedDir, toPortDir)
+        } else if (target && anchor) {
           line.to = anchorPointOn(target, anchor)
+          changed = changed || !near(stored.to, line.to)
         } else {
           const other = fromId != null && movedRows.has(fromId) ? line.from : from
           line.to = boxEdgePointFrom(objects, toId, other, line.to)
           if (target) toAnchor = connectorAnchorFor(target, line.to)
+          changed = changed || !near(stored.to, line.to)
         }
       }
-      if (line.from.x === from.x && line.from.y === from.y && line.to.x === to.x && line.to.y === to.y
-        && !fromAnchor && !toAnchor) continue
-      updates.push([connector.localId, { ...line, ...(fromAnchor ? { fromAnchor } : {}), ...(toAnchor ? { toAnchor } : {}) }])
+      if (!changed && !fromAnchor && !toAnchor && !fromPortDir && !toPortDir) continue
+      updates.push([connector.localId, {
+        ...line,
+        ...(fromAnchor ? { fromAnchor } : {}),
+        ...(toAnchor ? { toAnchor } : {}),
+        ...(fromPortDir ? { fromPortDir } : {}),
+        ...(toPortDir ? { toPortDir } : {}),
+      }])
     }
     return updates
   }
@@ -2566,7 +2863,7 @@ export const useBoardStore = defineStore('board', () => {
   function followedBy(doc: BoardDoc, op: LocalOp, step: HistoryStep): string[] {
     if (op.type !== 'transform' || step.step.batchOpen) return []
     const patch = op.payload as Record<string, unknown>
-    if (!['x', 'y', 'width', 'height'].some((key) => typeof patch[key] === 'number')) return []
+    if (!['x', 'y', 'width', 'height', 'rotation'].some((key) => typeof patch[key] === 'number')) return []
     const node = doc.nodes.get(op.localId)
     if (!node) return []
     const moved = [op.localId]
@@ -2700,7 +2997,9 @@ export const useBoardStore = defineStore('board', () => {
       // The redo of a new object (AC-23): the object it removed comes back by its own row.
       const kept: Record<string, BoardNode> = {}
       for (const [key, node] of Object.entries(step.copies ?? {})) kept[key] = cloneNode(node, key)
-      for (const op of [...step.forward].reverse()) inverse.forward.push(...inverseOpOf(doc, op, kept, (key) => rowsOf(doc, key)))
+      const ops: LocalOp[] = []
+      for (const op of [...step.forward].reverse()) ops.push(...inverseOpOf(doc, op, kept, (key) => rowsOf(doc, key)))
+      inverse.forward = pruneInverseOps(ops)
       inverse.copies = toRaw(kept)
       inverse.step.keptRedo = true
       return inverse
@@ -2724,7 +3023,9 @@ export const useBoardStore = defineStore('board', () => {
       const copy = step.copies?.[localId] ?? doc.restoreCopies.get(localId) ?? doc.nodes.get(localId)
       if (copy && localId) kept[localId] = cloneNode(copy, localId)
       // The inverse of the redo is the undo again (`undoRemove`), with the row it kept.
-      for (const op of [...step.forward].reverse()) inverse.forward.push(...inverseOpOf(doc, op, kept, (key) => rowsOf(doc, key)))
+      const ops: LocalOp[] = []
+      for (const op of [...step.forward].reverse()) ops.push(...inverseOpOf(doc, op, kept, (key) => rowsOf(doc, key)))
+      inverse.forward = pruneInverseOps(ops)
       if (inverse.forward.length) inverse.copies = toRaw(kept)
       inverse.step.keptRedo = true
       return inverse
@@ -2760,7 +3061,30 @@ export const useBoardStore = defineStore('board', () => {
     for (const op of [...step.forward].reverse()) {
       for (const item of inverseOpOf(doc, op, copies, takeRows ?? ((key) => rowsOf(doc, key)))) ops.push(item)
     }
-    return ops
+    return pruneInverseOps(ops)
+  }
+
+  /**
+   * BUG-AC05-01: an inverse step that removes objects (a paste's undo) must not also send
+   * changes to those objects. The paste wrote a copied line's ends with `updateData` naming
+   * the negative client ids of its copies; the reversed `updateData` would name rows of the
+   * same batch that is being removed. It can never resolve (`waitsForRow` holds it), so it
+   * stayed at the head of the queue: the undo itself went out while `pending` never emptied,
+   * and the redo and later edits were blocked silently. The objects leave in this step, so
+   * the inverse changes to them are not needed (a redo replays the forward step whole).
+   */
+  function pruneInverseOps(ops: LocalOp[]): LocalOp[] {
+    const removed = new Set<string>()
+    for (const op of ops) {
+      if (op.type !== 'remove' && op.type !== 'undoRemove') continue
+      for (const localId of (op.payload.nodeIds as string[] | undefined) ?? []) removed.add(localId)
+    }
+    if (!removed.size) return ops
+    return ops.filter((op) => {
+      if (op.type === 'remove' || op.type === 'undoRemove' || op.type === 'insert'
+        || op.type === 'restore' || op.type === 'tryRestore' || op.type === 'group' || op.type === 'ungroup') return true
+      return !removed.has(op.localId)
+    })
   }
 
   /**
@@ -2803,20 +3127,29 @@ export const useBoardStore = defineStore('board', () => {
     // way (the undo of it is the `undoRemove` whose answer the step kept).
     if (!step.forward.length || !step.forward.every((op) => op.type === 'insert')) return null
     const answer = step.undoAnswer
-    if (!answer) return null
+    const answers = step.undoAnswers
+    if (!answer && !answers) return null
+    const single = step.forward.length === 1
     const redo = newStep(doc)
     const copies: Record<string, BoardNode> = {}
     for (const op of step.forward) {
       const localId = op.localId
-      const row = Number(answer.rows[0])
       // The page's copy of the step names the object by the key its document had; the row it
       // was stored under (`prior.rows`, the copy's `serverId`) names the same object here.
-      const copy = step.copies?.[localId] ?? doc.restoreCopies.get(localId) ?? doc.nodes.get(localId)
-        ?? Object.values(step.copies ?? {}).find((node) => node.serverId === row)
-        // A page that keeps the step but reads the board again (a reload) has no copy of the
-        // object on the document: the step's insert carries the object as it was stored.
+      const direct = step.copies?.[localId] ?? doc.restoreCopies.get(localId) ?? doc.nodes.get(localId)
+      const directRow = Number(direct?.serverId ?? NaN)
+      const priorRow = Number((op.prior?.rows as number[] | undefined)?.[0] ?? NaN)
+      const row = directRow > 0 ? directRow
+        : priorRow > 0 ? priorRow
+          : (single && answer ? Number(answer.rows?.[0] ?? NaN) : NaN)
+      // A step that creates several objects has one answer per row; a single insert keeps the
+      // legacy answer (AC-23).
+      const record = Number.isFinite(row) && row > 0 ? answers?.[String(row)] : undefined
+      const nonce = String(record?.nonce ?? (single ? answer?.nonce : '') ?? '')
+      // A page that keeps the step but reads the board again (a reload) has no copy of the
+      // object on the document: the step's insert carries the object as it was stored.
+      const copy = direct ?? Object.values(step.copies ?? {}).find((node) => node.serverId === row)
         ?? cloneNodePayload(((op.payload as { node?: Record<string, unknown> }).node ?? {}), localId)
-      const nonce = String(answer.nonce ?? '')
       if (!copy || !(row > 0) || !nonce) return null
       copy.serverId = row
       const drawn = cloneNode(copy, localId)
@@ -2824,9 +3157,9 @@ export const useBoardStore = defineStore('board', () => {
       // (`localIdOfRow`, `srv<row>`), the same key an insert answer would draw.
       const keyed = localIdOfRow(doc, row) ?? drawn.localId
       redo.forward.push(redoInsertOp(row, nonce, cloneNode(copy, keyed)))
-      copies[keyed] = drawn
+      copies[keyed] = cloneNode(copy, keyed)
       // The answer of the redo draws this copy (`applyServerOps` reads the document).
-      doc.restoreCopies.set(keyed, cloneNode(drawn, keyed))
+      doc.restoreCopies.set(keyed, cloneNode(copy, keyed))
     }
     redo.copies = toRaw(copies)
     return redo
@@ -2990,6 +3323,10 @@ export const useBoardStore = defineStore('board', () => {
       const then = op.prior?.style as Record<string, unknown> | undefined
       if (!then) return []
       return [updateStyleOp(op.localId, then, doc.nodes.get(op.localId)?.style as Record<string, unknown> | undefined)]
+    }
+    if (kind === 'updateSubtype') {
+      const then = op.prior?.subtype
+      return typeof then === 'string' ? [updateSubtypeOp(op.localId, then, doc.nodes.get(op.localId)?.subtype)] : []
     }
     if (kind === 'updateData') {
       const prior = op.prior?.data as Record<string, unknown> | undefined
@@ -3311,6 +3648,11 @@ export const useBoardStore = defineStore('board', () => {
         }
         doc.nodes.delete(localId)
       }
+      // Fresh answers for this undo: an earlier undo of the same step (after a redo) kept
+      // the previous rows/nonces, which no longer hold the rows now.
+      const rawEntry = toRaw(entry) as HistoryStep
+      delete rawEntry.undoAnswer
+      delete rawEntry.undoAnswers
       pendingUndoEntry = entry
       // The undo's step is the inverse of the step it takes; its answer records it, and a redo
       // is recorded in the undo list again inside the same call.
@@ -3590,12 +3932,19 @@ export const useBoardStore = defineStore('board', () => {
     loadBoard,
     rowOf,
     addNode,
+    addDraftNode,
+    setDraftText,
+    setDraftHeight,
+    commitDraftNode,
+    discardDraftNode,
+    isDraftNode,
     addConnector,
     insertLine: addConnector,
     patchNode,
     patchNodes,
     setNodeText,
     setNodeStyle,
+    setNodeData,
     enqueueOp,
     enqueueOps,
     bringToFront,

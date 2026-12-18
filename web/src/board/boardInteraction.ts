@@ -14,14 +14,32 @@
  */
 import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { pointerScreen, setPointerDown } from './boardViewport'
+import { isShapeDrag, isShapeTool, shapeDragRect, type BoardShapeKind } from './shapes'
+import { isConnectableTarget, snapPortAt } from './boardConnectorSnap'
+import {
+  ERASER_RADIUS,
+  defaultBrushSettings,
+  eraserHitsStroke,
+  isFreehandHit,
+  isFreehandShape,
+  limitStrokePoints,
+  scaleFreehandPoints,
+  simplifyStroke,
+  freehandLocalPoints,
+  type BrushMode,
+  type BrushPaintMode,
+  type BrushSettings,
+} from './boardBrush'
 import {
   boxContainsPoint,
   rotatePoint,
   connectorEndNodeId,
   connectorEnds,
   connectorStrokePath,
+  nearestPortToPoint,
   nodeBounds,
   nodeCenter,
+  portPointOn,
   rectContains,
   rectFromPoints,
   selectionBoxOf,
@@ -29,12 +47,14 @@ import {
   resizeBox,
   normalizeAngle,
   isLineShape,
+  isConnectorTool,
   lineEnds,
   lineFrameFromEnds,
   type BoardBox,
   type BoardNode,
   type BoardRect,
   type BoardTool,
+  type ConnectorPort,
   type LineEnds,
   type Point,
   type ResizeHandle,
@@ -138,6 +158,7 @@ export function hitBoxOf(node: Pick<BoardNode, 'type' | 'x' | 'y' | 'width' | 'h
  */
 export function insideObjectBox(node: BoardNode, world: Point): boolean {
   if (node.type === 'group' || node.type === 'connector') return false
+  if (isFreehandShape(node)) return isFreehandHit(node, world)
   const box = hitBoxOf(node)
   return world.x >= box.x && world.x <= box.x + box.width && world.y >= box.y && world.y <= box.y + box.height
 }
@@ -176,6 +197,14 @@ function has(doc: SelectionDoc, key: string | undefined): boolean {
   if (!key) return false
   if (typeof doc.nodes.has === 'function') return doc.nodes.has(key)
   return mapEntries(doc.nodes).some(([item]) => item === key)
+}
+
+/**
+ * Whether two axis-aligned rectangles overlap (touching edges count). A marquee with the
+ * default "intersect" rule takes every object whose box overlaps it (PRD F-19).
+ */
+export function rectsOverlap(a: BoardRect, b: BoardRect): boolean {
+  return a.x <= b.x + b.width && a.x + a.width >= b.x && a.y <= b.y + b.height && a.y + a.height >= b.y
 }
 
 /**
@@ -305,8 +334,12 @@ export function pressTargetAt(nodes: readonly BoardNode[], world: Point): BoardN
   let top = -Infinity
   list.forEach((node, index) => {
     if (node.type === 'connector') return
-    const box = selectionBoxOf(node, list)
-    if (!boxContainsPoint(box, world)) return
+    if (isFreehandShape(node)) {
+      if (!isFreehandHit(node, world)) return
+    } else {
+      const box = selectionBoxOf(node, list)
+      if (!boxContainsPoint(box, world)) return
+    }
     if (!target || node.zIndex > top || (node.zIndex === top && index > targetIndex)) {
       target = node
       targetIndex = index
@@ -412,6 +445,10 @@ export interface BoardInteractionHost {
   /** The live objects of the board. */
   nodes(): BoardNode[]
   editable(): boolean
+  /** True when the canvas is in read-only mode: selection/pan/zoom only, no edits. */
+  readOnly?(): boolean
+  /** Whether the `···` precise selection pref is on (full containment marquee). */
+  preciseSelection?(): boolean
   tool(): BoardTool
   scale(): number
   pan(): Point
@@ -420,6 +457,13 @@ export interface BoardInteractionHost {
   setSelection(next: string[]): void
   /** The pointer in board (world) coordinates. */
   pointer(): Point | null
+  /**
+   * The pointer in the stage's own screen pixels (independent of the current pan and zoom).
+   * A pan reads its delta from this frame so that applying the pan does not feed back into
+   * the next move's world coordinates. Optional: a host that does not provide it falls back
+   * to the world pointer (the unit tests drive a fixed world pointer).
+   */
+  screenPoint?(): Point | null
   emitTransform(payload: { localId: string; patch: GeometryPatch; items?: { localId: string; patch: GeometryPatch }[]; skipIds?: string[] }): void
   /**
    * Shows a whole drag before it is reported. The reported event carries one patch per
@@ -435,9 +479,28 @@ export interface BoardInteractionHost {
   startDrag?(payload: { start: Point; items: { localId: string; patch: { x: number; y: number } }[] } | null): void
   emitGestureStart(): void
   emitGestureEnd(): void
-  emitCreate(kind: BoardTool, at: Point): void
-  emitCreateConnector(payload: { from: Point; fromLocalId: string | null; to: Point; toLocalId: string | null }): void
-  emitAttachConnector(payload: { connectorId: string; end: 'from' | 'to'; targetId: string | null; point?: Point | null }): void
+  emitCreate(kind: BoardTool, at: Point, box?: BoardRect | null): void
+  emitCreateConnector(payload: {
+    from: Point
+    fromLocalId: string | null
+    to: Point
+    toLocalId: string | null
+    fromPort?: ConnectorPort | null
+    toPort?: ConnectorPort | null
+  }): void
+  emitAttachConnector(payload: {
+    connectorId: string
+    end: 'from' | 'to'
+    targetId: string | null
+    point?: Point | null
+    port?: ConnectorPort | null
+  }): void
+  /** The brush sub-tool and its pen / highlighter settings (PRD F-58, F-59). */
+  brush?(): BrushSettings
+  /** A finished freehand stroke drawn with the pen or highlighter (one insert, F-59). */
+  emitCreateFreehand?(payload: { points: Point[]; mode: BrushPaintMode; color: string; width: number }): void
+  /** The whole freehand strokes crossed by one eraser drag (one remove, F-60). */
+  emitEraseFreehand?(localIds: string[]): void
   emitViewChange(payload: { scale: number; pan: Point }): void
   /** A press started a drag of the selection; the editor may start its undo step now. */
   emitMoveStart(): void
@@ -465,9 +528,9 @@ export const HANDLE_SIZE = 9
 
 type Interaction =
   | { kind: 'none' }
-  | { kind: 'pan'; startWorld: Point; startPan: Point }
+  | { kind: 'pan'; startWorld: Point; startPan: Point; startScreen?: Point | null }
   | { kind: 'move'; startWorld: Point; origins: { localId: string; x: number; y: number }[]; changed: boolean }
-  | { kind: 'marquee'; startWorld: Point; box: BoardRect; base: string[]; moved: boolean }
+  | { kind: 'marquee'; startWorld: Point; box: BoardRect; base: string[]; contain: boolean; moved: boolean }
   /**
    * `handleBox` is the box the drag produced when the handle was pressed: the moves of the
    * gesture only move it (see `resizeTrackOf`).
@@ -502,6 +565,10 @@ type Interaction =
       handleObjects?: { localId: string; box: BoardBox }[]
       /** The objects whose size was written when the handle was pressed. */
       handleLocalIds?: string[]
+      /** The local points of a freehand stroke when the drag began (scaled with the box). */
+      freehandPoints?: Point[]
+      /** Starting points / boxes of every freehand object in a common-box resize. */
+      freehandStarts?: Record<string, { points: Point[]; box: BoardBox }>
     }
   | {
       kind: 'rotate'
@@ -521,14 +588,39 @@ type Interaction =
       toLocalId: string | null
       /** The point of the end that is not dragged, as it was when the drag began. */
       otherEnd: Point | null
+      /** The connection point the dragged end snaps to now (PRD F-38). */
+      targetId: string | null
+      targetPort: ConnectorPort | null
       moved: boolean
     }
   | {
       kind: 'draw-connector'
       from: Point
       fromLocalId: string | null
+      fromPort: ConnectorPort | null
       to: Point
       targetId: string | null
+      targetPort: ConnectorPort | null
+      moved: boolean
+    }
+  | {
+      kind: 'draw-shape'
+      tool: BoardShapeKind | 'table'
+      startWorld: Point
+      current: Point
+      moved: boolean
+    }
+  | {
+      kind: 'draw-brush'
+      mode: BrushMode
+      /** Points of the pen / highlighter stroke being drawn (world coordinates). */
+      points: Point[]
+      /** Trail of the eraser pointer (world coordinates). */
+      eraserPath: Point[]
+      color: string
+      width: number
+      last: Point
+      pointer: Point
       moved: boolean
     }
 
@@ -668,6 +760,10 @@ export function pressHitsNode(nodes: BoardNode[], world: Point): boolean {
       continue
     }
   const box = selectionBoxOf(node, nodes)
+    if (isFreehandShape(node)) {
+      if (isFreehandHit(node, world)) return true
+      continue
+    }
     if (world.x >= box.x - slack && world.x <= box.x + box.width + slack && world.y >= box.y - slack && world.y <= box.y + box.height + slack) return true
   }
   return false
@@ -753,6 +849,11 @@ export function createBoardInteraction(host: BoardInteractionHost) {
    * one-way door.
    */
   const activeLineEnd = ref<{ localId: string; index: number } | null>(null)
+  /** The stroke being drawn with the pen / highlighter (live preview, PRD F-59). */
+  const pendingStroke = ref<{ points: Point[]; mode: BrushPaintMode; color: string; width: number } | null>(null)
+  /** The whole freehand strokes already crossed by the eraser drag (hidden at once, F-60). */
+  const erasedIds = ref<Set<string>>(new Set())
+  const brushHover = ref<Point | null>(null)
   /** The selection this canvas reported last; see `watchSelection`. */
   const localSelection = ref<string[]>(host.selected() ? [...host.selected()] : [])
   const spaceDown = ref(false)
@@ -840,6 +941,33 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     return null
   })
 
+  /** The connection point a dragged end snaps to right now (the blue ring, PRD F-38). */
+  const pendingSnap: ComputedRef<{ x: number; y: number; port: ConnectorPort; targetId: string } | null> = computed(() => {
+    const state = interaction.value
+    if (state.kind === 'draw-connector' && state.moved && state.targetId && state.targetPort) {
+      return { x: state.to.x, y: state.to.y, port: state.targetPort, targetId: state.targetId }
+    }
+    if (state.kind === 'connect' && state.moved && state.targetId && state.targetPort && pendingConnector.value) {
+      const point = state.end === 'from' ? pendingConnector.value.from : pendingConnector.value.to
+      return { x: point.x, y: point.y, port: state.targetPort, targetId: state.targetId }
+    }
+    return null
+  })
+
+  /** The box of the shape being dragged out with a shape tool (PRD F-32 preview). */
+  const pendingShape: ComputedRef<{ kind: BoardShapeKind; box: BoardRect } | null> = computed(() => {
+    const state = interaction.value
+    if (state.kind !== 'draw-shape' || !state.moved || state.tool === 'table') return null
+    return { kind: state.tool, box: shapeDragRect(state.startWorld, state.current) }
+  })
+
+  /** The box of the table being dragged out with the table tool (PRD F-52 preview). */
+  const pendingTable: ComputedRef<BoardRect | null> = computed(() => {
+    const state = interaction.value
+    if (state.kind !== 'draw-shape' || state.tool !== 'table' || !state.moved) return null
+    return shapeDragRect(state.startWorld, state.current)
+  })
+
 
   /**
    * The object a click on `node` picks: the outermost group that contains it, so a member can
@@ -879,7 +1007,12 @@ export function createBoardInteraction(host: BoardInteractionHost) {
 
   /** The box an object occupies for selection: a group counts by the boxes of its members. */
   function pickBox(node: BoardNode): BoardBox {
-    return node.type === 'group' ? groupBoxOf(node) : selectionBoxOf(node, host.nodes())
+    if (node.type === 'group') return groupBoxOf(node)
+    if (node.type === 'connector') {
+      const ends = connectorEnds(node)
+      return rectFromPoints(ends.from, ends.to)
+    }
+    return selectionBoxOf(node, host.nodes())
   }
 
   /**
@@ -927,13 +1060,13 @@ export function createBoardInteraction(host: BoardInteractionHost) {
    * (PRD F-7, AC-12). A rotated object counts by its bounding box; a group by the bounding
    * box of its members, so the whole group has to be inside the rectangle.
    */
-  function nodesInRect(box: BoardRect): string[] {
+  function nodesInRect(box: BoardRect, containOnly = false): string[] {
     return host.nodes()
       .filter((node) => node.parentId == null)
       // A locked object can be picked on its own (to unlock it) but a rectangle does not
       // take it along with its neighbours (PRD F-25, AC-32).
       .filter((node) => !node.data?.locked)
-      .filter((node) => rectContains(box, pickBox(node)))
+      .filter((node) => containOnly ? rectContains(box, pickBox(node)) : rectsOverlap(box, pickBox(node)))
       .map((node) => node.localId)
   }
 
@@ -1062,6 +1195,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     // The topmost object first: the one the user sees under the pointer wins.
     const candidates = [...host.nodes()]
       .filter((node) => node.localId !== excludeLocalId && node.type !== 'connector' && node.type !== 'group')
+      .filter((node) => !isFreehandShape(node))
       .sort((a, b) => b.zIndex - a.zIndex || b.localId.localeCompare(a.localId))
     for (const node of candidates) {
       const center = nodeCenter(node)
@@ -1092,13 +1226,41 @@ export function createBoardInteraction(host: BoardInteractionHost) {
 
 
   function onNodeMouseDown(node: BoardNode, event: any) {
+    if (event?.evt?.button === 2 || event?.button === 2) return
+    // In brush mode every press on the canvas draws over the objects, even when Konva hands
+    // the press to an object under the pointer.
+    if (host.tool() === 'brush') {
+      if (event) event.cancelBubble = true
+      return
+    }
+    if (spaceDown.value || host.tool() === 'hand') {
+      const panAt = lastPressedAt ?? pressPoint() ?? host.pointer()
+      if (panAt) {
+        claim()
+        if (event) event.cancelBubble = true
+        startPan(panAt)
+        return
+      }
+    }
     // A press in the overlap of two shapes belongs to the one the rows draw on top (AC-18).
     // Konva names the node it hit, and after a reload the list it searches is in row order, so
     // the node it names is not always the top one. The press goes to the shape the rows draw
     // on top at that point; a group is drawn as its members and a line from its ends, so their
     // own press keeps its node.
     const pressedAt = lastPressedAt ?? pressPoint() ?? host.pointer()
-    if (pressedAt && node.type !== 'group' && node.type !== 'connector') {
+    const cmdPress = !!event?.evt?.metaKey || !!event?.evt?.ctrlKey
+    // Cmd/Ctrl+click on a grouped member must keep the member under the pointer (penetrate),
+    // not the group row whose box also covers the point (the group row is drawn on top).
+    if (cmdPress && node.type === 'group' && pressedAt) {
+      const keys = relationshipKeys(node)
+      const under = host.nodes()
+        .filter((member) => member.localId !== node.localId && member.parentId != null
+          && keys.includes(member.parentId) && member.type !== 'connector' && member.type !== 'group'
+          && boxContainsPoint(selectionBoxOf(member, host.nodes()), pressedAt))
+        .sort((a, b) => b.zIndex - a.zIndex || b.localId.localeCompare(a.localId))[0]
+      if (under) node = under
+    }
+    if (pressedAt && node.type !== 'group' && node.type !== 'connector' && !(cmdPress && node.parentId != null)) {
       const top = pressTargetAt(host.nodes(), pressedAt)
       if (top) node = top
     }
@@ -1115,6 +1277,10 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       const target = grouped && grouped.localId !== node.localId ? grouped : null
       if (host.editable()) setSelection([target ? target.localId : node.localId])
       if (interaction.value.kind === 'resize' || interaction.value.kind === 'rotate') return
+      if (host.readOnly?.()) {
+        interaction.value = { kind: 'none' }
+        return
+      }
       if (target) {
         const world = lastPressedAt ?? pressPoint() ?? host.pointer()
         if (!world) return
@@ -1157,6 +1323,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     claim()
     if (event) event.cancelBubble = true
     if (!host.editable()) return
+    const readOnly = !!host.readOnly?.()
     // The object is read again here: a press may come from a canvas that was built before
     // the latest change. A member picks its group, which may itself be a member (nested
     // groups) and is the object the history recorded as `g1-…`.
@@ -1179,33 +1346,41 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       interaction.value = { kind: 'none' }
       return
     }
-    if (host.tool() === 'connector') {
-      // A line that belongs to a group is a part of that group, not an end to draw from (AC-29).
-      if (node.type === 'connector' && node.parentId != null) {
-        interaction.value = { kind: 'none' }
+    // Space + drag and the hand tool pan the canvas (PRD F-15).
+    if (spaceDown.value || host.tool() === 'hand') {
+      startPan(world)
+      return
+    }
+    if (!readOnly) {
+      if (isConnectorTool(host.tool())) {
+        // A line that belongs to a group is a part of that group, not an end to draw from (AC-29).
+        if (node.type === 'connector' && node.parentId != null) {
+          interaction.value = { kind: 'none' }
+          return
+        }
+        startConnectorDraw(world, selectableNode(node))
         return
       }
-      const target = selectableNode(node)
-      interaction.value = {
-        kind: 'draw-connector',
-        from: nodeCenter(target),
-        fromLocalId: target.localId,
-        to: world,
-        targetId: null,
-        moved: false,
+      const activeTool = host.tool()
+      if (activeTool !== 'select') {
+        if (isShapeTool(activeTool)) {
+          startShapeDraw(activeTool, world)
+          return
+        }
+        if (activeTool === 'table') {
+          startShapeDraw('table', world)
+          return
+        }
+        if (activeTool === 'brush') {
+          interaction.value = { kind: 'none' }
+          return
+        }
+        host.emitCreate(activeTool, world)
+        return
       }
-      return
-    }
-    if (host.tool() !== 'select') {
-      host.emitCreate(host.tool(), world)
-      return
-    }
-    if (spaceDown.value) {
-      interaction.value = { kind: 'pan', startWorld: world, startPan: { ...host.pan() } }
-      return
     }
     // A press on the end of a connection line grabs that end (PRD F-11).
-    if (node.type === 'connector') {
+    if (!readOnly && node.type === 'connector') {
       // A line of a group with both ends on members of that group moves with the group: its
       // ends are not grabbed on their own, the same way its body is not (AC-29).
       const end = node.parentId != null && connectorEndsOnGroup(node) ? null : connectorEndAt(world)
@@ -1217,20 +1392,35 @@ export function createBoardInteraction(host: BoardInteractionHost) {
           fromLocalId: connectorEndNodeId(node, 'from') != null ? String(connectorEndNodeId(node, 'from')) : null,
           toLocalId: connectorEndNodeId(node, 'to') != null ? String(connectorEndNodeId(node, 'to')) : null,
           otherEnd: null,
+          targetId: null,
+          targetPort: null,
           moved: false,
         }
         return
       }
     }
     // A click anywhere on a grouped object picks the group, not the member under the pointer.
-    const target = selectableNode(node)
+    // Cmd/Ctrl+click on a member inside a group penetrates and picks that member (PRD F-19).
+    const cmd = !!event?.evt?.metaKey || !!event?.evt?.ctrlKey
+    const parentGroup = node.parentId != null ? selectableNode(node) : null
+    const penetrate = cmd && parentGroup != null && parentGroup.localId !== node.localId
+    const target = penetrate ? node : selectableNode(node)
     let selection = currentSelection()
     const shift = shiftDown.value || !!event?.evt?.shiftKey
-    if (shift) {
-      // Shift toggles the clicked object in or out of the selection (PRD F-7, AC-13).
-      selection = selection.includes(target.localId)
+    const toggle = shift || cmd
+    if (toggle) {
+      // Shift/Cmd toggles the clicked object in or out of the selection (PRD F-19).
+      let next = selection.includes(target.localId)
         ? selection.filter((localId) => localId !== target.localId)
         : [...selection, target.localId]
+      if (penetrate && parentGroup) {
+        if (selection.includes(target.localId)) {
+          next = next.filter((localId) => localId !== parentGroup.localId)
+        } else {
+          next = [...selection.filter((localId) => localId !== parentGroup.localId), target.localId]
+        }
+      }
+      selection = next
       setSelection(selection)
       if (!selection.includes(target.localId)) {
         interaction.value = { kind: 'none' }
@@ -1240,12 +1430,16 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     // The press landed on this object: it is part of the selection even if the canvas still
     // showed the list from before (a replay can remove and draw the object again).
     if (!selection.includes(target.localId)) {
-      if (shift) {
+      if (toggle) {
         setSelection(selection)
         return
       }
       selection = [target.localId]
       setSelection(selection)
+    }
+    if (readOnly) {
+      interaction.value = { kind: 'none' }
+      return
     }
     const origins = moveOrigins(selection)
     // Every move of the selection is one undo step, however many objects it has.
@@ -1301,7 +1495,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
    * not selected (AC-17).
    */
   function onConnectorEndMouseDown(world: Point) {
-    if (!host.editable()) return
+    if (!host.editable() || host.readOnly?.()) return
     claim()
     const end = connectorEndAt(world)
     const connector = end ? findNode(end.connectorId) : null
@@ -1327,6 +1521,8 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       fromLocalId: connectorEndNodeId(connector, 'from') != null ? String(connectorEndNodeId(connector, 'from')) : null,
       toLocalId: connectorEndNodeId(connector, 'to') != null ? String(connectorEndNodeId(connector, 'to')) : null,
       otherEnd: null,
+      targetId: null,
+      targetPort: null,
       moved: false,
     }
     lastMove = { x: world.x, y: world.y }
@@ -1335,31 +1531,32 @@ export function createBoardInteraction(host: BoardInteractionHost) {
   function onStageMouseDown(event: any) {
     // Konva reports the press of an object to the stage as well. The stage belongs to a
     // canvas that already took the press natively (or a Konva node of another canvas did).
+    if (event?.evt?.button === 2) return
     if (!host.editable()) return
     if (event?.evt?.preventDefault) event.evt.preventDefault()
     const world = host.pointer()
     if (!world) return
     // A press this canvas already classified is this canvas' gesture: Konva's copy of a pan
     // (or of the selection rectangle) must not open a second one from the same press.
-    if (pressHandled && (interaction.value.kind === 'pan' || interaction.value.kind === 'marquee')) return
-    if (spaceDown.value || event?.evt?.button === 1) {
-      interaction.value = { kind: 'pan', startWorld: world, startPan: { ...host.pan() } }
+    if (pressHandled && (interaction.value.kind === 'pan' || interaction.value.kind === 'marquee' || interaction.value.kind === 'draw-shape')) return
+    if (spaceDown.value || host.tool() === 'hand' || event?.evt?.button === 1) {
+      startPan(world)
       return
     }
-    if (host.tool() === 'connector') {
-      const target = attachTargetAt(world, null)
-      interaction.value = {
-        kind: 'draw-connector',
-        from: target ? nodeCenter(target) : world,
-        fromLocalId: target?.localId ?? null,
-        to: world,
-        targetId: null,
-        moved: false,
+    if (host.readOnly?.()) return
+    if (isConnectorTool(host.tool())) {
+      const start = connectorStartAt(world)
+      startConnectorDraw(world, start.target, start.port)
+      return
+    }
+    const activeTool = host.tool()
+    if (activeTool !== 'select') {
+      if (isShapeTool(activeTool)) {
+        startShapeDraw(activeTool, world)
+        return
       }
-      return
-    }
-    if (host.tool() !== 'select') {
-      host.emitCreate(host.tool(), world)
+      if (activeTool === 'brush') return
+      host.emitCreate(activeTool, world)
       return
     }
     // A press on empty canvas does not start a rectangle here. Konva also reports the press
@@ -1377,24 +1574,42 @@ export function createBoardInteraction(host: BoardInteractionHost) {
    * Starts a selection rectangle from the native press on the canvas fill. A press that a
    * shape took never gets here: the shape cancels the bubbling of its press.
    */
-  function onEmptyMouseDown(shiftKey = false) {
+  function onEmptyMouseDown(shiftKey = false, at?: Point | null, options: { contain?: boolean } = {}) {
     if (pressHandled) return
     takePress()
     if (!host.editable()) return
     claim()
-    const world = host.pointer()
+    const world = at ?? host.pointer()
     if (!world) return
-    // Space held down pans the canvas (PRD F-3, AC-5): the press on the empty canvas is the
-    // pan's press and must not open a selection rectangle, or the moves of the pan would
-    // grow a marquee instead of moving the view. The pan owns the page's release.
-    if (spaceDown.value) {
-      interaction.value = { kind: 'pan', startWorld: world, startPan: { ...host.pan() } }
+    // F-01: every gesture starts with no position of the previous one. A stale `gestureRef`
+    // made the second marquee (or a pan after a marquee) drop every move that was not farther
+    // from its start than the last position of the earlier gesture.
+    gestureRef = null
+    const readOnly = !!host.readOnly?.()
+    // Space held down / the hand tool pans the canvas (PRD F-3/F-15).
+    if (spaceDown.value || host.tool() === 'hand') {
+      startPan(world)
       return
     }
-    // With a drawing tool the empty press places the new object (PRD F-6); the tool does
-    // not start a selection rectangle.
-    if (host.tool() !== 'select') {
-      host.emitCreate(host.tool(), world)
+    // With a drawing tool the empty press places the new object (PRD F-6); a shape tool
+    // drags a box out (PRD F-32), the others still place their object on the press.
+    const activeTool = readOnly ? 'select' : host.tool()
+    if (activeTool !== 'select') {
+      if (isShapeTool(activeTool)) {
+        startShapeDraw(activeTool, world)
+        return
+      }
+      if (isConnectorTool(activeTool)) {
+        const start = connectorStartAt(world)
+        startConnectorDraw(world, start.target, start.port)
+        return
+      }
+      if (activeTool === 'table') {
+        startShapeDraw('table', world)
+        return
+      }
+      if (activeTool === 'brush') return
+      host.emitCreate(activeTool, world)
       return
     }
     lastMove = { x: world.x, y: world.y }
@@ -1403,6 +1618,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       startWorld: world,
       box: { x: world.x, y: world.y, width: 0, height: 0 },
       base: shiftKey ? [...currentSelection()] : [],
+      contain: !!options.contain || !!host.preciseSelection?.(),
       moved: false,
     }
     setSelection(interaction.value.base)
@@ -1418,7 +1634,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     // the list this canvas created itself is replaced, the rest of the selection is kept.
     const base = new Set(state.base)
     const kept = currentSelection().filter((localId) => !base.has(localId))
-    const picked = nodesInRect(state.box).filter((localId) => !state.base.includes(localId) && !kept.includes(localId))
+    const picked = nodesInRect(state.box, state.contain).filter((localId) => !state.base.includes(localId) && !kept.includes(localId))
     setSelection([...kept, ...state.base, ...picked])
   }
 
@@ -1466,23 +1682,225 @@ export function createBoardInteraction(host: BoardInteractionHost) {
 
   /** The world point the open pan or marquee stepped at last (see the step rule below). */
   let gestureRef: Point | null = null
-  function onStageMouseMove(shift?: boolean, at?: Point | null) {
+
+  /**
+   * Starts a pan of the canvas. The screen point at the press is fixed for the whole
+   * gesture, so every move's pan is `startPan + (screen - startScreen)` and the pan applied
+   * by the previous move never changes the frame the next move is read in (F-02).
+   */
+  function startPan(world: Point) {
+    gestureRef = null
+    // A pan takes the canvas' selection away (AC-01: marquee then Space-drag leaves the
+    // selection cleared); the press itself selects nothing.
+    setSelection([])
+    interaction.value = {
+      kind: 'pan',
+      startWorld: world,
+      startPan: { ...host.pan() },
+      startScreen: host.screenPoint?.() ?? null,
+    }
+  }
+
+  /** Right-button drag pan (PRD F-15): keeps the selection; starts after the 3px threshold. */
+  function beginRightPan(world: Point, screen: Point | null, startPan: Point) {
+    gestureRef = null
+    interaction.value = {
+      kind: 'pan',
+      startWorld: world,
+      startPan: { ...startPan },
+      startScreen: screen ? { ...screen } : null,
+    }
+  }
+
+  /** Starts a connection line from a press (PRD F-33/F-38): attached when a target is under it. */
+  function startConnectorDraw(world: Point, target?: BoardNode | null, port?: ConnectorPort | null) {
+    const targetNode = target ?? null
+    const fromPort = targetNode && isConnectableTarget(targetNode) ? (port ?? nearestPortToPoint(targetNode, world)) : null
+    const from = targetNode
+      ? fromPort ? portPointOn(targetNode, fromPort) : nodeCenter(targetNode)
+      : { ...world }
+    interaction.value = {
+      kind: 'draw-connector',
+      from,
+      fromLocalId: targetNode?.localId ?? null,
+      fromPort,
+      to: { ...world },
+      targetId: null,
+      targetPort: null,
+      moved: false,
+    }
+    lastMove = { x: world.x, y: world.y }
+  }
+
+  /** The connection point under a press with a connector tool armed (inside or near an object). */
+  function connectorStartAt(world: Point): { target: BoardNode | null; port: ConnectorPort | null } {
+    const snap = snapPortAt(host.nodes(), world, host.scale())
+    if (snap) {
+      const node = host.nodes().find((item) => item.localId === snap.target.localId) ?? snap.target
+      return { target: selectableNode(node), port: isConnectableTarget(node) ? snap.port : null }
+    }
+    const hit = attachTargetAt(world, null)
+    return { target: hit ? selectableNode(hit) : null, port: null }
+  }
+
+  /** A native press on empty canvas with a connector tool armed: starts the drawn line. */
+  function onConnectorToolMouseDown(world: Point) {
+    if (!host.editable()) return
+    claim()
+    takePress()
+    const start = connectorStartAt(world)
+    startConnectorDraw(world, start.target, start.port)
+  }
+
+  /** A shape tool press begins a drag-out creation (PRD F-32); release decides drag or click. */
+  function startShapeDraw(tool: BoardShapeKind | 'table', world: Point) {
+    gestureRef = null
+    lastMove = { x: world.x, y: world.y }
+    interaction.value = {
+      kind: 'draw-shape',
+      tool,
+      startWorld: { ...world },
+      current: { ...world },
+      moved: false,
+    }
+  }
+
+  /**
+   * A press of the canvas with a shape tool armed (from the native pointer listener of
+   * `BoardStage`): claims the press and its release, so the moves reach the canvas and the
+   * release ends the creation. Clicking without moving creates the default shape (A-1).
+   */
+  function onShapeMouseDown(world: Point) {
+    if (!host.editable()) return
+    claim()
+    takePress()
+    const tool = host.tool()
+    if (!isShapeTool(tool)) return
+    startShapeDraw(tool, world)
+  }
+
+  /** A press of the canvas with the table tool armed: drags out a table box (PRD F-52). */
+  function onTableMouseDown(world: Point) {
+    if (!host.editable()) return
+    claim()
+    takePress()
+    if (host.tool() !== 'table') return
+    startShapeDraw('table', world)
+  }
+
+  /** The eraser radius in world units at the current zoom. */
+  function eraserRadiusWorld(): number {
+    return ERASER_RADIUS / Math.max(0.01, host.scale())
+  }
+
+  /** Adds every freehand stroke the eraser trail touches to `erasedIds` (whole strokes). */
+  function eraseWithPath(path: readonly Point[]): void {
+    if (!path.length) return
+    const next = new Set(erasedIds.value)
+    for (const node of host.nodes()) {
+      if (!isFreehandShape(node) || next.has(node.localId) || node.data?.locked) continue
+      if (eraserHitsStroke(path, node, eraserRadiusWorld())) next.add(node.localId)
+    }
+    if (next.size !== erasedIds.value.size) erasedIds.value = next
+  }
+
+  /**
+   * A press of the canvas with the brush tool armed (PRD F-58..F-60): starts a pen /
+   * highlighter stroke or an eraser drag. The settings of the current sub-tool come from the
+   * editor; the gesture stays in `draw-brush` until the pointer is released.
+   */
+  function onBrushMouseDown(world: Point) {
+    if (!host.editable() || host.readOnly?.()) return
+    const settings = host.brush?.() ?? defaultBrushSettings()
+    claim()
+    takePress()
+    gestureRef = null
+    lastMove = { x: world.x, y: world.y }
+    const mode = settings.mode
+    if (mode === 'eraser') {
+      erasedIds.value = new Set()
+      const state: Extract<Interaction, { kind: 'draw-brush' }> = {
+        kind: 'draw-brush',
+        mode: 'eraser',
+        points: [],
+        eraserPath: [{ x: world.x, y: world.y }],
+        color: '',
+        width: 0,
+        last: { x: world.x, y: world.y },
+        pointer: { x: world.x, y: world.y },
+        moved: false,
+      }
+      interaction.value = state
+      eraseWithPath(state.eraserPath)
+      return
+    }
+    const sub = mode === 'highlighter' ? settings.highlighter : settings.pen
+    const state: Extract<Interaction, { kind: 'draw-brush' }> = {
+      kind: 'draw-brush',
+      mode,
+      points: [{ x: world.x, y: world.y }],
+      eraserPath: [],
+      color: sub.color,
+      width: sub.width,
+      last: { x: world.x, y: world.y },
+      pointer: { x: world.x, y: world.y },
+      moved: false,
+    }
+    interaction.value = state
+    pendingStroke.value = { points: [{ x: world.x, y: world.y }], mode, color: sub.color, width: sub.width }
+  }
+
+  /** One move of the brush gesture: sample the stroke, or erase the strokes the trail hits. */
+  function stepBrush(world: Point): void {
+    const state = interaction.value
+    if (state.kind !== 'draw-brush') return
+    state.pointer = { x: world.x, y: world.y }
+    const scale = Math.max(0.01, host.scale())
+    if (state.mode === 'eraser') {
+      if (Math.hypot(world.x - state.last.x, world.y - state.last.y) < 1 / scale) return
+      state.eraserPath.push({ x: world.x, y: world.y })
+      state.last = { x: world.x, y: world.y }
+      state.moved = true
+      eraseWithPath(state.eraserPath)
+      return
+    }
+    // Sample the pointer as it moves: one point per screen pixel keeps the curve faithful
+    // without storing every event's duplicate positions.
+    if (Math.hypot(world.x - state.last.x, world.y - state.last.y) < Math.max(0.5, 1 / scale)) return
+    if (state.points.length < 4000) state.points.push({ x: world.x, y: world.y })
+    state.last = { x: world.x, y: world.y }
+    state.moved = true
+    pendingStroke.value = {
+      points: state.points.map((point) => ({ x: point.x, y: point.y })),
+      mode: state.mode,
+      color: state.color,
+      width: state.width,
+    }
+  }
+
+  function onStageMouseMove(shift?: boolean, at?: Point | null, screen?: Point | null) {
     // One native move is one step of the gesture. Konva's drag-and-drop pipeline also feeds
     // every move to the stage (the handles and the objects are not draggable, but the stage
     // still dispatches the event), and running the handler twice per move would report two
     // steps for one pointer move. The second call of the same position is ignored.
     const now = at ?? host.pointer()
     const stateNow = interaction.value
+    // A pan reads its positions in screen pixels so that applying the pan does not move the
+    // point the next move is compared with (the world point under a fixed screen point
+    // changes as the stage is panned, which halved every drag of the view).
+    const panScreen = stateNow.kind === 'pan' && screen ? screen : null
+    const stepPoint = panScreen ?? now
+    const stepStart = panScreen && stateNow.kind === 'pan' ? stateNow.startScreen ?? null : stateNow.kind === 'pan' || stateNow.kind === 'marquee' ? stateNow.startWorld : null
     // A pan and a marquee are driven once per pointer position. The page delivers a move as
     // its `pointermove` and the compatibility `mousemove`, and re-dispatches it on the
     // window of every canvas (a copy carries the stage's own point, the press point for a
     // press on empty canvas). A position the canvas already stepped at, or one behind the
     // step it is at (the copy of a stage that did not move), is not a step of its own.
-    if ((stateNow.kind === 'pan' || stateNow.kind === 'marquee') && now) {
+    if ((stateNow.kind === 'pan' || stateNow.kind === 'marquee') && stepPoint) {
       const ref = gestureRef
-      if (ref && now.x === ref.x && now.y === ref.y) return
-      if (ref && Math.hypot(now.x - stateNow.startWorld.x, now.y - stateNow.startWorld.y) < Math.hypot(ref.x - stateNow.startWorld.x, ref.y - stateNow.startWorld.y)) return
-      gestureRef = { x: now.x, y: now.y }
+      if (ref && stepPoint.x === ref.x && stepPoint.y === ref.y) return
+      if (ref && stepStart && Math.hypot(stepPoint.x - stepStart.x, stepPoint.y - stepStart.y) < Math.hypot(ref.x - stepStart.x, ref.y - stepStart.y)) return
+      gestureRef = { x: stepPoint.x, y: stepPoint.y }
     }
     // A move of the very press starts the drag: the press position is not a move of it.
     // (It only records where the drag starts; it must not be stored as the last move,
@@ -1498,15 +1916,17 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     // (the press, when no move has been read yet) is left for the object handler's copy.
     if (stateNow.kind === 'move' && pressTakenByHandle) return
     // One position is one step; the recording of a position that returns to the last one
-    // is not moved (Konva and the native listener both report every move).
-    if (now && lastMove && now.x === lastMove.x && now.y === lastMove.y) return
+    // is not moved (Konva and the native listener both report every move). A pan is read in
+    // its screen frame: the world point under the pointer stays put while the pan follows
+    // it, so the world comparison would drop every other step of a drag of the view.
+    if (stateNow.kind !== 'pan' && now && lastMove && now.x === lastMove.x && now.y === lastMove.y) return
     // `lastMove` records the last position, also when a move arrives without a world point
     // (`at` absent): the pointer did move, and the release compares against that position.
     // Leaving it at the press replays the whole drag on release (a body drag of +60/+30 was
     // written as +42/+21 — D1).
     // Without a point the last position stays: a move the canvas could not place is not a
     // position, and the next real one is still compared with the last real one.
-    if (now) lastMove = { x: now.x, y: now.y }
+    if (now && stateNow.kind !== 'pan') lastMove = { x: now.x, y: now.y }
     // A mouse move knows whether Shift is held right now, even if its key press never
     // reached this window (focus on a toolbar button). The ratio follows every move (AC-14).
     if (shift != null) shiftDown.value = shift
@@ -1516,11 +1936,17 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     if (!world) return
     const scale = host.scale()
     if (state.kind === 'pan') {
+      // F-02: the delta is taken in the fixed screen frame of the press when the host has
+      // one; the world point under the pointer moves with the pan itself.
+      const screenNow = panScreen ?? host.screenPoint?.() ?? null
+      const fromScreen = state.startScreen && screenNow
+      const dx = fromScreen ? screenNow.x - state.startScreen!.x : world.x - state.startWorld.x
+      const dy = fromScreen ? screenNow.y - state.startScreen!.y : world.y - state.startWorld.y
       host.emitViewChange({
         scale,
         pan: {
-          x: state.startPan.x + (world.x - state.startWorld.x),
-          y: state.startPan.y + (world.y - state.startWorld.y),
+          x: state.startPan.x + dx,
+          y: state.startPan.y + dy,
         },
       })
       return
@@ -1532,13 +1958,22 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       state.moved = true
       return
     }
+    if (state.kind === 'draw-shape') {
+      state.current = { x: world.x, y: world.y }
+      state.moved = isShapeDrag(state.startWorld, world, scale)
+      return
+    }
+    if (state.kind === 'draw-brush') {
+      stepBrush(world)
+      return
+    }
     if (state.kind === 'draw-connector') {
       if (!state.moved && Math.max(Math.abs(world.x - state.from.x), Math.abs(world.y - state.from.y)) * scale < 3) return
       state.moved = true
-      state.to = world
-      const target = attachTargetAt(world, state.fromLocalId)
-      state.targetId = target?.localId ?? null
-      if (target) state.to = nodeCenter(target)
+      const snap = snapPortAt(host.nodes(), world, scale, { excludeLocalId: state.fromLocalId })
+      state.targetId = snap?.target.localId ?? null
+      state.targetPort = snap?.port ?? null
+      state.to = snap ? snap.point : world
       return
     }
     if (state.kind === 'connect') {
@@ -1560,8 +1995,12 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       // The other end keeps the stored point it had when the drag began: the line must not
       // jump while the moved end passes over an object (the link is decided on release).
       state.otherEnd ??= connectorEnds(connector)[state.end === 'from' ? 'to' : 'from']
-      const from = state.end === 'from' ? world : state.otherEnd
-      const to = state.end === 'to' ? world : state.otherEnd
+      const snap = snapPortAt(host.nodes(), world, host.scale(), { excludeLocalId: connector.localId })
+      state.targetId = snap?.target.localId ?? null
+      state.targetPort = snap?.port ?? null
+      const endPoint = snap ? snap.point : world
+      const from = state.end === 'from' ? endPoint : state.otherEnd
+      const to = state.end === 'to' ? endPoint : state.otherEnd
       pendingConnector.value = { from, to }
       return
     }
@@ -1592,6 +2031,11 @@ export function createBoardInteraction(host: BoardInteractionHost) {
         if (box.y !== node.y) patch.y = box.y
         if (Math.abs(box.width - node.width) > 0.001) patch.width = box.width
         if (Math.abs(box.height - node.height) > 0.001) patch.height = box.height
+        // A freehand stroke scales its points with the box; its stroke width stays as set
+        // (PRD F-61). The points travel in the same step as the geometry.
+        if (isFreehandShape(node) && state.freehandPoints) {
+          patch.data = { points: scaleFreehandPoints(state.freehandPoints, state.origin, box) }
+        }
         if (!Object.keys(patch).length) return
         host.emitTransform({
           localId: state.localId,
@@ -1613,6 +2057,20 @@ export function createBoardInteraction(host: BoardInteractionHost) {
           if (item.patch.y != null && item.patch.y !== node.y) patch.y = item.patch.y
           if (item.patch.width != null && Math.abs(item.patch.width - node.width) > 0.001) patch.width = item.patch.width
           if (item.patch.height != null && Math.abs(item.patch.height - node.height) > 0.001) patch.height = item.patch.height
+          const start = state.freehandStarts?.[item.localId]
+          if (start && isFreehandShape(node)) {
+            // A stroke in a multi / group resize follows the common box: its points scale
+            // with the new box and its stroke width stays as set (F-61).
+            const sx = origin.width > 0 ? box.width / origin.width : 1
+            const sy = origin.height > 0 ? box.height / origin.height : 1
+            const nextWidth = Math.max(1, start.box.width * sx)
+            const nextHeight = Math.max(1, start.box.height * sy)
+            if (Math.abs(nextWidth - node.width) > 0.001) patch.width = nextWidth
+            if (Math.abs(nextHeight - node.height) > 0.001) patch.height = nextHeight
+            patch.data = {
+              points: scaleFreehandPoints(start.points, start.box, { width: nextWidth, height: nextHeight }),
+            }
+          }
           return Object.keys(patch).length ? [{ localId: item.localId, patch }] : []
         })
         if (!items.length) return
@@ -1682,6 +2140,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     // pass the same list back, and that must not be mistaken for a gesture in progress.
     interaction.value = { kind: 'none' }
     lastMove = null
+    gestureRef = null
     pressTakenByHandle = false
     if (state.kind === 'marquee') finishMarquee(state)
     // A second press on the end of a line that was already picked releases the selection:
@@ -1699,17 +2158,63 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       host.emitGestureEnd()
       convertedMoveClosed = false
     } else if (state.kind === 'move' || state.kind === 'resize') host.emitGestureEnd()
+    if (state.kind === 'draw-shape') {
+      const end = movedTo ?? release ?? state.current
+      const moved = isShapeDrag(state.startWorld, end, host.scale())
+      if (state.tool === 'table') {
+        // PRD F-52: a click without a drag creates no table; the tool stays armed.
+        if (moved) host.emitCreate('table', state.startWorld, shapeDragRect(state.startWorld, end))
+      } else if (moved) host.emitCreate(state.tool, state.startWorld, shapeDragRect(state.startWorld, end))
+      else host.emitCreate(state.tool, state.startWorld)
+    }
+    if (state.kind === 'draw-brush') {
+      const end = movedTo ?? release ?? state.pointer
+      if (state.mode === 'eraser') {
+        if (end && state.eraserPath.length) {
+          const last = state.eraserPath[state.eraserPath.length - 1]
+          if (Math.hypot(end.x - last.x, end.y - last.y) > 0.001) {
+            state.eraserPath.push({ x: end.x, y: end.y })
+            eraseWithPath(state.eraserPath)
+          }
+        }
+        const ids = [...erasedIds.value]
+        // One eraser action removes all crossed strokes as one step (F-60).
+        if (ids.length) host.emitEraseFreehand?.(ids)
+        erasedIds.value = new Set()
+      } else {
+        if (end && state.points.length) {
+          const last = state.points[state.points.length - 1]
+          if (Math.hypot(end.x - last.x, end.y - last.y) > 0.01) state.points.push({ x: end.x, y: end.y })
+        }
+        const simplified = limitStrokePoints(simplifyStroke(state.points))
+        if (simplified.length) {
+          host.emitCreateFreehand?.({
+            points: simplified,
+            mode: state.mode,
+            color: state.color,
+            width: state.width,
+          })
+        }
+        pendingStroke.value = null
+      }
+    }
     if (state.kind === 'draw-connector') {
-      const target = state.moved ? attachTargetAt(state.to, state.fromLocalId) : null
+      const snap = state.moved
+        ? snapPortAt(host.nodes(), state.to, host.scale(), { excludeLocalId: state.fromLocalId })
+        : null
+      const target = snap?.target ?? null
       const fromTarget = state.fromLocalId ? findNode(state.fromLocalId) : null
-      const from = fromTarget ? nodeCenter(fromTarget) : state.from
-      const to = target ? nodeCenter(target) : state.to
+      const fromPort = fromTarget && state.fromPort && isConnectableTarget(fromTarget) ? state.fromPort : null
+      const from = fromTarget ? (fromPort ? portPointOn(fromTarget, fromPort) : nodeCenter(fromTarget)) : state.from
+      const to = snap ? snap.point : state.to
       if (state.moved) {
         host.emitCreateConnector({
           from,
           fromLocalId: state.fromLocalId,
+          fromPort,
           to,
           toLocalId: target?.localId ?? null,
+          toPort: snap?.port ?? null,
         })
       }
     }
@@ -1720,14 +2225,17 @@ export function createBoardInteraction(host: BoardInteractionHost) {
         const at = state.end === 'from' ? point.from : point.to
         // The link of this drop is written once, here, not while the end is dragged (a move
         // that passed an object must not re-attach the end, D1 / AC-17). Only a drop that
-        // lands on another object links the end: a drop on empty canvas frees it, and a drop
-        // back on the object it was attached to leaves it there (AC-17).
-        const target = attachTargetAt(at, connector.localId)
-        const targetId = target?.localId ?? null
-        // A free end keeps the point of the release: it is written in the same `updateData`
-        // as the link, so the stored end is the drop and the line does not stay on the object
-        // it left (AC-17).
-        host.emitAttachConnector({ connectorId: connector.localId, end: state.end, targetId, point: target ? null : at })
+        // lands on a connection point links the end: a drop on empty canvas frees it, and a
+        // drop back on the object it was attached to leaves it there (AC-17).
+        const target = state.targetId ? findNode(state.targetId) : null
+        if (target && state.targetPort) {
+          host.emitAttachConnector({ connectorId: connector.localId, end: state.end, targetId: target.localId, port: state.targetPort })
+        } else {
+          // A free end keeps the point of the release: it is written in the same `updateData`
+          // as the link, so the stored end is the drop and the line does not stay on the object
+          // it left (AC-17).
+          host.emitAttachConnector({ connectorId: connector.localId, end: state.end, targetId: null, point: at })
+        }
       }
     }
     pendingConnector.value = null
@@ -1814,7 +2322,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
 
   function onHandleMouseDown(handle: ResizeHandle, localId: string, event: any) {
     if (event) event.cancelBubble = true
-    if (!host.editable()) return
+    if (!host.editable() || host.readOnly?.()) return
     // The press's repeat begins the resize: a move the object's handler started for the same
     // press is dropped, or the rest of the drag would move the object instead (D1 repeat).
     // Its step is ended here, not carried into the resize, and the objects' original
@@ -1840,6 +2348,8 @@ export function createBoardInteraction(host: BoardInteractionHost) {
           fromLocalId: connectorEndNodeId(line, 'from') != null ? String(connectorEndNodeId(line, 'from')) : null,
           toLocalId: connectorEndNodeId(line, 'to') != null ? String(connectorEndNodeId(line, 'to')) : null,
           otherEnd: null,
+          targetId: null,
+          targetPort: null,
           moved: false,
         }
         return
@@ -1874,6 +2384,8 @@ export function createBoardInteraction(host: BoardInteractionHost) {
             fromLocalId: connectorEndNodeId(connector, 'from') != null ? String(connectorEndNodeId(connector, 'from')) : null,
             toLocalId: connectorEndNodeId(connector, 'to') != null ? String(connectorEndNodeId(connector, 'to')) : null,
             otherEnd: null,
+            targetId: null,
+            targetPort: null,
             moved: false,
           }
           return
@@ -1904,6 +2416,15 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     interaction.value = {
       kind: 'resize', localId, handle, origin, rotation, startSize: { ...origin },
       line,
+      freehandPoints: node && isFreehandShape(node) ? freehandLocalPoints(node) : undefined,
+      freehandStarts: localId ? undefined : Object.fromEntries(
+        resizeObjects().flatMap((object) => {
+          const item = findNode(object.localId)
+          return item && isFreehandShape(item)
+            ? [[object.localId, { points: freehandLocalPoints(item), box: { ...object.box } }]]
+            : []
+        }),
+      ),
       handleObjects: localId ? undefined : resizeObjects(),
       handleLocalIds: localId ? [localId] : resizeObjects().map((object) => object.localId),
     }
@@ -1911,7 +2432,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
 
   function onRotateMouseDown(localId: string, event: any) {
     if (event) event.cancelBubble = true
-    if (!host.editable()) return
+    if (!host.editable() || host.readOnly?.()) return
     if (interaction.value.kind === 'rotate') return
     convertMoveToResize()
     const nodes = selectedNodes.value
@@ -1967,6 +2488,11 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     shiftDown.value = value
   }
 
+  /** The hovered point while the eraser sub-tool is armed (shows the eraser ring). */
+  function setBrushHover(point: Point | null): void {
+    brushHover.value = point ? { x: point.x, y: point.y } : null
+  }
+
   function resetKeys(): void {
     spaceDown.value = false
     shiftDown.value = false
@@ -1980,7 +2506,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
      */
   function onUnselectedHandle(localId: string, handle: ResizeHandle, _event?: any): void {
     const node = findNode(localId)
-    if (!node || !host.editable()) return
+    if (!node || !host.editable() || host.readOnly?.()) return
     const shown = interaction.value
     if (shown.kind === 'resize' || shown.kind === 'rotate' || shown.kind === 'connect') return
     if (interaction.value.kind === 'move' && !interaction.value.changed) host.emitGestureEnd()
@@ -2055,6 +2581,19 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     multipleSelection,
     marquee,
     pendingLine,
+    pendingSnap,
+    pendingShape,
+    pendingTable,
+    pendingStroke,
+    erasedIds,
+    eraserPointer: computed<Point | null>(() => {
+      const state = interaction.value
+      if (state.kind === 'draw-brush' && state.mode === 'eraser') return state.pointer
+      if (host.tool() === 'brush' && (host.brush?.() ?? defaultBrushSettings()).mode === 'eraser') return brushHover.value
+      return null
+    }),
+    onBrushMouseDown,
+    setBrushHover,
     selectableNode,
     lockedHandleSpots,
     pickBox,
@@ -2071,7 +2610,11 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     onNodeMouseDown,
     onStageMouseDown,
     onEmptyMouseDown,
+    onShapeMouseDown,
+    onTableMouseDown,
+    onConnectorToolMouseDown,
     onStageMouseMove,
+    beginRightPan,
     /** A press starts a new gesture: the next move names the canvas it belongs to. */
     connectorEndAt: (point: Point) => connectorEndAt(point),
     endInteraction,

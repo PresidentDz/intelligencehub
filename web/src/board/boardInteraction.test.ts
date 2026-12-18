@@ -7,8 +7,9 @@
  * to select the object again.
  */
 import assert from 'node:assert/strict'
-import { createBoardInteraction, handleRectAt, lineEndPick, nearestHandleAt, pressHitsNode, pressTargetAt, resizeHandlePoints, selectionAfterStep } from './boardInteraction'
-import { createShapeNode, newLocalId, type BoardNode } from './boardModel'
+import { createBoardInteraction, handleRectAt, lineEndPick, nearestHandleAt, pressHitsNode, pressTargetAt, rectsOverlap, resizeHandlePoints, selectionAfterStep } from './boardInteraction'
+import { createShapeNode, newLocalId, type BoardNode, type BoardTool } from './boardModel'
+import { createFreehandNode, defaultBrushSettings, type BrushSettings } from './boardBrush'
 import { setPointerScreen } from './boardViewport'
 
 function node(partial: Partial<BoardNode>): BoardNode {
@@ -46,21 +47,35 @@ function node(partial: Partial<BoardNode>): BoardNode {
   assert.equal(nearestHandleAt(spots, centre, 4.5, inBody), null, 'a corner spot inside the object body is not the handle')
 }
 
-function harness(nodes: BoardNode[]) {
+function harness(nodes: BoardNode[], options: { stage?: boolean; tool?: BoardTool; readOnly?: boolean; precise?: boolean; brush?: BrushSettings } = {}) {
   let pointer = { x: 0, y: 0 }
   let scale = 1
+  let pan = { x: 0, y: 0 }
+  let screen: { x: number; y: number } | null = null
   let selected: string[] = []
+  let tool: BoardTool = options.tool ?? 'select'
   const transforms: any[] = []
+  const creates: any[] = []
   const steps: string[] = []
   const starts: any[] = []
   const views: any[] = []
+  const strokes: any[] = []
+  const erases: string[][] = []
+  let brush: BrushSettings = options.brush ?? defaultBrushSettings()
   const interaction = createBoardInteraction({
     canvas: `test-${Math.random()}`,
     nodes: () => nodes,
     editable: () => true,
-    tool: () => 'select',
+    readOnly: () => !!options.readOnly,
+    preciseSelection: () => !!options.precise,
+    tool: () => tool,
     scale: () => scale,
-    pan: () => ({ x: 0, y: 0 }),
+    pan: () => ({ ...pan }),
+    // The browser's stage frame: the world point under the screen point follows the pan
+    // applied by the previous move (the feedback that halved a multi-step pan, F-02).
+    ...(options.stage
+      ? { screenPoint: () => (screen ? { ...screen } : null) }
+      : {}),
     selected: () => selected,
     setSelection: (next) => { selected = [...next] },
     pointer: () => pointer,
@@ -68,11 +83,17 @@ function harness(nodes: BoardNode[]) {
     emitGestureStart: () => { steps.push('start') },
     emitGestureEnd: () => { steps.push('end') },
     startDrag: (payload) => { starts.push(payload) },
-    emitCreate: () => {},
+    emitCreate: (kind, at, box) => { creates.push({ kind, at: { ...at }, box: box ? { ...box } : null }) },
     emitCreateConnector: () => {},
     emitAttachConnector: () => {},
-    emitViewChange: (payload) => { views.push(payload) },
+    emitViewChange: (payload) => {
+      views.push(payload)
+      if (options.stage) pan = { ...payload.pan }
+    },
     emitMoveStart: () => {},
+    brush: () => brush,
+    emitCreateFreehand: (payload) => { strokes.push(payload) },
+    emitEraseFreehand: (localIds) => { erases.push(localIds) },
   })
   const press = (node: BoardNode, at: { x: number; y: number }) => {
     const recorded = interaction.beginPress(at)
@@ -110,19 +131,41 @@ function harness(nodes: BoardNode[]) {
     setPointerScreen(at)
     return interaction.endInteraction(false, at, at)
   }
+  /** A stage move: the screen point is expressed in stage pixels and the world follows pan. */
+  const screenMove = (at: { x: number; y: number }, shift = false) => {
+    screen = { ...at }
+    const world = { x: (at.x - pan.x) / scale, y: (at.y - pan.y) / scale }
+    pointer = { ...world }
+    setPointerScreen(world)
+    interaction.onStageMouseMove(shift, world, { ...at })
+    return world
+  }
   return {
     interaction,
     press,
     click,
     move,
+    screenMove,
     release,
     views,
     transforms,
+    creates,
+    strokes,
+    erases,
+    setBrush: (next: BrushSettings) => { brush = next },
     steps,
     starts,
     selection: () => [...selected],
     setPointer: (at: { x: number; y: number }) => { pointer = at },
+    setTool: (next: BoardTool) => { tool = next },
     setScale: (next: number) => { scale = next },
+    setPan: (next: { x: number; y: number }) => { pan = { ...next } },
+    setScreen: (at: { x: number; y: number }) => {
+      screen = { ...at }
+      pointer = { x: (at.x - pan.x) / scale, y: (at.y - pan.y) / scale }
+      setPointerScreen(pointer)
+    },
+    pan: () => ({ ...pan }),
   }
 }
 
@@ -829,3 +872,546 @@ assert.deepEqual(lineEndPick(null, 'a', 0), { next: { localId: 'a', index: 0 }, 
 assert.deepEqual(lineEndPick({ localId: 'a', index: 0 }, 'a', 0), { next: null, toggleOff: true })
 assert.deepEqual(lineEndPick({ localId: 'a', index: 0 }, 'a', 1), { next: { localId: 'a', index: 1 }, toggleOff: false })
 assert.deepEqual(lineEndPick({ localId: 'a', index: 0 }, 'b', 0), { next: { localId: 'b', index: 0 }, toggleOff: false })
+
+// F-01 (AC-01): a gesture starts clean. A marquee that selected everything, a click on the
+// empty canvas and a second marquee over A must select A; the stale `gestureRef` of the
+// first marquee used to drop every move of the second one.
+{
+  const a = node({ localId: 'a', x: 100, y: 200, width: 100, height: 60 })
+  const b = node({ localId: 'b', x: 300, y: 200, width: 100, height: 60 })
+  const h = harness([a, b])
+  const marquee = (from: { x: number; y: number }, to: { x: number; y: number }) => {
+    assert.equal(h.interaction.beginPress(from), true, `marquee press ${from.x},${from.y} starts a gesture`)
+    h.setPointer(from)
+    h.interaction.onEmptyMouseDown(false, from)
+    assert.equal(h.interaction.interaction.value.kind, 'marquee')
+    h.move({ x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 })
+    h.move(to)
+    h.release(to)
+  }
+  marquee({ x: 50, y: 150 }, { x: 450, y: 300 })
+  assert.deepEqual([...h.selection()].sort(), [a.localId, b.localId].sort(), 'the first marquee selects both shapes')
+  const blank = { x: 800, y: 700 }
+  assert.equal(h.interaction.beginPress(blank), true)
+  h.setPointer(blank)
+  h.interaction.onEmptyMouseDown(false, blank)
+  h.interaction.endInteraction()
+  assert.deepEqual(h.selection(), [], 'a click on the empty canvas clears the selection')
+  marquee({ x: 80, y: 180 }, { x: 250, y: 290 })
+  assert.deepEqual(h.selection(), [a.localId], 'the second marquee selects only A')
+
+  // AC-01 ②: a Space pan after a marquee pans the view and clears the selection.
+  h.interaction.setSpace(true)
+  const start = { x: 400, y: 300 }
+  assert.equal(h.interaction.beginPress(start), true)
+  h.setPointer(start)
+  h.interaction.onEmptyMouseDown(false, start)
+  assert.equal(h.interaction.interaction.value.kind, 'pan', 'Space on the empty canvas starts a pan')
+  assert.deepEqual(h.selection(), [], 'starting the pan clears the selection')
+  h.move({ x: 472, y: 348 })
+  assert.deepEqual(h.views.at(-1)?.pan, { x: 72, y: 48 }, 'the pan after a marquee moves by the pointer delta: ' + JSON.stringify(h.views.at(-1)))
+  assert.equal(h.transforms.length, 0, 'a pan moves no object')
+  h.interaction.endInteraction()
+  h.interaction.setSpace(false)
+}
+
+// F-02 (AC-02): a Space pan is read in the stage's fixed screen frame; eight moves of
+// +9/+6 give a pan of +72/+48 even though the world point under the pointer changes as the
+// pan is applied (the old world-delta feedback gave half the drag). A second pan continues
+// from the pan the first one left.
+{
+  const h = harness([node({ localId: 'shape', x: 100, y: 100 })], { stage: true })
+  h.interaction.setSpace(true)
+  const start = { x: 400, y: 300 }
+  h.setScreen(start)
+  assert.equal(h.interaction.beginPress(start), true)
+  h.interaction.onEmptyMouseDown(false, start)
+  for (let step = 1; step <= 8; step += 1) {
+    h.screenMove({ x: start.x + 9 * step, y: start.y + 6 * step })
+  }
+  assert.deepEqual(h.pan(), { x: 72, y: 48 }, '8 steps of +72/+48 pan by exactly +72/+48: ' + JSON.stringify(h.pan()))
+  assert.deepEqual(h.views.at(-1)?.pan, { x: 72, y: 48 }, 'the last view change is the full pointer delta')
+  assert.equal(h.transforms.length, 0, 'the objects did not move during the pan')
+  h.interaction.endInteraction()
+  // A second pan in the same canvas is a new gesture and starts from the current pan.
+  const start2 = { x: 300, y: 300 }
+  h.setScreen(start2)
+  const world2 = { x: start2.x - h.pan().x, y: start2.y - h.pan().y }
+  assert.equal(h.interaction.beginPress(world2), true)
+  h.interaction.onEmptyMouseDown(false, world2)
+  h.screenMove({ x: start2.x + 20, y: start2.y + 10 })
+  assert.deepEqual(h.pan(), { x: 92, y: 58 }, 'the second pan adds its own screen delta to the existing pan')
+  h.interaction.endInteraction()
+  // A zoomed stage: the pan still follows the screen delta, not world pixels.
+  h.setScale(1.5)
+  const start3 = { x: 200, y: 200 }
+  h.setScreen(start3)
+  const world3 = { x: (start3.x - h.pan().x) / 1.5, y: (start3.y - h.pan().y) / 1.5 }
+  assert.equal(h.interaction.beginPress(world3), true)
+  h.interaction.onEmptyMouseDown(false, world3)
+  h.screenMove({ x: start3.x + 30, y: start3.y + 20 })
+  assert.deepEqual(h.pan(), { x: 122, y: 78 }, 'a pan at 150% moves by the pointer screen delta')
+  h.interaction.endInteraction()
+  h.interaction.setSpace(false)
+}
+
+
+// F-32 (AC-32): a shape tool drags a box out from the press; the preview follows the pointer
+// and the release reports the dragged box. A movement of ≤3 screen pixels is a click and
+// reports no box (the editor uses the default 120×80 size centred on the click point).
+{
+  const h = harness([], { tool: 'ellipse' })
+  h.interaction.onShapeMouseDown({ x: 100, y: 100 })
+  assert.equal(h.interaction.interaction.value.kind, 'draw-shape', 'a shape tool press starts a shape draw')
+  assert.equal(h.interaction.pendingShape.value, null, 'no preview before the pointer leaves the click threshold')
+  h.move({ x: 180, y: 150 })
+  assert.deepEqual(h.interaction.pendingShape.value, { kind: 'ellipse', box: { x: 100, y: 100, width: 80, height: 50 } },
+    'the preview shows the dragged box')
+  h.move({ x: 250, y: 200 })
+  assert.deepEqual(h.interaction.pendingShape.value, { kind: 'ellipse', box: { x: 100, y: 100, width: 150, height: 100 } },
+    'the preview grows to 150×100')
+  h.release({ x: 250, y: 200 })
+  assert.equal(h.creates.length, 1, 'the release creates one shape')
+  assert.equal(h.creates[0].kind, 'ellipse')
+  assert.deepEqual(h.creates[0].box, { x: 100, y: 100, width: 150, height: 100 },
+    'the create carries the dragged box (position and 150×100 size)')
+  assert.deepEqual(h.interaction.interaction.value, { kind: 'none' }, 'the gesture ends')
+
+  // A click (no movement) creates at the press point with no box.
+  h.interaction.onShapeMouseDown({ x: 300, y: 320 })
+  h.release({ x: 300, y: 320 })
+  assert.equal(h.creates.length, 2)
+  assert.equal(h.creates[1].box, null, 'a click carries no dragged box')
+  assert.deepEqual(h.creates[1].at, { x: 300, y: 320 }, 'the click point is the press point')
+
+  // A 2px movement is still a click; a drag at 2x zoom uses screen pixels (1.6 world px).
+  h.interaction.onShapeMouseDown({ x: 400, y: 400 })
+  h.move({ x: 402, y: 400 })
+  assert.equal(h.interaction.pendingShape.value, null, '2px movement is not a drag')
+  h.release({ x: 402, y: 400 })
+  assert.equal(h.creates[2].box, null, '≤3px movement creates the default shape')
+  h.setScale(2)
+  h.interaction.onShapeMouseDown({ x: 500, y: 500 })
+  h.move({ x: 502, y: 500 })
+  assert.ok(h.interaction.pendingShape.value, '4 screen pixels at 2x zoom is a drag')
+  h.release({ x: 502, y: 500 })
+  assert.deepEqual(h.creates[3].box, { x: 500, y: 500, width: 2, height: 0 }, 'the box is in world units')
+  h.setScale(1)
+}
+
+// E3b (F-38/AC-38): dragging a connector endpoint near a connection point shows the blue
+// snap ring, and the release links the end to that explicit port; dragging it onto another
+// object re-attaches it there.
+{
+  const a = node({ type: 'shape', subtype: 'roundRect', localId: 'a', x: 100, y: 100, width: 120, height: 80, serverId: 1, zIndex: 1 })
+  const b = node({ type: 'shape', subtype: 'rect', localId: 'b', x: 500, y: 100, width: 120, height: 80, serverId: 2, zIndex: 2 })
+  const c = node({ type: 'shape', subtype: 'rect', localId: 'c', x: 500, y: 400, width: 120, height: 80, serverId: 4, zIndex: 3 })
+  const line = node({
+    type: 'connector', localId: 'line', serverId: 3, zIndex: 4, x: 220, y: 140, width: 400, height: 0,
+    data: {
+      from: { x: 220, y: 140 }, to: { x: 620, y: 140 }, fromNodeId: 1, toNodeId: 2,
+      fromPort: 'right', toPort: 'right', fromPortDir: { x: 1, y: 0 }, toPortDir: { x: 1, y: 0 },
+      fromAnchor: { u: 1, v: 0.5 }, toAnchor: { u: 1, v: 0.5 },
+    },
+  })
+  const nodes = [a, b, c, line]
+  let pointer = { x: 0, y: 0 }
+  let selected: string[] = [line.localId]
+  const attached: any[] = []
+  const interaction = createBoardInteraction({
+    canvas: `e3b-${Math.random()}`,
+    nodes: () => nodes,
+    editable: () => true,
+    tool: () => 'select',
+    scale: () => 1,
+    pan: () => ({ x: 0, y: 0 }),
+    selected: () => selected,
+    setSelection: (next) => { selected = [...next] },
+    pointer: () => pointer,
+    emitTransform: () => {},
+    emitGestureStart: () => {},
+    emitGestureEnd: () => {},
+    emitCreate: () => {},
+    emitCreateConnector: () => {},
+    emitAttachConnector: (payload) => { attached.push(payload) },
+    emitViewChange: () => {},
+    emitMoveStart: () => {},
+  })
+  const press = (at: { x: number; y: number }) => {
+    interaction.beginPress(at)
+    pointer = { ...at }
+    setPointerScreen(at)
+  }
+  // Grab the end on B's right port and drag it to the bottom port of B.
+  press({ x: 620, y: 140 })
+  interaction.onConnectorEndMouseDown({ x: 620, y: 140 })
+  pointer = { x: 562, y: 182 }
+  setPointerScreen(pointer)
+  interaction.onStageMouseMove(false, pointer)
+  const snapBottom = interaction.pendingSnap.value
+  assert.ok(snapBottom, 'a blue snap ring is shown near the bottom connection point')
+  assert.deepEqual({ x: snapBottom!.x, y: snapBottom!.y, port: snapBottom!.port, targetId: snapBottom!.targetId },
+    { x: 560, y: 180, port: 'bottom', targetId: 'b' }, 'the snap ring sits on the nearest connection point')
+  assert.deepEqual(interaction.pendingLine.value, { from: { x: 220, y: 140 }, to: { x: 560, y: 180 } },
+    'the preview line ends at the snapped connection point')
+  interaction.endInteraction()
+  assert.equal(attached.length, 1, 'one link is written for the drop')
+  assert.deepEqual(attached[0], { connectorId: 'line', end: 'to', targetId: 'b', port: 'bottom' },
+    'the drop snaps the end to B bottom port')
+  // The end is now on B's bottom port; drag it onto C's top port instead.
+  line.data = {
+    ...line.data, to: { x: 560, y: 180 }, toPort: 'bottom', toPortDir: { x: 0, y: 1 }, toAnchor: { u: 0.5, v: 1 },
+  }
+  press({ x: 560, y: 180 })
+  interaction.onConnectorEndMouseDown({ x: 560, y: 180 })
+  pointer = { x: 562, y: 398 }
+  setPointerScreen(pointer)
+  interaction.onStageMouseMove(false, pointer)
+  assert.equal(interaction.pendingSnap.value?.targetId, 'c', 'the snap ring follows an object C')
+  assert.equal(interaction.pendingSnap.value?.port, 'top', 'the ring marks C top port')
+  interaction.endInteraction()
+  assert.equal(attached.length, 2)
+  assert.deepEqual(attached[1], { connectorId: 'line', end: 'to', targetId: 'c', port: 'top' },
+    'the end re-attaches to another object connection point')
+}
+
+// E3b (F-33/F-38): drawing with the connector tool from a port to a port attaches both ends
+// to those ports; releasing on empty canvas leaves the end free.
+{
+  const a = node({ type: 'shape', subtype: 'roundRect', localId: 'a', x: 100, y: 100, width: 120, height: 80, serverId: 1, zIndex: 1 })
+  const b = node({ type: 'shape', subtype: 'rect', localId: 'b', x: 500, y: 100, width: 120, height: 80, serverId: 2, zIndex: 2 })
+  const nodes = [a, b]
+  let pointer = { x: 0, y: 0 }
+  let selected: string[] = []
+  const created: any[] = []
+  const interaction = createBoardInteraction({
+    canvas: `e3b-draw-${Math.random()}`,
+    nodes: () => nodes,
+    editable: () => true,
+    tool: () => 'connectorPolyline',
+    scale: () => 1,
+    pan: () => ({ x: 0, y: 0 }),
+    selected: () => selected,
+    setSelection: (next) => { selected = [...next] },
+    pointer: () => pointer,
+    emitTransform: () => {},
+    emitGestureStart: () => {},
+    emitGestureEnd: () => {},
+    emitCreate: () => {},
+    emitCreateConnector: (payload) => { created.push(payload) },
+    emitAttachConnector: () => {},
+    emitViewChange: () => {},
+    emitMoveStart: () => {},
+  })
+  const press = (at: { x: number; y: number }) => {
+    interaction.beginPress(at)
+    pointer = { ...at }
+    setPointerScreen(at)
+  }
+  // Press on A's right edge: the draw starts at the nearest connection point (right).
+  press({ x: 218, y: 141 })
+  interaction.onNodeMouseDown(a, { evt: { preventDefault() {} }, cancelBubble: false })
+  assert.equal(interaction.interaction.value.kind, 'draw-connector')
+  assert.equal((interaction.interaction.value as any).fromPort, 'right', 'the draw starts from the nearest port of A')
+  assert.deepEqual((interaction.interaction.value as any).from, { x: 220, y: 140 })
+  pointer = { x: 498, y: 142 }
+  setPointerScreen(pointer)
+  interaction.onStageMouseMove(false, pointer)
+  const snap = interaction.pendingSnap.value
+  assert.ok(snap, 'the snap ring shows near B left port')
+  assert.deepEqual({ x: snap!.x, y: snap!.y, port: snap!.port, targetId: snap!.targetId },
+    { x: 500, y: 140, port: 'left', targetId: 'b' })
+  interaction.endInteraction(false, pointer, pointer)
+  assert.equal(created.length, 1)
+  assert.deepEqual(created[0], {
+    from: { x: 220, y: 140 }, fromLocalId: 'a', fromPort: 'right',
+    to: { x: 500, y: 140 }, toLocalId: 'b', toPort: 'left',
+  }, 'both ends store the explicit ports they snapped to')
+  // Drawing from A to empty canvas keeps the end free at the release point.
+  press({ x: 218, y: 141 })
+  interaction.onNodeMouseDown(a, { evt: { preventDefault() {} }, cancelBubble: false })
+  pointer = { x: 320, y: 420 }
+  setPointerScreen(pointer)
+  interaction.onStageMouseMove(false, pointer)
+  assert.equal(interaction.pendingSnap.value, null, 'no snap ring on empty canvas')
+  interaction.endInteraction(false, pointer, pointer)
+  assert.equal(created.length, 2)
+  assert.deepEqual(created[1], {
+    from: { x: 220, y: 140 }, fromLocalId: 'a', fromPort: 'right',
+    to: { x: 320, y: 420 }, toLocalId: null, toPort: null,
+  }, 'a drop on empty canvas frees the end at the release point')
+}
+
+
+// E4a (F-19): marquee selection rules — intersect by default, full containment with the
+// precise pref or Cmd, Shift appends; Cmd+click penetrates a group; read-only selects only.
+{
+  const a = node({ localId: 'a', x: 100, y: 100, width: 100, height: 60 })
+  const b = node({ localId: 'b', x: 300, y: 100, width: 100, height: 60 })
+  checkRectsOverlap(a, b)
+  const h = harness([a, b])
+  // A marquee overlapping only part of A selects A by default.
+  const part = { x: 50, y: 80, width: 80, height: 40 }
+  assert.deepEqual(h.interaction.nodesInRect(part, false), ['a'], 'default marquee takes a partly covered object')
+  assert.deepEqual(h.interaction.nodesInRect(part, true), [], 'precise marquee needs the object fully inside')
+  const full = { x: 50, y: 80, width: 200, height: 100 }
+  assert.deepEqual(h.interaction.nodesInRect(full, true), ['a'], 'precise marquee takes a fully contained object')
+  assert.deepEqual(h.interaction.nodesInRect(full, false), ['a'], 'intersect marquee takes the fully contained object too')
+  const locked = node({ localId: 'locked', x: 500, y: 100, width: 100, height: 60, data: { locked: true } })
+  const hl = harness([locked])
+  assert.deepEqual(hl.interaction.nodesInRect({ x: 400, y: 0, width: 400, height: 400 }, false), [], 'locked objects are never marquee-selected')
+  // Marquee drag with Cmd pressed selects only fully contained objects.
+  const marquee = (from: { x: number; y: number }, to: { x: number; y: number }, opts: { shift?: boolean; contain?: boolean } = {}) => {
+    assert.equal(h.interaction.beginPress(from), true)
+    h.setPointer(from)
+    h.interaction.onEmptyMouseDown(!!opts.shift, from, { contain: !!opts.contain })
+    h.move({ x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 })
+    h.move(to)
+    h.release(to)
+  }
+  marquee({ x: 50, y: 80 }, { x: 130, y: 120 })
+  assert.deepEqual(h.selection(), ['a'], 'marquee intersecting partly A selects it')
+  marquee({ x: 50, y: 80 }, { x: 130, y: 120 }, { contain: true })
+  assert.deepEqual(h.selection(), [], 'Cmd (precise) marquee does not select a partly covered object')
+  // Shift+drag appends to the existing selection.
+  marquee({ x: 50, y: 80 }, { x: 360, y: 180 })
+  assert.deepEqual([...h.selection()].sort(), ['a', 'b'].sort(), 'a wide marquee without Shift replaces the selection with both')
+  marquee({ x: 80, y: 80 }, { x: 160, y: 150 })
+  assert.deepEqual(h.selection(), ['a'], 'select A first')
+  marquee({ x: 280, y: 80 }, { x: 420, y: 180 }, { shift: true })
+  assert.deepEqual([...h.selection()].sort(), ['a', 'b'].sort(), 'Shift+drag appends the marquee pick to the selection')
+
+  // Precise preference host: always full containment.
+  const hp = harness([a, b], { precise: true })
+  assert.equal(hp.interaction.beginPress({ x: 50, y: 80 }), true)
+  hp.setPointer({ x: 50, y: 80 })
+  hp.interaction.onEmptyMouseDown(false, { x: 50, y: 80 })
+  hp.move({ x: 90, y: 100 })
+  hp.move({ x: 130, y: 120 })
+  hp.release({ x: 130, y: 120 })
+  assert.deepEqual(hp.selection(), [], 'the precise selection pref keeps partial objects out')
+
+  // Cmd/Ctrl+click toggles a top-level object like Shift+click.
+  const hc = harness([a, b])
+  hc.click(a, { x: 150, y: 130 })
+  assert.deepEqual(hc.selection(), ['a'])
+  const cmdClick = (target: BoardNode, at: { x: number; y: number }) => {
+    assert.equal(hc.interaction.beginPress(at), true)
+    hc.setPointer(at)
+    hc.interaction.onNodeMouseDown(target, { evt: { preventDefault() {}, metaKey: true }, cancelBubble: false })
+  }
+  cmdClick(b, { x: 350, y: 130 })
+  hc.release({ x: 350, y: 130 })
+  assert.deepEqual([...hc.selection()].sort(), ['a', 'b'].sort(), 'Cmd+click on a plain object adds it')
+  cmdClick(a, { x: 150, y: 130 })
+  hc.release({ x: 150, y: 130 })
+  assert.deepEqual(hc.selection(), ['b'], 'Cmd+click on a selected plain object removes it')
+}
+
+// E4a (F-19): Cmd+click on a member inside a group penetrates and selects the member.
+{
+  const group = node({ localId: 'g', type: 'group', subtype: 'group', x: 0, y: 0, width: 300, height: 200, serverId: 10, zIndex: 1 })
+  const member = node({ localId: 'm', x: 30, y: 30, width: 100, height: 60, parentId: 10, serverId: 11, zIndex: 2 })
+  const other = node({ localId: 'o', x: 400, y: 30, width: 100, height: 60, zIndex: 3 })
+  const h = harness([group, member, other])
+  h.click(member, { x: 60, y: 50 })
+  assert.deepEqual(h.selection(), ['g'], 'a plain click on a member picks its group')
+  const cmdClick = (target: BoardNode, at: { x: number; y: number }) => {
+    assert.equal(h.interaction.beginPress(at), true)
+    h.setPointer(at)
+    h.interaction.onNodeMouseDown(target, { evt: { preventDefault() {}, metaKey: true }, cancelBubble: false })
+    h.release(at)
+  }
+  cmdClick(member, { x: 70, y: 55 })
+  assert.deepEqual(h.selection(), ['m'], 'Cmd+click penetrates the group and selects the member')
+  cmdClick(other, { x: 450, y: 55 })
+  assert.deepEqual([...h.selection()].sort(), ['m', 'o'].sort(), 'Cmd+click on something outside toggles it as usual')
+  cmdClick(member, { x: 70, y: 55 })
+  assert.deepEqual(h.selection(), ['o'], 'Cmd+click on the selected member removes it')
+}
+
+// E4a (F-10/F-15): read-only canvas still selects, but never moves or resizes; the hand tool
+// pans on a drag over an object.
+{
+  const a = node({ localId: 'a', x: 100, y: 100, width: 100, height: 60 })
+  const h = harness([a], { readOnly: true })
+  h.press(a, { x: 150, y: 130 })
+  assert.deepEqual(h.selection(), ['a'], 'read-only still selects on a click')
+  h.move({ x: 190, y: 150 })
+  h.release({ x: 190, y: 150 })
+  assert.equal(h.transforms.length, 0, 'read-only never moves an object')
+  assert.equal(h.interaction.interaction.value.kind, 'none', 'read-only starts no move gesture')
+  // A handle press in read-only does nothing.
+  h.interaction.beginPress({ x: 200, y: 160 })
+  h.interaction.onHandleMouseDown('se', a.localId, null)
+  assert.equal(h.interaction.interaction.value.kind, 'none', 'read-only ignores resize handles')
+
+  const hand = harness([a], { tool: 'hand', stage: true })
+  hand.interaction.beginPress({ x: 150, y: 130 })
+  hand.setPointer({ x: 150, y: 130 })
+  hand.setScreen({ x: 150, y: 130 })
+  hand.interaction.onNodeMouseDown(a, { evt: { preventDefault() {} }, cancelBubble: false })
+  assert.equal(hand.interaction.interaction.value.kind, 'pan', 'hand tool starts a pan even over an object')
+  hand.interaction.onStageMouseMove(false, { x: 200, y: 160 }, { x: 200, y: 160 })
+  const pan = hand.views.at(-1)?.pan
+  assert.deepEqual(pan, { x: 50, y: 30 }, 'hand drag pans by the pointer delta: ' + JSON.stringify(hand.views))
+  hand.interaction.endInteraction()
+  assert.equal(hand.transforms.length, 0, 'hand tool moves no object')
+  assert.deepEqual(hand.selection(), [], 'hand pan clears selection like space pan')
+}
+
+function checkRectsOverlap(a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) {
+  assert.equal(rectsOverlap(a, { x: 0, y: 0, width: 10, height: 10 }), false, 'disjoint rects do not overlap')
+  assert.equal(rectsOverlap(a, { x: 150, y: 120, width: 200, height: 20 }), true, 'partly overlapping rects overlap')
+  assert.equal(rectsOverlap(a, b), false, 'separated boxes do not overlap')
+}
+
+
+// ---------------------------------------------------------------------------------------
+// E6: brush drawing and whole-stroke eraser gestures (PRD F-58..F-60).
+// ---------------------------------------------------------------------------------------
+{
+  const h = harness([], { tool: 'brush' })
+  h.interaction.beginPress({ x: 10, y: 10 })
+  h.interaction.onBrushMouseDown({ x: 10, y: 10 })
+  assert.equal(h.interaction.interaction.value.kind, 'draw-brush', 'a brush press starts a draw-brush gesture')
+  assert.equal(h.interaction.pendingStroke.value?.mode, 'pen')
+  assert.equal(h.interaction.pendingStroke.value?.color, '#F54A45', 'pen default colour is red')
+  assert.equal(h.interaction.pendingStroke.value?.width, 2, 'pen default width is 2')
+  h.move({ x: 40, y: 10 })
+  h.move({ x: 90, y: 10 })
+  h.move({ x: 120, y: 10 })
+  assert.ok((h.interaction.pendingStroke.value?.points.length ?? 0) >= 2, 'the preview follows the pointer')
+  h.release({ x: 120, y: 10 })
+  assert.equal(h.strokes.length, 1, 'releasing the pen emits one stroke')
+  assert.equal(h.strokes[0].mode, 'pen')
+  assert.equal(h.strokes[0].color, '#F54A45')
+  assert.equal(h.strokes[0].width, 2)
+  assert.ok(h.strokes[0].points.length >= 2 && h.strokes[0].points[0].x === 10 && h.strokes[0].points.at(-1).x === 120,
+    'the stroke runs from press to release: ' + JSON.stringify(h.strokes[0].points))
+  assert.equal(h.interaction.pendingStroke.value, null, 'preview clears after the stroke')
+  assert.equal(h.transforms.length, 0, 'drawing never moves an object')
+  assert.equal(h.steps.length, 0, 'drawing opens no move step')
+
+  // Highlighter uses the highlighter settings and keeps a straight line to two points.
+  const hs = harness([], { tool: 'brush', brush: { ...defaultBrushSettings(), mode: 'highlighter' } })
+  hs.interaction.beginPress({ x: 0, y: 0 })
+  hs.interaction.onBrushMouseDown({ x: 0, y: 0 })
+  hs.move({ x: 50, y: 0 })
+  hs.move({ x: 100, y: 0 })
+  hs.release({ x: 100, y: 0 })
+  assert.equal(hs.strokes.length, 1)
+  assert.equal(hs.strokes[0].mode, 'highlighter')
+  assert.equal(hs.strokes[0].color, '#FFE928', 'highlighter default colour is yellow')
+  assert.equal(hs.strokes[0].width, 2)
+  assert.equal(hs.interaction.interaction.value.kind, 'none', 'release ends the brush gesture')
+
+  // A click without a drag draws a one-point dot.
+  const dot = harness([], { tool: 'brush' })
+  dot.interaction.beginPress({ x: 30, y: 40 })
+  dot.interaction.onBrushMouseDown({ x: 30, y: 40 })
+  dot.release({ x: 30, y: 40 })
+  assert.equal(dot.strokes.length, 1, 'a click creates a dot stroke')
+  assert.equal(dot.strokes[0].points.length, 1)
+  assert.deepEqual(dot.strokes[0].points[0], { x: 30, y: 40 })
+
+  // Read-only ignores the brush.
+  const ro = harness([], { tool: 'brush', readOnly: true })
+  ro.interaction.beginPress({ x: 0, y: 0 })
+  ro.interaction.onBrushMouseDown({ x: 0, y: 0 })
+  assert.equal(ro.interaction.interaction.value.kind, 'none', 'read-only starts no brush gesture')
+  ro.release()
+  assert.equal(ro.strokes.length, 0)
+}
+
+{
+  // Eraser: every whole freehand stroke crossed by one drag is deleted in a single batch;
+  // shapes, tables, text and connectors are never touched.
+  const strokeA = createFreehandNode([{ x: 0, y: 50 }, { x: 100, y: 50 }], 'pen', { color: '#F54A45', width: 2 }, 1)
+  const strokeB = createFreehandNode([{ x: 150, y: 0 }, { x: 150, y: 100 }], 'pen', { color: '#F54A45', width: 2 }, 2)
+  const strokeC = createFreehandNode([{ x: 300, y: 300 }, { x: 400, y: 300 }], 'pen', { color: '#F54A45', width: 2 }, 3)
+  const rect = { ...createShapeNode('rect', 0, 40, 4), localId: 'rect' } as BoardNode
+  const table = { ...createShapeNode('rect', 0, 40, 5), localId: 'table', type: 'table' as const } as unknown as BoardNode
+  const text = { ...createShapeNode('rect', 0, 40, 6), localId: 'text', type: 'text' as const } as unknown as BoardNode
+  const connector = { ...createShapeNode('rect', 0, 40, 7), localId: 'conn', type: 'connector' as const } as unknown as BoardNode
+  const eraser = { ...defaultBrushSettings(), mode: 'eraser' as const }
+  const h = harness([strokeA, strokeB, strokeC, rect, table, text, connector], { tool: 'brush', brush: eraser })
+  h.interaction.beginPress({ x: 10, y: 50 })
+  h.interaction.onBrushMouseDown({ x: 10, y: 50 })
+  assert.ok(h.interaction.erasedIds.value.has(strokeA.localId), 'a press on a stroke hides the whole stroke at once')
+  h.move({ x: 80, y: 50 })
+  h.move({ x: 160, y: 50 })
+  assert.ok(h.interaction.erasedIds.value.has(strokeB.localId), 'dragging across the second stroke hides it too')
+  assert.ok(!h.interaction.erasedIds.value.has(strokeC.localId), 'a stroke away from the drag stays')
+  assert.equal(h.erases.length, 0, 'the remove waits for the release')
+  h.release({ x: 160, y: 50 })
+  assert.equal(h.erases.length, 1, 'one eraser drag emits one remove batch')
+  assert.deepEqual([...h.erases[0]].sort(), [strokeA.localId, strokeB.localId].sort(),
+    'only the two crossed freehand strokes are in the one batch: ' + JSON.stringify(h.erases))
+  assert.equal(h.interaction.erasedIds.value.size, 0, 'the temporary hide list is cleared after the release')
+  assert.equal(h.transforms.length, 0)
+
+  // An eraser drag that crosses nothing emits no remove.
+  const h2 = harness([strokeC], { tool: 'brush', brush: eraser })
+  h2.interaction.beginPress({ x: 0, y: 0 })
+  h2.interaction.onBrushMouseDown({ x: 0, y: 0 })
+  h2.move({ x: 40, y: 40 })
+  h2.release({ x: 40, y: 40 })
+  assert.equal(h2.erases.length, 0, 'an empty eraser drag removes nothing')
+
+  // Hit test for selection: only the polyline area picks the stroke, not its bounding box.
+  const diagonal = createFreehandNode([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }], 'pen', { color: '#F54A45', width: 2 }, 1)
+  assert.equal(pressTargetAt([diagonal], { x: 100, y: 50 })?.localId, diagonal.localId, 'a press on the stroke picks it')
+  assert.equal(pressTargetAt([diagonal], { x: 10, y: 90 }), null, 'a press inside the bbox but off the stroke picks nothing')
+  assert.equal(pressTargetAt([diagonal], { x: 105, y: 50 })?.localId, diagonal.localId, 'hit tolerance is width + 4px (6 world units)')
+  assert.equal(pressTargetAt([diagonal], { x: 107, y: 50 }), null, 'beyond width + 4px misses')
+}
+
+{
+  // Freehand as a canvas object: drag, resize (points scale, width stays), rotate.
+  const stroke = createFreehandNode([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }], 'pen', { color: '#F54A45', width: 2 }, 1)
+  const h = harness([stroke])
+  h.click(stroke, { x: 100, y: 50 })
+  assert.deepEqual(h.selection(), [stroke.localId], 'clicking a stroke selects it')
+  // Drag it by +30/+20.
+  h.press(stroke, { x: 100, y: 50 })
+  h.move({ x: 130, y: 70 })
+  h.release({ x: 130, y: 70 })
+  const moved = h.transforms.at(-1)?.items?.[0]?.patch ?? h.transforms.at(-1)?.patch
+  assert.equal(moved.x, 30, 'the stroke moves with the drag (x)')
+  assert.equal(moved.y, 20, 'the stroke moves with the drag (y)')
+
+  // Resize with the se handle: local points double with the box; the stroke width stays 2.
+  const stroke2 = createFreehandNode([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }], 'pen', { color: '#F54A45', width: 2 }, 1)
+  const h2 = harness([stroke2])
+  h2.click(stroke2, { x: 100, y: 50 })
+  assert.deepEqual(h2.selection(), [stroke2.localId])
+  h2.interaction.beginPress({ x: 100, y: 100 })
+  h2.setPointer({ x: 100, y: 100 })
+  h2.interaction.onHandleMouseDown('se', stroke2.localId, null)
+  assert.equal(h2.interaction.interaction.value.kind, 'resize', 'the freehand se handle starts a resize')
+  h2.move({ x: 200, y: 200 })
+  const patch = h2.transforms.at(-1)?.patch
+  assert.equal(patch.width, 200, 'the freehand box doubles in width')
+  assert.equal(patch.height, 200, 'the freehand box doubles in height')
+  assert.deepEqual(patch.data?.points, [{ x: 0, y: 0 }, { x: 200, y: 0 }, { x: 200, y: 200 }],
+    'the freehand points scale with the box: ' + JSON.stringify(patch.data))
+  assert.equal(JSON.stringify(patch).includes('strokeWidth'), false, 'resizing never changes the stroke width')
+  h2.release({ x: 200, y: 200 })
+
+  // Rotate: only the rotation changes; the local points and style stay untouched.
+  const stroke3 = createFreehandNode([{ x: 0, y: 0 }, { x: 100, y: 0 }], 'pen', { color: '#F54A45', width: 2 }, 1)
+  const h3 = harness([stroke3])
+  h3.click(stroke3, { x: 50, y: 0.5 })
+  assert.deepEqual(h3.selection(), [stroke3.localId])
+  h3.interaction.beginPress({ x: 100, y: 0 })
+  h3.interaction.onRotateMouseDown(stroke3.localId, null)
+  assert.equal(h3.interaction.interaction.value.kind, 'rotate', 'the rotate handle starts a rotation')
+  h3.move({ x: 50, y: 100 })
+  const rotPatch = h3.transforms.at(-1)?.patch
+  assert.ok(Math.abs((rotPatch.rotation ?? 0) - 90) < 1e-6, 'the freehand stroke rotates 90 degrees: ' + JSON.stringify(rotPatch))
+  assert.equal(rotPatch.data, undefined, 'rotation does not rewrite the stored points')
+  assert.equal(rotPatch.width, undefined, 'rotation keeps the box size')
+  h3.release({ x: 50, y: 100 })
+  h3.interaction.setShift(false)
+}

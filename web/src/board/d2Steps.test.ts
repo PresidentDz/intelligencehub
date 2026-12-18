@@ -16,7 +16,7 @@ import assert from 'node:assert/strict'
 
 import { createPinia, setActivePinia } from 'pinia'
 import { useBoardStore } from '../stores/board'
-import { createConnectorNode, createShapeNode, createStickyNode, type BoardNode } from './boardModel'
+import { createConnectorNode, createShapeNode, createStickyNode, nodeBounds, selectionBoxOf, unionBox, type BoardNode } from './boardModel'
 import type { WireOp } from './boardOps'
 
 interface Row {
@@ -421,5 +421,162 @@ await withServer([row(1, 300), row(2, 620)], async (_server, store) => {
   // artifacts/c5-d2-ac29/README.md, not asserted here (the 5xx keeps the request in flight).
   assert.deepEqual(history(store).redo.length >= 0, true)
 })
+
+// F-04 / R0 (AC-04, product decision D-1): drag A, create B without dragging it, then
+// Ctrl+Z twice. Undo #1 takes B away and leaves A where it was dragged; undo #2 takes the
+// drag of A back; a redo restores the drag and the next redo brings B back.
+console.log('== R0 exact sequence: drag A, create B (no drag), undo x2, redo x2 ==')
+posted = []
+await withServer([row(1, 300)], async (server, store) => {
+  store.beginGesture(1)
+  store.patchNode(1, 'srv1', { x: 400, y: 340 }, true)
+  store.endGesture(1)
+  await store.flushNow(1, true)
+  assert.deepEqual([server.rows[0].x, server.rows[0].y], [400, 340], 'A was dragged to 400,340')
+  assert.deepEqual(kinds(store), [['transform']], 'the drag of A is one step')
+  // A click with a drawing tool: BoardEditor.onCreate ends any open gesture and adds the node.
+  store.endGesture(1)
+  const b = shape(615, 232)
+  store.addNode(1, b)
+  await store.flushNow(1, true)
+  const bRow = server.rows.find((item) => item.id !== 1)!
+  assert.ok(bRow, 'B was stored')
+  assert.deepEqual([bRow.x, bRow.y], [615, 232], 'B is at the place of the click')
+  assert.deepEqual(kinds(store), [['transform'], ['insert']], 'B is its own undo step after the drag of A')
+  const undo1 = await action(store, 'undo', 'R0 undo #1')
+  assert.deepEqual(undo1.map((op) => op.type), ['undoRemove'], 'undo #1 removes B')
+  assert.deepEqual(undo1.map((op) => (op.payload as { nodeIds?: unknown }).nodeIds), [[bRow.id]], 'undo #1 names the row of B')
+  assert.ok(server.rows.find((item) => item.id === bRow.id)!.recover_nonce != null, 'B is gone from the server view')
+  assert.ok(!liveNodes(store).some((node) => node.localId === b.localId), 'B is gone from the canvas')
+  assert.deepEqual([server.rows.find((item) => item.id === 1)!.x, server.rows.find((item) => item.id === 1)!.y], [400, 340], 'A stays where it was dragged')
+  const undo2 = await action(store, 'undo', 'R0 undo #2')
+  assert.deepEqual(undo2.map((op) => op.type), ['transform'], 'undo #2 takes the drag of A back')
+  assert.deepEqual([(undo2[0].payload as { x?: number }).x, (undo2[0].payload as { y?: number }).y], [300, 300], 'undo #2 restores A to its place before the drag')
+  assert.deepEqual([server.rows.find((item) => item.id === 1)!.x, server.rows.find((item) => item.id === 1)!.y], [300, 300], 'A is stored at its place before the drag')
+  const redo1 = await action(store, 'redo', 'R0 redo #1')
+  assert.deepEqual(redo1.map((op) => op.type), ['transform'], 'redo #1 replays the drag of A')
+  assert.deepEqual([server.rows.find((item) => item.id === 1)!.x, server.rows.find((item) => item.id === 1)!.y], [400, 340], 'A is stored at its dragged place again')
+  const redo2 = await action(store, 'redo', 'R0 redo #2')
+  assert.ok(redo2.some((op) => op.type === 'tryRestore'), 'redo #2 restores B')
+  assert.equal(server.rows.find((item) => item.id === bRow.id)!.recover_nonce, null, 'B is back on the server view')
+  const backB = liveNodes(store).find((node) => node.localId === b.localId)
+  assert.ok(backB, 'B is back on the canvas')
+  assert.deepEqual([backB.x, backB.y], [615, 232], 'B is back where it was created')
+})
+
+// F-06 / G-6 (AC-06): the group row's box follows the members on a group drag and on a
+// member resize, is stored on the server, and survives a reload.
+console.log('== G-6: group row box follows its members ==')
+{
+  const rows: Record<string, unknown>[] = [
+    { id: 1, type: 'shape', subtype: 'rect', x: 300, y: 300, width: 160, height: 100, rotation: 0, zIndex: 1, text: '', style: {}, data: {}, parentId: null, recover_nonce: null },
+    { id: 2, type: 'shape', subtype: 'rect', x: 620, y: 300, width: 160, height: 100, rotation: 0, zIndex: 2, text: '', style: {}, data: {}, parentId: null, recover_nonce: null },
+  ]
+  let seq = 5
+  let nextId = 10
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const target = String(url)
+    if (target.endsWith('/ops') && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { baseSeq: number; ops: any[] }
+      const created = new Map<number, number>()
+      for (const op of body.ops) {
+        if (op.type === 'insert') {
+          nextId += 1
+          created.set(Number(op.payload.clientNodeId), nextId)
+        }
+      }
+      const named = (value: unknown) => {
+        const id = Number(value)
+        return created.get(id) ?? id
+      }
+      const answers = body.ops.map((op: any) => {
+        const payload = op.payload ?? {}
+        if (op.type === 'insert') {
+          const node = structuredClone(payload.node) as Record<string, unknown>
+          const id = created.get(Number(payload.clientNodeId))!
+          node.id = id
+          rows.push({
+            id, type: String(node.type ?? 'shape'), subtype: String(node.subtype ?? ''),
+            x: Number(node.x ?? 0), y: Number(node.y ?? 0), width: Number(node.width ?? 0), height: Number(node.height ?? 0),
+            rotation: Number(node.rotation ?? 0), zIndex: Number(node.zIndex ?? 0), text: String(node.text ?? ''),
+            style: node.style ?? {}, data: node.data ?? {},
+            parentId: payload.parentId == null ? null : named(payload.parentId), recover_nonce: null,
+          })
+          return { ...op, nodeId: id, payload: { ...payload, node } }
+        }
+        if (op.type === 'group') {
+          const parent = named(payload.parentId)
+          const memberIds = ((payload.memberIds ?? []) as unknown[]).map(named)
+          for (const id of memberIds) {
+            const row = rows.find((item) => item.id === id)
+            if (row) row.parentId = parent
+          }
+          return { ...op, payload: { ...payload, parentId: parent, memberIds } }
+        }
+        if (op.type === 'transform') {
+          const id = named(op.nodeId ?? payload.id)
+          const row = rows.find((item) => item.id === id)
+          if (row) for (const key of ['x', 'y', 'width', 'height', 'rotation'] as const) if (typeof payload[key] === 'number') row[key] = payload[key]
+          return { ...op, nodeId: id, payload: { ...payload, id } }
+        }
+        return op
+      })
+      seq += body.ops.length
+      return new Response(JSON.stringify({ seq: body.baseSeq + body.ops.length, ops: answers }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ id: 1, title: '', opSeq: seq, nodes: rows.filter((item) => item.recover_nonce == null) }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }) as typeof fetch
+  try {
+    setActivePinia(createPinia())
+    const store = useBoardStore()
+    await store.loadBoard(1)
+    const members = [...store.docs.get(1)!.nodes.values()].map((node) => node.localId)
+    assert.ok(store.groupNodes(1, members), 'the two shapes are grouped')
+    await store.flushNow(1, true)
+    const groupRow = rows.find((item) => item.type === 'group') as Record<string, number>
+    assert.ok(groupRow, 'the group row is stored')
+    assert.deepEqual([groupRow.x, groupRow.y, groupRow.width, groupRow.height], [300, 300, 480, 100], 'the group row starts at the members box')
+    const memberIds = liveNodes(store).filter((node) => node.parentId != null && node.type !== 'group').map((node) => node.localId)
+    assert.equal(memberIds.length, 2, 'both shapes are members')
+    // A group drag moves its members only (as the canvas does): the group row follows them.
+    store.beginGesture(1)
+    store.patchNodes(1, liveNodes(store).filter((node) => memberIds.includes(node.localId)).map((node) => ({
+      localId: node.localId, patch: { x: node.x + 60, y: node.y + 40 },
+    })), true)
+    store.endGesture(1)
+    await store.flushNow(1, true)
+    assert.deepEqual([groupRow.x, groupRow.y, groupRow.width, groupRow.height], [360, 340, 480, 100], 'the stored group row follows the +60/+40 drag')
+    const groupLocal = liveNodes(store).find((node) => node.type === 'group')!
+    assert.deepEqual([groupLocal.x, groupLocal.y, groupLocal.width, groupLocal.height], [360, 340, 480, 100], 'the canvas group row matches the members')
+    // A member transform (widen the right member by 60) moves the group row again.
+    const right = liveNodes(store).filter((node) => memberIds.includes(node.localId)).sort((a, b) => b.x - a.x)[0]
+    store.beginGesture(1)
+    store.patchNode(1, right.localId, { width: right.width + 60 }, true)
+    store.endGesture(1)
+    await store.flushNow(1, true)
+    assert.deepEqual([groupRow.x, groupRow.y, groupRow.width, groupRow.height], [360, 340, 540, 100], 'the stored group row follows a member resize')
+    // The group row's transform is part of the same undo step as the member change.
+    await store.undo(1)
+    await store.flushNow(1, true)
+    assert.deepEqual([groupRow.x, groupRow.y, groupRow.width, groupRow.height], [360, 340, 480, 100], 'undo restores the group row with the member resize')
+    await store.redo(1)
+    await store.flushNow(1, true)
+    assert.deepEqual([groupRow.x, groupRow.y, groupRow.width, groupRow.height], [360, 340, 540, 100], 'redo moves the group row with the member resize again')
+    // Reload from the server: the group row, the canvas frame and the member union agree.
+    await store.reloadBoard(1)
+    const reloaded = store.docs.get(1)!
+    const group = [...reloaded.nodes.values()].find((node) => node.type === 'group')!
+    assert.deepEqual([group.x, group.y, group.width, group.height], [360, 340, 540, 100], 'after reload the group row equals the members box')
+    const reloadedMembers = [...reloaded.nodes.values()].filter((node) => node.parentId === group.serverId && node.type !== 'group')
+    assert.equal(reloadedMembers.length, 2, 'after reload both members link to the group row')
+    const union = unionBox(reloadedMembers.map((node) => nodeBounds(node)))
+    assert.deepEqual([group.x, group.y, group.width, group.height], [union.x, union.y, union.width, union.height], 'the group row is the union box of its members')
+    assert.deepEqual(selectionBoxOf(group, [...reloaded.nodes.values()]), union, 'the canvas group frame equals the member box')
+    store.stopBoard(1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
 
 console.log('d2Steps tests: passed')

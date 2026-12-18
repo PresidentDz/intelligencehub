@@ -3,7 +3,10 @@
  * (groups, connectors, fresh ids), and the board comment anchor helpers.
  */
 import assert from 'node:assert/strict'
-import { contentBounds, exportPixelRatio, MAX_EXPORT_PIXELS, exportFileName } from './BoardExport'
+import {
+  contentBounds, exportBackgroundFill, exportFileName, exportPixelRatio, exportPlanForBox, exportPlanForNodes,
+  EXPORT_SIZE_RATIOS, MAX_EXPORT_PIXELS,
+} from './BoardExport'
 import { collectCopyNodes, makeClipboard, pasteOps, planPaste, uniqueCopyItems, COPY_OFFSET } from './BoardCopyPaste'
 import { boardCommentAnchor, boardIdOfComment, pagePanelComments, commentsOfBoard } from './BoardComment'
 import type { BoardNode } from './boardModel'
@@ -48,6 +51,37 @@ const ratio = exportPixelRatio(big, 2)
 assert.ok(ratio < 2 && ratio > 0)
 assert.ok(5000 * 5000 * ratio * ratio <= MAX_EXPORT_PIXELS + 1)
 assert.equal(exportFileName('订单/流程:图', 'png'), '订单_流程_图.png')
+
+// Export dialog sizes (PRD F-62): 小/中/大 are PNG at 1x / 2x / 4x of the content box.
+assert.deepEqual(EXPORT_SIZE_RATIOS, { small: 1, medium: 2, large: 4 })
+assert.equal(exportBackgroundFill('white'), '#ffffff')
+assert.equal(exportBackgroundFill('transparent'), null, 'transparent export has no background fill')
+const planBox = { x: 0, y: 0, width: 148.2, height: 108 } // content box with the 24 padding
+const small = exportPlanForBox(planBox, 'small')
+const medium = exportPlanForBox(planBox, 'medium')
+const large = exportPlanForBox(planBox, 'large')
+assert.deepEqual([small.width, small.height], [149, 108], 'world size is ceiled before the ratio')
+assert.deepEqual([medium.width, medium.height], [298, 216], 'medium is the old 2x export')
+assert.deepEqual([large.width, large.height], [596, 432])
+assert.equal(medium.width, small.width * 2)
+assert.equal(large.width, medium.width * 2)
+assert.deepEqual([small.limited, medium.limited, large.limited], [false, false, false])
+assert.equal(medium.requestedRatio, 2)
+assert.equal(medium.ratio, 2)
+// The dialog shows the pixels the selected content really yields; an oversized board is
+// lowered automatically and says so (limited) instead of failing.
+const many = [node({ x: 0, y: 0, width: 100, height: 60 }), node({ x: 300, y: 200, width: 100, height: 60 })]
+const mediumNodes = exportPlanForNodes(many, 'medium')!
+const planBounds = contentBounds(many)!
+assert.equal(mediumNodes.width, Math.floor(Math.ceil(planBounds.width) * exportPixelRatio(planBounds, 2)))
+assert.equal(mediumNodes.width, mediumNodes.worldWidth * 2)
+assert.equal(exportPlanForNodes([], 'medium'), null)
+assert.equal(exportPlanForNodes([node({ type: 'group' })], 'medium'), null, 'an empty board has no pixel size')
+const hugePlan = exportPlanForBox(huge, 'large')
+assert.equal(hugePlan.limited, true, 'an oversized board is lowered and flagged')
+assert.ok(hugePlan.ratio < hugePlan.requestedRatio)
+assert.ok(hugePlan.width * hugePlan.height <= MAX_EXPORT_PIXELS + 2000, 'lowered output stays under the pixel cap')
+assert.equal(hugePlan.width, Math.floor(hugePlan.worldWidth * hugePlan.ratio))
 
 // Copy: a group brings its members, and a connector attached to a member comes along.
 const group = node({ type: 'group', localId: 'g1', serverId: 10, x: 0, y: 0, width: 300, height: 100 })
@@ -138,8 +172,8 @@ for (const op of pasteOps(groupPlan)) {
 // objects are copied; the pasted line ends name the client ids of the copied members, and the
 // copy of the line sits 24px down and right of the original.
 const b15Group = node({ type: 'group', localId: 'b15g', serverId: 4, x: 300, y: 300, width: 560, height: 100, zIndex: 6 })
-const b15A = node({ localId: 'b15a', serverId: 1, parentId: -4, x: 300, y: 300 })
-const b15B = node({ localId: 'b15b', serverId: 2, parentId: -4, x: 700, y: 300 })
+const b15A = node({ localId: 'b15a', serverId: 1, parentId: -4, x: 300, y: 300, width: 160, height: 100 })
+const b15B = node({ localId: 'b15b', serverId: 2, parentId: -4, x: 700, y: 300, width: 160, height: 100 })
 const b15Line = node({ type: 'connector', localId: 'b15l', serverId: 3, x: 460, y: 340, width: 240, height: 20,
   data: { fromNodeId: 1, toNodeId: 2, from: { x: 460, y: 350 }, to: { x: 700, y: 350 } } })
 {
@@ -258,10 +292,12 @@ assert.equal(pasteOps(planPaste(copyOfDrawn, 24, () => -6_000_001)).filter((op) 
     assert.equal(copiedLine.parentId, -(copiedGroup.tempId!), 'the copied line is inside the copied group')
     assert.equal(copiedLine.x, gl.x + COPY_OFFSET)
     assert.equal(copiedLine.y, gl.y + COPY_OFFSET)
-    const glFrom = gl.data.from as { x: number; y: number }
-    const glTo = gl.data.to as { x: number; y: number }
-    assert.deepEqual(copiedLine.data.from, { x: glFrom.x + COPY_OFFSET, y: glFrom.y + COPY_OFFSET })
-    assert.deepEqual(copiedLine.data.to, { x: glTo.x + COPY_OFFSET, y: glTo.y + COPY_OFFSET })
+    // G-1: the copied line's ends are recomputed on the copied members' boxes. The source
+    // stored its ends at 300/500 (not on the 100-wide members at 100 and 400); the copy's
+    // members at +24 are 124..224 and 424..524 (y 124..184), so the copied ends sit on their
+    // facing edges at the mid height, not at the stale source point plus the offset.
+    assert.deepEqual(copiedLine.data.from, { x: 224, y: 154 })
+    assert.deepEqual(copiedLine.data.to, { x: 424, y: 154 })
     const groupedOps = pasteOps(groupedPlan)
     // The wire sends the line's ends twice as the canvas until the batch: `pasteOps` carries
     // the client ids, and the `updateData` after the inserts repeats them once the answers
@@ -330,14 +366,33 @@ assert.equal(pasteOps(planPaste(copyOfDrawn, 24, () => -6_000_001)).filter((op) 
   const pastedOthers = pasted.nodes.filter((n) => n !== pastedGroup)
   assert.ok(!pastedGroup || pastedGroup.zIndex > Math.min(...pastedOthers.map((n) => n.zIndex)),
     'the group of the copy is inserted in front of its members, as the group of the original is')
-  // A line an older board stored with only its box (no ends in `data`) still copies with its
-  // ends 24px away: the copy keeps the shape the canvas drew, not a jump back to the original.
+  // A line an older board stored with only its box (no ends in `data`) still gets ends on
+  // the copy: G-1 recomputes them on the copied members' border (ax copy 324..484, bx copy
+  // 724..884 at y 324..424), not the old box corner plus the 24px offset.
   const boxed = node({ type: 'connector', localId: 'lbx', serverId: 401, x: 380, y: 350, width: 400, height: 0,
     data: { fromNodeId: 398, toNodeId: 399 } })
   const boxedPlan = planPaste(makeClipboard(1, [ax, bx, boxed], ['la', 'lb', 'lbx'])!, COPY_OFFSET)
   const boxedCopy = boxedPlan.nodes.find((n) => n.type === 'connector')!
-  assert.deepEqual(boxedCopy.data.from, { x: 404, y: 374 }, 'the box start of the line moves by 24')
-  assert.deepEqual(boxedCopy.data.to, { x: 804, y: 374 }, 'the box end of the line moves by 24')
+  assert.deepEqual(boxedCopy.data.from, { x: 484, y: 374 }, 'the copy start is on the copied member A border')
+  assert.deepEqual(boxedCopy.data.to, { x: 724, y: 374 }, 'the copy end is on the copied member B border')
+}
+
+// PRD AC-37: a connector selected on its own (its objects not selected) can be copied with
+// its label; its outside ends become free at the offset instead of refusing the copy.
+{
+  const a = node({ localId: 'sa', serverId: 510, x: 100, y: 100, width: 100, height: 60 })
+  const b = node({ localId: 'sb', serverId: 511, x: 400, y: 100, width: 100, height: 60 })
+  const alone = node({ type: 'connector', localId: 'al', serverId: 512, x: 200, y: 130, width: 200, height: 0,
+    data: { fromNodeId: 510, toNodeId: 511, from: { x: 200, y: 130 }, to: { x: 400, y: 130 }, label: '连线说明' } })
+  const snapshot = makeClipboard(1, [a, b, alone], ['al'])!
+  assert.deepEqual(snapshot.items.map((item) => item.sourceId), ['al'], 'the connector alone is copied')
+  const plan = planPaste(snapshot, COPY_OFFSET, () => -6_700_001)
+  const copy = plan.nodes[0]
+  assert.equal(copy.data.label, '连线说明', 'the copied connector keeps its label')
+  assert.equal(copy.data.fromNodeId, null, 'an outside start becomes a free end')
+  assert.equal(copy.data.toNodeId, null, 'an outside end becomes a free end')
+  assert.deepEqual(copy.data.from, { x: 224, y: 154 }, 'the free start moves by the paste offset')
+  assert.deepEqual(copy.data.to, { x: 424, y: 154 }, 'the free end moves by the paste offset')
 }
 
 // Board comments: the anchor carries the board row, and the page panel lists it as the board.

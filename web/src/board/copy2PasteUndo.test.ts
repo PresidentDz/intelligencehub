@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 import { createPinia, setActivePinia } from 'pinia'
 import { boardHistories, useBoardStore } from '../stores/board'
 import { makeClipboard, pasteOps, planPaste } from './BoardCopyPaste'
+import { createShapeNode } from './boardModel'
 import type { WireOp } from './boardOps'
 
 type Wire = WireOp & { type: string; payload: Record<string, unknown>; nodeId?: number }
@@ -133,6 +134,30 @@ try {
   assert.equal(live.filter((row) => row.type === 'group').length, 1, 'only the original group is left')
   assert.equal(live.filter((row) => row.type === 'shape').length, 2, 'only the original members are left')
   assert.equal(live.filter((row) => row.type === 'connector').length, 1, 'only the original line is left')
+  // BUG-AC05-01: the paste's inverse left two updateData ops of the removed copied line in
+  // the queue; the undo went out but pending never emptied, so the redo and later edits were
+  // blocked and the save status still said saved. After the undo nothing may be pending.
+  assert.equal(store.docs.get(1)!.pending.length, 0, 'after the paste undo no op is left pending: ' + JSON.stringify(store.docs.get(1)!.pending.map((op) => [op.type, op.localId])))
+  store.refreshHistory(1)
+  assert.ok(store.historyView.redo >= 1, 'the undo puts the paste on the redo list')
+  // Redo sends its batch and draws the copy again.
+  posted.length = 0
+  await store.redo(1)
+  await store.flushNow(1, true)
+  assert.ok(posted.length >= 1, 'Ctrl+Shift+Z after the undo sends a request')
+  assert.equal(store.docs.get(1)!.pending.length, 0, 'the redo leaves nothing pending')
+  const redone = rows.filter((row) => row.recover_nonce == null)
+  assert.equal(redone.filter((row) => row.type === 'group').length, 2, 'the redo brings the copied group back')
+  assert.equal(redone.filter((row) => row.type === 'shape').length, 4, 'the redo brings the copied members back')
+  assert.equal(redone.filter((row) => row.type === 'connector').length, 2, 'the redo brings the copied line back')
+  // A new edit after the undo/redo is sent and stored (it used to send nothing).
+  posted.length = 0
+  const fresh = createShapeNode('rect', 500, 500, 20)
+  store.addNode(1, fresh)
+  await store.flushNow(1, true)
+  assert.ok(posted.some((body) => body.ops.some((op) => op.type === 'insert')), 'a new shape after the undo/redo is sent')
+  assert.equal(store.docs.get(1)!.pending.length, 0, 'the new edit leaves nothing pending')
+  assert.equal(rows.filter((row) => row.recover_nonce == null && row.type === 'shape').length, 5, 'the new shape is stored')
   store.stopBoard(1)
 } finally {
   restore()

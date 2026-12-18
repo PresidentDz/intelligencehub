@@ -32,11 +32,16 @@ public class BoardService {
     public static final int MAX_SHAPES = 6000;
     /** A board may hold at most this many independent text boxes (PRD §6.1, Q5). */
     public static final int MAX_TEXTS = 600;
+    /** A board may hold at most this many tables (PRD F-52; tables do not count as shapes). */
+    public static final int MAX_TABLES = 200;
+    /** A table is at most 100 columns × 100 rows and a cell holds at most 1,500 characters. */
+    public static final int MAX_TABLE_SIDE = 100;
+    public static final int MAX_TABLE_CELL_LENGTH = 1500;
     /** A single text box holds at most this many characters (PRD §4.1, F-5). */
     public static final int MAX_TEXT_LENGTH = 1500;
     public static final int MAX_TITLE = 120;
     public static final int MAX_THEME = 16;
-    private static final List<String> NODE_TYPES = List.of("shape", "text", "sticky", "connector", "group");
+    private static final List<String> NODE_TYPES = List.of("shape", "text", "sticky", "connector", "group", "table");
     /** The object columns a recovered object is written with (AC-23). */
     private static final List<String> NODE_COLUMNS = List.of("parent_id", "type", "subtype", "x", "y", "width",
             "height", "rotation", "z_index", "text", "style", "data");
@@ -220,6 +225,7 @@ public class BoardService {
             throw ApiException.badRequest("父对象不存在");
         }
         validateConnector(boardId, type, node.get("data"), rowOfBatch);
+        if ("table".equals(type)) validateTable(node.get("data"));
         int zIndex = node.containsKey("zIndex") ? integer(node.get("zIndex")) : 0;
         String content = text(node.get("text"));
         if (content.length() > MAX_TEXT_LENGTH) {
@@ -264,6 +270,17 @@ public class BoardService {
             throw ApiException.badRequest("单个文本框最多 " + MAX_TEXT_LENGTH + " 个字符");
         }
         return jdbc.update("UPDATE board_nodes SET text=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
+                value, boardId, nodeId) > 0;
+    }
+
+    /** Replaces the shape subtype of an object (PRD F-23 更改图形). */
+    public boolean updateSubtype(int boardId, int nodeId, String subtype) {
+        if (!exists(boardId, nodeId)) return false;
+        String value = subtype == null ? "" : subtype.trim();
+        if (value.isEmpty() || value.length() > 64) {
+            throw ApiException.badRequest("图形类型无效");
+        }
+        return jdbc.update("UPDATE board_nodes SET subtype=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
                 value, boardId, nodeId) > 0;
     }
 
@@ -320,8 +337,88 @@ public class BoardService {
         Map<String, Object> merged = readObject((String) rows.get(0).get("data"));
         merged.putAll(data);
         for (String key : remove) merged.remove(key);
+        if ("table".equals(type)) validateTable(merged);
         return jdbc.update("UPDATE board_nodes SET data=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
                 writeObject(merged), boardId, nodeId) > 0;
+    }
+
+    /**
+     * Checks a table's data (PRD F-52/F-53): at most 100×100 cells, 1,500 characters per
+     * cell, and merges that stay inside the grid.
+     */
+    @SuppressWarnings("unchecked")
+    private void validateTable(Object raw) {
+        if (!(raw instanceof Map<?, ?> map)) return;
+        int cols = tableSide(map.get("cols"), 3);
+        int rows = tableSide(map.get("rows"), 4);
+        Object cells = map.get("cells");
+        if (cells instanceof Map<?, ?> cellMap) {
+            for (Object value : cellMap.values()) {
+                if (value != null && String.valueOf(value).length() > MAX_TABLE_CELL_LENGTH) {
+                    throw ApiException.badRequest("单元格最多 " + MAX_TABLE_CELL_LENGTH + " 个字符");
+                }
+            }
+        } else if (cells instanceof List<?> rowsList) {
+            for (Object row : rowsList) {
+                if (!(row instanceof List<?> rowList)) continue;
+                for (Object value : rowList) {
+                    if (value != null && String.valueOf(value).length() > MAX_TABLE_CELL_LENGTH) {
+                        throw ApiException.badRequest("单元格最多 " + MAX_TABLE_CELL_LENGTH + " 个字符");
+                    }
+                }
+            }
+        }
+        Object merges = map.get("merges");
+        if (merges instanceof List<?> list) {
+            if (list.size() > cols * rows) throw ApiException.badRequest("表格合并单元格无效");
+            for (Object entry : list) {
+                int r = -1, c = -1, rowSpan = 1, colSpan = 1;
+                if (entry instanceof List<?> values && values.size() >= 4) {
+                    r = tableInt(values.get(0), -1);
+                    c = tableInt(values.get(1), -1);
+                    rowSpan = tableInt(values.get(2), 1);
+                    colSpan = tableInt(values.get(3), 1);
+                } else if (entry instanceof Map<?, ?> value) {
+                    r = tableInt(value.get("r"), -1);
+                    c = tableInt(value.get("c"), -1);
+                    rowSpan = tableInt(value.get("rowSpan"), 1);
+                    colSpan = tableInt(value.get("colSpan"), 1);
+                } else {
+                    continue;
+                }
+                if (r < 0 || c < 0 || rowSpan < 1 || colSpan < 1 || r + rowSpan > rows || c + colSpan > cols) {
+                    throw ApiException.badRequest("表格合并单元格无效");
+                }
+            }
+        }
+    }
+
+    private static int tableSide(Object raw, int fallback) {
+        if (raw == null) return fallback;
+        int value;
+        if (raw instanceof Number number) {
+            value = number.intValue();
+        } else {
+            try {
+                value = Integer.parseInt(String.valueOf(raw).trim());
+            } catch (NumberFormatException e) {
+                throw ApiException.badRequest("表格尺寸无效");
+            }
+        }
+        if (value < 1 || value > MAX_TABLE_SIDE) {
+            throw ApiException.badRequest("表格尺寸无效：最多 " + MAX_TABLE_SIDE + " 行 " + MAX_TABLE_SIDE + " 列");
+        }
+        return value;
+    }
+
+    private static int tableInt(Object raw, int fallback) {
+        if (raw == null) return fallback;
+        if (raw instanceof Number number) return (int) Math.floor(number.doubleValue());
+        try {
+            return (int) Math.floor(Double.parseDouble(String.valueOf(raw).trim()));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     /**
@@ -559,6 +656,9 @@ public class BoardService {
         } else if ("text".equals(type)) {
             limit = MAX_TEXTS;
             label = "文本框";
+        } else if ("table".equals(type)) {
+            limit = MAX_TABLES;
+            label = "表格";
         } else {
             return;
         }

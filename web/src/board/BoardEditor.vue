@@ -9,27 +9,106 @@
  * (F-10), layers (F-12), undo / redo (F-16) and the sticky colour palette (F-6). The
  * canvas only reports geometry and gestures.
  */
-import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch, watchPostEffect } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRaw, watch, watchPostEffect } from 'vue'
 import { useBoardStore } from '../stores/board'
 import BoardStage, { type LayerDirection } from './BoardStage.vue'
-import BoardStylePanel from './BoardStylePanel.vue'
 import BoardComment from './BoardComment.vue'
-import { BOARD_EMPTY_MESSAGE, BOARD_EXPORT_FALLBACK, exportBoardPdf, exportBoardPng, imageFileName, dataUrlToBlob, renderBoardPng } from './BoardExport'
+import BoardShapePanel from './BoardShapePanel.vue'
+import BoardStickyFlyout from './BoardStickyFlyout.vue'
+import BoardConnectorFlyout from './BoardConnectorFlyout.vue'
+import BoardConnectorToolbar from './BoardConnectorToolbar.vue'
+import BoardObjectToolbar from './BoardObjectToolbar.vue'
+import BoardMultiToolbar from './BoardMultiToolbar.vue'
+import BoardTableToolbar from './BoardTableToolbar.vue'
+import BoardTableCellToolbar from './BoardTableCellToolbar.vue'
+import BoardTableBandToolbar from './BoardTableBandToolbar.vue'
+import BoardContextMenu from './BoardContextMenu.vue'
+import BoardShortcutsDrawer from './BoardShortcutsDrawer.vue'
+import BoardBrushToolbar from './BoardBrushToolbar.vue'
+import type { ToolbarAnchor } from './BoardFloatingToolbar.vue'
+import {
+  BOARD_EMPTY_MESSAGE, BOARD_EXPORT_FALLBACK, EXPORT_SIZE_RATIOS, exportBoardPdf, exportBoardPng,
+  exportPlanForNodes, imageFileName, dataUrlToBlob, renderBoardPng,
+  type ExportBackground, type ExportSizeKey,
+} from './BoardExport'
 import { COPY_OFFSET, makeClipboard, pasteOps, planPaste, type BoardClipboard } from './BoardCopyPaste'
 import { withDrawnEnds } from './boardLineCreate'
-import { updateDataOp } from './boardOps'
+import {
+  readBrushSettingsPref, readGridPref, readPreciseSelectionPref, readQuickCreatePref, readShowSizePref, readShowToolbarPref,
+  writeBrushSettingsPref, writeGridPref, writePreciseSelectionPref, writeQuickCreatePref, writeShowSizePref, writeShowToolbarPref,
+} from './boardPrefs'
+import {
+  clampBrushWidth,
+  createFreehandNode,
+  isFreehandShape,
+  type BrushMode,
+  type BrushPaintMode,
+  type BrushSettings,
+} from './boardBrush'
+import { planInsertShapeAtEnd, planSplitConnector } from './boardShapeInsert'
+import { planQuickCreate, type QuickCreateDirection } from './boardQuickCreate'
+import { transformOp, updateDataOp, updateStyleOp, updateSubtypeOp, updateTextOp, type LocalOp } from './boardOps'
 import { mapEntries, selectionAfterStep } from './boardInteraction'
+import { isShapeId, isShapeTool, shapeCreateBox, shapeSvgPath, type ShapeId } from './shapes'
+import {
+  TABLE_MAX_CELL_LENGTH,
+  TABLE_LIMIT_MESSAGE,
+  TABLE_MIN_HEIGHT,
+  TABLE_MIN_WIDTH,
+  applyTableRangeStyle,
+  bandRange,
+  canMergeRange,
+  canSplitRange,
+  createTableNode,
+  expandRangeToMerges,
+  fitTableRowHeight,
+  insertTableCols,
+  insertTableRows,
+  mergeTableRangeAndFit,
+  mergesInRange,
+  selectionRangeOf,
+  setTableCellText,
+  splitTableRange,
+  tableDataOf,
+  tableDataPatch,
+  tableLayout,
+  tableLocalToWorld,
+  tableMergeAt,
+  tableSelectionLocalRect,
+  tableVisibleKey,
+  deleteTableCol,
+  deleteTableRow,
+  type TableGeometryResult,
+  type TableRange,
+  type TableSelection,
+  type TableCellTarget,
+} from './boardTable'
+import { TEXT_LIMIT_MESSAGE, connectorCaps, connectorLabelLayout, connectorLabelText, connectorPath, connectorPathBox, connectorRouteForTool, isConnectorTool, nodeBounds, nodeFontSize, unionBox, textBoxHeightFor, type BoardNode, type ConnectorPort, type ConnectorRoute } from './boardModel'
+import {
+  fitAllView, fitSelectionView, objectVisualBox, zoomAtCenter, zoomTo100, clampZoom, type ViewportSize,
+} from './boardNavigation'
+import {
+  BOARD_STYLE_KEYS, alignPatches, batchFormatPatches, copyStyleFrom, distributePatches, filterSelectionIds,
+  flipDataPatch, isTextStyleTarget, pasteStylePatch, rotatePatches, stepFontSize, type AlignMode,
+  type BatchFormatAction, type PatchItem, type StyleClipboard,
+} from './boardEditActions'
+import {
+  replaceAllMatches, replaceCurrentMatch, replacementWithinLimit, searchBoardNodes, searchCountLabel,
+  searchSegments, type SearchHighlight, type SearchMatch,
+} from './boardSearch'
+import { buildContextMenu, type ContextMenuKind, type ContextMenuModel } from './boardMenu'
+import {
+  consumeLegacyPrompt, normalizeKeyEvent, routeBoardShortcut, type BoardShortcutAction, type ShortcutContext,
+} from './boardShortcuts'
 import { ApiError, errorMessage, uploadImage } from '../api'
 import { toast } from '../utils'
 import {
   SHAPE_DEFAULTS,
-  STICKY_COLOR_LABEL,
   STICKY_COLORS,
   createConnectorNode,
   createShapeNode,
   createStickyNode,
   createTextNode,
-  stickyColorOf,
   type BoardShapeKind,
   type BoardTool,
   type Point,
@@ -49,12 +128,76 @@ const bs = useBoardStore()
 const store = bs
 
 const tool = ref<BoardTool>('select')
+/** The brush sub-tool and its pen / highlighter settings (PRD F-58/F-59). */
+const brushSettings = ref<BrushSettings>(readBrushSettingsPref())
+const brushMode = computed<BrushMode>(() => brushSettings.value.mode)
 const scale = ref(1)
 const pan = ref<Point>({ x: 0, y: 0 })
-const gridVisible = ref(true)
+/** Preferences (PRD F-13): quick create / grid / precise selection / show size / show toolbar. */
+const gridVisible = ref(readGridPref())
+const preciseSelection = ref(readPreciseSelectionPref())
+const showSize = ref(readShowSizePref())
+const showToolbar = ref(readShowToolbarPref())
 const zoomMenuOpen = ref(false)
+const editMenuOpen = ref(false)
+const settingsOpen = ref(false)
+const exportSubOpen = ref(false)
+const helpMenuOpen = ref(false)
+const shortcutsOpen = ref(false)
 const composing = ref(false)
 const editingTextId = ref<string | null>(null)
+/** Edit / read mode (PRD F-10): a read-only account always starts (and stays) in read. */
+const viewMode = ref<'edit' | 'read'>(props.editable ? 'edit' : 'read')
+const canEditMode = computed(() => props.editable && viewMode.value === 'edit')
+const stageReadOnly = computed(() => !canEditMode.value)
+/** The 25-shape panel (PRD F-31): open state, last shape used and the panel position. */
+const shapePanelOpen = ref(false)
+const lastShapeTool = ref<ShapeId>('roundRect')
+const shapeButtonRef = ref<HTMLElement | null>(null)
+const shapePanelStyle = ref<Record<string, string>>({})
+let shapePanelCloseTimer: ReturnType<typeof setTimeout> | null = null
+/** The 4-item connector flyout (PRD F-33), the connector toolbar (F-26) and the label editor. */
+const connectorFlyoutOpen = ref(false)
+const connectorButtonRef = ref<HTMLElement | null>(null)
+const connectorFlyoutStyle = ref<Record<string, string>>({})
+let connectorFlyoutCloseTimer: ReturnType<typeof setTimeout> | null = null
+const connectorToolbarOpen = ref(true)
+const editingLabelId = ref<string | null>(null)
+/** Search & replace (PRD F-11) and the batch format mode (PRD F-49). */
+const searchOpen = ref(false)
+const searchQuery = ref('')
+const searchIndex = ref(0)
+const searchReplaceOpen = ref(false)
+const searchReplaceQuery = ref('')
+const searchInputRef = ref<HTMLInputElement | null>(null)
+const batchFormat = ref(false)
+/** Table cell / row / column selection and the cell being edited (PRD F-53..F-56). */
+const tableSelection = ref<TableSelection | null>(null)
+const tableEdit = ref<TableCellTarget | null>(null)
+const tableToolbarOpen = ref(true)
+const tableSelectionToolbarOpen = ref(true)
+let tableBandAnchor: number | null = null
+/** Quick create dots visibility (PRD F-40; Shift+Q / the E4 settings menu share the pref). */
+const quickCreateVisible = ref(readQuickCreatePref())
+/** Sticky flyout state (PRD F-08): nine colours, hover/click on the left sticky button. */
+const stickyFlyoutOpen = ref(false)
+const stickyButtonRef = ref<HTMLElement | null>(null)
+const stickyFlyoutStyle = ref<Record<string, string>>({})
+let stickyFlyoutCloseTimer: ReturnType<typeof setTimeout> | null = null
+const pendingStickyColor = ref(STICKY_COLORS[0])
+/** Right-click menu and style clipboard (PRD F-18 / F-20). */
+const contextMenu = ref<{ x: number; y: number; world: Point; localId: string | null; kind?: ContextMenuKind } | null>(null)
+const styleClipboard = ref<StyleClipboard | null>(null)
+
+/** The 25-shape panel opened at a drop point or on a double-clicked connector (PRD F-39). */
+interface ShapeInsertState {
+  mode: 'connector-end' | 'split'
+  connectorId: string
+  end: 'from' | 'to'
+  at: Point
+  style: Record<string, string>
+}
+const shapeInsert = ref<ShapeInsertState | null>(null)
 
 const doc = computed(() => bs.docs.get(props.boardId))
 /**
@@ -133,36 +276,6 @@ const status = computed(() => {
   return '已保存'
 })
 
-/**
- * Tool shortcuts (PRD F-4, F-6, F-11). `N` arms the note tool, `L` the connection line.
- * The line had no shortcut in iteration 1; the toolbar keeps it as well.
- */
-const TOOL_SHORTCUTS: Record<string, BoardTool> = {
-  v: 'select',
-  s: 'rect',
-  r: 'roundRect',
-  o: 'ellipse',
-  d: 'diamond',
-  l: 'line',
-  c: 'connector',
-  t: 'text',
-  n: 'sticky',
-}
-
-
-/** The tool buttons of the left column (PRD §6.3, F-4, F-6, F-11). */
-const TOOL_ITEMS: { tool: BoardTool; label: string; shortcut: string }[] = [
-  { tool: 'select', label: '选择', shortcut: 'V' },
-  { tool: 'rect', label: '矩形', shortcut: 'S' },
-  { tool: 'roundRect', label: '圆角矩形', shortcut: 'R' },
-  { tool: 'ellipse', label: '圆形', shortcut: 'O' },
-  { tool: 'diamond', label: '菱形', shortcut: 'D' },
-  { tool: 'line', label: '直线', shortcut: 'L' },
-  { tool: 'connector', label: '连线', shortcut: 'C' },
-  { tool: 'sticky', label: '便签', shortcut: 'N' },
-  { tool: 'text', label: '文本', shortcut: 'T' },
-]
-
 function nextZIndex(): number {
   const current = doc.value
   if (!current) return 0
@@ -181,21 +294,603 @@ const commentsOpen = ref(false)
 /** Whether the editor was opened from a whole-board comment of the page (see below). */
 let openCommentsOnEnter = false
 
-/** Leaves text editing before a command that needs the canvas to have the keyboard. */
+/**
+ * Leaves text editing before a command that needs the canvas to have the keyboard.
+ * A text box created by the text tool is a draft until it gets text; an empty one is
+ * dropped without ever being stored (PRD F-45), a non-empty one is committed.
+ */
 function closeText() {
+  const id = editingTextId.value
   editingTextId.value = null
   bs.editingTextId = null
+  if (!id) return
+  if (!bs.isDraftNode(props.boardId, id)) return
+  const node = bs.nodeById(props.boardId, id)
+  if (!node) return
+  if (node.text.trim()) {
+    bs.commitDraftNode(props.boardId, id, node.text)
+  } else {
+    bs.discardDraftNode(props.boardId, id)
+    if (bs.selection.includes(id)) bs.selection = bs.selection.filter((item) => item !== id)
+  }
 }
 
-function onCreate(payload: { kind: BoardTool; x: number; y: number }) {
-  if (!props.editable) return
+function positionShapePanel() {
+  const rect = shapeButtonRef.value?.getBoundingClientRect()
+  if (!rect) return
+  const left = Math.min(rect.right + 6, Math.max(8, window.innerWidth - 214))
+  const top = Math.max(8, Math.min(rect.top - 6, window.innerHeight - 214))
+  shapePanelStyle.value = { position: 'fixed', left: `${left}px`, top: `${top}px`, zIndex: '950' }
+}
+function openShapePanel() {
+  if (!canEditMode.value) return
+  if (shapePanelCloseTimer) { clearTimeout(shapePanelCloseTimer); shapePanelCloseTimer = null }
+  shapePanelOpen.value = true
+  void nextTick(positionShapePanel)
+}
+function closeShapePanel() {
+  if (shapePanelCloseTimer) { clearTimeout(shapePanelCloseTimer); shapePanelCloseTimer = null }
+  shapePanelOpen.value = false
+}
+function scheduleShapePanelClose() {
+  if (shapePanelCloseTimer) clearTimeout(shapePanelCloseTimer)
+  shapePanelCloseTimer = setTimeout(() => { shapePanelOpen.value = false; shapePanelCloseTimer = null }, 180)
+}
+function toggleShapePanel() {
+  if (!canEditMode.value) return
+  if (shapePanelOpen.value) closeShapePanel()
+  else openShapePanel()
+}
+function chooseShape(id: ShapeId) {
+  if (!canEditMode.value) return
+  lastShapeTool.value = id
+  setTool(id)
+}
+function positionConnectorFlyout() {
+  const rect = connectorButtonRef.value?.getBoundingClientRect()
+  if (!rect) return
+  const left = Math.min(rect.right + 6, Math.max(8, window.innerWidth - 60))
+  const top = Math.max(8, Math.min(rect.top - 8, window.innerHeight - 218))
+  connectorFlyoutStyle.value = { position: 'fixed', left: `${left}px`, top: `${top}px`, zIndex: '950' }
+}
+function openConnectorFlyout() {
+  if (!canEditMode.value) return
+  if (connectorFlyoutCloseTimer) { clearTimeout(connectorFlyoutCloseTimer); connectorFlyoutCloseTimer = null }
+  connectorFlyoutOpen.value = true
+  void nextTick(positionConnectorFlyout)
+}
+function closeConnectorFlyout() {
+  if (connectorFlyoutCloseTimer) { clearTimeout(connectorFlyoutCloseTimer); connectorFlyoutCloseTimer = null }
+  connectorFlyoutOpen.value = false
+}
+function scheduleConnectorFlyoutClose() {
+  if (connectorFlyoutCloseTimer) clearTimeout(connectorFlyoutCloseTimer)
+  connectorFlyoutCloseTimer = setTimeout(() => { connectorFlyoutOpen.value = false; connectorFlyoutCloseTimer = null }, 180)
+}
+function onConnectorButtonClick() {
+  if (!canEditMode.value) return
+  openConnectorFlyout()
+  // Clicking the entry also arms the straight connector so older flows (click then drag)
+  // still draw a line; the flyout then chooses any of the four tools.
+  if (!isConnectorTool(tool.value) && tool.value !== 'line') {
+    tool.value = 'connector'
+    closeText()
+  }
+}
+function chooseConnectorTool(next: BoardTool) {
+  if (!canEditMode.value) return
+  setTool(next)
+  closeConnectorFlyout()
+}
+function onDocumentPointerDown(event: PointerEvent) {
+  const target = event.target as HTMLElement | null
+  if (shapeInsert.value && !target?.closest('.board-shape-insert-host')) closeInsertShape()
+  if (shapePanelOpen.value && !(target?.closest('.board-shape-panel') || target?.closest('.board-shape-entry'))) closeShapePanel()
+  if (connectorFlyoutOpen.value && !(target?.closest('.board-connector-flyout') || target?.closest('.board-connector-entry'))) closeConnectorFlyout()
+  if (stickyFlyoutOpen.value && !(target?.closest('.board-sticky-flyout') || target?.closest('.board-sticky-entry'))) closeStickyFlyout()
+  if (editMenuOpen.value && !target?.closest('.board-mode-wrap')) editMenuOpen.value = false
+  if (settingsOpen.value && !target?.closest('.board-more-wrap')) { settingsOpen.value = false; exportSubOpen.value = false }
+  if (exportDialogOpen.value && !target?.closest('.board-export-dialog') && !target?.closest('.board-more-wrap')) closeExportDialog()
+  if (helpMenuOpen.value && !target?.closest('.board-help-wrap')) helpMenuOpen.value = false
+  if (zoomMenuOpen.value && !target?.closest('.board-zoom-menu-wrap')) zoomMenuOpen.value = false
+  if (contextMenu.value && !target?.closest('.board-context-menu')) contextMenu.value = null
+}
+
+// ---------------------------------------------------------------------------------------
+// Preferences (F-13), reading mode (F-10), comment panel (F-12) and navigation (F-14/F-15)
+// ---------------------------------------------------------------------------------------
+type PrefName = 'quickCreate' | 'gridBackground' | 'preciseSelection' | 'showSize' | 'showToolbar'
+
+function setBoardPref(name: PrefName, value: boolean): void {
+  if (name === 'quickCreate') {
+    quickCreateVisible.value = value
+    writeQuickCreatePref(value)
+  } else if (name === 'gridBackground') {
+    gridVisible.value = value
+    writeGridPref(value)
+  } else if (name === 'preciseSelection') {
+    preciseSelection.value = value
+    writePreciseSelectionPref(value)
+  } else if (name === 'showSize') {
+    showSize.value = value
+    writeShowSizePref(value)
+  } else {
+    showToolbar.value = value
+    writeShowToolbarPref(value)
+  }
+}
+
+function toggleBoardPref(name: PrefName): void {
+  const current = name === 'quickCreate' ? quickCreateVisible.value
+    : name === 'gridBackground' ? gridVisible.value
+      : name === 'preciseSelection' ? preciseSelection.value
+        : name === 'showSize' ? showSize.value
+          : showToolbar.value
+  const next = !current
+  setBoardPref(name, next)
+  if (name === 'quickCreate') toast(next ? '已显示快捷创建' : '已隐藏快捷创建')
+}
+
+function toggleComments(): void {
+  commentsOpen.value = !commentsOpen.value
+}
+function toggleGrid(): void { toggleBoardPref('gridBackground') }
+function toggleToolbar(): void { toggleBoardPref('showToolbar') }
+
+function selectViewMode(mode: 'edit' | 'read'): void {
+  editMenuOpen.value = false
+  if (mode === 'edit' && !props.editable) return
+  if (viewMode.value === mode) return
+  viewMode.value = mode
+  tool.value = 'select'
+  closeText()
+  closeTableEdit()
+  tableSelection.value = null
+  editingLabelId.value = null
+  closeShapePanel()
+  closeConnectorFlyout()
+  closeStickyFlyout()
+  closeInsertShape()
+  contextMenu.value = null
+  connectorToolbarOpen.value = false
+  batchFormat.value = false
+  searchOpen.value = false
+  searchQuery.value = ''
+  searchReplaceOpen.value = false
+  searchReplaceQuery.value = ''
+  searchIndex.value = 0
+  if (mode === 'read') {
+    zoomMenuOpen.value = false
+  }
+  focusCanvas()
+}
+
+function openShortcuts(): void {
+  helpMenuOpen.value = false
+  shortcutsOpen.value = true
+}
+function closeShortcuts(): void {
+  shortcutsOpen.value = false
+  focusCanvas()
+}
+
+function openStickyFlyout(): void {
+  if (!canEditMode.value) return
+  if (stickyFlyoutCloseTimer) { clearTimeout(stickyFlyoutCloseTimer); stickyFlyoutCloseTimer = null }
+  stickyFlyoutOpen.value = true
+  void nextTick(() => {
+    const rect = stickyButtonRef.value?.getBoundingClientRect()
+    if (!rect) return
+    const left = Math.min(rect.right + 6, Math.max(8, window.innerWidth - 214))
+    const top = Math.max(8, Math.min(rect.top - 6, window.innerHeight - 214))
+    stickyFlyoutStyle.value = { position: 'fixed', left: `${left}px`, top: `${top}px`, zIndex: '950' }
+  })
+}
+function closeStickyFlyout(): void {
+  if (stickyFlyoutCloseTimer) { clearTimeout(stickyFlyoutCloseTimer); stickyFlyoutCloseTimer = null }
+  stickyFlyoutOpen.value = false
+}
+function scheduleStickyFlyoutClose(): void {
+  if (stickyFlyoutCloseTimer) clearTimeout(stickyFlyoutCloseTimer)
+  stickyFlyoutCloseTimer = setTimeout(() => { stickyFlyoutOpen.value = false; stickyFlyoutCloseTimer = null }, 180)
+}
+function chooseStickyColor(color: string): void {
+  if (!canEditMode.value) return
+  pendingStickyColor.value = color
+  setTool('sticky')
+  closeStickyFlyout()
+}
+function onStickyButtonClick(): void {
+  if (!canEditMode.value) return
+  setTool('sticky')
+  openStickyFlyout()
+}
+
+/** Number of overlays above the canvas; Esc closes the top one first (F-46). */
+function overlayCount(): number {
+  return [
+    shortcutsOpen.value, !!contextMenu.value, exportDialogOpen.value, settingsOpen.value, editMenuOpen.value,
+    zoomMenuOpen.value, helpMenuOpen.value, !!shapeInsert.value, shapePanelOpen.value,
+    stickyFlyoutOpen.value, connectorFlyoutOpen.value, searchOpen.value, batchFormat.value,
+  ].filter(Boolean).length
+}
+
+/**
+ * The connector floating toolbar closes on Esc only when it is the topmost overlay; menus,
+ * the insert-shape panel and drawers close first (Esc layering, PRD F-46).
+ */
+const floatingToolbarDismissEscape = computed(() => tool.value === 'select' && !editingTextId.value && !editingLabelId.value && !tableEdit.value && overlayCount() === 0)
+
+function closeTopOverlay(): void {
+  if (shortcutsOpen.value) { closeShortcuts(); return }
+  if (contextMenu.value) { contextMenu.value = null; return }
+  if (exportDialogOpen.value) { closeExportDialog(); return }
+  if (settingsOpen.value) { settingsOpen.value = false; exportSubOpen.value = false; return }
+  if (editMenuOpen.value) { editMenuOpen.value = false; return }
+  if (zoomMenuOpen.value) { zoomMenuOpen.value = false; return }
+  if (helpMenuOpen.value) { helpMenuOpen.value = false; return }
+  if (shapeInsert.value) { closeInsertShape(); return }
+  if (shapePanelOpen.value) { closeShapePanel(); return }
+  if (stickyFlyoutOpen.value) { closeStickyFlyout(); return }
+  if (connectorFlyoutOpen.value) {
+    const hadConnectorTool = isConnectorTool(tool.value)
+    closeConnectorFlyout()
+    if (hadConnectorTool) setTool('select')
+  }
+  if (searchOpen.value) { closeSearch(); return }
+  if (batchFormat.value) { batchFormat.value = false; return }
+}
+
+function viewportSize(): ViewportSize {
+  const element = document.querySelector<HTMLElement>(`.board-editor[data-board-id="${props.boardId}"] .board-stage`)
+  return {
+    width: Math.max(1, element?.clientWidth || window.innerWidth || 1),
+    height: Math.max(1, element?.clientHeight || window.innerHeight || 1),
+  }
+}
+
+function applyViewTransform(next: { scale: number; pan: Point }): void {
+  scale.value = clampZoom(next.scale)
+  pan.value = { x: next.pan.x, y: next.pan.y }
+}
+
+function zoomToPercent(): void {
+  applyViewTransform(zoomTo100({ scale: scale.value, pan: pan.value }, viewportSize()))
+  zoomMenuOpen.value = false
+}
+function fitAll(): void {
+  applyViewTransform(fitAllView(nodes.value, viewportSize()))
+  zoomMenuOpen.value = false
+}
+function fitSelection(): void {
+  if (!selection.value.length) return
+  const next = fitSelectionView(nodes.value, selection.value, viewportSize())
+  if (next) applyViewTransform(next)
+  zoomMenuOpen.value = false
+}
+function zoomIn(): void {
+  zoomMenuOpen.value = false
+  applyViewTransform(zoomAtCenter({ scale: scale.value, pan: pan.value }, viewportSize(), scale.value * 1.1))
+}
+function zoomOut(): void {
+  zoomMenuOpen.value = false
+  applyViewTransform(zoomAtCenter({ scale: scale.value, pan: pan.value }, viewportSize(), scale.value / 1.1))
+}
+function toggleHandTool(): void {
+  setTool(tool.value === 'hand' ? 'select' : 'hand')
+}
+
+// ---------------------------------------------------------------------------------------
+// Context menu (F-18) and edit commands (F-20)
+// ---------------------------------------------------------------------------------------
+const settingsItems = computed(() => [
+  { key: 'quickCreate' as const, label: '快捷创建', value: quickCreateVisible.value },
+  { key: 'gridBackground' as const, label: '网格背景', value: gridVisible.value },
+  { key: 'preciseSelection' as const, label: '精准框选', value: preciseSelection.value },
+  { key: 'showSize' as const, label: '显示尺寸', value: showSize.value },
+  { key: 'showToolbar' as const, label: '显示工具栏', value: showToolbar.value },
+])
+
+const contextMenuModel = computed<ContextMenuModel>(() => {
+  const menu = contextMenu.value
+  if (!menu) return { kind: 'blank', items: [] }
+  const target = menu.localId ? bs.nodeById(props.boardId, menu.localId) : null
+  const kind = menu.kind ?? (target ? (target.type === 'connector' ? 'connector' : 'object') : 'blank')
+  return buildContextMenu({
+    kind,
+    readOnly: !canEditMode.value,
+    canPaste: !!clipboard.value && canEditMode.value,
+    hasStyleClipboard: !!styleClipboard.value && canEditMode.value,
+    selectedLocked: selectedLocked.value,
+    commentsOpen: commentsOpen.value,
+    quickCreateVisible: quickCreateVisible.value,
+    gridVisible: gridVisible.value,
+  })
+})
+
+function openContextMenu(payload: { client: Point; world: Point; localId: string | null }): void {
+  editMenuOpen.value = false
+  settingsOpen.value = false
+  exportSubOpen.value = false
+  helpMenuOpen.value = false
+  zoomMenuOpen.value = false
+  closeShapePanel()
+  closeConnectorFlyout()
+  closeStickyFlyout()
+  const target = payload.localId ? bs.nodeById(props.boardId, payload.localId) : null
+  if (target && !selection.value.includes(target.localId)) {
+    bs.selection = [target.localId]
+  }
+  contextMenu.value = { x: payload.client.x, y: payload.client.y, world: payload.world, localId: target?.localId ?? null }
+}
+
+function applyTransformPatches(items: PatchItem[]): void {
+  if (!canEditMode.value || !items.length) return
+  const ops = items.flatMap((item) => {
+    const node = bs.nodeById(props.boardId, item.localId)
+    if (!node || node.data?.locked) return []
+    const prior: Record<string, number> = {}
+    for (const key of ['x', 'y', 'width', 'height', 'rotation'] as const) {
+      if (typeof item.patch[key] === 'number') prior[key] = node[key]
+    }
+    const { data: _data, ...geometry } = item.patch
+    return [transformOp(item.localId, geometry, prior)]
+  })
+  if (ops.length) bs.enqueueOps(props.boardId, ops)
+}
+
+function alignSelection(mode: AlignMode): void {
+  if (!canEditMode.value) return
+  applyTransformPatches(alignPatches(nodes.value, selection.value, mode))
+}
+
+function distributeSelection(axis: 'h' | 'v'): void {
+  if (!canEditMode.value) return
+  applyTransformPatches(distributePatches(nodes.value, selection.value, axis))
+}
+
+function rotateSelection(degrees: number): void {
+  if (!canEditMode.value) return
+  applyTransformPatches(rotatePatches(nodes.value, selection.value, degrees))
+}
+
+function flipSelection(axis: 'h' | 'v'): void {
+  if (!canEditMode.value) return
+  const targets: BoardNode[] = []
+  const seen = new Set<string>()
+  const add = (node: BoardNode) => {
+    if (seen.has(node.localId) || node.type === 'connector' || node.data?.locked) return
+    seen.add(node.localId)
+    targets.push(node)
+  }
+  for (const node of selectedObjects.value) {
+    if (node.type === 'group') {
+      const keys = [node.serverId, node.tempId != null && node.tempId < 0 ? -node.tempId : node.tempId]
+        .filter((key): key is number => typeof key === 'number')
+      for (const member of nodes.value) {
+        if (member.localId !== node.localId && member.parentId != null && keys.includes(member.parentId)) add(member)
+      }
+    } else add(node)
+  }
+  const ops = targets.flatMap((node) => {
+    const patch = flipDataPatch(node, axis)
+    if (!patch) return []
+    return [updateDataOp(node.localId, patch, node.data)]
+  })
+  if (ops.length) bs.enqueueOps(props.boardId, ops)
+}
+
+function cutSelection(): void {
+  if (!canEditMode.value || !selection.value.length) return
+  if (!copySelection(true)) return
+  removeSelection()
+  if (selection.value.length === 0) toast('已剪切')
+}
+
+function expandForImage(targets: BoardNode[]): BoardNode[] {
+  const out: BoardNode[] = []
+  const seen = new Set<string>()
+  const add = (node: BoardNode) => {
+    if (seen.has(node.localId)) return
+    seen.add(node.localId)
+    out.push(node)
+  }
+  for (const node of targets) {
+    add(node)
+    if (node.type !== 'group') continue
+    const keys = [node.serverId, node.tempId != null && node.tempId < 0 ? -node.tempId : node.tempId]
+      .filter((key): key is number => typeof key === 'number')
+    for (const member of nodes.value) {
+      if (member.localId !== node.localId && member.parentId != null && keys.includes(member.parentId)) add(member)
+    }
+  }
+  return out
+}
+
+async function writeImageToClipboard(targets: BoardNode[], emptyMessage = '没有可复制的对象'): Promise<void> {
+  try {
+    const image = await renderBoardPng(expandForImage(targets), 2)
+    if (!image) {
+      toast(emptyMessage)
+      return
+    }
+    const blob = dataUrlToBlob(image.dataUrl)
+    if (!navigator.clipboard || typeof ClipboardItem === 'undefined') {
+      throw new Error('clipboard unsupported')
+    }
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+    toast('已复制图片')
+  } catch {
+    toast('复制图片失败，请使用“下载为图片…”', 'error')
+  }
+}
+
+function copySelectionImage(): void {
+  if (!selection.value.length) return
+  void writeImageToClipboard(selectedObjects.value)
+}
+
+function copyBoardImage(): void {
+  settingsOpen.value = false
+  exportSubOpen.value = false
+  void writeImageToClipboard(nodes.value, BOARD_EMPTY_MESSAGE)
+}
+
+function copySelectionStyle(): void {
+  if (!canEditMode.value) return
+  const node = selectedObjects.value.find((item) => BOARD_STYLE_KEYS[item.type]?.length)
+  if (!node) return
+  const clip = copyStyleFrom(node)
+  if (!clip) return
+  styleClipboard.value = clip
+  toast('已复制样式')
+}
+
+function pasteSelectionStyle(): void {
+  if (!canEditMode.value) return
+  const clip = styleClipboard.value
+  if (!clip) return
+  const ops = selectedObjects.value.flatMap((node) => {
+    if (node.data?.locked) return []
+    const patch = pasteStylePatch(clip, node)
+    if (!Object.keys(patch).length) return []
+    const prior: Record<string, unknown> = {}
+    for (const key of Object.keys(patch)) prior[key] = (node.style as Record<string, unknown>)[key]
+    return [updateStyleOp(node.localId, patch, prior)]
+  })
+  if (!ops.length) return
+  bs.enqueueOps(props.boardId, ops)
+  toast('已粘贴样式')
+}
+
+function toggleTextFormat(key: 'bold' | 'italic' | 'underline' | 'strikethrough'): void {
+  if (!canEditMode.value) return
+  const targets = selectedObjects.value.filter((node) => isTextStyleTarget(node) && !node.data?.locked)
+  if (!targets.length) return
+  const has = (node: BoardNode) => key === 'strikethrough'
+    ? (node.style.strikethrough === true || node.style.strike === true)
+    : !!node.style[key]
+  const next = !targets.every(has)
+  applyStylePatch({ [key]: next }, targets)
+}
+
+function stepSelectionFontSize(direction: 1 | -1): void {
+  if (!canEditMode.value) return
+  const targets = selectedObjects.value.filter((node) => isTextStyleTarget(node) && !node.data?.locked)
+  if (!targets.length) return
+  const changes: NodeStyleChange[] = targets.map((node) => {
+    const current = Number(node.style.fontSize)
+    const before = Number.isFinite(current) && current > 0 ? current : nodeFontSize(node)
+    const next = stepFontSize(before, direction)
+    return {
+      node,
+      style: { fontSize: next },
+      height: node.type === 'text' && node.text.trim()
+        ? textBoxHeightFor(node.text, next, node.width, !!node.style.bold)
+        : undefined,
+    }
+  })
+  applyNodeStyleChanges(changes)
+}
+
+function setSelectionTextAlign(align: 'left' | 'center' | 'right'): void {
+  if (!canEditMode.value) return
+  const targets = selectedObjects.value.filter((node) => isTextStyleTarget(node) && !node.data?.locked)
+  if (!targets.length) return
+  applyStylePatch({ textAlign: align }, targets)
+}
+
+/** Enter: edit the label of a selected connector, or enter a selected group (A-11). */
+function enterSelectedGroup(): void {
+  if (selectedConnector.value) {
+    openLabelEdit(selectedConnector.value.localId)
+    return
+  }
+  if (!canEditMode.value || selection.value.length !== 1) return
+  const node = bs.nodeById(props.boardId, selection.value[0])
+  if (!node || node.type !== 'group') return
+  const keys = [node.serverId, node.tempId != null && node.tempId < 0 ? -node.tempId : node.tempId]
+    .filter((key): key is number => typeof key === 'number')
+  const members = nodes.value
+    .filter((member) => member.localId !== node.localId && member.parentId != null && keys.includes(member.parentId))
+    .sort((a, b) => a.zIndex - b.zIndex || a.localId.localeCompare(b.localId))
+  if (members.length) bs.selection = [members[0].localId]
+}
+
+/** Shift+Enter: select the parent group of the selected object (A-11). */
+function leaveSelectedGroup(): void {
+  if (!canEditMode.value || selection.value.length !== 1) return
+  const node = bs.nodeById(props.boardId, selection.value[0])
+  if (!node || node.parentId == null) return
+  const parent = nodes.value.find((candidate) => candidate.type === 'group' && candidate.localId !== node.localId
+    && [candidate.serverId, candidate.tempId != null && candidate.tempId < 0 ? -candidate.tempId : candidate.tempId].includes(node.parentId))
+  if (parent) bs.selection = [parent.localId]
+}
+
+function onContextMenuSelect(id: string): void {
+  contextMenu.value = null
+  switch (id) {
+    case 'copy': copySelection(); break
+    case 'copy-image': copySelectionImage(); break
+    case 'paste': pasteClipboard(false); break
+    case 'duplicate': pasteClipboard(true); break
+    case 'layer-up': moveLayer('up'); break
+    case 'layer-down': moveLayer('down'); break
+    case 'layer-top': moveLayer('top'); break
+    case 'layer-bottom': moveLayer('bottom'); break
+    case 'copy-style': copySelectionStyle(); break
+    case 'paste-style': pasteSelectionStyle(); break
+    case 'group': groupSelection(); break
+    case 'flip-h': flipSelection('h'); break
+    case 'flip-v': flipSelection('v'); break
+    case 'rotate-cw': rotateSelection(90); break
+    case 'rotate-ccw': rotateSelection(-90); break
+    case 'rotate-180': rotateSelection(180); break
+    case 'lock': toggleLock(); break
+    case 'delete': removeSelection(); break
+    case 'toggle-comments': toggleComments(); break
+    case 'toggle-quick-create': toggleBoardPref('quickCreate'); break
+    case 'toggle-grid': toggleBoardPref('gridBackground'); break
+    case 'zoom-in': zoomIn(); break
+    case 'zoom-out': zoomOut(); break
+    case 'zoom-100': zoomToPercent(); break
+    case 'zoom-fit': fitAll(); break
+    default: break
+  }
+  focusCanvas()
+}
+
+function onCreate(payload: { kind: BoardTool; x: number; y: number; box?: { x: number; y: number; width: number; height: number } | null }) {
+  if (!canEditMode.value) return
+  // The brush is a placeholder until E6: the tool can be armed without an error.
+  if (payload.kind === 'brush' || payload.kind === 'hand') return
   // The press on the canvas starts a move step for the selection; the insertion is a step
   // of its own.
   bs.endGesture(props.boardId)
   const zIndex = nextZIndex()
+  if (payload.kind === 'table') {
+    // PRD F-52: the dragged box is the table's bounding box, at least 240×120; a click
+    // creates nothing (the interaction only reports a drag).
+    const box = payload.box
+    if (!box) return
+    const width = Math.max(TABLE_MIN_WIDTH, Math.round(Math.abs(box.width)))
+    const height = Math.max(TABLE_MIN_HEIGHT, Math.round(Math.abs(box.height)))
+    const node = createTableNode(box.x, box.y, width, height, zIndex)
+    bs.addNode(props.boardId, node)
+    bs.selection = [node.localId]
+    tool.value = 'select'
+    tableSelection.value = null
+    tableToolbarOpen.value = true
+    closeShapePanel()
+    closeConnectorFlyout()
+    closeStickyFlyout()
+    return
+  }
   if (payload.kind === 'text') {
     const node = createTextNode(payload.x, payload.y, zIndex)
-    bs.addNode(props.boardId, node)
+    // A text box is a draft until it has text: an empty one that loses focus is dropped
+    // without ever reaching the server (PRD F-45).
+    bs.addDraftNode(props.boardId, node)
     bs.selection = [node.localId]
     onEditText(node.localId)
     tool.value = 'select'
@@ -203,6 +898,7 @@ function onCreate(payload: { kind: BoardTool; x: number; y: number }) {
   }
   if (payload.kind === 'sticky') {
     const node = createStickyNode(0, 0, zIndex)
+    node.style = { ...node.style, fill: pendingStickyColor.value }
     node.x = Math.round(payload.x - node.width / 2)
     node.y = Math.round(payload.y - node.height / 2)
     bs.addNode(props.boardId, node)
@@ -213,29 +909,149 @@ function onCreate(payload: { kind: BoardTool; x: number; y: number }) {
     return
   }
   if (!(payload.kind in SHAPE_DEFAULTS)) return
-  const node = createShapeNode(payload.kind as BoardShapeKind, 0, 0, zIndex)
-  node.x = Math.round(payload.x - node.width / 2)
-  node.y = Math.round(payload.y - node.height / 2)
+  const kind = payload.kind as BoardShapeKind
+  const node = createShapeNode(kind, 0, 0, zIndex)
+  // F-32: a drag creates the shape in the dragged box; a click (≤3px) creates the default
+  // 120×80 shape centred on the click point (the straight line 200×0 horizontal, A-1).
+  const box = shapeCreateBox(kind, { x: payload.x, y: payload.y }, payload.box ?? null)
+  node.x = box.x
+  node.y = box.y
+  node.width = box.width
+  node.height = box.height
+  if (kind === 'line' && payload.box) {
+    node.data = { ...node.data, ends: [{ x: 0, y: 0 }, { x: box.width, y: box.height }] }
+  }
   bs.addNode(props.boardId, node)
   bs.selection = [node.localId]
   tool.value = 'select'
+  closeShapePanel()
 }
 
 /** A connection line drawn on the canvas; an end can already be attached to an object. */
-function onCreateConnector(payload: { from: Point; fromLocalId: string | null; to: Point; toLocalId: string | null }) {
-  if (!props.editable) return
+function onCreateConnector(payload: {
+  from: Point
+  fromLocalId: string | null
+  to: Point
+  toLocalId: string | null
+  fromPort?: ConnectorPort | null
+  toPort?: ConnectorPort | null
+  lineShape?: ConnectorRoute
+}) {
+  if (!canEditMode.value) return
   // The ends the canvas drew go on the line's own insert (AC-29): `addNode` sends the line
   // with no ends, and the two `attachConnector` calls that followed were steps of their own
   // that only named the objects when they were already on the server.
-  const line = withDrawnEnds(createConnectorNode(payload.from, payload.to, nextZIndex()), payload, nodes.value)
-  bs.insertLine(props.boardId, line, { from: payload.fromLocalId, to: payload.toLocalId })
+  const lineShape = payload.lineShape ?? connectorRouteForTool(tool.value)
+  const line = withDrawnEnds(createConnectorNode(payload.from, payload.to, nextZIndex(), { lineShape }), payload, nodes.value)
+  bs.insertLine(props.boardId, line, {
+    from: payload.fromLocalId,
+    to: payload.toLocalId,
+    fromPort: payload.fromPort ?? null,
+    toPort: payload.toPort ?? null,
+  })
   const node = bs.nodeById(props.boardId, line.localId) ?? line
   bs.selection = [node.localId]
+  // PRD F-39: a connector released on empty canvas pops the insert-shape panel at the drop
+  // point. The connector already exists as a free-ended line; Esc / an outside click keeps it.
+  if (!payload.toLocalId) {
+    openInsertShape({ mode: 'connector-end', connectorId: node.localId, end: 'to', at: payload.to })
+  } else {
+    closeInsertShape()
+  }
 }
 
-function onAttachConnector(payload: { connectorId: string; end: 'from' | 'to'; targetId: string | null; point?: Point | null }) {
-  if (!props.editable) return
-  bs.attachConnector(props.boardId, payload.connectorId, payload.end, payload.targetId, payload.point)
+function onAttachConnector(payload: {
+  connectorId: string
+  end: 'from' | 'to'
+  targetId: string | null
+  point?: Point | null
+  port?: ConnectorPort | null
+}) {
+  if (!canEditMode.value) return
+  bs.attachConnector(props.boardId, payload.connectorId, payload.end, payload.targetId, payload.point, payload.port ?? null)
+}
+
+/** PRD F-40: quick create dot clicked — new same-style object + polyline connector, one step. */
+function onQuickCreate(payload: { localId: string; direction: QuickCreateDirection }) {
+  if (!canEditMode.value) return
+  const original = bs.nodeById(props.boardId, payload.localId)
+  const boardDoc = doc.value
+  if (!original || !boardDoc) return
+  const plan = planQuickCreate({
+    original: toRaw(original) as BoardNode,
+    direction: payload.direction,
+    zIndex: nextZIndex(),
+    originalRow: bs.rowOf(boardDoc, original.localId),
+  })
+  if (!plan) return
+  bs.endGesture(props.boardId)
+  bs.enqueueOps(props.boardId, plan.ops)
+  bs.selection = [plan.node.localId]
+}
+
+/** The screen position of the insert-shape panel, kept inside the viewport. */
+function shapeInsertStyleFor(at: Point): Record<string, string> {
+  const element = document.querySelector<HTMLElement>(`.board-editor[data-board-id="${props.boardId}"] .board-editor-canvas`)
+  const rect = element?.getBoundingClientRect() ?? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight }
+  const x = rect.left + at.x * scale.value + pan.value.x
+  const y = rect.top + at.y * scale.value + pan.value.y
+  const width = 202
+  const height = 202
+  const left = Math.max(8, Math.min(x - width / 2, window.innerWidth - width - 8))
+  const top = Math.max(8, Math.min(y - height / 2, window.innerHeight - height - 8))
+  return { position: 'fixed', left: `${Math.round(left)}px`, top: `${Math.round(top)}px`, zIndex: '960' }
+}
+
+function openInsertShape(target: { mode: 'connector-end' | 'split'; connectorId: string; end: 'from' | 'to'; at: Point }) {
+  if (!canEditMode.value) return
+  closeShapePanel()
+  closeConnectorFlyout()
+  closeText()
+  shapeInsert.value = { ...target, style: shapeInsertStyleFor(target.at) }
+}
+
+function closeInsertShape() {
+  shapeInsert.value = null
+}
+
+/** PRD F-39: a shape chosen in the insert panel — attach the free end or split the line. */
+function chooseInsertShape(shapeId: ShapeId) {
+  const target = shapeInsert.value
+  if (!canEditMode.value || !target) return
+  shapeInsert.value = null
+  const connector = bs.nodeById(props.boardId, target.connectorId)
+  if (!connector || connector.type !== 'connector') return
+  const raw = toRaw(connector) as BoardNode
+  if (target.mode === 'connector-end') {
+    const plan = planInsertShapeAtEnd({
+      connector: raw,
+      shapeId,
+      at: target.at,
+      zIndex: nextZIndex(),
+      end: target.end,
+    })
+    if (!plan) return
+    bs.endGesture(props.boardId)
+    bs.enqueueOps(props.boardId, plan.ops)
+    bs.selection = [plan.shape.localId]
+  } else {
+    const plan = planSplitConnector({
+      connector: raw,
+      shapeId,
+      at: target.at,
+      zIndex: nextZIndex(),
+    })
+    if (!plan) return
+    bs.endGesture(props.boardId)
+    bs.enqueueOps(props.boardId, plan.ops)
+    bs.selection = [plan.shape.localId]
+  }
+  focusCanvas()
+}
+
+/** PRD F-39: double-click a connector (not its label) opens the insert-shape panel. */
+function onInsertShape(payload: { connectorId: string; at: Point }) {
+  openInsertShape({ mode: 'split', connectorId: payload.connectorId, end: 'to', at: payload.at })
 }
 
 /** A resize or a rotation: the canvas does not start a move step, so the editor does. */
@@ -249,7 +1065,7 @@ function onTransform(payload: {
   items?: { localId: string; patch: Partial<{ x: number; y: number; width: number; height: number; rotation: number }> & { data?: Record<string, unknown> } }[]
   skipIds?: string[]
 }) {
-  if (!props.editable) return
+  if (!canEditMode.value) return
   // A drag of several objects arrives as one event with one patch per object, and the
   // store records one batch. The gesture (see `beginGesture`) makes the whole drag one
   // undo step, however many events it takes.
@@ -265,30 +1081,467 @@ function onTransform(payload: {
 }
 
 function onTextChange(payload: { localId: string; text: string }) {
-  if (!props.editable) return
+  if (!canEditMode.value) return
+  if (bs.isDraftNode(props.boardId, payload.localId)) {
+    if (payload.text.trim()) bs.commitDraftNode(props.boardId, payload.localId, payload.text)
+    else bs.setDraftText(props.boardId, payload.localId, payload.text)
+    return
+  }
   bs.setNodeText(props.boardId, payload.localId, payload.text)
 }
 
 function onResizeText(payload: { localId: string; height: number }) {
-  if (!props.editable) return
+  if (!canEditMode.value) return
   const node = bs.nodeById(props.boardId, payload.localId)
   if (!node || Math.abs(node.height - payload.height) < 0.5) return
+  // A draft text box has no row yet: its height stays on the canvas and travels with the
+  // insert when the first character is typed (PRD F-45).
+  if (bs.isDraftNode(props.boardId, payload.localId)) {
+    bs.setDraftHeight(props.boardId, payload.localId, payload.height)
+    return
+  }
   bs.patchNode(props.boardId, payload.localId, { height: payload.height })
 }
 
 function onEditText(localId: string) {
-  if (!props.editable) return
+  if (!canEditMode.value) return
+  closeTableEdit()
   editingTextId.value = localId
   bs.editingTextId = localId
+  // The selection toolbar stays visible while the text is edited (PRD F-25).
+  objectToolbarOpen.value = true
 }
 
 function onCloseText() {
   closeText()
 }
+// ---------------------------------------------------------------------------------------
+// Table objects (PRD F-52..F-57)
+// ---------------------------------------------------------------------------------------
+const tableToolbarNode = computed<BoardNode | null>(() => {
+  if (selection.value.length !== 1) return null
+  const node = bs.nodeById(props.boardId, selection.value[0]) ?? null
+  return node && node.type === 'table' ? node : null
+})
+
+/** The live table selection, clamped to the current grid and the selected table. */
+const activeTableSelection = computed<TableSelection | null>(() => {
+  const sel = tableSelection.value
+  const node = tableToolbarNode.value
+  if (!sel || !node || sel.localId !== node.localId) return null
+  const layout = tableLayout(node)
+  if (!layout.rows || !layout.cols) return null
+  const clampR = (value: number) => Math.max(0, Math.min(layout.rows - 1, value))
+  const clampC = (value: number) => Math.max(0, Math.min(layout.cols - 1, value))
+  let r1 = clampR(Math.min(sel.r1, sel.r2))
+  let r2 = clampR(Math.max(sel.r1, sel.r2))
+  let c1 = clampC(Math.min(sel.c1, sel.c2))
+  let c2 = clampC(Math.max(sel.c1, sel.c2))
+  if (sel.kind === 'row') { c1 = 0; c2 = layout.cols - 1 }
+  if (sel.kind === 'col') { r1 = 0; r2 = layout.rows - 1 }
+  return { localId: sel.localId, kind: sel.kind, r1, c1, r2, c2 }
+})
+
+const tableSelectionAnchor = computed<ToolbarAnchor | null>(() => {
+  const node = tableToolbarNode.value
+  const sel = activeTableSelection.value
+  if (!node || !sel) return null
+  const local = tableSelectionLocalRect(node, sel)
+  const corners = [
+    tableLocalToWorld(node, { x: local.x, y: local.y }),
+    tableLocalToWorld(node, { x: local.x + local.width, y: local.y }),
+    tableLocalToWorld(node, { x: local.x, y: local.y + local.height }),
+    tableLocalToWorld(node, { x: local.x + local.width, y: local.y + local.height }),
+  ]
+  const xs = corners.map((point) => point.x)
+  const ys = corners.map((point) => point.y)
+  const anchor = anchorOfBox({
+    x: Math.min(...xs), y: Math.min(...ys),
+    width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys),
+  })
+  // Leave room for the rotation handle and the column dots above the table.
+  return { ...anchor, top: anchor.top - 34 }
+})
+
+const tableToolbarAnchor = computed<ToolbarAnchor | null>(() => {
+  const node = tableToolbarNode.value
+  if (!node) return null
+  const anchor = anchorOfBox(nodeBounds(node))
+  // The table toolbar floats above the rotation handle and the column selection dots.
+  return { ...anchor, top: anchor.top - 34 }
+})
+
+function onTableToolbarMore(rect: { left: number; top: number; right: number; bottom: number }): void {
+  openToolbarMore(rect, tableToolbarNode.value?.localId ?? null)
+}
+
+function tableLocked(node: BoardNode | undefined | null): boolean {
+  return !!node?.data?.locked
+}
+
+function closeTableEdit(): void {
+  if (!tableEdit.value) return
+  tableEdit.value = null
+  bs.endGesture(props.boardId)
+}
+
+function onTableLimit(): void {
+  toast(TABLE_LIMIT_MESSAGE, 'error')
+}
+
+/** A click (no drag) on a cell of the selected table: select the cell, or extend with Shift. */
+function onTableSelectCell(payload: { localId: string; r: number; c: number; shift: boolean }): void {
+  if (!canEditMode.value || tool.value !== 'select') return
+  const node = bs.nodeById(props.boardId, payload.localId)
+  if (!node || node.type !== 'table' || tableLocked(node)) return
+  const data = tableDataOf(node)
+  const merge = tableMergeAt(data, payload.r, payload.c)
+  const cellRange: TableRange = merge
+    ? { r1: merge.r, c1: merge.c, r2: merge.r + merge.rowSpan - 1, c2: merge.c + merge.colSpan - 1 }
+    : { r1: payload.r, c1: payload.c, r2: payload.r, c2: payload.c }
+  let range: TableRange = cellRange
+  const previous = tableSelection.value
+  if (payload.shift && previous && previous.localId === node.localId && previous.kind === 'cell') {
+    range = expandRangeToMerges(data, {
+      r1: Math.min(previous.r1, cellRange.r1), c1: Math.min(previous.c1, cellRange.c1),
+      r2: Math.max(previous.r2, cellRange.r2), c2: Math.max(previous.c2, cellRange.c2),
+    })
+  }
+  if (tableEdit.value) closeTableEdit()
+  if (selection.value.length !== 1 || selection.value[0] !== node.localId) bs.selection = [node.localId]
+  tableSelection.value = { localId: node.localId, kind: 'cell', ...range }
+  tableSelectionToolbarOpen.value = true
+  tableBandAnchor = null
+}
+
+/** A press / drag on a row or column selection dot. */
+function onTableSelectBand(payload: { localId: string; axis: 'row' | 'col'; index: number; shift: boolean; phase: 'start' | 'move' }): void {
+  if (!canEditMode.value || tool.value !== 'select') return
+  const node = bs.nodeById(props.boardId, payload.localId)
+  if (!node || node.type !== 'table' || tableLocked(node)) return
+  const data = tableDataOf(node)
+  const previous = activeTableSelection.value
+  const kind = payload.axis === 'row' ? 'row' : 'col'
+  if (payload.phase === 'start') {
+    const extend = payload.shift && previous && previous.localId === node.localId && previous.kind === kind
+    const previousAnchor = previous
+      ? (payload.axis === 'row' ? previous.r1 : previous.c1)
+      : null
+    tableBandAnchor = extend && previousAnchor != null
+      ? (tableBandAnchor ?? previousAnchor)
+      : payload.index
+  }
+  const anchor = tableBandAnchor ?? payload.index
+  const range = bandRange(data, payload.axis, anchor, payload.index)
+  if (selection.value.length !== 1 || selection.value[0] !== node.localId) bs.selection = [node.localId]
+  tableSelection.value = { localId: node.localId, kind, ...range }
+  if (payload.phase === 'start') {
+    if (tableEdit.value) closeTableEdit()
+    tableSelectionToolbarOpen.value = true
+  }
+}
+
+/** Double click on a cell: edit it in the DOM overlay. */
+function onTableEditCell(payload: { localId: string; r: number; c: number }): void {
+  if (!canEditMode.value) return
+  const node = bs.nodeById(props.boardId, payload.localId)
+  if (!node || node.type !== 'table' || tableLocked(node)) return
+  const data = tableDataOf(node)
+  const merge = tableMergeAt(data, payload.r, payload.c)
+  const r = merge ? merge.r : payload.r
+  const c = merge ? merge.c : payload.c
+  if (tableEdit.value && tableEdit.value.localId === payload.localId
+    && tableEdit.value.r === r && tableEdit.value.c === c) return
+  closeText()
+  closeTableEdit()
+  bs.selection = [node.localId]
+  tableSelection.value = {
+    localId: node.localId, kind: 'cell',
+    r1: r, c1: c, r2: r + (merge ? merge.rowSpan - 1 : 0), c2: c + (merge ? merge.colSpan - 1 : 0),
+  }
+  bs.endGesture(props.boardId)
+  bs.beginGesture(props.boardId)
+  tableEdit.value = { localId: node.localId, r, c }
+}
+
+/** Typing in a table cell: store the text and grow the row when the wrapped text needs it. */
+function onTableCellChange(payload: { localId: string; r: number; c: number; text: string }): void {
+  if (!canEditMode.value) return
+  const node = bs.nodeById(props.boardId, payload.localId)
+  if (!node || node.type !== 'table' || tableLocked(node)) return
+  const edit = tableEdit.value
+  if (!edit || edit.localId !== payload.localId) return
+  const text = payload.text.length > TABLE_MAX_CELL_LENGTH ? payload.text.slice(0, TABLE_MAX_CELL_LENGTH) : payload.text
+  const current = tableDataOf(node)
+  const key = tableVisibleKey(current, edit.r, edit.c)
+  if ((current.cells[key] ?? '') === text) return
+  const withText = setTableCellText(current, edit.r, edit.c, text)
+  const fitted = fitTableRowHeight({
+    width: node.width, height: node.height, style: node.style as Record<string, unknown>, data: tableDataPatch(withText),
+  }, edit.r, edit.c)
+  const finalData = fitted ? fitted.data : withText
+  bs.setNodeData(props.boardId, node.localId, tableDataPatch(finalData), true)
+  if (fitted && Math.abs(fitted.height - node.height) > 0.5) {
+    bs.patchNode(props.boardId, node.localId, { height: fitted.height }, true)
+  }
+}
+
+/** One table data change as a single undo step (the table's geometry may change too). */
+function applyTableData(node: BoardNode, next: TableGeometryResult, priorData: Record<string, unknown>): void {
+  const ops: LocalOp[] = []
+  const geometryChanged = Math.abs(next.width - node.width) > 0.001 || Math.abs(next.height - node.height) > 0.001
+  if (geometryChanged) {
+    ops.push(transformOp(node.localId, { width: next.width, height: next.height }, { width: node.width, height: node.height }))
+  }
+  ops.push(updateDataOp(node.localId, tableDataPatch(next.data), priorData))
+  bs.enqueueOps(props.boardId, ops)
+}
+
+/** Grows the rows of every visible cell in a range whose wrapped text needs more height. */
+function fitTableCellsInRange(
+  node: BoardNode,
+  data: ReturnType<typeof tableDataOf>,
+  range: TableRange,
+): { data: ReturnType<typeof tableDataOf>; height: number } {
+  let finalData = data
+  let finalHeight = node.height
+  const expanded = expandRangeToMerges(data, range)
+  for (let r = expanded.r1; r <= expanded.r2; r += 1) {
+    for (let c = expanded.c1; c <= expanded.c2; c += 1) {
+      const merge = tableMergeAt(finalData, r, c)
+      if (merge && (merge.r !== r || merge.c !== c)) continue
+      const fit = fitTableRowHeight({
+        width: node.width, height: finalHeight, style: node.style as Record<string, unknown>,
+        data: tableDataPatch(finalData),
+      }, r, c)
+      if (fit) { finalData = fit.data; finalHeight = fit.height }
+    }
+  }
+  return { data: finalData, height: finalHeight }
+}
+
+/** Writes cell style keys on the selected cells / rows / columns (fill, text colour, size). */
+function applyTableSelectionStyle(patch: Record<string, unknown>): void {
+  if (!canEditMode.value) return
+  const node = tableToolbarNode.value
+  const sel = activeTableSelection.value
+  if (!node || !sel || tableLocked(node)) return
+  const data = tableDataOf(node)
+  const range = selectionRangeOf(data, sel)
+  const next = applyTableRangeStyle(data, range, patch)
+  // A font size / weight change reflows the text; grow the touched rows so nothing clips.
+  const reflows = ['fontSize', 'bold', 'italic'].some((key) => Object.prototype.hasOwnProperty.call(patch, key))
+  const fitted = reflows ? fitTableCellsInRange(node, next, range) : { data: next, height: node.height }
+  const priorData = JSON.parse(JSON.stringify(node.data ?? {})) as Record<string, unknown>
+  applyTableData(node, { data: fitted.data, width: node.width, height: fitted.height }, priorData)
+}
+
+function onTableBandAction(action: string): void {
+  if (!canEditMode.value) return
+  const node = tableToolbarNode.value
+  const sel = activeTableSelection.value
+  if (!node || !sel || tableLocked(node)) return
+  const data = tableDataOf(node)
+  const range = selectionRangeOf(data, sel)
+  const priorData = JSON.parse(JSON.stringify(node.data ?? {})) as Record<string, unknown>
+  if (action === 'merge') {
+    if (!canMergeRange(data, range)) return
+    // The joined text may need more lines than the merged rows hold: grow the rows in the
+    // same undo step (transform + updateData, baseHeight scaled with the height).
+    const result = mergeTableRangeAndFit({
+      width: node.width, height: node.height, style: node.style as Record<string, unknown>,
+      data: tableDataPatch(data),
+    }, range)
+    if (!result) return
+    applyTableData(node, result, priorData)
+    tableSelection.value = { localId: node.localId, kind: 'cell', ...result.range }
+    return
+  }
+  if (action === 'split') {
+    if (!canSplitRange(data, range)) return
+    const targets = mergesInRange(data, range)
+    const next = splitTableRange(data, range)
+    if (!next) return
+    // The merged text stays in the top-left cell; grow its row when the restored single
+    // cell no longer fits the wrapped text so nothing is clipped (PRD F-55/F-53).
+    let finalData = next
+    let finalHeight = node.height
+    for (const merge of targets) {
+      const fit = fitTableRowHeight({
+        width: node.width, height: finalHeight, style: node.style as Record<string, unknown>,
+        data: tableDataPatch(finalData),
+      }, merge.r, merge.c)
+      if (fit) { finalData = fit.data; finalHeight = fit.height }
+    }
+    applyTableData(node, { data: finalData, width: node.width, height: finalHeight }, priorData)
+    tableSelection.value = {
+      localId: node.localId, kind: 'cell',
+      r1: range.r1, c1: range.c1, r2: range.r1, c2: range.c1,
+    }
+    return
+  }
+  let result: TableGeometryResult | null = null
+  if (action === 'insert-row-above') result = insertTableRows(data, sel.r1, 1, node.width, node.height)
+  else if (action === 'insert-row-below') result = insertTableRows(data, sel.r2 + 1, 1, node.width, node.height)
+  else if (action === 'insert-col-left') result = insertTableCols(data, sel.c1, 1, node.width, node.height)
+  else if (action === 'insert-col-right') result = insertTableCols(data, sel.c2 + 1, 1, node.width, node.height)
+  else if (action === 'delete-row') result = deleteTableRow(data, sel.kind === 'row' ? sel.r1 : sel.r1, node.width, node.height)
+  else if (action === 'delete-col') result = deleteTableCol(data, sel.kind === 'col' ? sel.c1 : sel.c1, node.width, node.height)
+  if (!result) return
+  applyTableData(node, result, priorData)
+  // Keep a valid band / cell selection on the grid after the structure changed.
+  const nextData = result.data
+  const layout = tableLayout({ width: result.width, height: result.height, data: tableDataPatch(nextData) })
+  const clampR = (value: number) => Math.max(0, Math.min(layout.rows - 1, value))
+  const clampC = (value: number) => Math.max(0, Math.min(layout.cols - 1, value))
+  if (sel.kind === 'row') {
+    let r1 = sel.r1
+    let r2 = sel.r2
+    if (action === 'insert-row-above') { r1 += 1; r2 += 1 }
+    else if (action === 'insert-row-below') { /* same rows */ }
+    else if (action === 'delete-row') { r2 = Math.max(r1, r2 - 1) }
+    const a = clampR(Math.min(r1, r2))
+    const b = clampR(Math.max(r1, r2))
+    tableSelection.value = { localId: node.localId, kind: 'row', r1: a, r2: b, c1: 0, c2: layout.cols - 1 }
+  } else if (sel.kind === 'col') {
+    let c1 = sel.c1
+    let c2 = sel.c2
+    if (action === 'insert-col-left') { c1 += 1; c2 += 1 }
+    else if (action === 'delete-col') { c2 = Math.max(c1, c2 - 1) }
+    const a = clampC(Math.min(c1, c2))
+    const b = clampC(Math.max(c1, c2))
+    tableSelection.value = { localId: node.localId, kind: 'col', r1: 0, r2: layout.rows - 1, c1: a, c2: b }
+  } else {
+    const next = expandRangeToMerges(nextData, {
+      r1: clampR(Math.min(sel.r1, sel.r2)), c1: clampC(Math.min(sel.c1, sel.c2)),
+      r2: clampR(Math.max(sel.r1, sel.r2)), c2: clampC(Math.max(sel.c1, sel.c2)),
+    })
+    tableSelection.value = { localId: node.localId, kind: 'cell', ...next }
+  }
+}
+
+function onTableStylePatch(patch: Record<string, unknown>): void {
+  const node = tableToolbarNode.value
+  if (!node || tableLocked(node)) return
+  applyStylePatch(patch, [node])
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Connector toolbar, direction swap and label editing (PRD F-26/F-35/F-37)
+// ---------------------------------------------------------------------------------------
+const CONNECTOR_ICONS: Record<string, string> = {
+  line: 'M4 19L19 5',
+  connectorPolyline: 'M4 18L9 9L13 14L17 7M18 5L12.5 6.8L15.5 9.6',
+  connectorCurve: 'M4 18C9 7 12 18 17 8M18 6L12.5 7.5L15.5 10.4',
+  connector: 'M4 18L16 8M18 6L12 7.5L15 10.5',
+}
+const connectorButtonIcon = computed(() => CONNECTOR_ICONS[String(tool.value)] ?? CONNECTOR_ICONS.connector)
+
+const selectedConnector = computed<BoardNode | null>(() => {
+  if (selection.value.length !== 1) return null
+  const node = bs.nodeById(props.boardId, selection.value[0]) ?? null
+  return node && node.type === 'connector' ? node : null
+})
+watch(selection, () => { if (!editingLabelId.value) connectorToolbarOpen.value = true })
+watch(() => selectedConnector.value?.localId ?? '', () => { connectorToolbarOpen.value = true })
+
+const connectorAnchor = computed<ToolbarAnchor | null>(() => {
+  const node = selectedConnector.value
+  if (!node) return null
+  const box = connectorPathBox(connectorPath(node))
+  const element = document.querySelector<HTMLElement>(`.board-editor[data-board-id="${props.boardId}"] .board-editor-canvas`)
+  const rect = element?.getBoundingClientRect() ?? { left: 0, top: 0 }
+  const left = rect.left + box.x * scale.value + pan.value.x
+  const top = rect.top + box.y * scale.value + pan.value.y
+  return { left, top, right: left + box.width * scale.value, bottom: top + box.height * scale.value }
+})
+
+function onConnectorStyle(patch: Record<string, unknown>) {
+  const node = selectedConnector.value
+  if (!canEditMode.value || !node) return
+  bs.setNodeStyle(props.boardId, node.localId, patch)
+}
+
+function swapConnectorDirection() {
+  const node = selectedConnector.value
+  if (!canEditMode.value || !node) return
+  const data = (node.data ?? {}) as Record<string, unknown>
+  const caps = connectorCaps(node)
+  const nextStart = caps.end
+  const nextEnd = caps.start
+  const arrow = nextStart !== 'none' && nextEnd !== 'none' ? 'both' : nextEnd !== 'none' ? 'end' : nextStart !== 'none' ? 'both' : 'none'
+  const dataPatch: Record<string, unknown> = {
+    from: data.to ?? { x: node.x, y: node.y },
+    to: data.from ?? { x: node.x + node.width, y: node.y + node.height },
+    fromNodeId: data.toNodeId ?? null,
+    toNodeId: data.fromNodeId ?? null,
+    fromAnchor: data.toAnchor ?? null,
+    toAnchor: data.fromAnchor ?? null,
+    fromPort: data.toPort ?? null,
+    toPort: data.fromPort ?? null,
+    fromPortDir: data.toPortDir ?? null,
+    toPortDir: data.fromPortDir ?? null,
+  }
+  bs.enqueueOps(props.boardId, [
+    updateDataOp(node.localId, dataPatch, data),
+    updateStyleOp(node.localId, { startCap: nextStart, endCap: nextEnd, arrow }, node.style as Record<string, unknown>),
+  ])
+}
+
+function onConnectorAction(action: string) {
+  if (!canEditMode.value) return
+  if (action === 'copy') copySelection()
+  else if (action === 'copy-image') copySelectionImage()
+  else if (action === 'paste') pasteClipboard(false)
+  else if (action === 'duplicate') pasteClipboard(true)
+  else if (action === 'copy-style') copySelectionStyle()
+  else if (action === 'paste-style') pasteSelectionStyle()
+  else if (action === 'rotate-cw') rotateSelection(90)
+  else if (action === 'rotate-ccw') rotateSelection(-90)
+  else if (action === 'rotate-180') rotateSelection(180)
+  else if (action === 'lock') toggleLock()
+  else if (action === 'delete') removeSelection()
+  else if (action === 'layer-up') moveLayer('up')
+  else if (action === 'layer-down') moveLayer('down')
+  else if (action === 'layer-top') moveLayer('top')
+  else if (action === 'layer-bottom') moveLayer('bottom')
+}
+
+function openLabelEdit(localId: string) {
+  if (!canEditMode.value) return
+  const node = bs.nodeById(props.boardId, localId)
+  if (!node || node.type !== 'connector') return
+  closeText()
+  closeTableEdit()
+  editingLabelId.value = localId
+  bs.selection = [localId]
+  connectorToolbarOpen.value = false
+}
+function closeLabelEdit() {
+  const localId = editingLabelId.value
+  editingLabelId.value = null
+  if (!localId) return
+  const node = bs.nodeById(props.boardId, localId)
+  if (!node) return
+  const label = connectorLabelText(node)
+  if (!label.trim() && node.data && Object.prototype.hasOwnProperty.call(node.data, 'label')) {
+    bs.enqueueOp(props.boardId, updateDataOp(localId, {}, node.data, { remove: ['label'] }))
+  }
+  connectorToolbarOpen.value = true
+}
+function onLabelChange(payload: { localId: string; text: string }) {
+  if (!canEditMode.value) return
+  const node = bs.nodeById(props.boardId, payload.localId)
+  if (!node || node.type !== 'connector') return
+  if (connectorLabelText(node) === payload.text) return
+  bs.enqueueOp(props.boardId, updateDataOp(payload.localId, { label: payload.text }, node.data))
+}
 
 function removeSelection() {
-  if (!props.editable || !bs.selection.length) return
+  if (!canEditMode.value || !bs.selection.length) return
   closeText()
+  closeTableEdit()
   // A locked object is content a reader cannot change by accident: it is skipped, not removed.
   const removable = store.selection.filter((localId) => !bs.nodeById(props.boardId, localId)?.data?.locked)
   if (!removable.length) {
@@ -315,34 +1568,380 @@ function removeSelection() {
 
 const selectedObjects = computed(() => nodes.value.filter((node) => selection.value.includes(node.localId)))
 
-/** A style key applied to every selected object that has it (PRD F-21, AC-28). */
 /**
- * The style keys every kind of object accepts. The panel shows all of them; a key that
- * does not apply to the object at hand is not written to it.
+ * One style patch on a set of objects (PRD F-23..F-28, F-42): only keys the object type
+ * accepts are written, the previous values go into the op so one undo restores them, and a
+ * text box grows / shrinks with its new font size (PRD F-25). A draft text box (PRD F-45)
+ * keeps its style on the canvas only until it is committed.
  */
-const STYLE_KEYS: Record<string, string[]> = {
-  shape: ['fill', 'stroke', 'strokeWidth', 'opacity', 'color', 'fontSize', 'textAlign', 'bold'],
-  sticky: ['fill', 'stroke', 'strokeWidth', 'opacity', 'color', 'fontSize', 'textAlign', 'bold'],
-  text: ['opacity', 'color', 'fontSize', 'textAlign', 'bold'],
-  connector: ['stroke', 'strokeWidth', 'opacity', 'arrow', 'lineShape', 'dash'],
-  group: ['opacity'],
+interface NodeStyleChange {
+  node: BoardNode
+  style: Record<string, unknown>
+  height?: number
 }
 
-function applyStyle(style: Record<string, unknown>) {
-  if (!props.editable) return
-  focusCanvas()
-  for (const node of selectedObjects.value) {
+/**
+ * The value a style key had before a change, when the object never wrote it: undo restores
+ * this explicit default so a key added by a toolbar (italic, strokeStyle, textBackground,
+ * a chosen font size on a note…) is undone on the server too and not only on the canvas.
+ * `null` stands for "not set" (a note's automatic font size, no colour).
+ */
+function priorStyleValue(node: BoardNode, key: string): unknown {
+  const value = (node.style as Record<string, unknown>)[key]
+  if (value !== undefined) return value
+  if (key === 'opacity' || key === 'textColorOpacity') return 1
+  if (key === 'strokeWidth') return 2
+  if (key === 'strokeStyle') return 'solid'
+  if (key === 'textAlign') return node.type === 'text' ? 'left' : 'center'
+  if (key === 'bold' || key === 'italic' || key === 'underline' || key === 'strikethrough') return false
+  return null
+}
+
+function applyNodeStyleChanges(changes: NodeStyleChange[]): void {
+  if (!canEditMode.value) return
+  const ops: LocalOp[] = []
+  for (const change of changes) {
+    const { node, style } = change
     if (node.data?.locked) continue
-    // The arrow and the shape of a line are its own settings: a shape has no arrow.
-    const allowed = STYLE_KEYS[node.type] ?? []
+    const allowed = BOARD_STYLE_KEYS[node.type] ?? []
     const own = Object.fromEntries(Object.entries(style).filter(([key]) => allowed.includes(key)))
+    if (!Object.keys(own).length && change.height == null) continue
+    if (bs.isDraftNode(props.boardId, node.localId)) {
+      if (Object.keys(own).length) bs.setNodeStyle(props.boardId, node.localId, own)
+      continue
+    }
+    if (Object.keys(own).length) {
+      const prior: Record<string, unknown> = {}
+      for (const key of Object.keys(own)) prior[key] = priorStyleValue(node, key)
+      ops.push(updateStyleOp(node.localId, own, prior))
+    }
+    if (change.height != null && Math.abs(change.height - node.height) > 0.5) {
+      ops.push(transformOp(node.localId, { height: change.height }, { height: node.height }))
+    }
+  }
+  if (ops.length) bs.enqueueOps(props.boardId, ops)
+}
+
+/** Applies one style patch to the selected objects (or the given targets). */
+function applyStylePatch(patch: Record<string, unknown>, targets?: BoardNode[]): void {
+  if (!canEditMode.value) return
+  const list = (targets ?? selectedObjects.value).filter((node) => !node.data?.locked)
+  if (!list.length) return
+  const changes: NodeStyleChange[] = []
+  for (const node of list) {
+    const allowed = BOARD_STYLE_KEYS[node.type] ?? []
+    const own = Object.fromEntries(Object.entries(patch).filter(([key]) => allowed.includes(key)))
     if (!Object.keys(own).length) continue
-    bs.setNodeStyle(props.boardId, node.localId, own)
+    let height: number | undefined
+    if (own.fontSize != null && node.type === 'text' && node.text.trim()) {
+      const size = Number(own.fontSize)
+      const bold = own.bold != null ? !!own.bold : !!node.style.bold
+      if (Number.isFinite(size) && size > 0) height = textBoxHeightFor(node.text, size, node.width, bold)
+    }
+    changes.push({ node, style: own, height })
+  }
+  applyNodeStyleChanges(changes)
+}
+
+/** 「更改图形」 (PRD F-23): replaces the subtype and keeps every other property. */
+function changeShapeSubtype(shapeId: ShapeId): void {
+  if (!canEditMode.value) return
+  const node = objectToolbarNode.value
+  if (!node || node.type !== 'shape' || isFreehandShape(node) || node.subtype === shapeId) return
+  bs.enqueueOp(props.boardId, updateSubtypeOp(node.localId, shapeId, node.subtype))
+}
+
+/** The single shape / text box / note that shows the object floating toolbar (F-23/F-25/F-27). */
+const objectToolbarNode = computed<BoardNode | null>(() => {
+  if (selection.value.length !== 1) return null
+  const node = bs.nodeById(props.boardId, selection.value[0]) ?? null
+  if (!node) return null
+  return node.type === 'shape' || node.type === 'text' || node.type === 'sticky' ? node : null
+})
+
+/** The objects of a multi-selection that shows the multi floating toolbar (PRD F-28). */
+const multiToolbarNodes = computed<BoardNode[]>(() => (selection.value.length >= 2 ? selectedObjects.value : []))
+
+const objectToolbarOpen = ref(true)
+const multiToolbarOpen = ref(true)
+watch(() => selection.value.join(','), () => {
+  objectToolbarOpen.value = true
+  multiToolbarOpen.value = true
+  tableToolbarOpen.value = true
+  tableSelectionToolbarOpen.value = true
+})
+
+/** The screen box of the selection, for the floating toolbar anchored above it. */
+function canvasScreenRect(): { left: number; top: number } {
+  const element = document.querySelector<HTMLElement>(`.board-editor[data-board-id="${props.boardId}"] .board-editor-canvas`)
+  const rect = element?.getBoundingClientRect() ?? { left: 0, top: 0 }
+  return { left: rect.left, top: rect.top }
+}
+
+function anchorOfBox(box: { x: number; y: number; width: number; height: number }): ToolbarAnchor {
+  const origin = canvasScreenRect()
+  const left = origin.left + box.x * scale.value + pan.value.x
+  const top = origin.top + box.y * scale.value + pan.value.y
+  return { left, top, right: left + box.width * scale.value, bottom: top + box.height * scale.value }
+}
+
+const objectToolbarAnchor = computed<ToolbarAnchor | null>(() => {
+  const node = objectToolbarNode.value
+  if (!node) return null
+  return anchorOfBox(nodeBounds(node))
+})
+
+const multiToolbarAnchor = computed<ToolbarAnchor | null>(() => {
+  const list = multiToolbarNodes.value
+  if (!list.length) return null
+  return anchorOfBox(unionBox(list.map((node) => nodeBounds(node))))
+})
+
+/** The `···` menu of a floating toolbar is the same menu model as the right-click menu. */
+function openToolbarMore(rect: { left: number; top: number; right: number; bottom: number }, localId: string | null, kind?: ContextMenuKind): void {
+  contextMenu.value = {
+    x: rect.left,
+    y: rect.bottom + 6,
+    world: { x: 0, y: 0 },
+    localId,
+    kind,
   }
 }
 
+function onObjectToolbarMore(rect: { left: number; top: number; right: number; bottom: number }): void {
+  openToolbarMore(rect, objectToolbarNode.value?.localId ?? null)
+}
+
+function onMultiToolbarMore(rect: { left: number; top: number; right: number; bottom: number }): void {
+  openToolbarMore(rect, null, 'multi')
+}
+
+// ---------------------------------------------------------------------------------------
+// Multi-selection filter & batch format (PRD F-48 / F-49)
+// ---------------------------------------------------------------------------------------
+function onMultiFilter(key: string): void {
+  if (!canEditMode.value) return
+  const ids = filterSelectionIds(selectedObjects.value, key)
+  if (ids.length) bs.selection = ids
+}
+
+function onMultiAlign(action: string): void {
+  if (action === 'align-left') alignSelection('left')
+  else if (action === 'align-center') alignSelection('center')
+  else if (action === 'align-right') alignSelection('right')
+  else if (action === 'align-top') alignSelection('top')
+  else if (action === 'align-middle') alignSelection('middle')
+  else if (action === 'align-bottom') alignSelection('bottom')
+  else if (action === 'distribute-h') distributeSelection('h')
+  else if (action === 'distribute-v') distributeSelection('v')
+}
+
+function onMultiBatchFormat(): void {
+  if (!canEditMode.value || selection.value.length < 2) return
+  batchFormat.value = true
+}
+
+function exitBatchFormat(): void {
+  batchFormat.value = false
+  focusCanvas()
+}
+
+function runBatchFormat(action: BatchFormatAction | 'exit'): void {
+  if (!canEditMode.value) return
+  if (action === 'exit') {
+    exitBatchFormat()
+    return
+  }
+  const patches = batchFormatPatches(nodes.value, selection.value, action)
+  if (patches.length) applyTransformPatches(patches)
+}
+
+watch(() => [selection.value.length, tool.value, canEditMode.value] as const, ([count, currentTool, editable]) => {
+  if (batchFormat.value && (count < 2 || currentTool !== 'select' || !editable)) batchFormat.value = false
+  const ids = selection.value
+  if (tableSelection.value && (!editable || currentTool !== 'select' || ids.length !== 1 || ids[0] !== tableSelection.value.localId)) {
+    tableSelection.value = null
+  }
+  if (tableEdit.value && (!editable || currentTool !== 'select' || ids.length !== 1 || ids[0] !== tableEdit.value.localId)) {
+    closeTableEdit()
+  }
+})
+
+/** The boundary frame of every object on the canvas while the batch format mode is on. */
+const batchBoundaries = computed(() => {
+  if (!batchFormat.value) return []
+  const selected = new Set(selection.value)
+  return nodes.value
+    .filter((node) => node.type !== 'group')
+    .map((node) => {
+      const box = nodeBounds(node)
+      return {
+        localId: node.localId,
+        selected: selected.has(node.localId),
+        style: {
+          left: `${box.x * scale.value + pan.value.x}px`,
+          top: `${box.y * scale.value + pan.value.y}px`,
+          width: `${Math.max(1, box.width) * scale.value}px`,
+          height: `${Math.max(1, box.height) * scale.value}px`,
+        },
+      }
+    })
+})
+
+// ---------------------------------------------------------------------------------------
+// Search & replace (PRD F-11, AC-11)
+// ---------------------------------------------------------------------------------------
+const searchMatches = computed<SearchMatch[]>(() => (searchOpen.value ? searchBoardNodes(nodes.value, searchQuery.value) : []))
+const searchIndexClamped = computed(() => {
+  const length = searchMatches.value.length
+  if (!length) return 0
+  return Math.min(Math.max(searchIndex.value, 0), length - 1)
+})
+const currentSearchMatch = computed<SearchMatch | null>(() => searchMatches.value[searchIndexClamped.value] ?? null)
+const searchCount = computed(() => searchCountLabel(searchMatches.value.length, searchIndexClamped.value, searchQuery.value))
+
+/** The world boxes of the search hits: red for the current hit, yellow for the others. */
+const searchHighlights = computed<SearchHighlight[]>(() => {
+  if (!searchOpen.value || !searchQuery.value) return []
+  const byId = new Map(nodes.value.map((node) => [node.localId, node] as const))
+  const highlights: SearchHighlight[] = []
+  searchMatches.value.forEach((match, index) => {
+    const node = byId.get(match.localId)
+    if (!node) return
+    const box = node.type === 'connector'
+      ? (connectorLabelLayout(node)?.box ?? connectorPathBox(connectorPath(node)))
+      : nodeBounds(node)
+    const pad = 4
+    highlights.push({
+      x: box.x - pad,
+      y: box.y - pad,
+      width: Math.max(1, box.width) + pad * 2,
+      height: Math.max(1, box.height) + pad * 2,
+      current: index === searchIndexClamped.value,
+    })
+  })
+  return highlights
+})
+
+watch(searchQuery, () => { searchIndex.value = 0 })
+watch(() => searchMatches.value.length, (length) => {
+  if (searchIndex.value > length - 1) searchIndex.value = Math.max(0, length - 1)
+})
+
+function openSearch(): void {
+  if (editingTextId.value) closeText()
+  if (editingLabelId.value) closeLabelEdit()
+  editMenuOpen.value = false
+  settingsOpen.value = false
+  exportSubOpen.value = false
+  helpMenuOpen.value = false
+  zoomMenuOpen.value = false
+  contextMenu.value = null
+  closeShapePanel()
+  closeConnectorFlyout()
+  closeStickyFlyout()
+  closeInsertShape()
+  searchOpen.value = true
+  void nextTick(() => {
+    const input = searchInputRef.value
+    input?.focus()
+    input?.select()
+  })
+}
+
+function toggleSearch(): void {
+  if (searchOpen.value) closeSearch()
+  else openSearch()
+}
+
+function closeSearch(): void {
+  searchOpen.value = false
+  searchQuery.value = ''
+  searchIndex.value = 0
+  searchReplaceOpen.value = false
+  searchReplaceQuery.value = ''
+  focusCanvas()
+}
+
+function toggleSearchReplace(): void {
+  if (!canEditMode.value) return
+  searchReplaceOpen.value = !searchReplaceOpen.value
+}
+
+function onSearchKeyDown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeSearch()
+    return
+  }
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    event.stopPropagation()
+    searchInputRef.value?.focus()
+    searchInputRef.value?.select()
+  }
+}
+
+function selectSearchMatch(index: number): void {
+  const match = searchMatches.value[index]
+  if (!match) return
+  searchIndex.value = index
+  if (tool.value !== 'select') setTool('select')
+  bs.selection = [match.localId]
+  const node = bs.nodeById(props.boardId, match.localId)
+  if (!node) return
+  const box = objectVisualBox(node, nodes.value)
+  const viewport = viewportSize()
+  pan.value = {
+    x: viewport.width / 2 - (box.x + box.width / 2) * scale.value,
+    y: viewport.height / 2 - (box.y + box.height / 2) * scale.value,
+  }
+}
+
+/**
+ * Writes the replacements as one batch of ops (one undo step). A replacement that would
+ * exceed the 1,500-character limit refuses the whole action and shows the limit message.
+ */
+function enqueueSearchReplacements(entries: { match: SearchMatch; next: string }[]): boolean {
+  const ops: LocalOp[] = []
+  for (const { match, next } of entries) {
+    if (next === match.text) continue
+    if (!replacementWithinLimit(next)) {
+      toast(TEXT_LIMIT_MESSAGE, 'error')
+      return false
+    }
+    const node = bs.nodeById(props.boardId, match.localId)
+    if (!node) continue
+    if (match.field === 'label') {
+      ops.push(updateDataOp(node.localId, { label: next }, node.data))
+    } else {
+      ops.push(updateTextOp(node.localId, next, node.text))
+    }
+  }
+  if (ops.length) bs.enqueueOps(props.boardId, ops)
+  return true
+}
+
+function replaceCurrentSearchMatch(): void {
+  if (!canEditMode.value) return
+  const match = currentSearchMatch.value
+  if (!match) return
+  const next = replaceCurrentMatch(match, searchReplaceQuery.value)
+  enqueueSearchReplacements([{ match, next }])
+}
+
+function replaceAllSearchMatches(): void {
+  if (!canEditMode.value) return
+  const query = searchQuery.value
+  const matches = [...searchMatches.value]
+  if (!query || !matches.length) return
+  const entries = matches.map((match) => ({ match, next: replaceAllMatches(match.text, query, searchReplaceQuery.value) }))
+  if (enqueueSearchReplacements(entries)) searchIndex.value = 0
+}
+
 /** True when the selection is exactly one object (a lock applies to one object). */
-const singleSelected = computed(() => (selection.value.length === 1 ? bs.nodeById(props.boardId, selection.value[0]) ?? null : null))
 const selectedLocked = computed(() => selectedObjects.value.length > 0 && selectedObjects.value.every((node) => !!node.data?.locked))
 /** True when the selected group has a locked member: its own row is unlocked, the member is not. */
 const selectedGroupLocked = computed(() => selectedObjects.value.length === 1
@@ -361,7 +1960,7 @@ function hasLockedMember(localId: string): boolean {
 /** Locks or unlocks the selected objects (PRD F-25, AC-32). `data.locked` is stored like any
  * other object data, through an `updateData` op. */
 function toggleLock() {
-  if (!props.editable || !selectedObjects.value.length) return
+  if (!canEditMode.value || !selectedObjects.value.length) return
   focusCanvas()
   // Only a lock of an unlocked group is refused; a locked group is unlocked again.
   if (selectedGroupLocked.value && !selectedLocked.value) {
@@ -380,7 +1979,7 @@ function toggleLock() {
 /** The clipboard lives for the editor session: copying, closing and reopening starts afresh. */
 const clipboard = ref<BoardClipboard | null>(null)
 
-function copySelection() {
+function copySelection(silent = false) {
   if (!selection.value.length) return false
   const snapshot = makeClipboard(props.boardId, nodes.value, selection.value)
   if (!snapshot) return false
@@ -389,14 +1988,16 @@ function copySelection() {
   clipboard.value = snapshot
   // A copied group is reported by the members and lines it brings (PRD AC-29: A, B and their
   // line are the three objects of a copied group); the group frame itself is not an object.
-  const count = snapshot.items.filter((item) => item.node.type !== 'group').length
-  toast(`已复制 ${count} 个对象`)
+  if (!silent) {
+    const count = snapshot.items.filter((item) => item.node.type !== 'group').length
+    toast(`已复制 ${count} 个对象`)
+  }
   return true
 }
 
 /** Inserts the clipboard (or a duplicate of the selection) as new objects with a small offset. */
 function pasteClipboard(duplicate = false) {
-  if (!props.editable) return
+  if (!canEditMode.value) return
   closeText()
   const source = duplicate ? makeClipboard(props.boardId, nodes.value, selection.value) : clipboard.value
   if (!source) return
@@ -418,13 +2019,83 @@ function pasteClipboard(duplicate = false) {
   })
 }
 
-/** The editor's own export (PRD F-17). Draws every object, viewport or not. */
-const exportOpen = ref(false)
+/** The editor's own export (PRD F-17, F-62): draws every object, viewport or not. */
 const exporting = ref(false)
+const exportDialogOpen = ref(false)
+const exportTransparent = ref(false)
+const exportSize = ref<ExportSizeKey>('medium')
+const EXPORT_SIZE_OPTIONS: { key: ExportSizeKey; label: string }[] = [
+  { key: 'small', label: '小' },
+  { key: 'medium', label: '中' },
+  { key: 'large', label: '大' },
+]
+/** The pixel size each size option gives for the current content (PRD F-62). */
+const exportPlans = computed(() => ({
+  small: exportPlanForNodes(nodes.value, 'small'),
+  medium: exportPlanForNodes(nodes.value, 'medium'),
+  large: exportPlanForNodes(nodes.value, 'large'),
+}))
+const selectedExportPlan = computed(() => exportPlans.value[exportSize.value])
+function exportPlanText(plan: { width: number; height: number; limited: boolean } | null): string {
+  if (!plan) return '暂无内容'
+  return `${plan.width}×${plan.height} px${plan.limited ? '（已降档）' : ''}`
+}
+
+function openExportDialog(): void {
+  settingsOpen.value = false
+  exportSubOpen.value = false
+  exportTransparent.value = false
+  exportSize.value = 'medium'
+  exportDialogOpen.value = true
+}
+
+function closeExportDialog(): void {
+  exportDialogOpen.value = false
+  focusCanvas()
+}
+
+function toggleExportTransparent(): void {
+  exportTransparent.value = !exportTransparent.value
+}
+
+function selectExportSize(size: ExportSizeKey): void {
+  exportSize.value = size
+}
+
+/** Dialog「导出」: downloads the PNG at the chosen size and background (PRD F-62). */
+async function exportFromDialog(): Promise<void> {
+  if (exporting.value) return
+  const size = exportSize.value
+  const background: ExportBackground = exportTransparent.value ? 'transparent' : 'white'
+  closeExportDialog()
+  exporting.value = true
+  try {
+    const image = await exportBoardPng(nodes.value, title.value, EXPORT_SIZE_RATIOS[size], background)
+    if (!image) {
+      toast(BOARD_EMPTY_MESSAGE)
+      return
+    }
+    toast(`已导出 PNG（${image.width}×${image.height}）${image.limited ? '，内容过大已自动降档' : ''}`)
+  } catch (e) {
+    toast(`导出失败：${errorMessage(e)}`, 'error')
+  } finally {
+    exporting.value = false
+  }
+}
+
+async function exportPdfFromDialog(): Promise<void> {
+  closeExportDialog()
+  await exportAs('pdf')
+}
+
+function insertFromDialog(): void {
+  closeExportDialog()
+  if (!canEditMode.value) return
+  void insertIntoPage(false)
+}
 
 async function exportAs(kind: 'png' | 'pdf') {
   if (exporting.value) return
-  exportOpen.value = false
   focusCanvas()
   exporting.value = true
   try {
@@ -448,15 +2119,14 @@ async function exportAs(kind: 'png' | 'pdf') {
  * The image of the last successful upload, kept for a retry: a failed insertion into the
  * article retries this URL instead of uploading the same picture again (F-24, AC-31).
  */
-let lastUpload: { url: string; width: number; height: number; alt: string } | null = null
+const lastUpload = ref<{ url: string; width: number; height: number; alt: string } | null>(null)
 
 /** Uploads the board PNG with the page's upload API and asks the page to insert an image block. */
 async function insertIntoPage(retry = false) {
   if (exporting.value) return
-  exportOpen.value = false
   exporting.value = true
   try {
-    let image = retry ? lastUpload : null
+    let image = retry ? lastUpload.value : null
     if (!image) {
       const rendered = await renderBoardPng(nodes.value)
       if (!rendered) {
@@ -468,14 +2138,14 @@ async function insertIntoPage(retry = false) {
       const blob = dataUrlToBlob(rendered.dataUrl)
       const file = new File([blob], imageFileName(title.value), { type: 'image/png' })
       const url = await uploadImage(file)
-      lastUpload = { url, width: rendered.worldWidth, height: rendered.worldHeight, alt: title.value || '画板' }
-      image = lastUpload
+      lastUpload.value = { url, width: rendered.worldWidth, height: rendered.worldHeight, alt: title.value || '画板' }
+      image = lastUpload.value
     } else {
       toast('正在重试插入上次上传的图片…')
     }
     const placed = await insertIntoArticle(image)
     if (placed) {
-      lastUpload = null
+      lastUpload.value = null
       toast('已插入到正文，可在页面中查看')
     } else {
       toast('图片已上传，但插入正文失败，请重试', 'error')
@@ -517,6 +2187,11 @@ function limitHint(message: string): string | null {
   return null
 }
 
+watch(() => props.editable, (value) => {
+  // Permissions can drop while the editor is open: fall back to reading mode at once.
+  if (!value && viewMode.value !== 'read') selectViewMode('read')
+})
+
 watch(() => bs.saveError, (message) => {
   if (!message) return
   const hint = limitHint(message)
@@ -530,7 +2205,7 @@ function limitMessageOf(error: unknown): string | null {
 
 /** Ctrl/⌘+G: wraps the selected objects in one group (PRD F-10). */
 function groupSelection() {
-  if (!props.editable) return
+  if (!canEditMode.value) return
   closeText()
   const selected = [...selection.value]
   // The group row and its members go out in one batch (see `groupNodes`); the selection
@@ -548,7 +2223,7 @@ function groupSelection() {
 
 /** Ctrl/⌘+Shift+G: dissolves the groups the selection belongs to. */
 function ungroupSelection() {
-  if (!props.editable) return
+  if (!canEditMode.value) return
   closeText()
   // From inside a group the selection is the group itself; members are found through it.
   // The members become independent again but stay unselected, so a click on either one
@@ -563,42 +2238,10 @@ function ungroupSelection() {
 
 /** Moves the selected objects in the draw order (PRD F-12). */
 function moveLayer(direction: LayerDirection) {
-  if (!props.editable || !bs.selection.length) return
+  if (!canEditMode.value || !bs.selection.length) return
   bs.moveLayer(props.boardId, [...store.selection], direction)
 }
 
-/** The colour of the single selected note, if exactly one note is selected. */
-const selectedSticky = computed(() => {
-  if (selection.value.length !== 1) return null
-  const node = nodes.value.find((item) => item.localId === selection.value[0])
-  return node && node.type === 'sticky' ? node : null
-})
-
-/** Sets the background of the selected note (PRD F-6, AC-11). */
-function setStickyColor(color: string) {
-  if (!props.editable || !selectedSticky.value) return
-  // The palette is a control over the canvas: it must not take the keyboard from the board
-  // (Ctrl+Z after a colour change is the board's undo, not the button's).
-  focusCanvas()
-  bs.setNodeStyle(props.boardId, selectedSticky.value.localId, { fill: color })
-}
-
-/** True when the selection is at least two objects that can be grouped. */
-const canGroup = computed(() => {
-  const ids = new Set(nodes.value.map((node) => node.localId))
-  const picked = selection.value.filter((localId) => ids.has(localId))
-  return picked.length >= 2 && picked.every((localId) => bs.parentOf(props.boardId, localId) == null)
-})
-
-/** True when the selection is or belongs to a group. */
-const canUngroup = computed(() =>
-  selection.value.some((localId) => {
-    const node = bs.nodeById(props.boardId, localId)
-    return !!node && (node.type === 'group' || bs.parentOf(props.boardId, localId) != null)
-  }),
-)
-
-const canReorder = computed(() => selection.value.length > 0)
 /**
  * The undo / redo buttons are drawn by the editor itself, not by a render effect of
  * `v-if` or `:disabled`. A command that runs from the window's key listener makes the
@@ -622,7 +2265,6 @@ function syncHistoryButtons() {
 
 watch(() => [bs.undoCount, bs.redoCount] as const, syncHistoryButtons, { flush: 'post' })
 watch(historyBar, syncHistoryButtons)
-type LayerAction = { direction: LayerDirection; label: string; title: string; key: string }
 watch(() => bs.historyVersion, async (next) => {
   void next
   if (!pendingAnswer) return
@@ -632,12 +2274,6 @@ watch(() => bs.historyVersion, async (next) => {
   pendingAnswer = null
   resolve(lastStepIn('redo'))
 })
-const LAYER_ACTIONS: LayerAction[] = [
-  { direction: 'up', label: '上移', title: '上移一层（Ctrl/⌘+]）', key: ']' },
-  { direction: 'down', label: '下移', title: '下移一层（Ctrl/⌘+[）', key: '[' },
-  { direction: 'top', label: '置顶', title: '置于顶层（Ctrl/⌘+Shift+]）', key: '}' },
-  { direction: 'bottom', label: '置底', title: '置于底层（Ctrl/⌘+Shift+[）', key: '{' },
-]
 
 // Every change to the objects is drawn through a new revision of the canvas (see
 // `revision` in the store): the handlers and the selection frame are rebuilt from the
@@ -665,23 +2301,87 @@ watchPostEffect(() => {
 
 
 function setTool(next: BoardTool) {
-  if (!props.editable) return
+  // Reading mode keeps the navigation tools only (select / hand); a read-only account uses
+  // them for selection and panning without editing anything.
+  const navigationOnly = next === 'select' || next === 'hand'
+  if (!canEditMode.value && !navigationOnly) return
+  if (!props.editable && !navigationOnly) return
   tool.value = next
-  if (next !== 'select') closeText()
+  if (isShapeId(next)) lastShapeTool.value = next
+  closeShapePanel()
+  closeConnectorFlyout()
+  closeStickyFlyout()
+  if (next === 'brush') {
+    // The brush draws over the canvas: an old selection frame or menu would be in the way.
+    contextMenu.value = null
+    closeInsertShape()
+    if (bs.selection.length) bs.selection = []
+  }
+  if (next !== 'select') {
+    closeText()
+    closeTableEdit()
+    tableSelection.value = null
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Brush tool (PRD F-58..F-61): sub-tool, colour / thickness settings and stroke creation
+// ---------------------------------------------------------------------------------------
+function applyBrushSettings(next: BrushSettings): void {
+  brushSettings.value = next
+  writeBrushSettingsPref(next)
+}
+function selectBrushMode(mode: BrushMode): void {
+  if (!canEditMode.value) return
+  if (!isBrushModeValue(mode)) return
+  applyBrushSettings({ ...brushSettings.value, mode })
+}
+function isBrushModeValue(value: unknown): value is BrushMode {
+  return value === 'pen' || value === 'highlighter' || value === 'eraser'
+}
+function setBrushColor(color: string): void {
+  if (!canEditMode.value) return
+  const mode = brushSettings.value.mode
+  if (mode === 'eraser') return
+  const sub = brushSettings.value[mode]
+  applyBrushSettings({ ...brushSettings.value, [mode]: { ...sub, color } })
+}
+function setBrushWidth(width: number): void {
+  if (!canEditMode.value) return
+  const mode = brushSettings.value.mode
+  if (mode === 'eraser') return
+  const sub = brushSettings.value[mode]
+  applyBrushSettings({ ...brushSettings.value, [mode]: { ...sub, width: clampBrushWidth(width) } })
+}
+function exitBrushMode(): void {
+  if (tool.value === 'brush') setTool('select')
+  focusCanvas()
+}
+
+/** One finished freehand stroke becomes one insert op (one undo step, PRD F-59). */
+function onCreateFreehand(payload: { points: Point[]; mode: BrushPaintMode; color: string; width: number }): void {
+  if (!canEditMode.value) return
+  const node = createFreehandNode(payload.points, payload.mode, { color: payload.color, width: payload.width }, nextZIndex())
+  bs.addNode(props.boardId, node)
+}
+
+/** Every whole freehand stroke crossed by one eraser drag is removed in one step (PRD F-60). */
+function onEraseFreehand(localIds: string[]): void {
+  if (!canEditMode.value) return
+  const targets = localIds.filter((localId) => {
+    const node = bs.nodeById(props.boardId, localId)
+    return !!node && isFreehandShape(node) && !node.data?.locked
+  })
+  if (!targets.length) return
+  bs.removeNodes(props.boardId, targets)
+  if (bs.selection.length && targets.some((id) => bs.selection.includes(id))) {
+    bs.selection = bs.selection.filter((id) => !targets.includes(id))
+  }
 }
 
 function onViewChange(payload: { scale: number; pan: Point }) {
   scale.value = payload.scale
   pan.value = payload.pan
-}
-
-function zoomTo(value: number) {
-  scale.value = value
-  zoomMenuOpen.value = false
-}
-
-function zoomBy(factor: number) {
-  scale.value = Math.min(4, Math.max(0.1, scale.value * factor))
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -691,12 +2391,12 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 async function undo() {
-  if (!props.editable) return
+  if (!canEditMode.value) return
   await runHistoryCommand('undo')
 }
 
 async function redo() {
-  if (!props.editable) return
+  if (!canEditMode.value) return
   await runHistoryCommand('redo')
 }
 
@@ -835,99 +2535,134 @@ function selectAllObjects() {
   bs.selection = Array.from(picked)
 }
 
+const TEXT_FORMAT_SHORTCUTS = new Set<BoardShortcutAction>([
+  'bold', 'italic', 'underline', 'strikethrough', 'font-size-up', 'font-size-down',
+  'text-align-left', 'text-align-center', 'text-align-right',
+])
+
+function dispatchShortcut(action: BoardShortcutAction, keepFocus = false): void {
+  switch (action) {
+    case 'escape':
+      if (tool.value !== 'select') setTool('select')
+      else if (selection.value.length) setSelection([])
+      else close()
+      break
+    case 'close-overlay': closeTopOverlay(); break
+    case 'tool-select': setTool('select'); break
+    case 'tool-hand': toggleHandTool(); break
+    case 'tool-rect': setTool('rect'); break
+    case 'tool-roundRect': setTool('roundRect'); break
+    case 'tool-ellipse': setTool('ellipse'); break
+    case 'tool-diamond': setTool('diamond'); break
+    case 'tool-text': setTool('text'); break
+    case 'tool-sticky': setTool('sticky'); break
+    case 'tool-line': setTool('line'); break
+    case 'tool-connector-polyline': setTool('connectorPolyline'); break
+    case 'tool-brush': setTool('brush'); break
+    case 'toggle-shape-panel': toggleShapePanel(); break
+    case 'toggle-comments': toggleComments(); break
+    case 'toggle-quick-create': toggleBoardPref('quickCreate'); break
+    case 'toggle-grid': toggleGrid(); break
+    case 'toggle-toolbar': toggleToolbar(); break
+    case 'zoom-100': zoomToPercent(); break
+    case 'zoom-fit': fitAll(); break
+    case 'zoom-selection': fitSelection(); break
+    case 'search': openSearch(); break
+    case 'undo': void undo(); break
+    case 'redo': void redo(); break
+    case 'select-all': selectAllObjects(); break
+    case 'copy': copySelection(); break
+    case 'copy-image': copySelectionImage(); break
+    case 'cut': cutSelection(); break
+    case 'paste': pasteClipboard(false); break
+    case 'duplicate': pasteClipboard(true); break
+    case 'delete': removeSelection(); break
+    case 'copy-style': copySelectionStyle(); break
+    case 'paste-style': pasteSelectionStyle(); break
+    case 'flip-h': flipSelection('h'); break
+    case 'flip-v': flipSelection('v'); break
+    case 'lock': toggleLock(); break
+    case 'group': groupSelection(); break
+    case 'ungroup': ungroupSelection(); break
+    case 'enter': enterSelectedGroup(); break
+    case 'leave-group': leaveSelectedGroup(); break
+    case 'layer-up': moveLayer('up'); break
+    case 'layer-down': moveLayer('down'); break
+    case 'layer-top': moveLayer('top'); break
+    case 'layer-bottom': moveLayer('bottom'); break
+    case 'align-left': alignSelection('left'); break
+    case 'align-center': alignSelection('center'); break
+    case 'align-right': alignSelection('right'); break
+    case 'align-top': alignSelection('top'); break
+    case 'align-middle': alignSelection('middle'); break
+    case 'align-bottom': alignSelection('bottom'); break
+    case 'distribute-h': distributeSelection('h'); break
+    case 'distribute-v': distributeSelection('v'); break
+    case 'bold': toggleTextFormat('bold'); break
+    case 'italic': toggleTextFormat('italic'); break
+    case 'underline': toggleTextFormat('underline'); break
+    case 'strikethrough': toggleTextFormat('strikethrough'); break
+    case 'font-size-up': stepSelectionFontSize(1); break
+    case 'font-size-down': stepSelectionFontSize(-1); break
+    case 'text-align-left': setSelectionTextAlign('left'); break
+    case 'text-align-center': setSelectionTextAlign('center'); break
+    case 'text-align-right': setSelectionTextAlign('right'); break
+  }
+  if (!keepFocus) focusCanvas()
+}
+
 function onKeyDown(event: KeyboardEvent) {
-  // While the input method composes, the key belongs to the IME and not to the board
-  // (PRD F-13, acceptance AC-19).
+  // While the input method composes, the key belongs to the IME and not to the board.
   if (composing.value || event.isComposing || event.keyCode === 229) return
-  // The text overlay owns the keys while a text is being edited (typing, IME, Escape); its
-  // own undo is the browser's, not the board's. A toolbar button keeps the focus after a
-  // click: its Ctrl+Z is still the board's undo (AC-23).
-  if (isTypingTarget(event.target)) return
-  // The style panel's controls give the focus back to the canvas when they are pressed
-  // (`mousedown`), but a browser may focus them again on the press. The board handles their
-  // keys as if the canvas had the focus: these controls are a toolbar, not a text field.
-  if (event.target instanceof HTMLElement && event.target.closest('.board-style-panel')) focusCanvas()
-  // Select all works from the toolbars as well (a style field or a button that took the
-  // focus): every tool that is not the native select-all of a text field.
-  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'a') {
-    event.preventDefault()
-    selectAllObjects()
+  // The export dialog is a top overlay: Esc closes it and no board shortcut fires under it.
+  if (exportDialogOpen.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeExportDialog()
+    }
     return
   }
-  // Esc is layered (PRD F-2, AC-3): a selection goes first and the editor stays; only the next
-  // Esc, with nothing selected, closes it. A text being edited closes with Escape on its own.
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    if (selection.value.length) setSelection([])
-    else close()
-    return
+  // A table cell edit owns the keyboard: no board tool or edit shortcut fires (PRD F-46).
+  if (tableEdit.value) return
+  // While a text box is edited, the formatting shortcuts act on the whole object (PRD
+  // F-42: "文本编辑态作用于当前对象整段"); every other key stays with the textarea.
+  if (editingTextId.value && !editingLabelId.value) {
+    const editingRoute = routeBoardShortcut(normalizeKeyEvent(event), {
+      mode: viewMode.value, editable: props.editable, typing: false, composing: false, overlays: 0,
+    })
+    if (editingRoute.action && TEXT_FORMAT_SHORTCUTS.has(editingRoute.action)) {
+      event.preventDefault()
+      event.stopPropagation()
+      dispatchShortcut(editingRoute.action, true)
+      return
+    }
   }
-  const mod = event.metaKey || event.ctrlKey
-  const key = event.key.toLowerCase()
-  if (mod && key === 'z') {
-    event.preventDefault()
-    if (event.shiftKey) void redo()
-    else void undo()
-    return
+  // The text overlay / label overlay owns the keys while editing (PRD F-46).
+  if (isTypingTarget(event.target) || editingTextId.value || editingLabelId.value) return
+  const context: ShortcutContext = {
+    mode: viewMode.value,
+    editable: props.editable,
+    typing: false,
+    composing: false,
+    overlays: overlayCount(),
   }
-  if (mod && key === 'y') {
-    event.preventDefault()
-    void redo()
-    return
+  const route = routeBoardShortcut(normalizeKeyEvent(event), context)
+  if (route.legacy) {
+    const message = consumeLegacyPrompt(route.legacy)
+    if (message) toast(message)
   }
-  if (mod && key === 'c') {
-    // Ctrl+C on selected text stays the browser's copy; only the board copy is taken here.
-    const picked = window.getSelection?.()?.toString() ?? ''
-    if (picked || !selection.value.length) return
-    event.preventDefault()
-    copySelection()
-    return
+  if (!route.action && !route.legacy) return
+  if (route.action === 'copy') {
+    // Ctrl+C on selected browser text stays the browser's copy.
+    if (window.getSelection?.()?.toString() ?? '') return
   }
-  if (mod && key === 'v') {
-    // No preventDefault: the browser's paste event carries the result to the page as well.
-    pasteClipboard(false)
-    return
+  if (route.action === 'enter' && event.target instanceof HTMLElement && event.target.closest('.board-floating-toolbar')) return
+  if (route.preventDefault) {
+    // Ctrl/Cmd+V must not stop the browser's paste event (it carries the article paste too).
+    if (route.action !== 'paste') event.preventDefault()
   }
-  if (mod && key === 'd') {
-    event.preventDefault()
-    pasteClipboard(true)
-    return
-  }
-  if (mod && key === 'l') {
-    event.preventDefault()
-    toggleLock()
-    return
-  }
-  if (event.key === 'Delete' || event.key === 'Backspace') {
-    event.preventDefault()
-    removeSelection()
-    return
-  }
-  if (mod && key === 'g') {
-    event.preventDefault()
-    if (event.shiftKey) ungroupSelection()
-    else groupSelection()
-    return
-  }
-  if (mod && (event.key === ']' || event.key === '}' || event.key === '[' || event.key === '{')) {
-    event.preventDefault()
-    const action = LAYER_ACTIONS.find((item) => item.key === event.key)
-    if (action) moveLayer(action.direction)
-    return
-  }
-  if (mod || event.altKey) return
-  const shortcut = TOOL_SHORTCUTS[key]
-  if (shortcut) {
-    event.preventDefault()
-    setTool(shortcut)
-    return
-  }
-  if (key === 'a') {
-    // Every top-level object, in draw order (PRD F-7). Members of a group are picked
-    // through their group.
-    event.preventDefault()
-    selectAllObjects()
-  }
+  if (route.action) dispatchShortcut(route.action)
 }
 
 function close() {
@@ -947,6 +2682,8 @@ onMounted(() => {
   syncHistoryButtons()
   void bs.loadBoard(props.boardId).then(syncHistoryButtons)
   window.addEventListener('keydown', onKeyDown)
+  // A press outside the shape panel closes it (PRD F-31: clicking the empty canvas closes it).
+  document.addEventListener('pointerdown', onDocumentPointerDown, true)
   // A command on the board (undo, grouping, a tool switch) closes the open note editor
   // first; the event is still on its way. The handler runs last, so the board's own command
   // has already seen it, and stops a handled key from reaching the page behind the board.
@@ -1007,6 +2744,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('keydown', stopBehind, false)
+  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+  if (shapePanelCloseTimer) { clearTimeout(shapePanelCloseTimer); shapePanelCloseTimer = null }
+  if (connectorFlyoutCloseTimer) { clearTimeout(connectorFlyoutCloseTimer); connectorFlyoutCloseTimer = null }
+  if (stickyFlyoutCloseTimer) { clearTimeout(stickyFlyoutCloseTimer); stickyFlyoutCloseTimer = null }
   bs.closeBoard(props.boardId)
   // The pending operations have to reach the server even though opening the same board
   // again must not load the objects a second time: the flush only sends.
@@ -1018,7 +2759,7 @@ function openComments(): void {
   commentsOpen.value = true
 }
 
-defineExpose({ focusContainer, captureStageDataURL, limitMessageOf, openComments })
+defineExpose({ focusContainer, captureStageDataURL, limitMessageOf, openComments, exportAs, insertIntoPage })
 
 /**
  * Focus a container element, e.g. after a dialog in the B part closes. Kept here because
@@ -1045,97 +2786,26 @@ function captureStageDataURL(pixelRatio = 2): string | null {
 </script>
 
 <template>
-  <div class="board-editor" role="dialog" aria-modal="true" :aria-label="title" :data-board-id="boardId">
-    <header class="board-editor-head">
-      <span class="board-editor-title">{{ title }}</span>
-      <span class="board-editor-status" :class="{ 'is-error': !!bs.saveError }">{{ status }}</span>
-      <span class="board-editor-actions">
-        <div class="board-export">
-          <button type="button" class="board-control" data-action="export" :disabled="exporting"
-                  title="导出画板（PNG / PDF）" @click="exportOpen = !exportOpen">导出 ▾</button>
-          <div v-if="exportOpen" class="board-export-menu" role="menu" data-export-menu>
-            <button type="button" role="menuitem" data-action="export-png" @click="exportAs('png')">下载 PNG（2 倍）</button>
-            <button type="button" role="menuitem" data-action="export-pdf" @click="exportAs('pdf')">下载 PDF（A4）</button>
-            <!-- A reader may download the board; the article is not theirs to change (F-24). -->
-            <button v-if="editable" type="button" role="menuitem" data-action="insert-page-image" @click="insertIntoPage(false)">插入为正文图片</button>
-            <button v-if="editable && lastUpload" type="button" role="menuitem" data-action="retry-page-image" @click="insertIntoPage(true)">重试插入上次的正文图片</button>
-          </div>
-        </div>
-        <button type="button" class="board-control" data-action="comment" title="画板评论"
-                :class="{ 'is-on': commentsOpen }" @click="commentsOpen = !commentsOpen">评论</button>
-      </span>
-      <span ref="historyBar" class="board-editor-history" role="group" aria-label="撤销重做">
-        <button type="button" class="board-control" data-action="undo" title="撤销（Ctrl/⌘+Z）"
-                aria-label="撤销" :disabled="undoDisabled" @click="undo">撤销</button>
-        <button type="button" class="board-control" data-action="redo" title="重做（Ctrl/⌘+Shift+Z）"
-                aria-label="重做" :disabled="redoDisabled" @click="redo">重做</button>
-      </span>
-      <button type="button" class="board-editor-close" title="退出画板（Esc）" aria-label="退出画板" @click="close">×</button>
-    </header>
-    <div class="board-editor-body">
-      <div class="board-editor-tools">
-        <div class="board-toolbar" role="toolbar" aria-label="画板工具">
-          <button v-for="item in TOOL_ITEMS" :key="item.tool" type="button" class="board-tool"
-                  :class="{ 'is-active': tool === item.tool }"
-                  :title="`${item.label} (${item.shortcut})`" :aria-label="item.label"
-                  :aria-pressed="tool === item.tool" :aria-keyshortcuts="item.shortcut"
-                  :data-tool="item.tool" @click="setTool(item.tool)">
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-              <template v-if="item.tool === 'rect'"><rect x="3.5" y="5" width="13" height="10" /></template>
-              <template v-else-if="item.tool === 'roundRect'"><rect x="3.5" y="5" width="13" height="10" rx="3" /></template>
-              <template v-else-if="item.tool === 'ellipse'"><ellipse cx="10" cy="10" rx="6.5" ry="5.5" /></template>
-              <template v-else-if="item.tool === 'diamond'"><path d="M10 3.5l6.5 6.5-6.5 6.5L3.5 10z" /></template>
-              <template v-else-if="item.tool === 'line'"><path d="M3.5 14.5L16.5 5.5" /></template>
-              <template v-else-if="item.tool === 'connector'"><path d="M3.5 15l11-1.5M3.5 15l2-2M14.5 13.5l-2.2 1.8" /></template>
-              <template v-else-if="item.tool === 'sticky'"><path d="M5 3.5h10v9l-3 3H5zM12 15.5v-3h3" /></template>
-              <template v-else-if="item.tool === 'text'"><path d="M5 5h10M10 5v10" /></template>
-              <template v-else><path d="M5 3l9 8-4 .6 2.2 4.2-1.7.9-2.1-4.2L5 16z" /></template>
-            </svg>
-            <span class="board-tool-label">{{ item.label }}</span>
-          </button>
-        </div>
-        <div class="board-layer-tools" role="group" aria-label="层级与组合">
-          <button v-for="action in LAYER_ACTIONS" :key="action.direction" type="button"
-                  class="board-tool board-layer-tool" :title="action.title" :aria-label="action.label"
-                  :data-layer="action.direction" :disabled="!canReorder" @click="moveLayer(action.direction)">
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-              <path v-if="action.direction === 'up'" d="M10 16V5M5.5 9.5L10 5l4.5 4.5" />
-              <path v-else-if="action.direction === 'down'" d="M10 4v11M5.5 10.5L10 15l4.5-4.5" />
-              <path v-else-if="action.direction === 'top'" d="M4 4h12M4 8h9M4 12h6M15.5 10l2 2.5-2 2.5" />
-              <path v-else d="M4 16h12M4 12h9M4 8h6M15.5 10l2-2.5-2-2.5" />
-            </svg>
-            <span class="board-tool-label">{{ action.label }}</span>
-          </button>
-          <button type="button" class="board-tool board-layer-tool" title="组合（Ctrl/⌘+G）" aria-label="组合"
-                  data-action="group" :disabled="!canGroup" @click="groupSelection">
-            <span class="board-tool-label">组合</span>
-          </button>
-          <button type="button" class="board-tool board-layer-tool" title="取消组合（Ctrl/⌘+Shift+G）" aria-label="取消组合"
-                  data-action="ungroup" :disabled="!canUngroup" @click="ungroupSelection">
-            <span class="board-tool-label">解组</span>
-          </button>
-          <button type="button" class="board-tool board-layer-tool" title="复制（Ctrl/⌘+C）" aria-label="复制"
-                  data-action="copy" :disabled="!selection.length" @click="copySelection">
-            <span class="board-tool-label">复制</span>
-          </button>
-          <button type="button" class="board-tool board-layer-tool" title="粘贴（Ctrl/⌘+V）" aria-label="粘贴"
-                  data-action="paste" :disabled="!clipboard" @click="pasteClipboard(false)">
-            <span class="board-tool-label">粘贴</span>
-          </button>
-          <button type="button" class="board-tool board-layer-tool" title="创建副本（Ctrl/⌘+D）" aria-label="创建副本"
-                  data-action="duplicate" :disabled="!selection.length" @click="pasteClipboard(true)">
-            <span class="board-tool-label">副本</span>
-          </button>
-          <button type="button" class="board-tool board-layer-tool" title="锁定 / 解锁（Ctrl/⌘+L）"
-                  :aria-label="selectedLocked ? '解锁' : '锁定'" :aria-pressed="selectedLocked ? 'true' : 'false'"
-                  data-action="lock" :disabled="!singleSelected || !editable" @click="toggleLock">
-            <span class="board-tool-label">{{ selectedLocked ? '解锁' : '锁定' }}</span>
-          </button>
-        </div>
-      </div>
+  <div class="board-editor" role="dialog" aria-modal="true" :aria-label="title" :data-board-id="boardId"
+       :data-mode="viewMode">
+    <div class="board-editor-body" :class="{ 'has-comments': commentsOpen }">
       <div class="board-editor-canvas">
-        <BoardStage ref="stageView" :key="`canvas-${canvasKey}`" :revision="bs.revision" :nodes="nodes" :selected="selection" :editable="editable" :tool="tool"
-                    :editing-text-id="editingTextId" :scale="scale" :pan="pan" :grid-visible="gridVisible"
+        <BoardStage ref="stageView" :key="`canvas-${canvasKey}`" :revision="bs.revision" :nodes="nodes" :selected="selection"
+                    :editable="props.editable" :read-only="stageReadOnly" :tool="tool"
+                    :precise-selection="preciseSelection" :show-size="showSize"
+                    :editing-text-id="editingTextId" :editing-label-id="editingLabelId" :scale="scale" :pan="pan"
+                    :grid-visible="gridVisible" :quick-create-visible="quickCreateVisible"
+                    :search-highlights="searchHighlights"
+                    :table-selection="activeTableSelection" :table-edit="tableEdit"
+                    :brush-settings="brushSettings"
+                    @create-freehand="onCreateFreehand"
+                    @erase-freehand="onEraseFreehand"
+                    @table-select-cell="onTableSelectCell"
+                    @table-select-band="onTableSelectBand"
+                    @table-edit-cell="onTableEditCell"
+                    @table-cell-change="onTableCellChange"
+                    @close-table-edit="closeTableEdit"
+                    @table-limit="onTableLimit"
                     @update:selected="setSelection"
                     @create="onCreate"
                     @create-connector="onCreateConnector"
@@ -1144,8 +2814,15 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     @gesture-start="beginGesture"
                     @gesture-end="endDrag"
                     @attach-connector="onAttachConnector"
+                    @quick-create="onQuickCreate"
+                    @insert-shape="onInsertShape"
+                    @context-menu="openContextMenu"
+                    @tool-change="setTool"
                     @edit-text="onEditText"
                     @close-text="onCloseText"
+                    @edit-label="openLabelEdit"
+                    @close-label="closeLabelEdit"
+                    @label-change="onLabelChange"
                     @text-change="onTextChange"
                     @resize-text="onResizeText"
                     @view-change="onViewChange"
@@ -1153,169 +2830,1045 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     @group-selection="groupSelection"
                     @ungroup-selection="ungroupSelection"
                     @layer="moveLayer" />
-        <BoardComment v-if="commentsOpen" :page-id="pageId" :board-id="boardId" :title="title" :editable="editable"
+        <BoardComment v-if="commentsOpen" :page-id="pageId" :board-id="boardId" :title="title" :commentable="true"
                       @close="commentsOpen = false" @comments-changed="emit('comments-changed')" />
-        <div class="board-editor-controls">
-          <button type="button" class="board-control" :class="{ 'is-on': gridVisible }"
-                  title="网格背景" :aria-pressed="gridVisible ? 'true' : 'false'" @click="gridVisible = !gridVisible">网格</button>
-          <div class="board-zoom">
-            <button type="button" class="board-zoom-step" title="缩小" @click="zoomBy(1 / 1.1)">－</button>
-            <button type="button" class="board-zoom-value" title="缩放" @click="zoomMenuOpen = !zoomMenuOpen">{{ percent }}</button>
-            <button type="button" class="board-zoom-step" title="放大" @click="zoomBy(1.1)">＋</button>
-            <div v-if="zoomMenuOpen" class="board-zoom-menu">
-              <button type="button" @click="zoomTo(1)">缩放至 100%</button>
-              <button type="button" @click="zoomTo(0.5)">缩放至 50%</button>
-              <button type="button" @click="zoomTo(2)">缩放至 200%</button>
+        <!-- PRD F-49: batch format mode: dimmed canvas, object boundaries and the top bar. -->
+        <template v-if="batchFormat">
+          <div class="board-batch-mask" data-batch-mask aria-hidden="true" />
+          <div class="board-batch-bounds" aria-hidden="true">
+            <div v-for="bound in batchBoundaries" :key="`batch-bound-${bound.localId}`"
+                 class="board-batch-bound" :class="{ 'is-selected': bound.selected }"
+                 :data-batch-bound="bound.localId" :style="bound.style" />
+          </div>
+          <div class="board-batch-bar" data-batch-bar role="toolbar" aria-label="批量格式">
+            <button type="button" class="board-batch-btn" data-batch-action="same-width"
+                    title="同宽" aria-label="同宽" @click="runBatchFormat('same-width')">同宽</button>
+            <button type="button" class="board-batch-btn" data-batch-action="same-height"
+                    title="同高" aria-label="同高" @click="runBatchFormat('same-height')">同高</button>
+            <button type="button" class="board-batch-btn" data-batch-action="same-size"
+                    title="同尺寸" aria-label="同尺寸" @click="runBatchFormat('same-size')">同尺寸</button>
+            <button type="button" class="board-batch-btn" data-batch-action="tidy"
+                    title="整理" aria-label="整理" @click="runBatchFormat('tidy')">整理</button>
+            <span class="board-batch-divider" role="separator" />
+            <button type="button" class="board-batch-btn board-batch-exit" data-batch-action="exit"
+                    title="退出" aria-label="退出" @click="runBatchFormat('exit')">退出</button>
+          </div>
+        </template>
+      </div>
+
+      <!-- Top left: exit / title capsule (PRD F-09). -->
+      <div class="board-top-left" data-top-left>
+        <button type="button" class="board-exit-button" data-action="exit-board"
+                title="退出画板（Esc）" aria-label="退出画板" @click="close">
+          <span class="board-exit-x" aria-hidden="true">×</span><span>退出</span>
+        </button>
+        <span class="board-top-divider" aria-hidden="true"></span>
+        <span class="board-editor-title" data-board-title>{{ title }}</span>
+      </div>
+      <span class="board-editor-status board-save-status" :class="{ 'is-error': !!bs.saveError }" data-save-status>{{ status }}</span>
+
+      <!-- Top right: edit/read menu, comments, settings (PRD F-10/F-12/F-13). -->
+      <div class="board-top-right" data-top-right>
+        <div class="board-mode-wrap">
+          <button type="button" class="board-mode-button" data-action="mode-menu"
+                  :title="viewMode === 'read' ? '阅读模式' : '编辑模式'" :aria-expanded="editMenuOpen ? 'true' : 'false'"
+                  @click="editMenuOpen = !editMenuOpen">
+            <svg class="board-mode-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <template v-if="viewMode === 'read'">
+                <path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z" fill="none" stroke="currentColor" stroke-width="1.5" />
+                <circle cx="10" cy="10" r="2.2" fill="currentColor" />
+              </template>
+              <template v-else>
+                <path d="M4 16l1-4 8.5-8.5a1.4 1.4 0 012 2L7 14l-3 2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              </template>
+            </svg>
+            <span class="board-mode-label">{{ viewMode === 'read' ? '阅读' : '编辑' }}</span>
+            <span class="board-caret" aria-hidden="true">▾</span>
+          </button>
+          <div v-if="editMenuOpen" class="board-menu board-mode-menu" role="menu" data-edit-menu>
+            <button type="button" role="menuitemradio" class="board-mode-item"
+                    :class="{ 'is-current': viewMode === 'edit', 'is-disabled': !props.editable }"
+                    :disabled="!props.editable" :aria-checked="viewMode === 'edit' ? 'true' : 'false'"
+                    data-mode="edit" @click="selectViewMode('edit')">
+              <span class="board-check" aria-hidden="true">{{ viewMode === 'edit' ? '✓' : '' }}</span>
+              <span class="board-mode-text">
+                <span class="board-mode-name">编辑</span>
+                <span class="board-mode-desc">可编辑画板</span>
+              </span>
+            </button>
+            <button type="button" role="menuitemradio" class="board-mode-item"
+                    :class="{ 'is-current': viewMode === 'read' }"
+                    :aria-checked="viewMode === 'read' ? 'true' : 'false'"
+                    data-mode="read" @click="selectViewMode('read')">
+              <span class="board-check" aria-hidden="true">{{ viewMode === 'read' ? '✓' : '' }}</span>
+              <span class="board-mode-text">
+                <span class="board-mode-name">阅读</span>
+                <span class="board-mode-desc">仅阅读或评论画板</span>
+              </span>
+            </button>
+          </div>
+        </div>
+        <button type="button" class="board-icon-button board-search-button" data-action="search"
+                title="搜索 (⌘F)" aria-label="搜索" :class="{ 'is-on': searchOpen }"
+                :aria-expanded="searchOpen ? 'true' : 'false'" @click="toggleSearch">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+            <circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6" />
+            <path d="M13.2 13.2L17 17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+        <button type="button" class="board-icon-button board-comment-button" data-action="comment-top"
+                title="评论 (C)" aria-label="评论" :class="{ 'is-on': commentsOpen }" @click="toggleComments">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+            <path d="M3 4.5h14v9H8l-4 3v-3H3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+            <path d="M6 8h8M6 10.5h5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+        </button>
+        <div class="board-more-wrap">
+          <button type="button" class="board-icon-button board-more-button" data-action="more" title="更多" aria-label="更多"
+                  :class="{ 'is-on': settingsOpen }" :aria-expanded="settingsOpen ? 'true' : 'false'"
+                  @click="settingsOpen = !settingsOpen; exportSubOpen = false; exportDialogOpen = false">···</button>
+          <div v-if="settingsOpen" class="board-menu board-more-menu" role="menu" data-more-menu>
+            <button v-for="row in settingsItems" :key="row.key" type="button" class="board-menu-row board-setting-row"
+                    role="menuitemcheckbox" :aria-checked="row.value ? 'true' : 'false'" :data-setting="row.key"
+                    @click="toggleBoardPref(row.key)">
+              <span class="board-menu-label">{{ row.label }}</span>
+              <span class="board-switch" :class="{ 'is-on': row.value }" aria-hidden="true"><span class="board-switch-knob" /></span>
+            </button>
+            <div class="board-menu-divider" role="separator" />
+            <div class="board-export-row-wrap" @mouseenter="exportSubOpen = true">
+              <button type="button" class="board-menu-row" role="menuitem" data-action="settings-export"
+                      :aria-expanded="exportSubOpen ? 'true' : 'false'" @click="exportSubOpen = true">
+                <span class="board-menu-label">导出</span><span class="board-menu-arrow" aria-hidden="true">›</span>
+              </button>
+              <div v-if="exportSubOpen" class="board-menu board-export-submenu" role="menu" data-export-submenu>
+                <button type="button" class="board-menu-row" role="menuitem" data-action="download-image"
+                        @click="openExportDialog()">下载为图片…</button>
+                <button type="button" class="board-menu-row" role="menuitem" data-action="copy-board-image"
+                        @click="copyBoardImage()">复制图片到粘贴板</button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-      <BoardStylePanel v-if="editable && selectedObjects.length" :nodes="selectedObjects" :sticky-only="!!selectedSticky" @change="applyStyle">
-        <template #sticky>
-          <div v-if="selectedSticky" class="board-palette" role="group" aria-label="便签颜色"
-               :data-current-color="stickyColorOf(selectedSticky.style)">
-            <span class="board-palette-title">便签颜色</span>
-            <button v-for="color in STICKY_COLORS" :key="color" type="button" class="board-swatch"
-                    :class="{ 'is-on': stickyColorOf(selectedSticky.style) === color }"
-                    :style="{ background: color }" :title="STICKY_COLOR_LABEL[color] ?? color"
-                    :aria-label="`便签颜色：${STICKY_COLOR_LABEL[color] ?? color}`"
-                    :aria-pressed="stickyColorOf(selectedSticky.style) === color ? 'true' : 'false'"
-                    :data-color="color" @click="setStickyColor(color)" />
-            <span class="board-palette-label">{{ STICKY_COLOR_LABEL[stickyColorOf(selectedSticky.style)] }}</span>
+
+        <!-- Export dialog (PRD F-62/F-64): top-right popover, 370px wide. -->
+        <div v-if="exportDialogOpen" class="board-export-dialog" data-export-dialog role="dialog" aria-modal="false"
+             aria-label="导出为图片">
+          <div class="board-export-head">
+            <h2 class="board-export-title">导出为图片</h2>
+            <button type="button" class="board-export-close" data-action="export-close" title="关闭" aria-label="关闭"
+                    @click="closeExportDialog()">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
           </div>
+          <div class="board-export-row">
+            <span class="board-export-label">透明背景</span>
+            <button type="button" class="board-export-switch" :class="{ 'is-on': exportTransparent }"
+                    role="switch" :aria-checked="exportTransparent ? 'true' : 'false'" aria-label="透明背景"
+                    data-action="export-transparent" @click="toggleExportTransparent()">
+              <span class="board-export-switch-knob" aria-hidden="true" />
+            </button>
+          </div>
+          <div class="board-export-section-title">图片尺寸</div>
+          <div class="board-export-sizes" role="radiogroup" aria-label="图片尺寸">
+            <button v-for="option in EXPORT_SIZE_OPTIONS" :key="option.key" type="button"
+                    class="board-export-size" :class="{ 'is-selected': exportSize === option.key }"
+                    role="radio" :aria-checked="exportSize === option.key ? 'true' : 'false'"
+                    :data-export-size="option.key" @click="selectExportSize(option.key)">
+              <span class="board-export-radio" aria-hidden="true" />
+              <span class="board-export-size-name">{{ option.label }}</span>
+              <span class="board-export-size-desc">PNG · {{ exportPlanText(exportPlans[option.key]) }}</span>
+            </button>
+          </div>
+          <p v-if="selectedExportPlan && selectedExportPlan.limited" class="board-export-limit" data-export-limit-hint>
+            内容超过最大导出像素，已自动降档：实际输出 {{ selectedExportPlan.width }}×{{ selectedExportPlan.height }} px
+          </p>
+          <div class="board-export-secondary">
+            <button type="button" class="board-export-secondary-btn" data-action="export-pdf"
+                    @click="void exportPdfFromDialog()">下载 PDF（A4）</button>
+            <button v-if="props.editable" type="button" class="board-export-secondary-btn" data-action="export-insert-page"
+                    :disabled="!canEditMode" :title="canEditMode ? '' : '阅读模式下不可插入正文图片'"
+                    @click="insertFromDialog()">
+              <span>插入为正文图片</span><span class="board-export-tag">知序专有</span>
+            </button>
+            <button v-if="props.editable && lastUpload" type="button" class="board-export-secondary-btn"
+                    data-action="retry-page-image" :disabled="!canEditMode"
+                    @click="closeExportDialog(); void insertIntoPage(true)">重试插入上次的正文图片</button>
+          </div>
+          <div class="board-export-actions">
+            <button type="button" class="board-export-btn" data-action="export-cancel" @click="closeExportDialog()">取消</button>
+            <button type="button" class="board-export-btn board-export-btn-primary" data-action="export-confirm"
+                    :disabled="exporting" @click="void exportFromDialog()">导出</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Search & replace (PRD F-11): top-right floating box, 444px wide. -->
+      <div v-if="searchOpen" class="board-search-box" data-search-box role="search" aria-label="搜索"
+           @keydown="onSearchKeyDown">
+        <div class="board-search-head">
+          <div class="board-search-input-wrap">
+            <svg class="board-search-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6" />
+              <path d="M13.2 13.2L17 17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <input ref="searchInputRef" v-model="searchQuery" type="text" class="board-search-input"
+                   placeholder="搜索" data-search-input autocomplete="off" spellcheck="false"
+                   aria-label="搜索" @keydown="onSearchKeyDown" />
+          </div>
+          <span v-if="searchQuery" class="board-search-count" data-search-count>{{ searchCount }}</span>
+          <button v-if="canEditMode" type="button" class="board-search-icon-btn"
+                  :class="{ 'is-active': searchReplaceOpen }" data-action="search-replace-toggle"
+                  title="替换" aria-label="替换" :aria-pressed="searchReplaceOpen"
+                  @click="toggleSearchReplace">
+            <span class="board-search-replace-glyph" aria-hidden="true">A≡</span>
+          </button>
+          <button type="button" class="board-search-icon-btn" data-action="search-close"
+                  title="关闭" aria-label="关闭" @click="closeSearch">
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <div class="board-search-divider" role="separator" />
+        <div v-if="searchReplaceOpen && canEditMode" class="board-search-replace-row" data-search-replace-row>
+          <input v-model="searchReplaceQuery" type="text" class="board-search-replace-input"
+                 placeholder="替换" data-search-replace-input autocomplete="off" spellcheck="false"
+                 aria-label="替换" @keydown="onSearchKeyDown" />
+          <button type="button" class="board-search-replace-btn" data-action="search-replace-one"
+                  :disabled="!currentSearchMatch" @click="replaceCurrentSearchMatch">替换</button>
+          <button type="button" class="board-search-replace-btn" data-action="search-replace-all"
+                  :disabled="!searchMatches.length" @click="replaceAllSearchMatches">全部替换</button>
+        </div>
+        <div v-if="searchQuery && searchMatches.length" class="board-search-results" data-search-results role="listbox" aria-label="搜索结果">
+          <button v-for="(match, index) in searchMatches" :key="`${match.localId}-${match.field}`"
+                  type="button" class="board-search-result" :class="{ 'is-current': index === searchIndexClamped }"
+                  role="option" :aria-selected="index === searchIndexClamped ? 'true' : 'false'"
+                  :data-search-result="index" :data-result-local-id="match.localId" :data-result-field="match.field"
+                  :title="match.text" @mousedown.prevent @click="selectSearchMatch(index)">
+            <span class="board-search-result-icon" aria-hidden="true">
+              <svg v-if="match.field === 'label'" viewBox="0 0 20 20" width="18" height="18">
+                <path d="M3 15l5-5 4 3 5-6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <svg v-else viewBox="0 0 20 20" width="18" height="18">
+                <rect x="3.5" y="4.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+              </svg>
+            </span>
+            <span class="board-search-result-text">
+              <template v-for="(segment, segmentIndex) in searchSegments(match.text, searchQuery)" :key="segmentIndex">
+                <span :class="{ 'is-match': segment.match }">{{ segment.text }}</span>
+              </template>
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Left tool shelf: seven buttons (PRD F-08); read mode keeps only comments. -->
+      <div v-if="showToolbar" class="board-shelf" role="toolbar" aria-label="画板工具" data-left-toolbar>
+        <template v-if="canEditMode">
+          <div class="board-shelf-wrap board-shape-entry" data-shape-entry
+               @mouseenter="openShapePanel" @mouseleave="scheduleShapePanelClose">
+            <button ref="shapeButtonRef" type="button" class="board-shelf-button board-shape-button"
+                    :class="{ 'is-active': isShapeTool(tool) && tool !== 'line' }"
+                    title="图形 (M)" aria-label="图形 (M)" aria-keyshortcuts="M"
+                    :aria-pressed="isShapeTool(tool) && tool !== 'line' ? 'true' : 'false'" data-tool="shape"
+                    data-shelf-tool="shape" @click="openShapePanel">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                <path :d="shapeSvgPath(lastShapeTool, 3, 3, 18, 18)" fill="none" stroke="currentColor"
+                      stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <span class="board-tooltip">图形 <kbd>M</kbd></span>
+            <Teleport to="body">
+              <div v-if="shapePanelOpen" class="board-shape-panel-host" :style="shapePanelStyle"
+                   @mouseenter="openShapePanel" @mouseleave="scheduleShapePanelClose">
+                <BoardShapePanel :current="isShapeId(tool) ? tool : null" @select="chooseShape" />
+              </div>
+            </Teleport>
+          </div>
+          <div class="board-shelf-wrap">
+            <button type="button" class="board-shelf-button" :class="{ 'is-active': tool === 'text' }"
+                    title="文本 (T)" aria-label="文本 (T)" aria-keyshortcuts="T"
+                    :aria-pressed="tool === 'text' ? 'true' : 'false'" data-tool="text" data-shelf-tool="text"
+                    @click="setTool('text')">
+              <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M4 5h12M10 5v11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+            </button>
+            <span class="board-tooltip">文本 <kbd>T</kbd></span>
+          </div>
+          <div class="board-shelf-wrap board-sticky-entry" @mouseenter="openStickyFlyout" @mouseleave="scheduleStickyFlyoutClose">
+            <button ref="stickyButtonRef" type="button" class="board-shelf-button" :class="{ 'is-active': tool === 'sticky' }"
+                    title="便签 (N)" aria-label="便签 (N)" aria-keyshortcuts="N"
+                    :aria-pressed="tool === 'sticky' ? 'true' : 'false'" data-tool="sticky" data-shelf-tool="sticky"
+                    @click="onStickyButtonClick">
+              <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+                <path d="M4 4h12v8.5L12.5 16H4zM12.5 16v-3.5H16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <span class="board-tooltip">便签 <kbd>N</kbd></span>
+            <Teleport to="body">
+              <div v-if="stickyFlyoutOpen" class="board-sticky-flyout-host" :style="stickyFlyoutStyle"
+                   @mouseenter="openStickyFlyout" @mouseleave="scheduleStickyFlyoutClose">
+                <BoardStickyFlyout @select="chooseStickyColor" />
+              </div>
+            </Teleport>
+          </div>
+          <div class="board-shelf-wrap board-connector-entry" data-connector-entry
+               @mouseenter="openConnectorFlyout" @mouseleave="scheduleConnectorFlyoutClose">
+            <button ref="connectorButtonRef" type="button" class="board-shelf-button board-connector-button"
+                    :class="{ 'is-active': isConnectorTool(tool) || tool === 'line' }"
+                    title="连接线 (A)" aria-label="连接线" data-tool="connector" data-shelf-tool="connector"
+                    :aria-pressed="isConnectorTool(tool) || tool === 'line' ? 'true' : 'false'" @click="onConnectorButtonClick">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                <path :d="connectorButtonIcon" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <span class="board-tooltip">连接线 <kbd>A</kbd></span>
+            <Teleport to="body">
+              <div v-if="connectorFlyoutOpen" class="board-connector-flyout-host" :style="connectorFlyoutStyle"
+                   @mouseenter="openConnectorFlyout" @mouseleave="scheduleConnectorFlyoutClose">
+                <BoardConnectorFlyout :current="tool" @select="chooseConnectorTool" />
+              </div>
+            </Teleport>
+          </div>
+          <div class="board-shelf-wrap">
+            <button type="button" class="board-shelf-button" :class="{ 'is-active': tool === 'table' }"
+                    title="表格" aria-label="表格" :aria-pressed="tool === 'table' ? 'true' : 'false'"
+                    data-tool="table" data-shelf-tool="table" @click="setTool('table')">
+              <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+                <rect x="3.5" y="4.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" />
+                <path d="M3.5 8h13M3.5 12h13M8 4.5v11M12.5 4.5v11" fill="none" stroke="currentColor" stroke-width="1.2" />
+              </svg>
+            </button>
+            <span class="board-tooltip">表格</span>
+          </div>
+          <div class="board-shelf-wrap">
+            <button type="button" class="board-shelf-button board-brush-button" :class="{ 'is-active': tool === 'brush' }"
+                    title="画笔 (P)" aria-label="画笔 (P)" aria-keyshortcuts="P"
+                    :aria-pressed="tool === 'brush' ? 'true' : 'false'" data-tool="brush" data-shelf-tool="brush"
+                    :data-brush-mode="brushMode" @click="setTool('brush')">
+              <svg v-if="brushMode === 'pen'" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+                <path d="M13.5 3.5l3 3-7.5 7.5-3 1 1-3zM4 16.5c1.5.4 3-.2 3.5-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" />
+              </svg>
+              <svg v-else-if="brushMode === 'highlighter'" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+                <path d="M11.5 3.5l4 4-5.5 5.5-2.5.5.5-2.5zM7 15.5h8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" />
+                <path d="M6 15.5h10" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity="0.45" />
+              </svg>
+              <svg v-else viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+                <path d="M4.5 12.5l6-6.5 5 4.5-6 6.5H6z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                <path d="M4.5 12.5l4 3.5M9 16.5h6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+            </button>
+            <span class="board-tooltip">画笔 <kbd>P</kbd></span>
+          </div>
+          <span class="board-shelf-divider" role="separator" />
         </template>
-      </BoardStylePanel>
+        <div class="board-shelf-wrap">
+          <button type="button" class="board-shelf-button board-comment-shelf" :class="{ 'is-on': commentsOpen }"
+                  title="评论 (C)" aria-label="评论 (C)" aria-keyshortcuts="C"
+                  :aria-pressed="commentsOpen ? 'true' : 'false'" data-tool="comment" data-shelf-tool="comment"
+                  @click="toggleComments">
+            <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+              <path d="M3 4.5h14v9H8l-4 3v-3H3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              <path d="M6 8h8M6 10.5h5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+          </button>
+          <span class="board-tooltip">评论 <kbd>C</kbd></span>
+        </div>
+      </div>
+
+      <!-- Bottom right controls (PRD F-14/F-15). -->
+      <div class="board-bottom-controls" data-bottom-controls>
+        <div v-if="canEditMode" ref="historyBar" class="board-control-group board-history-group" role="group" aria-label="撤销重做">
+          <button type="button" class="board-icon-button" data-action="undo" title="撤销（⌘Z）" aria-label="撤销"
+                  :disabled="undoDisabled" @click="undo">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M6 6H3.5V3.5M3.8 6.2A6.5 6.5 0 1110 16.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <button type="button" class="board-icon-button" data-action="redo" title="重做（⌘⇧Z）" aria-label="重做"
+                  :disabled="redoDisabled" @click="redo">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M14 6h2.5V3.5M16.2 6.2A6.5 6.5 0 1010 16.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <span class="board-group-divider" role="separator" />
+        </div>
+        <div class="board-control-group board-zoom-group board-zoom-menu-wrap" role="group" aria-label="缩放与平移">
+          <button type="button" class="board-icon-button" :class="{ 'is-on': tool === 'hand' }" data-action="hand"
+                  title="手型平移 (H)" aria-label="手型平移" :aria-pressed="tool === 'hand' ? 'true' : 'false'"
+                  @click="toggleHandTool">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M7 10V5.2a1 1 0 012 0V9m0-4.6a1 1 0 012 0V9m0-3.6a1 1 0 012 0V11m0-3.6a1 1 0 012 0v4.3c0 2.8-1.9 4.8-4.6 4.8-2 0-3.3-.9-4.4-2.6L5 11.3a1 1 0 011.6-1.2L7 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <span class="board-group-divider" role="separator" />
+          <button type="button" class="board-icon-button" data-action="zoom-out" title="缩小" aria-label="缩小" @click="zoomOut">－</button>
+          <button type="button" class="board-zoom-value" data-action="zoom-value" title="缩放"
+                  :aria-expanded="zoomMenuOpen ? 'true' : 'false'" @click="zoomMenuOpen = !zoomMenuOpen">{{ percent }}</button>
+          <button type="button" class="board-icon-button" data-action="zoom-in" title="放大" aria-label="放大" @click="zoomIn">＋</button>
+          <div v-if="zoomMenuOpen" class="board-menu board-zoom-menu" role="menu" data-zoom-menu>
+            <button type="button" class="board-menu-row" role="menuitem" data-action="zoom-100" @click="zoomToPercent">
+              <span class="board-menu-label">缩放至 100%</span><span class="board-menu-shortcut">⌘0</span>
+            </button>
+            <button type="button" class="board-menu-row" role="menuitem" data-action="zoom-fit" @click="fitAll">
+              <span class="board-menu-label">全览</span><span class="board-menu-shortcut">Shift+1</span>
+            </button>
+            <button type="button" class="board-menu-row" role="menuitem" data-action="zoom-selection"
+                    :class="{ 'is-disabled': !selection.length }" :disabled="!selection.length" @click="fitSelection">
+              <span class="board-menu-label">缩放到选中</span><span class="board-menu-shortcut">Shift+2</span>
+            </button>
+          </div>
+        </div>
+        <div class="board-control-group board-help-wrap" role="group" aria-label="帮助">
+          <button type="button" class="board-icon-button board-help-button" data-action="help" title="帮助" aria-label="帮助"
+                  :aria-expanded="helpMenuOpen ? 'true' : 'false'" @click="helpMenuOpen = !helpMenuOpen">?</button>
+          <div v-if="helpMenuOpen" class="board-menu board-help-menu" role="menu" data-help-menu>
+            <button type="button" class="board-menu-row" role="menuitem" data-action="shortcuts" @click="openShortcuts">快捷键</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Brush tool bar (PRD F-58): bottom-centred capsule with pen / highlighter / eraser,
+           thickness, colour and exit. -->
+      <BoardBrushToolbar v-if="canEditMode && tool === 'brush'" :settings="brushSettings"
+                         @mode-change="selectBrushMode" @color-change="setBrushColor"
+                         @width-change="setBrushWidth" @exit="exitBrushMode" />
+
+      <BoardConnectorToolbar v-if="canEditMode && selectedConnector" :node="selectedConnector" :anchor="connectorAnchor"
+                             :open="connectorToolbarOpen" :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
+                             :can-paste="!!clipboard && canEditMode" :has-style-clipboard="!!styleClipboard && canEditMode"
+                             @close="connectorToolbarOpen = false" @update-style="onConnectorStyle"
+                             @swap="swapConnectorDirection" @edit-label="openLabelEdit(selectedConnector!.localId)"
+                             @action="onConnectorAction" />
+      <!-- Floating toolbars of a single shape / text box / note (F-23..F-25, F-27) and of a
+           multi-selection (F-28); the right-hand property sidebar is retired (F-29). -->
+      <BoardObjectToolbar v-if="canEditMode && objectToolbarNode" :node="objectToolbarNode" :anchor="objectToolbarAnchor"
+                          :open="objectToolbarOpen && tool === 'select' && !editingLabelId" :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
+                          @close="objectToolbarOpen = false" @update-style="applyStylePatch"
+                          @change-shape="changeShapeSubtype" @more="onObjectToolbarMore" />
+      <BoardMultiToolbar v-if="canEditMode && multiToolbarNodes.length >= 2" :nodes="multiToolbarNodes"
+                         :anchor="multiToolbarAnchor" :open="multiToolbarOpen && !batchFormat && tool === 'select' && !editingLabelId" :editable="canEditMode"
+                         :dismiss-on-escape="floatingToolbarDismissEscape"
+                         @close="multiToolbarOpen = false" @group="groupSelection" @more="onMultiToolbarMore"
+                         @filter="onMultiFilter" @align="onMultiAlign" @batch-format="onMultiBatchFormat" />
+      <!-- Table toolbars (PRD F-54..F-56): whole table, selected cell(s), selected row / column. -->
+      <BoardTableToolbar v-if="canEditMode && tableToolbarNode && !activeTableSelection" :node="tableToolbarNode"
+                         :anchor="tableToolbarAnchor"
+                         :open="tableToolbarOpen && tool === 'select' && !editingLabelId && !editingTextId && !tableEdit"
+                         :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
+                         @close="tableToolbarOpen = false" @update-style="onTableStylePatch" @more="onTableToolbarMore" />
+      <BoardTableCellToolbar v-if="canEditMode && tableToolbarNode && activeTableSelection?.kind === 'cell'"
+                             :node="tableToolbarNode" :selection="activeTableSelection" :anchor="tableSelectionAnchor"
+                             :open="tableSelectionToolbarOpen && tool === 'select' && !editingLabelId && !editingTextId && !tableEdit"
+                             :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
+                             @close="tableSelectionToolbarOpen = false" @update-style="applyTableSelectionStyle"
+                             @action="onTableBandAction" @more="onTableToolbarMore" />
+      <BoardTableBandToolbar v-if="canEditMode && tableToolbarNode && activeTableSelection && activeTableSelection.kind !== 'cell'"
+                             :node="tableToolbarNode" :selection="activeTableSelection" :anchor="tableSelectionAnchor"
+                             :open="tableSelectionToolbarOpen && tool === 'select' && !editingLabelId && !editingTextId && !tableEdit"
+                             :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
+                             @close="tableSelectionToolbarOpen = false" @action="onTableBandAction"
+                             @update-style="applyTableSelectionStyle" @more="onTableToolbarMore" />
+
+      <!-- PRD F-39: the 25-shape insert panel at a drop point or a double-clicked connector. -->
+      <Teleport to="body">
+        <div v-if="shapeInsert" class="board-shape-insert-host" :style="shapeInsert.style" data-shape-insert
+             :data-shape-insert-mode="shapeInsert.mode">
+          <BoardShapePanel @select="chooseInsertShape" />
+        </div>
+      </Teleport>
+      <BoardContextMenu v-if="contextMenu" :model="contextMenuModel" :x="contextMenu.x" :y="contextMenu.y"
+                        @select="onContextMenuSelect" @close="contextMenu = null" />
+      <BoardShortcutsDrawer v-if="shortcutsOpen" @close="closeShortcuts" />
     </div>
   </div>
 </template>
 
 <style scoped>
-/*
- * The tool column: the shape tools on top and the layer / group actions below. The column
- * is as tall as the editor; the tools scroll inside it instead of overflowing over the
- * canvas, where they would catch clicks meant for shapes.
- */
-.board-editor-tools {
-  display: flex;
-  flex-direction: column;
-  flex: none;
-  min-height: 0;
-  /* Two columns of 46px buttons plus the gap between them: a narrower column let the
-     second column of the layer actions spill over the canvas, which covered them. */
-  width: 98px;
-  border-right: 1px solid var(--line-soft);
-  /* The column scrolls as a whole, so a short window never hides a tool behind the
-     layer actions below it. */
-  overflow-y: auto;
-}
-.board-editor-tools .board-toolbar {
-  border-right: 0;
-  flex: none;
-  min-height: 0;
-  width: 100%;
-  padding: 8px 0;
-  overflow: visible;
-  display: grid;
-  grid-template-columns: repeat(2, 46px);
-  gap: 2px;
-  justify-content: center;
-}
-.board-layer-tools {
-  flex: none;
-  border-top: 1px solid var(--line-soft);
-  padding: 8px 0;
-  display: grid;
-  grid-template-columns: repeat(2, 46px);
-  gap: 2px;
-  justify-content: center;
-}
-.board-layer-tool {
-  height: auto;
-  padding: 8px 0;
-}
-.board-layer-tool:disabled {
-  opacity: 0.4;
-}
-.board-editor-history {
-  display: flex;
-  gap: 6px;
-  margin-left: auto;
-  margin-right: 8px;
-}
-.board-editor-actions {
+.board-editor-body { position: relative; flex: 1; min-height: 0; display: flex; --shift-right: 0px; }
+.board-editor-body.has-comments { --shift-right: 297px; }
+.board-top-right, .board-bottom-controls { right: calc(16px + var(--shift-right)); }
+.board-editor-canvas { flex: 1; min-width: 0; position: relative; }
+
+/* Top left capsule (F-09). */
+.board-top-left {
+  position: absolute;
+  left: 24px;
+  top: 20px;
+  z-index: 22;
   display: flex;
   align-items: center;
-  gap: 6px;
-}
-.board-editor-actions .board-control.is-on {
-  border-color: var(--primary);
-  color: var(--primary);
-}
-.board-export {
-  position: relative;
-}
-.board-export-menu {
-  position: absolute;
-  top: 30px;
-  left: 0;
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
-  min-width: 180px;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+  gap: 10px;
+  height: 44px;
+  padding: 0 14px 0 8px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
   background: #fff;
-  box-shadow: 0 4px 16px rgba(31, 35, 41, 0.16);
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+  color: #1f2329;
 }
-.board-export-menu button {
-  padding: 6px 10px;
+.board-exit-button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 8px;
   border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #1f2329;
+  font-size: 14px;
+  cursor: pointer;
+}
+.board-exit-button:hover { background: #eff0f1; }
+.board-exit-x { font-size: 17px; line-height: 1; color: #2b2f36; }
+.board-top-divider { width: 1px; height: 18px; background: #dee0e3; }
+.board-editor-title { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.board-editor-status.board-save-status {
+  position: absolute;
+  left: 24px;
+  bottom: 14px;
+  z-index: 18;
+  font-size: 12px;
+  color: #8f959e;
+  background: rgba(255, 255, 255, 0.72);
+  padding: 2px 6px;
   border-radius: 4px;
-  background: none;
-  font-size: 13px;
+}
+
+/* Top right capsule (F-10/F-12/F-13). */
+.board-top-right {
+  position: absolute;
+  right: calc(16px + var(--shift-right));
+  top: 20px;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 44px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+  color: #1f2329;
+}
+.board-mode-wrap, .board-more-wrap, .board-zoom-menu-wrap, .board-help-wrap { position: relative; }
+.board-mode-button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #1f2329;
+  font-size: 14px;
+  cursor: pointer;
+}
+.board-mode-button:hover { background: #eff0f1; }
+.board-mode-icon { color: #2b2f36; }
+.board-caret { font-size: 10px; color: #646a73; }
+.board-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #2b2f36;
+  font-size: 16px;
+  cursor: pointer;
+}
+.board-icon-button:hover { background: #eff0f1; }
+.board-icon-button.is-on, .board-icon-button.is-active { background: rgba(20, 86, 240, 0.1); color: #1456f0; }
+.board-icon-button:disabled { color: #bbbfc4; cursor: default; background: transparent; }
+.board-icon-button:disabled:hover { background: transparent; }
+
+/* Menus (F-10/F-13/F-15/F-17/F-18). */
+.board-menu {
+  position: absolute;
+  z-index: 950;
+  min-width: 196px;
+  padding: 6px 0;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+  color: #1f2329;
+}
+.board-mode-menu { top: 48px; right: 0; width: 196px; }
+.board-mode-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: calc(100% - 12px);
+  min-height: 52px;
+  margin: 0 6px;
+  padding: 8px 8px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #1f2329;
   text-align: left;
   cursor: pointer;
 }
-.board-export-menu button:hover {
-  background: var(--hover);
+.board-mode-item:hover:not(:disabled) { background: #eff0f1; }
+.board-mode-item.is-current { color: #1456f0; }
+.board-mode-item.is-disabled, .board-mode-item:disabled { color: #bbbfc4; cursor: default; }
+.board-check { width: 14px; flex: none; color: #1456f0; font-size: 13px; line-height: 20px; }
+.board-mode-text { display: flex; flex-direction: column; gap: 2px; }
+.board-mode-name { font-size: 14px; font-weight: 500; }
+.board-mode-desc { font-size: 12px; color: #8f959e; }
+.board-mode-item.is-current .board-mode-desc { color: #1456f0; opacity: 0.8; }
+.board-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: calc(100% - 12px);
+  height: 30px;
+  margin: 0 6px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #1f2329;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
 }
-.board-editor-history .board-control {
-  height: 26px;
-  padding: 0 10px;
-  font-size: 12px;
+.board-menu-row:hover:not(:disabled), .board-menu-row.is-open { background: #eff0f1; }
+.board-menu-row:disabled, .board-menu-row.is-disabled { color: #bbbfc4; cursor: default; }
+.board-menu-label { flex: 1; white-space: nowrap; }
+.board-menu-shortcut { flex: none; color: #8f959e; font-size: 12px; }
+.board-menu-arrow { flex: none; color: #646a73; font-size: 16px; line-height: 1; }
+.board-menu-divider { height: 1px; margin: 5px 0; background: #dee0e3; }
+.board-more-menu { top: 48px; right: 0; width: 196px; }
+.board-export-row-wrap { position: relative; }
+.board-export-submenu { right: 100%; top: -8px; margin-right: 2px; min-width: 176px; }
+
+/* Export dialog (PRD F-62/F-64), a top-right popover about 370px wide. */
+.board-export-dialog {
+  position: absolute;
+  top: 52px;
+  right: 0;
+  z-index: 960;
+  width: 370px;
+  padding: 18px 20px 16px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 10px;
+  background: #fff;
+  color: #1f2329;
+  text-align: left;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
 }
-.board-editor-history .board-control:disabled {
-  opacity: 0.4;
-}
-/* The palette of a selected note, docked in the property sidebar (PRD F-6, AC-11). */
-.board-palette {
-  display: grid;
-  grid-template-columns: repeat(5, 22px);
-  gap: 6px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.board-palette-title {
-  grid-column: 1 / -1;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-3);
-}
-.board-swatch {
-  width: 22px;
-  height: 22px;
+.board-export-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.board-export-title { margin: 0; font-size: 16px; font-weight: 600; line-height: 24px; }
+.board-export-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #646a73;
+  cursor: pointer;
 }
-.board-swatch.is-on {
-  outline: 2px solid var(--primary);
-  outline-offset: 1px;
+.board-export-close:hover { background: #eff0f1; }
+.board-export-row { display: flex; align-items: center; justify-content: space-between; height: 32px; }
+.board-export-label { font-size: 14px; color: #1f2329; }
+.board-export-switch {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: #d0d3d6;
+  cursor: pointer;
+  transition: background 0.12s ease;
 }
-.board-palette-label {
-  grid-column: 1 / -1;
-  font-size: 11px;
-  color: var(--text-2);
+.board-export-switch.is-on { background: #1456f0; }
+.board-export-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.12s ease;
 }
+.board-export-switch.is-on .board-export-switch-knob { transform: translateX(14px); }
+.board-export-section-title { margin: 12px 0 6px; font-size: 14px; color: #1f2329; }
+.board-export-sizes { display: flex; flex-direction: column; gap: 2px; }
+.board-export-size {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #1f2329;
+  text-align: left;
+  cursor: pointer;
+}
+.board-export-size:hover { background: #f5f6f7; }
+.board-export-size.is-selected { background: #f0f5ff; }
+.board-export-radio {
+  position: relative;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1.5px solid #bbbfc4;
+  border-radius: 50%;
+  background: #fff;
+}
+.board-export-size.is-selected .board-export-radio { border-color: #1456f0; }
+.board-export-size.is-selected .board-export-radio::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #1456f0;
+}
+.board-export-size-name { flex: none; width: 18px; font-size: 14px; font-weight: 500; }
+.board-export-size-desc { flex: 1; font-size: 12px; color: #646a73; }
+.board-export-size.is-selected .board-export-size-desc { color: #1f2329; }
+.board-export-limit { margin: 8px 0 0; padding: 6px 8px; border-radius: 6px; background: #fff7e6; color: #b26a00; font-size: 12px; line-height: 18px; }
+.board-export-secondary { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid #dee0e3; }
+.board-export-secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 34px;
+  padding: 0 12px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 6px;
+  background: #fff;
+  color: #1f2329;
+  font-size: 13px;
+  cursor: pointer;
+}
+.board-export-secondary-btn:hover:not(:disabled) { background: #f5f6f7; }
+.board-export-secondary-btn:disabled { color: #bbbfc4; cursor: default; }
+.board-export-tag { padding: 1px 6px; border-radius: 4px; background: #f0f1f2; color: #646a73; font-size: 11px; line-height: 16px; }
+.board-export-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.board-export-btn {
+  min-width: 68px;
+  height: 32px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 6px;
+  background: #fff;
+  color: #1f2329;
+  font-size: 14px;
+  cursor: pointer;
+}
+.board-export-btn:hover:not(:disabled) { background: #f5f6f7; }
+.board-export-btn-primary { border-color: #1456f0; background: #1456f0; color: #fff; }
+.board-export-btn-primary:hover:not(:disabled) { background: #0f48cc; }
+.board-export-btn:disabled { opacity: 0.6; cursor: default; }
+.board-switch {
+  flex: none;
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 8px;
+  background: #d0d3d6;
+  transition: background 0.12s ease;
+}
+.board-switch.is-on { background: #1456f0; }
+.board-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.12s ease;
+}
+.board-switch.is-on .board-switch-knob { transform: translateX(12px); }
+
+/* Left shelf (F-08). */
+.board-shelf {
+  position: absolute;
+  left: 22px;
+  top: 96px;
+  z-index: 21;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  width: 52px;
+  padding: 5px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+}
+.board-shelf-wrap { position: relative; display: flex; }
+.board-shelf-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #2b2f36;
+  cursor: pointer;
+}
+.board-shelf-button:hover { background: #eff0f1; }
+.board-shelf-button.is-active, .board-shelf-button.is-on { background: rgba(20, 86, 240, 0.1); color: #1456f0; }
+.board-shelf-button svg { display: block; }
+.board-shelf-divider { width: 32px; height: 1px; background: #dee0e3; }
+.board-tooltip {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  display: none;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 6px;
+  background: #fff;
+  color: #1f2329;
+  font-size: 14px;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: rgba(31, 35, 41, 0.08) 0 4px 12px;
+  z-index: 960;
+}
+.board-shelf-wrap:hover > .board-tooltip, .board-shelf-wrap:focus-within > .board-tooltip { display: flex; }
+.board-tooltip kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 4px;
+  background: #f5f6f7;
+  color: #646a73;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+/* Bottom right controls (F-14/F-15/F-17). */
+.board-bottom-controls {
+  position: absolute;
+  right: calc(16px + var(--shift-right));
+  bottom: 16px;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.board-control-group {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 38px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+}
+.board-control-group .board-icon-button { width: 30px; height: 30px; }
+.board-group-divider { width: 1px; height: 18px; margin: 0 4px; background: #dee0e3; }
+.board-zoom-value {
+  min-width: 52px;
+  height: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #1f2329;
+  font-size: 13px;
+  cursor: pointer;
+}
+.board-zoom-value:hover { background: #eff0f1; }
+.board-zoom-menu, .board-help-menu { bottom: 44px; right: 0; width: 196px; }
+.board-help-menu { min-width: 120px; width: 120px; }
+
+.board-comments { z-index: 30; }
+
+
+/* Search & replace box (PRD F-11). */
+.board-search-box {
+  position: absolute;
+  top: 68px;
+  right: calc(16px + var(--shift-right));
+  z-index: 950;
+  width: 444px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+  color: #1f2329;
+  overflow: hidden;
+}
+.board-search-head { display: flex; align-items: center; padding: 6px 16px 4px 4px; }
+.board-search-input-wrap { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 5px 6px 5px 12px; }
+.board-search-icon { flex: none; color: #646a73; display: block; }
+.board-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 21px;
+  padding: 2px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #1f2329;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 21px;
+}
+.board-search-input::placeholder { color: #8f959e; }
+.board-search-input:focus { border: 0; outline: none; box-shadow: none; }
+.board-search-count { flex: none; margin-right: 8px; font-size: 12px; color: #646a73; white-space: nowrap; }
+.board-search-icon-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 8px;
+  padding: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #646a73;
+  cursor: pointer;
+}
+.board-search-icon-btn:last-child { margin-right: 0; }
+.board-search-replace-glyph { font-size: 13px; font-weight: 600; line-height: 1; letter-spacing: -1px; }
+.board-search-icon-btn:hover, .board-search-icon-btn.is-active { background: #eff0f1; color: #1f2329; }
+.board-search-divider { height: 1px; margin: 4px 0; background: rgba(31, 35, 41, 0.15); }
+.board-search-replace-row { display: flex; align-items: center; gap: 6px; padding: 4px 12px 6px; }
+.board-search-replace-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 13px;
+  color: #1f2329;
+  outline: none;
+}
+.board-search-replace-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: #1456f0;
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.board-search-replace-btn:disabled { background: #f2f3f5; color: #bbbfc4; cursor: default; }
+.board-search-results { padding: 0 8px 12px; max-height: 260px; overflow-y: auto; }
+.board-search-result {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: 36px;
+  padding: 8px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #1f2329;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.board-search-result:hover { background: #eff0f1; }
+.board-search-result.is-current { background: rgba(51, 109, 244, 0.1); color: #336df4; }
+.board-search-result-icon { flex: none; width: 18px; height: 18px; margin-right: 4px; display: inline-flex; align-items: center; justify-content: center; color: #646a73; }
+.board-search-result.is-current .board-search-result-icon { color: #336df4; }
+.board-search-result-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.board-search-result-text .is-match { font-weight: 700; color: #336df4; }
+
+/* Batch format mode (PRD F-49). */
+.board-batch-mask { position: absolute; inset: 0; z-index: 20; background: rgba(31, 35, 41, 0.35); }
+.board-batch-bounds { position: absolute; inset: 0; z-index: 21; pointer-events: none; overflow: hidden; }
+.board-batch-bound { position: absolute; box-sizing: border-box; border: 1px solid rgba(255, 255, 255, 0.85); pointer-events: none; }
+.board-batch-bound.is-selected { border: 2px solid #4d8bff; background: rgba(77, 139, 255, 0.08); }
+.board-batch-bar {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 3px 6px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.04) 0 6px 12px 0, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+  color: #1f2329;
+}
+.board-batch-btn {
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #1f2329;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.board-batch-btn:hover { background: #eff0f1; }
+.board-batch-divider { width: 1px; height: 20px; margin: 0 4px; background: #dee0e3; }
+.board-batch-exit { padding: 0 12px; }
 </style>

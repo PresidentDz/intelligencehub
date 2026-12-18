@@ -16,7 +16,7 @@ import type { DecorationSource, EditorView } from '@tiptap/pm/view'
 import type { DecorationWithType, Editor } from '@tiptap/core'
 import type { Node as TiptapNode } from '@tiptap/core'
 import BoardStage from '../board/BoardStage.vue'
-import { documentEditable, emitBoardEnter } from '../board/boardEvents'
+import { documentEditable, emitBoardEnter, openBoardId } from '../board/boardEvents'
 import { useBoardStore } from '../stores/board'
 
 const props = defineProps<{
@@ -52,8 +52,11 @@ const failed = computed(() => !!doc.value?.error)
 let observer: IntersectionObserver | undefined
 
 function enter() {
-  if (!editable.value || boardId.value == null) return
-  emitBoardEnter(boardId.value)
+  if (boardId.value == null) return
+  // A read-only reader may open the board in reading mode (PRD F-10): the editor starts
+  // read-only and cannot switch to edit; the document itself stays non-editable.
+  if (editable.value) emitBoardEnter(boardId.value)
+  else openBoardId.value = boardId.value
 }
 
 onMounted(() => {
@@ -78,12 +81,12 @@ onBeforeUnmount(() => {
                   data-type="board" :data-board-id="boardId ?? undefined">
     <div class="board-block-head">
       <span class="board-block-title">{{ title }}</span>
-      <span class="board-block-hint">{{ editable ? '双击进入画板' : '只读' }}</span>
+      <span class="board-block-hint">{{ editable ? '双击进入画板' : '双击阅读画板' }}</span>
     </div>
     <div class="board-block-canvas" :class="{ 'is-loading': !visible }" @dblclick="enter">
       <p v-if="failed" class="board-block-error">画板加载失败</p>
       <BoardStage v-else-if="visible && boardId != null" :nodes="nodes" :selected="[]" :editable="false"
-                  tool="select" :scale="1" :pan="{ x: 0, y: 0 }" :grid-visible="true" />
+                  tool="select" :scale="1" :pan="{ x: 0, y: 0 }" :grid-visible="false" />
       <p v-else class="board-block-loading">画板加载中…</p>
     </div>
   </NodeViewWrapper>

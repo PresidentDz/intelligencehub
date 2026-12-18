@@ -17,6 +17,7 @@ import java.awt.Color;
 import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics2D;
+import java.awt.GraphicsEnvironment;
 import java.awt.RenderingHints;
 import java.awt.Shape;
 import java.awt.geom.Ellipse2D;
@@ -28,9 +29,12 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The PNG of a board for the page export (PRD §6.6, EXT-1).
@@ -50,6 +54,33 @@ public class BoardExportController {
     /** The group frame, the same as `GROUP_FRAME` of the canvas (boardModel.ts). */
     private static final Color GROUP_FILL = new Color(51, 112, 255, 20);
     private static final Color GROUP_STROKE = new Color(0x5B8DEF);
+    /**
+     * The canvas stack (boardModel.ts BOARD_FONT_FAMILY) is a CSS fallback list, which AWT
+     * cannot express: the browser draws Latin with the system UI font (SF on macOS) and CJK
+     * with PingFang SC. Arial is the closest Latin match for that stack and Java falls back to
+     * the installed CJK font for CJK glyphs (D-E5-2). AWT's fallback CJK glyphs ignore
+     * `Font.ITALIC` for Arial (D-V7-1), so italic text is drawn with the upright face and a
+     * synthetic oblique shear (`drawTextLine`); PingFang SC stays in the list as a fallback
+     * for machines without Arial.
+     */
+    private static final String TEXT_FONT = pickTextFont();
+    /** Chrome's synthetic oblique for an italic `BOARD_FONT_FAMILY` stack (measured 0.25). */
+    private static final double SYNTHETIC_ITALIC_SHEAR = 0.25;
+
+    private static String pickTextFont() {
+        String[] preferred = {"Arial", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB",
+                "Noto Sans CJK SC", "Microsoft YaHei", "WenQuanYi Micro Hei", "Heiti SC"};
+        try {
+            Set<String> names = new HashSet<>(Arrays.asList(
+                    GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames()));
+            for (String family : preferred) {
+                if (names.contains(family)) return family;
+            }
+        } catch (Throwable ignored) {
+            // Headless or restricted environments fall back to the logical family.
+        }
+        return Font.SANS_SERIF;
+    }
 
     private final BoardService boards;
 
@@ -84,13 +115,13 @@ public class BoardExportController {
                 continue;
             }
             visible.add(node);
-            double x = num(node.get("x")), y = num(node.get("y"));
-            double w = num(node.get("width")), h = num(node.get("height"));
-            if ("connector".equals(node.get("type"))) h = Math.max(h, 1);
-            minX = Math.min(minX, Math.min(x, x + w));
-            minY = Math.min(minY, Math.min(y, y + h));
-            maxX = Math.max(maxX, Math.max(x, x + w));
-            maxY = Math.max(maxY, Math.max(y, y + h));
+        }
+        for (Map<String, Object> node : visible) {
+            double[] bounds = nodeVisualBounds(node, byId);
+            minX = Math.min(minX, bounds[0]);
+            minY = Math.min(minY, bounds[1]);
+            maxX = Math.max(maxX, bounds[2]);
+            maxY = Math.max(maxY, bounds[3]);
         }
         if (visible.isEmpty() || (!(maxX > minX) && !(maxY > minY))) return null;
         double scale = Math.min(2.0, Math.min((double) MAX_SIDE / Math.max(1, maxX - minX + 2 * PAD),
@@ -109,6 +140,10 @@ public class BoardExportController {
             // A group's frame is its bottom, under every object (PRD F-10).
             for (Map<String, Object> group : groups) drawGroupFrame(g, group, byId);
             for (Map<String, Object> node : visible) draw(g, node, byId);
+            // The dots on connector ends without a cap sit in the top layer, like the canvas.
+            for (Map<String, Object> node : visible) {
+                if ("connector".equals(node.get("type"))) drawConnectorEndDots(g, node, byId);
+            }
         } finally {
             g.dispose();
         }
@@ -117,11 +152,45 @@ public class BoardExportController {
         return out.toByteArray();
     }
 
+    /**
+     * Draws one line of text; an italic line is sheared around its baseline so CJK fallback
+     * glyphs (which AWT never slants for the Arial face) and Latin glyphs both lean like the
+     * canvas (D-V7-1). The shear preserves the advance widths of the upright face, so the
+     * Latin width parity of D-E5-2 is kept.
+     */
+    private static void drawTextLine(Graphics2D g, String line, double tx, double baseline, boolean italic) {
+        if (!italic) {
+            g.drawString(line, (float) tx, (float) baseline);
+            return;
+        }
+        java.awt.geom.AffineTransform saved = g.getTransform();
+        g.translate(tx, baseline);
+        g.transform(new java.awt.geom.AffineTransform(1, 0, -SYNTHETIC_ITALIC_SHEAR, 1, 0, 0));
+        g.drawString(line, 0f, 0f);
+        g.setTransform(saved);
+    }
+
     private static void draw(Graphics2D g, Map<String, Object> node, Map<Integer, Map<String, Object>> byId) {
         Map<?, ?> style = node.get("style") instanceof Map<?, ?> s ? s : Map.of();
-        Color fill = color(style.get("fill"), "shape".equals(node.get("type")) || "sticky".equals(node.get("type"))
-                ? ("sticky".equals(node.get("type")) ? new Color(0xFFF3BF) : new Color(0xFFFFFF)) : null);
-        Color stroke = color(style.get("stroke"), null);
+        Map<?, ?> nodeData = node.get("data") instanceof Map<?, ?> dm ? dm : Map.of();
+        double flipX = Math.signum(num(nodeData.get("scaleX")) == 0 ? 1 : num(nodeData.get("scaleX")));
+        double flipY = Math.signum(num(nodeData.get("scaleY")) == 0 ? 1 : num(nodeData.get("scaleY")));
+        double opacity = style.get("opacity") instanceof Number n ? Math.max(0, Math.min(1, n.doubleValue())) : 1;
+        String nodeType = String.valueOf(node.get("type"));
+        Object rawFill = style.get("fill");
+        Color fill;
+        if (rawFill instanceof String fillText && isNoColor(fillText)) {
+            fill = null;
+        } else if (rawFill == null && "table".equals(nodeType)) {
+            fill = new Color(0xFFFFFF);
+        } else {
+            fill = color(rawFill, "shape".equals(nodeType) || "sticky".equals(nodeType)
+                    ? ("sticky".equals(nodeType) ? new Color(0xFFF3BF) : new Color(0xFFFFFF)) : null);
+        }
+        String borderStyle = borderStyleOf(style);
+        Color stroke = "none".equals(borderStyle) ? null : color(style.get("stroke"), null);
+        Color fillColor = fill == null ? null : alpha(fill, opacity);
+        Color strokeColor = stroke == null ? null : alpha(stroke, opacity);
         double strokeWidth = style.get("strokeWidth") instanceof Number n ? n.doubleValue() : 2;
         double x = num(node.get("x")), y = num(node.get("y"));
         double w = num(node.get("width")), h = num(node.get("height"));
@@ -137,9 +206,15 @@ public class BoardExportController {
             double[][] ends = lineEnds(node, x, y, w, h);
             // The frame of a line turns around its centre, like every other object.
             double rotation = num(node.get("rotation"));
+            double cx = x + w / 2;
+            double cy = y + h / 2;
+            if (flipX < 0 || flipY < 0) {
+                for (double[] end : ends) {
+                    if (flipX < 0) end[0] = 2 * cx - end[0];
+                    if (flipY < 0) end[1] = 2 * cy - end[1];
+                }
+            }
             if (rotation != 0) {
-                double cx = x + w / 2;
-                double cy = y + h / 2;
                 double rad = Math.toRadians(rotation);
                 for (double[] end : ends) {
                     double dx = end[0] - cx;
@@ -148,43 +223,683 @@ public class BoardExportController {
                     end[1] = cy + dx * Math.sin(rad) + dy * Math.cos(rad);
                 }
             }
-            if (stroke != null) {
-                g.setColor(stroke);
-                g.setStroke(new BasicStroke((float) Math.max(1, strokeWidth), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            if (strokeColor != null) {
+                g.setColor(strokeColor);
+                g.setStroke(borderStroke(strokeWidth, borderStyle));
                 g.draw(new Line2D.Double(ends[0][0], ends[0][1], ends[1][0], ends[1][1]));
             }
             return;
         }
-        java.awt.Shape shape = switch (subtype) {
-            case "ellipse", "circle" -> new Ellipse2D.Double(x, y, w, h);
-            case "diamond" -> polygon(new double[]{x + w / 2, x + w, x + w / 2, x},
-                    new double[]{y, y + h / 2, y + h, y + h / 2});
-            case "triangle" -> polygon(new double[]{x + w / 2, x + w, x}, new double[]{y, y + h, y + h});
-            default -> "sticky".equals(type) || "note".equals(subtype) ? new RoundRectangle2D.Double(x, y, w, h, 12, 12)
-                    : new Rectangle2D.Double(x, y, w, h);
-        };
-        if (fill != null) {
-            g.setColor(fill);
+        double rotation = num(node.get("rotation"));
+        java.awt.geom.AffineTransform saved = null;
+        if (rotation != 0 || flipX < 0 || flipY < 0) {
+            saved = g.getTransform();
+            double cx = x + w / 2;
+            double cy = y + h / 2;
+            g.translate(cx, cy);
+            if (rotation != 0) g.rotate(Math.toRadians(rotation));
+            if (flipX < 0 || flipY < 0) g.scale(flipX < 0 ? -1 : 1, flipY < 0 ? -1 : 1);
+            g.translate(-cx, -cy);
+        }
+        if ("freehand".equals(subtype)) {
+            drawFreehand(g, style, nodeData, x, y);
+            if (saved != null) g.setTransform(saved);
+            return;
+        }
+        if ("table".equals(type)) {
+            drawTable(g, style, nodeData, opacity, fillColor, x, y, w, h);
+            if (saved != null) g.setTransform(saved);
+            return;
+        }
+        List<Path2D.Double> details = new ArrayList<>();
+        // The note shadow (the same rgba(31,35,41,0.16), offsetY 2 as the canvas and the
+        // front-end export): drawn under the note box, slightly offset downwards.
+        if ("sticky".equals(type)) {
+            int alpha = (int) Math.round(255 * 0.16 * opacity);
+            if (alpha > 0) {
+                g.setColor(new Color(31, 35, 41, alpha));
+                g.fill(new RoundRectangle2D.Double(x, y + 2, w, h, 6, 6));
+            }
+        }
+        java.awt.Shape shape = shapeFor(subtype, type, x, y, w, h, details);
+        if (fillColor != null) {
+            g.setColor(fillColor);
             g.fill(shape);
         }
-        if (stroke != null) {
-            g.setColor(stroke);
-            g.setStroke(new BasicStroke((float) Math.max(1, strokeWidth)));
+        if (strokeColor != null) {
+            g.setColor(strokeColor);
+            g.setStroke(borderStroke(strokeWidth, borderStyle));
             g.draw(shape);
+            for (Path2D.Double detail : details) g.draw(detail);
         }
         String text = node.get("text") == null ? "" : String.valueOf(node.get("text"));
         if (!text.isBlank()) {
-            double size = style.get("fontSize") instanceof Number n ? n.doubleValue() : ("text".equals(type) ? 16 : 14);
-            g.setColor(color(style.get("color"), "text".equals(type) ? Color.BLACK : new Color(0x333333)));
-            Font font = new Font(Font.SANS_SERIF, Font.PLAIN, Math.max(1, (int) Math.round(size)));
+            boolean inBox = "shape".equals(type) || "sticky".equals(type);
+            double size;
+            if (style.get("fontSize") instanceof Number n && n.doubleValue() > 0) size = n.doubleValue();
+            else if ("sticky".equals(type)) size = stickyAutoFontSize(w, h);
+            else size = 14;
+            boolean bold = Boolean.TRUE.equals(style.get("bold"));
+            boolean italic = Boolean.TRUE.equals(style.get("italic"));
+            boolean underline = Boolean.TRUE.equals(style.get("underline"));
+            boolean strike = Boolean.TRUE.equals(style.get("strikethrough")) || Boolean.TRUE.equals(style.get("strike"));
+            double textColorOpacity = style.get("textColorOpacity") instanceof Number n && n.doubleValue() > 0
+                    ? Math.max(0, Math.min(1, n.doubleValue())) : 1;
+            Color textColor = alpha(color(style.get("color"), "text".equals(type) ? Color.BLACK : new Color(0x333333)),
+                    opacity * textColorOpacity);
+            double pad = "shape".equals(type) ? ("line".equals(subtype) ? 0 : 10) : ("sticky".equals(type) ? 10 : 0);
+            Object rawBackground = style.get("textBackground");
+            if (!isNoColor(rawBackground)) {
+                Color background = color(rawBackground, null);
+                if (background != null) {
+                    g.setColor(alpha(background, opacity));
+                    if (inBox) {
+                        g.fill(new RoundRectangle2D.Double(x + pad, y + pad, Math.max(1, w - pad * 2),
+                                Math.max(1, h - pad * 2), 4, 4));
+                    } else {
+                        g.fill(new RoundRectangle2D.Double(x, y, Math.max(1, w), Math.max(1, h), 4, 4));
+                    }
+                }
+            }
+            g.setColor(textColor);
+            // Italic is a synthetic oblique shear around the baseline (D-V7-1): Arial's CJK
+            // fallback glyphs ignore Font.ITALIC in AWT.
+            int fontStyle = bold ? Font.BOLD : Font.PLAIN;
+            Font font = new Font(TEXT_FONT, fontStyle, Math.max(1, (int) Math.round(size)));
             g.setFont(font);
             FontMetrics m = g.getFontMetrics();
-            double ty = y + m.getAscent() + 6;
-            for (String line : text.split("\n", -1)) {
-                g.drawString(line, (float) (x + 8), (float) ty);
-                ty += m.getHeight();
+            double maxWidth = Math.max(10, w - pad * 2);
+            List<String> lines = wrapText(text, m, maxWidth);
+            double lineHeight = size * 1.5;
+            double total = lineHeight * lines.size();
+            // Only shapes centre their text vertically; notes start at the top padding, like
+            // the canvas (BoardStage textConfig, D-V7-2).
+            double top = "shape".equals(type) ? y + pad + Math.max(0, (h - pad * 2 - total) / 2) : y + pad;
+            String align = style.get("textAlign") instanceof String a
+                    && ("left".equals(a) || "right".equals(a) || "center".equals(a)) ? a : "center";
+            for (int index = 0; index < lines.size(); index++) {
+                String line = lines.get(index);
+                double width = m.stringWidth(line);
+                double tx = "left".equals(align) ? x + pad
+                        : "right".equals(align) ? x + w - pad - width
+                        : x + (w - width) / 2;
+                double baseline = top + index * lineHeight + (lineHeight - m.getHeight()) / 2 + m.getAscent();
+                drawTextLine(g, line, tx, baseline, italic);
+                if (underline || strike) {
+                    // Same offsets/thickness as Konva's canvas text decoration (fontSize/4, fontSize/15).
+                    double thick = Math.max(1, size / 15);
+                    double offset = Math.round(size / 4);
+                    g.setColor(textColor);
+                    if (underline) g.fill(new Rectangle2D.Double(tx, baseline + offset - thick / 2, width, thick));
+                    if (strike) g.fill(new Rectangle2D.Double(tx, baseline - offset - thick / 2, width, thick));
+                }
             }
         }
+        if (saved != null) g.setTransform(saved);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Freehand strokes (PRD F-59/F-65): the same points / width / opacity as boardBrush.ts
+    // -----------------------------------------------------------------------------------
+
+    /**
+     * Draws a brush or highlighter stroke. The points are stored in the object's own frame
+     * (offsets from x/y); the caller has already applied the rotation and flips around the
+     * box centre, so the stroke is drawn at x + px, y + py with round caps and joins. A
+     * highlighter is twice as wide and semi-transparent (0.35), so what lies below shows
+     * through, exactly like the canvas and the front-end PNG.
+     */
+    private static void drawFreehand(Graphics2D g, Map<?, ?> style, Map<?, ?> data, double x, double y) {
+        boolean highlighter = "highlighter".equals(data.get("mode"));
+        double userWidth = style.get("strokeWidth") instanceof Number n && n.doubleValue() > 0
+                ? Math.max(1, Math.min(16, n.doubleValue())) : 2;
+        double visualWidth = highlighter ? userWidth * 2 : userWidth;
+        double opacity = style.get("opacity") instanceof Number n
+                ? Math.max(0, Math.min(1, n.doubleValue())) : (highlighter ? 0.35 : 1);
+        Color base = color(style.get("stroke"), null);
+        if (base == null) base = highlighter ? new Color(0xFFE928) : new Color(0xF54A45);
+        Color paint = alpha(base, opacity);
+        List<double[]> points = freehandPoints(data.get("points"));
+        if (points.isEmpty()) return;
+        g.setColor(paint);
+        if (points.size() == 1) {
+            double radius = Math.max(0.5, visualWidth / 2);
+            double[] point = points.get(0);
+            g.fill(new Ellipse2D.Double(x + point[0] - radius, y + point[1] - radius, radius * 2, radius * 2));
+            return;
+        }
+        Path2D.Double path = new Path2D.Double();
+        for (int index = 0; index < points.size(); index++) {
+            double[] point = points.get(index);
+            double px = x + point[0];
+            double py = y + point[1];
+            if (index == 0) path.moveTo(px, py); else path.lineTo(px, py);
+        }
+        g.setStroke(new BasicStroke((float) Math.max(1, visualWidth), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g.draw(path);
+    }
+
+    /** The stored points as [x, y] pairs; tolerates both {x,y} objects and [x,y] arrays. */
+    private static List<double[]> freehandPoints(Object raw) {
+        List<double[]> points = new ArrayList<>();
+        if (!(raw instanceof List<?> list)) return points;
+        for (Object entry : list) {
+            double px, py;
+            if (entry instanceof Map<?, ?> map) {
+                px = num(map.get("x"));
+                py = num(map.get("y"));
+            } else if (entry instanceof List<?> pair && pair.size() >= 2) {
+                px = num(pair.get(0));
+                py = num(pair.get(1));
+            } else {
+                continue;
+            }
+            if (Double.isFinite(px) && Double.isFinite(py)) points.add(new double[]{px, py});
+        }
+        return points;
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Tables (PRD F-52..F-57): the same grid / merge / fill / text rules as boardTable.ts
+    // -----------------------------------------------------------------------------------
+
+    private static final double TABLE_CELL_PADDING = 8;
+    private static final double TABLE_LINE_HEIGHT = 1.5;
+    private static final double TABLE_DEFAULT_FONT_SIZE = 14;
+    private static final int TABLE_DEFAULT_COLOR = 0x1F2329;
+    private static final int TABLE_DEFAULT_STROKE = 0xDEE0E3;
+
+    private static void drawTable(Graphics2D g, Map<?, ?> style, Map<?, ?> data, double opacity,
+                                  Color tableFill, double x, double y, double w, double h) {
+        int cols = tableSide(data.get("cols"), 3);
+        int rows = tableSide(data.get("rows"), 4);
+        double[] colW = tableWeights(data.get("colWidths"), cols);
+        double[] rowH = tableWeights(data.get("rowHeights"), rows);
+        double[] edgeX = new double[cols + 1];
+        double[] edgeY = new double[rows + 1];
+        for (int c = 0; c < cols; c++) edgeX[c + 1] = edgeX[c] + w * colW[c];
+        for (int r = 0; r < rows; r++) edgeY[r + 1] = edgeY[r] + h * rowH[r];
+        edgeX[cols] = w;
+        edgeY[rows] = h;
+        double baseW = positive(data.get("baseWidth")) != null ? positive(data.get("baseWidth")) : w;
+        double baseH = positive(data.get("baseHeight")) != null ? positive(data.get("baseHeight")) : h;
+        double ratio = Math.min(w / (baseW > 0 ? baseW : w), h / (baseH > 0 ? baseH : h));
+        double textScale = Double.isFinite(ratio) && ratio > 0 ? Math.max(0.1, Math.min(10, ratio)) : 1;
+
+        // Merges (validated / clipped, no overlaps).
+        List<int[]> merges = parseTableMerges(data.get("merges"), cols, rows);
+        int[] owner = new int[cols * rows];
+        Arrays.fill(owner, -1);
+        for (int index = 0; index < merges.size(); index++) {
+            int[] m = merges.get(index);
+            for (int r = m[0]; r < m[0] + m[2]; r++) {
+                for (int c = m[1]; c < m[1] + m[3]; c++) {
+                    if (r >= 0 && r < rows && c >= 0 && c < cols) owner[r * cols + c] = index;
+                }
+            }
+        }
+        // Per-cell style overrides (legacy `fills` then `cellStyles`).
+        Map<String, Map<String, Object>> overrides = new LinkedHashMap<>();
+        collectTableStyles(data.get("fills"), overrides, true);
+        collectTableStyles(data.get("cellStyles"), overrides, false);
+
+        // 1. Whole-table background.
+        if (tableFill != null) {
+            g.setColor(tableFill);
+            g.fill(new Rectangle2D.Double(x, y, w, h));
+        }
+        // 2. Cell fills and text backgrounds.
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                int mergeIndex = owner[r * cols + c];
+                if (mergeIndex >= 0) {
+                    int[] m = merges.get(mergeIndex);
+                    if (m[0] != r || m[1] != c) continue;
+                }
+                double bx1 = edgeX[c], bx2 = edgeX[c + 1], by1 = edgeY[r], by2 = edgeY[r + 1];
+                if (mergeIndex >= 0) {
+                    int[] m = merges.get(mergeIndex);
+                    bx1 = edgeX[m[1]];
+                    bx2 = edgeX[Math.min(cols, m[1] + m[3])];
+                    by1 = edgeY[m[0]];
+                    by2 = edgeY[Math.min(rows, m[0] + m[2])];
+                }
+                Map<String, Object> override = overrides.getOrDefault(r + ":" + c, Map.of());
+                Object cellFill = resolveValue(override, style, "fill");
+                if (cellFill != null && !isNoColor(cellFill)) {
+                    Color cellColor = color(cellFill, null);
+                    if (cellColor != null) {
+                        g.setColor(alpha(cellColor, opacity));
+                        g.fill(new Rectangle2D.Double(x + bx1, y + by1, Math.max(0, bx2 - bx1), Math.max(0, by2 - by1)));
+                    }
+                }
+                Object background = resolveValue(override, style, "textBackground");
+                if (!isNoColor(background)) {
+                    Color bgColor = color(background, null);
+                    if (bgColor != null) {
+                        g.setColor(alpha(bgColor, opacity));
+                        g.fill(new Rectangle2D.Double(x + bx1, y + by1, Math.max(0, bx2 - bx1), Math.max(0, by2 - by1)));
+                    }
+                }
+            }
+        }
+        // 3. Grid lines (skipping edges inside a merged cell).
+        boolean gridVisible = true;
+        Color gridColor = new Color(TABLE_DEFAULT_STROKE);
+        float gridWidth = 1f;
+        String gridDash = "solid";
+        Object rawStrokeStyle = style.get("strokeStyle");
+        if ("none".equals(rawStrokeStyle)) {
+            gridVisible = false;
+        } else if (style.containsKey("stroke") && isNoColor(style.get("stroke"))) {
+            gridVisible = false;
+        } else {
+            Color custom = color(style.get("stroke"), null);
+            if (custom != null) gridColor = custom;
+            Double width = positive(style.get("strokeWidth"));
+            if (width != null) gridWidth = width.floatValue();
+            if ("dashed".equals(rawStrokeStyle) || "dotted".equals(rawStrokeStyle)) gridDash = String.valueOf(rawStrokeStyle);
+        }
+        if (gridVisible) {
+            g.setColor(alpha(gridColor, opacity));
+            g.setStroke(tableStroke(gridWidth, gridDash));
+            for (int r = 0; r <= rows; r++) {
+                double gy = y + (r == 0 ? 0 : edgeY[r]);
+                for (int c = 0; c < cols; c++) {
+                    int above = r > 0 ? owner[(r - 1) * cols + c] : -1;
+                    int below = r < rows ? owner[r * cols + c] : -1;
+                    if (above >= 0 && above == below) continue;
+                    g.draw(new Line2D.Double(x + edgeX[c], gy, x + edgeX[c + 1], gy));
+                }
+            }
+            for (int c = 0; c <= cols; c++) {
+                double gx = x + (c == 0 ? 0 : edgeX[c]);
+                for (int r = 0; r < rows; r++) {
+                    int left = c > 0 ? owner[r * cols + c - 1] : -1;
+                    int right = c < cols ? owner[r * cols + c] : -1;
+                    if (left >= 0 && left == right) continue;
+                    g.draw(new Line2D.Double(gx, y + edgeY[r], gx, y + edgeY[r + 1]));
+                }
+            }
+        }
+        // 4. Cell text: wrapped, vertically centred, scaled with the table.
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                int mergeIndex = owner[r * cols + c];
+                if (mergeIndex >= 0) {
+                    int[] m = merges.get(mergeIndex);
+                    if (m[0] != r || m[1] != c) continue;
+                }
+                String text = tableCellText(data, r, c);
+                if (text == null || text.isEmpty()) continue;
+                double bx1 = edgeX[c], bx2 = edgeX[c + 1], by1 = edgeY[r], by2 = edgeY[r + 1];
+                if (mergeIndex >= 0) {
+                    int[] m = merges.get(mergeIndex);
+                    bx1 = edgeX[m[1]];
+                    bx2 = edgeX[Math.min(cols, m[1] + m[3])];
+                    by1 = edgeY[m[0]];
+                    by2 = edgeY[Math.min(rows, m[0] + m[2])];
+                }
+                Map<String, Object> override = overrides.getOrDefault(r + ":" + c, Map.of());
+                Double sizeBase = positive(resolveValue(override, style, "fontSize"));
+                double fontSize = (sizeBase != null ? sizeBase : TABLE_DEFAULT_FONT_SIZE) * textScale;
+                boolean bold = truthy(resolveValue(override, style, "bold"));
+                boolean italic = truthy(resolveValue(override, style, "italic"));
+                boolean underline = truthy(resolveValue(override, style, "underline"));
+                Object strikeRaw = override.containsKey("strikethrough") ? override.get("strikethrough") : style.get("strikethrough");
+                boolean strike = truthy(strikeRaw) || truthy(resolveValue(override, style, "strike"));
+                Double textOpacityBase = positive(resolveValue(override, style, "textColorOpacity"));
+                double textOpacity = Math.max(0, Math.min(1, textOpacityBase != null ? textOpacityBase : 1));
+                Color baseColor = color(resolveValue(override, style, "color"), new Color(TABLE_DEFAULT_COLOR));
+                if (baseColor == null) baseColor = new Color(TABLE_DEFAULT_COLOR);
+                String align = "left";
+                Object alignRaw = resolveValue(override, style, "textAlign");
+                if ("left".equals(alignRaw) || "center".equals(alignRaw) || "right".equals(alignRaw)) align = String.valueOf(alignRaw);
+                double pad = TABLE_CELL_PADDING * textScale;
+                // Same synthetic italic shear as the general text (D-V7-1).
+                int fontStyle = bold ? Font.BOLD : Font.PLAIN;
+                Font font = new Font(TEXT_FONT, fontStyle, Math.max(1, (int) Math.round(fontSize)));
+                g.setFont(font);
+                FontMetrics m = g.getFontMetrics();
+                double maxWidth = Math.max(10, (bx2 - bx1) - pad * 2);
+                List<String> lines = wrapText(text, m, maxWidth);
+                double lineHeight = fontSize * TABLE_LINE_HEIGHT;
+                double total = lineHeight * lines.size();
+                double top = y + by1 + pad + Math.max(0, ((by2 - by1) - pad * 2 - total) / 2);
+                Color textColor = alpha(baseColor, opacity * textOpacity);
+                g.setColor(textColor);
+                for (int index = 0; index < lines.size(); index++) {
+                    String line = lines.get(index);
+                    double width = m.stringWidth(line);
+                    double tx = "left".equals(align) ? x + bx1 + pad
+                            : "right".equals(align) ? x + bx2 - pad - width
+                            : x + bx1 + ((bx2 - bx1) - width) / 2;
+                    double baseline = top + index * lineHeight + (lineHeight - m.getHeight()) / 2 + m.getAscent();
+                    drawTextLine(g, line, tx, baseline, italic);
+                    if (underline || strike) {
+                        // Same offsets/thickness as Konva's canvas text decoration.
+                        double thick = Math.max(1, fontSize / 15);
+                        double offset = Math.round(fontSize / 4);
+                        g.setColor(textColor);
+                        if (underline) g.fill(new Rectangle2D.Double(tx, baseline + offset - thick / 2, width, thick));
+                        if (strike) g.fill(new Rectangle2D.Double(tx, baseline - offset - thick / 2, width, thick));
+                    }
+                }
+            }
+        }
+    }
+
+    private static int tableSide(Object raw, int fallback) {
+        int value = fallback;
+        if (raw instanceof Number n) value = (int) Math.round(n.doubleValue());
+        else if (raw != null) {
+            try {
+                value = (int) Math.round(Double.parseDouble(String.valueOf(raw).trim()));
+            } catch (NumberFormatException ignored) {
+                // keep the fallback
+            }
+        }
+        return Math.max(1, Math.min(100, value));
+    }
+
+    private static double[] tableWeights(Object raw, int count) {
+        double[] values = new double[count];
+        List<?> list = raw instanceof List<?> l ? l : List.of();
+        for (int index = 0; index < count; index++) {
+            Object value = index < list.size() ? list.get(index) : null;
+            Double positive = positive(value);
+            values[index] = positive != null ? positive : 1;
+        }
+        double sum = 0;
+        for (double value : values) sum += value;
+        if (!(sum > 0)) return values;
+        double[] result = new double[count];
+        for (int index = 0; index < count; index++) result[index] = values[index] / sum;
+        return result;
+    }
+
+    private static Double positive(Object raw) {
+        if (raw instanceof Number n) return n.doubleValue() > 0 && Double.isFinite(n.doubleValue()) ? n.doubleValue() : null;
+        if (raw instanceof String s) {
+            try {
+                double value = Double.parseDouble(s.trim());
+                return value > 0 && Double.isFinite(value) ? value : null;
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean truthy(Object raw) {
+        return Boolean.TRUE.equals(raw) || "true".equals(raw);
+    }
+
+    private static Object resolveValue(Map<String, Object> override, Map<?, ?> base, String key) {
+        if (override.containsKey(key)) return override.get(key);
+        return base.get(key);
+    }
+
+    private static String tableCellText(Map<?, ?> data, int r, int c) {
+        Object cells = data.get("cells");
+        if (cells instanceof Map<?, ?> map) {
+            Object value = map.get(r + ":" + c);
+            if (value == null) value = map.get(r + "," + c);
+            return value == null ? null : String.valueOf(value);
+        }
+        if (cells instanceof List<?> rows) {
+            if (r >= rows.size()) return null;
+            Object row = rows.get(r);
+            if (!(row instanceof List<?> list) || c >= list.size()) return null;
+            Object value = list.get(c);
+            return value == null ? null : String.valueOf(value);
+        }
+        return null;
+    }
+
+    private static List<int[]> parseTableMerges(Object raw, int cols, int rows) {
+        List<int[]> merges = new ArrayList<>();
+        if (!(raw instanceof List<?> list)) return merges;
+        Set<Integer> covered = new HashSet<>();
+        for (Object entry : list) {
+            int r = -1, c = -1, rowSpan = 1, colSpan = 1;
+            if (entry instanceof List<?> values && values.size() >= 4) {
+                r = (int) Math.floor(num(values.get(0)));
+                c = (int) Math.floor(num(values.get(1)));
+                rowSpan = (int) Math.floor(num(values.get(2)));
+                colSpan = (int) Math.floor(num(values.get(3)));
+            } else if (entry instanceof Map<?, ?> values) {
+                r = (int) Math.floor(num(values.get("r")));
+                c = (int) Math.floor(num(values.get("c")));
+                rowSpan = (int) Math.floor(num(values.get("rowSpan")));
+                colSpan = (int) Math.floor(num(values.get("colSpan")));
+            } else continue;
+            if (r < 0 || c < 0 || r >= rows || c >= cols || rowSpan < 1 || colSpan < 1) continue;
+            rowSpan = Math.min(rowSpan, rows - r);
+            colSpan = Math.min(colSpan, cols - c);
+            if (rowSpan * colSpan <= 1) continue;
+            boolean overlaps = false;
+            for (int rr = r; rr < r + rowSpan && !overlaps; rr++) {
+                for (int cc = c; cc < c + colSpan; cc++) {
+                    if (covered.contains(rr * cols + cc)) { overlaps = true; break; }
+                }
+            }
+            if (overlaps) continue;
+            for (int rr = r; rr < r + rowSpan; rr++) {
+                for (int cc = c; cc < c + colSpan; cc++) covered.add(rr * cols + cc);
+            }
+            merges.add(new int[]{r, c, rowSpan, colSpan});
+        }
+        return merges;
+    }
+
+    private static void collectTableStyles(Object raw, Map<String, Map<String, Object>> overrides, boolean fills) {
+        if (!(raw instanceof Map<?, ?> map)) return;
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            int[] key = parseTableCellKey(String.valueOf(entry.getKey()));
+            if (key == null) continue;
+            String canonical = key[0] + ":" + key[1];
+            Map<String, Object> target = overrides.computeIfAbsent(canonical, k -> new LinkedHashMap<>());
+            if (fills) {
+                if (entry.getValue() instanceof String text && !text.isEmpty()) target.put("fill", text);
+            } else if (entry.getValue() instanceof Map<?, ?> value) {
+                for (Map.Entry<?, ?> item : value.entrySet()) target.put(String.valueOf(item.getKey()), item.getValue());
+            }
+        }
+    }
+
+    private static int[] parseTableCellKey(String raw) {
+        String clean = raw == null ? "" : raw.trim();
+        String[] parts = clean.split("[:,]");
+        if (parts.length != 2) return null;
+        try {
+            return new int[]{Integer.parseInt(parts[0].trim()), Integer.parseInt(parts[1].trim())};
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static java.awt.Stroke tableStroke(float width, String style) {
+        float lineWidth = Math.max(1f, width);
+        if ("dashed".equals(style)) {
+            return new BasicStroke(lineWidth, BasicStroke.CAP_BUTT, BasicStroke.JOIN_ROUND, 10f, new float[]{8f, 6f}, 0f);
+        }
+        if ("dotted".equals(style)) {
+            return new BasicStroke(lineWidth, BasicStroke.CAP_BUTT, BasicStroke.JOIN_ROUND, 10f, new float[]{2f, 4f}, 0f);
+        }
+        return new BasicStroke(lineWidth, BasicStroke.CAP_BUTT, BasicStroke.JOIN_ROUND);
+    }
+
+    /** The outline of a non-line shape; style-fill/stroke is drawn by `draw`. */
+    private static java.awt.Shape shapeFor(String subtype, String type, double x, double y, double w, double h,
+                                           List<Path2D.Double> details) {
+        switch (subtype) {
+            case "ellipse", "circle":
+                return new Ellipse2D.Double(x, y, w, h);
+            case "roundRect": {
+                double r = Math.min(12, Math.min(w, h) / 2);
+                return new RoundRectangle2D.Double(x, y, w, h, 2 * r, 2 * r);
+            }
+            case "roundRectFull": {
+                double r = Math.min(w, h) / 2;
+                return new RoundRectangle2D.Double(x, y, w, h, 2 * r, 2 * r);
+            }
+            case "rect":
+                return new Rectangle2D.Double(x, y, w, h);
+            case "cylinder": {
+                double rx = w / 2, cx = w / 2;
+                double ry = Math.max(1, Math.min(h / 2, h * 0.16));
+                double topY = Math.min(ry, h / 2);
+                double bottomY = Math.max(h - ry, h / 2);
+                int segments = 20;
+                Path2D.Double outline = new Path2D.Double();
+                for (int i = 0; i <= segments; i++) {
+                    double angle = Math.PI + (i / (double) segments) * Math.PI;
+                    double px = x + cx + rx * Math.cos(angle), py = y + topY + ry * Math.sin(angle);
+                    if (i == 0) outline.moveTo(px, py); else outline.lineTo(px, py);
+                }
+                for (int i = 0; i <= segments; i++) {
+                    double angle = (i / (double) segments) * Math.PI;
+                    outline.lineTo(x + cx + rx * Math.cos(angle), y + bottomY + ry * Math.sin(angle));
+                }
+                outline.closePath();
+                Path2D.Double detail = new Path2D.Double();
+                for (int i = 0; i <= segments; i++) {
+                    double angle = Math.PI - (i / (double) segments) * Math.PI;
+                    double px = x + cx + rx * Math.cos(angle), py = y + topY + ry * Math.sin(angle);
+                    if (i == 0) detail.moveTo(px, py); else detail.lineTo(px, py);
+                }
+                details.add(detail);
+                return outline;
+            }
+            default: {
+                if ("sticky".equals(type) || "note".equals(subtype)) {
+                    return new RoundRectangle2D.Double(x, y, w, h, 6, 6);
+                }
+                double[][] normalized = normalizedOutline(subtype);
+                if (normalized == null) return new Rectangle2D.Double(x, y, w, h);
+                Path2D.Double path = new Path2D.Double();
+                for (int i = 0; i < normalized.length; i++) {
+                    double px = x + normalized[i][0] * w, py = y + normalized[i][1] * h;
+                    if (i == 0) path.moveTo(px, py); else path.lineTo(px, py);
+                }
+                path.closePath();
+                return path;
+            }
+        }
+    }
+
+    /** The smooth, normalized outline of a shape (the same control points as `shapes.ts`). */
+    private static double[][] normalizedOutline(String subtype) {
+        switch (subtype) {
+            case "diamond":
+                return new double[][]{{0.5, 0}, {1, 0.5}, {0.5, 1}, {0, 0.5}};
+            case "parallelogram":
+                return new double[][]{{0.2, 0}, {1, 0}, {0.8, 1}, {0, 1}};
+            case "trapezoid":
+                return new double[][]{{0.2, 0}, {0.8, 0}, {1, 1}, {0, 1}};
+            case "step":
+                return new double[][]{{0.16, 0}, {0.75, 0}, {1, 0.5}, {0.75, 1}, {0.16, 1}, {0.30, 0.5}};
+            case "predefinedProcess":
+                return new double[][]{{0, 0}, {0.75, 0}, {1, 0.5}, {0.75, 1}, {0, 1}};
+            case "rightTriangle":
+                return new double[][]{{0, 0}, {1, 1}, {0, 1}};
+            case "triangle":
+                return new double[][]{{0.5, 0}, {1, 1}, {0, 1}};
+            case "star":
+                return starControl();
+            case "hexagon":
+                return new double[][]{{0.25, 0}, {0.75, 0}, {1, 0.5}, {0.75, 1}, {0.25, 1}, {0, 0.5}};
+            case "pentagon":
+                return new double[][]{{0.5, 0}, {1, 0.36}, {0.84, 1}, {0.16, 1}, {0, 0.36}};
+            case "octagon":
+                return new double[][]{{0.3, 0}, {0.7, 0}, {1, 0.3}, {1, 0.7}, {0.7, 1}, {0.3, 1}, {0, 0.7}, {0, 0.3}};
+            case "arrowLeft":
+                return new double[][]{{1, 0.3}, {0.38, 0.3}, {0.38, 0}, {0, 0.5}, {0.38, 1}, {0.38, 0.7}, {1, 0.7}};
+            case "arrowRight":
+                return new double[][]{{0, 0.3}, {0.62, 0.3}, {0.62, 0}, {1, 0.5}, {0.62, 1}, {0.62, 0.7}, {0, 0.7}};
+            case "arrowDouble":
+                return new double[][]{{0, 0.5}, {0.35, 0}, {0.35, 0.3}, {0.65, 0.3}, {0.65, 0}, {1, 0.5}, {0.65, 1}, {0.65, 0.7}, {0.35, 0.7}, {0.35, 1}};
+            case "cross":
+                return new double[][]{{0.35, 0}, {0.65, 0}, {0.65, 0.35}, {1, 0.35}, {1, 0.65}, {0.65, 0.65}, {0.65, 1}, {0.35, 1}, {0.35, 0.65}, {0, 0.65}, {0, 0.35}, {0.35, 0.35}};
+            case "callout":
+                return chaikin(new double[][]{{0.50, 0.05}, {0.85, 0.10}, {0.98, 0.34}, {0.88, 0.62}, {0.66, 0.74}, {0.40, 0.72}, {0.24, 0.84}, {0.10, 0.95}, {0.16, 0.72}, {0.04, 0.52}, {0.04, 0.30}, {0.18, 0.12}}, 2);
+            case "calloutRect":
+                return new double[][]{{0.06, 0.06}, {0.94, 0.06}, {0.94, 0.68}, {0.40, 0.68}, {0.28, 0.94}, {0.18, 0.68}, {0.06, 0.68}};
+            case "cloud":
+                return chaikin(new double[][]{{0.12, 0.70}, {0.04, 0.58}, {0.08, 0.44}, {0.20, 0.40}, {0.18, 0.28}, {0.28, 0.16}, {0.42, 0.18}, {0.48, 0.06}, {0.64, 0.06}, {0.74, 0.16}, {0.86, 0.16}, {0.95, 0.28}, {0.92, 0.42}, {0.99, 0.54}, {0.94, 0.68}, {0.82, 0.72}, {0.72, 0.84}, {0.56, 0.88}, {0.42, 0.82}, {0.26, 0.86}, {0.14, 0.80}}, 2);
+            case "braceLeft":
+                return chaikin(new double[][]{{0.82, 0.04}, {0.62, 0.06}, {0.46, 0.16}, {0.46, 0.34}, {0.40, 0.44}, {0.14, 0.50}, {0.40, 0.56}, {0.46, 0.66}, {0.46, 0.84}, {0.62, 0.94}, {0.82, 0.96}, {0.72, 0.84}, {0.66, 0.74}, {0.66, 0.60}, {0.60, 0.53}, {0.42, 0.50}, {0.60, 0.47}, {0.66, 0.40}, {0.66, 0.26}, {0.72, 0.16}}, 2);
+            case "braceRight":
+                return chaikin(new double[][]{{0.18, 0.04}, {0.38, 0.06}, {0.54, 0.16}, {0.54, 0.34}, {0.60, 0.44}, {0.86, 0.50}, {0.60, 0.56}, {0.54, 0.66}, {0.54, 0.84}, {0.38, 0.94}, {0.18, 0.96}, {0.28, 0.84}, {0.34, 0.74}, {0.34, 0.60}, {0.40, 0.53}, {0.58, 0.50}, {0.40, 0.47}, {0.34, 0.40}, {0.34, 0.26}, {0.28, 0.16}}, 2);
+            default:
+                return null;
+        }
+    }
+
+    private static double[][] starControl() {
+        double[][] raw = new double[10][2];
+        for (int i = 0; i < 10; i++) {
+            double radius = i % 2 == 0 ? 1 : 0.382;
+            double angle = Math.toRadians(-90 + i * 36);
+            raw[i][0] = Math.cos(angle) * radius;
+            raw[i][1] = Math.sin(angle) * radius;
+        }
+        double minX = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, minY = Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        for (double[] p : raw) {
+            minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+            minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+        }
+        double w = maxX - minX == 0 ? 1 : maxX - minX, h = maxY - minY == 0 ? 1 : maxY - minY;
+        for (double[] p : raw) {
+            p[0] = (p[0] - minX) / w;
+            p[1] = (p[1] - minY) / h;
+        }
+        return raw;
+    }
+
+    private static double[][] chaikin(double[][] points, int iterations) {
+        double[][] current = points;
+        for (int round = 0; round < iterations; round++) {
+            double[][] next = new double[current.length * 2][2];
+            int at = 0;
+            for (int i = 0; i < current.length; i++) {
+                double[] a = current[i];
+                double[] b = current[(i + 1) % current.length];
+                next[at][0] = 0.75 * a[0] + 0.25 * b[0];
+                next[at][1] = 0.75 * a[1] + 0.25 * b[1];
+                at++;
+                next[at][0] = 0.25 * a[0] + 0.75 * b[0];
+                next[at][1] = 0.25 * a[1] + 0.75 * b[1];
+                at++;
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    private static List<String> wrapText(String text, FontMetrics metrics, double maxWidth) {
+        List<String> lines = new ArrayList<>();
+        for (String paragraph : text.split("\n", -1)) {
+            if (paragraph.isEmpty()) {
+                lines.add("");
+                continue;
+            }
+            StringBuilder line = new StringBuilder();
+            for (int offset = 0; offset < paragraph.length(); ) {
+                int cp = paragraph.codePointAt(offset);
+                String ch = new String(Character.toChars(cp));
+                offset += Character.charCount(cp);
+                String candidate = line + ch;
+                if (line.length() > 0 && metrics.stringWidth(candidate) > maxWidth) {
+                    lines.add(line.toString());
+                    line.setLength(0);
+                }
+                line.append(ch);
+            }
+            lines.add(line.toString());
+        }
+        return lines;
     }
 
     /** The box of a group's members (its stored box is only a snapshot), or its own box. */
@@ -225,17 +940,265 @@ public class BoardExportController {
         return path;
     }
 
+    /** The visual bounds of a node; connectors include their route, caps and label. */
+    private static double[] nodeVisualBounds(Map<String, Object> node, Map<Integer, Map<String, Object>> byId) {
+        if ("connector".equals(node.get("type"))) {
+            double[][] path = connectorPathPoints(node, byId);
+            double[] box = pathBox(path);
+            Map<?, ?> style = node.get("style") instanceof Map<?, ?> s ? s : Map.of();
+            Map<?, ?> data = node.get("data") instanceof Map<?, ?> d ? d : Map.of();
+            String[] caps = connectorCaps(style);
+            if (!"none".equals(caps[0])) {
+                double[] dir = unit(path[0][0] - path[1][0], path[0][1] - path[1][1]);
+                for (CapPath part : capShape(caps[0], path[0], dir).paths) box = union(box, pointBox(part.points));
+            }
+            if (!"none".equals(caps[1])) {
+                double[] last = path[path.length - 1], before = path[path.length - 2];
+                double[] dir = unit(last[0] - before[0], last[1] - before[1]);
+                for (CapPath part : capShape(caps[1], last, dir).paths) box = union(box, pointBox(part.points));
+            }
+            LabelLayout label = labelLayout(node, path);
+            if (label != null) box = union(box, new double[]{label.x, label.y, label.x + label.width, label.y + label.height});
+            box[0] -= 1; box[1] -= 1; box[2] += 1; box[3] += 1;
+            return box;
+        }
+        double x = num(node.get("x")), y = num(node.get("y"));
+        double w = num(node.get("width")), h = num(node.get("height"));
+        double bx = x, by = y, bw = w, bh = h;
+        double rotation = num(node.get("rotation"));
+        if (rotation != 0) {
+            // The canvas and the front-end export measure a rotated object by the
+            // axis-aligned box around its rotated corners (nodeBounds).
+            double rad = Math.toRadians(rotation);
+            double cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
+            bw = w * cos + h * sin;
+            bh = w * sin + h * cos;
+            bx = x + w / 2 - bw / 2;
+            by = y + h / 2 - bh / 2;
+        }
+        return new double[]{Math.min(bx, bx + bw), Math.min(by, by + bh), Math.max(bx, bx + bw), Math.max(by, by + bh)};
+    }
+
+    private static double[] union(double[] a, double[] b) {
+        return new double[]{Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])};
+    }
+
+    private static double[] pointBox(double[][] points) {
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        for (double[] p : points) {
+            minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+            minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+        }
+        return new double[]{minX, minY, maxX, maxY};
+    }
+
+    private static double[] pathBox(double[][] points) {
+        return pointBox(points);
+    }
+
     /** A line between the ends of the objects its `data` names, else between its own box. */
     private static void drawConnector(Graphics2D g, Map<String, Object> node, Map<Integer, Map<String, Object>> byId, Color color) {
+        Map<?, ?> style = node.get("style") instanceof Map<?, ?> s ? s : Map.of();
+        double opacity = style.get("opacity") instanceof Number n ? Math.max(0, Math.min(1, n.doubleValue())) : 1;
+        Color lineColor = alpha(color, opacity);
+        double[][] path = connectorPathPoints(node, byId);
+        double width = Math.max(1, style.get("strokeWidth") instanceof Number n ? n.doubleValue() : 2);
+        String lineStyle = connectorLineStyle(style);
+        float[] dash = "dashed".equals(lineStyle) ? new float[]{8f, 6f} : "dotted".equals(lineStyle) ? new float[]{2f, 4f} : null;
+        java.awt.Stroke stroke = dash == null
+                ? new BasicStroke((float) width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                : new BasicStroke((float) width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 10f, dash, 0f);
+        g.setColor(lineColor);
+        g.setStroke(stroke);
+        String[] caps = connectorCaps(style);
+        CapShape fromCap = "none".equals(caps[0]) ? null
+                : capShape(caps[0], path[0], unit(path[0][0] - path[1][0], path[0][1] - path[1][1]));
+        CapShape toCap = "none".equals(caps[1]) ? null
+                : capShape(caps[1], path[path.length - 1], unit(path[path.length - 1][0] - path[path.length - 2][0], path[path.length - 1][1] - path[path.length - 2][1]));
+        double total = pathLength(path);
+        double fromCut = fromCap == null ? 0 : fromCap.lineCut;
+        double toCut = toCap == null ? 0 : toCap.lineCut;
+        java.util.List<double[]> drawn = new java.util.ArrayList<>();
+        if (fromCut + toCut >= total) {
+            for (double[] point : path) drawn.add(point);
+        } else {
+            int first = 0, last = path.length - 1;
+            if (fromCut > 0) {
+                double[] cut = pointAtArc(path, fromCut);
+                double[] base = new double[]{fromCap.tip[0] - fromCap.direction[0] * fromCut, fromCap.tip[1] - fromCap.direction[1] * fromCut};
+                drawn.add(base);
+                if (Math.hypot(base[0] - cut[0], base[1] - cut[1]) > 1e-6) drawn.add(new double[]{cut[0], cut[1]});
+                first = (int) cut[2];
+            }
+            if (toCut > 0) last = (int) pointAtArc(path, total - toCut)[2];
+            for (int index = first; index < last; index++) drawn.add(path[index]);
+            if (toCut > 0) {
+                double[] cut = pointAtArc(path, total - toCut);
+                double[] base = new double[]{toCap.tip[0] - toCap.direction[0] * toCut, toCap.tip[1] - toCap.direction[1] * toCut};
+                drawn.add(new double[]{cut[0], cut[1]});
+                if (Math.hypot(cut[0] - base[0], cut[1] - base[1]) > 1e-6) drawn.add(base);
+            } else {
+                drawn.add(path[path.length - 1]);
+            }
+        }
+        if (drawn.size() >= 2) {
+            Path2D.Double line = new Path2D.Double();
+            line.moveTo(drawn.get(0)[0], drawn.get(0)[1]);
+            for (int index = 1; index < drawn.size(); index++) line.lineTo(drawn.get(index)[0], drawn.get(index)[1]);
+            g.draw(line);
+        }
+        for (CapShape cap : new CapShape[]{fromCap, toCap}) {
+            if (cap == null) continue;
+            for (CapPath part : cap.paths) drawCapPath(g, part, lineColor, alpha(Color.WHITE, opacity), width);
+        }
+        LabelLayout label = labelLayout(node, path);
+        if (label != null) drawLabel(g, label);
+    }
+
+    /**
+     * The small white dots on connector ends without a cap (PRD F-35/F-65): the canvas draws
+     * them after every object, so the server export does too. Radius 3.5 world units, like
+     * the canvas at 100% zoom.
+     */
+    private static void drawConnectorEndDots(Graphics2D g, Map<String, Object> node, Map<Integer, Map<String, Object>> byId) {
+        Map<?, ?> style = node.get("style") instanceof Map<?, ?> s ? s : Map.of();
+        String[] caps = connectorCaps(style);
+        if (!"none".equals(caps[0]) && !"none".equals(caps[1])) return;
+        double[][] path = connectorPathPoints(node, byId);
+        if (path.length < 2) return;
+        double opacity = style.get("opacity") instanceof Number n ? Math.max(0, Math.min(1, n.doubleValue())) : 1;
+        Color base = color(style.get("stroke"), Color.GRAY);
+        Color lineColor = alpha(base, opacity);
+        double width = Math.max(1, style.get("strokeWidth") instanceof Number n ? n.doubleValue() : 2);
+        double radius = 3.5;
+        for (int end = 0; end < 2; end++) {
+            if (!"none".equals(caps[end])) continue;
+            double[] point = end == 0 ? path[0] : path[path.length - 1];
+            Ellipse2D.Double dot = new Ellipse2D.Double(point[0] - radius, point[1] - radius, radius * 2, radius * 2);
+            g.setColor(Color.WHITE);
+            g.fill(dot);
+            g.setColor(lineColor);
+            g.setStroke(new BasicStroke((float) width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g.draw(dot);
+        }
+    }
+
+    private static void drawCapPath(Graphics2D g, CapPath part, Color lineColor, Color white, double width) {
+        Path2D.Double path = new Path2D.Double();
+        path.moveTo(part.points[0][0], part.points[0][1]);
+        for (int index = 1; index < part.points.length; index++) path.lineTo(part.points[index][0], part.points[index][1]);
+        if (part.closed) path.closePath();
+        if ("color".equals(part.fill)) {
+            g.setColor(lineColor);
+            g.fill(path);
+        } else if ("white".equals(part.fill)) {
+            g.setColor(white);
+            g.fill(path);
+        }
+        if (part.stroke) {
+            g.setColor(lineColor);
+            g.setStroke(new BasicStroke((float) Math.max(1, width), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g.draw(path);
+        }
+    }
+
+    private static Color alpha(Color color, double opacity) {
+        int a = (int) Math.round(color.getAlpha() * Math.max(0, Math.min(1, opacity)));
+        return new Color(color.getRed(), color.getGreen(), color.getBlue(), a);
+    }
+
+    private static String connectorLineStyle(Map<?, ?> style) {
+        Object value = style.get("lineStyle");
+        if ("solid".equals(value) || "dashed".equals(value) || "dotted".equals(value)) return String.valueOf(value);
+        return Boolean.TRUE.equals(style.get("dash")) ? "dashed" : "solid";
+    }
+
+    private static final java.util.Set<String> CAP_IDS = java.util.Set.of("none", "arrow", "filledArrow", "hollowTriangle", "diamond", "hollowCircle", "filledCircle");
+
+    /** The start and end caps, reading the new keys and the legacy `arrow` field. */
+    private static String[] connectorCaps(Map<?, ?> style) {
+        String legacyStart = "both".equals(style.get("arrow")) ? "filledArrow" : "none";
+        String legacyEnd = "none".equals(style.get("arrow")) ? "none" : "filledArrow";
+        Object start = style.get("startCap");
+        Object end = style.get("endCap");
+        String s = start instanceof String && CAP_IDS.contains(start) ? String.valueOf(start) : legacyStart;
+        String e = end instanceof String && CAP_IDS.contains(end) ? String.valueOf(end) : legacyEnd;
+        return new String[]{s, e};
+    }
+
+    private static final class CapPath {
+        double[][] points;
+        boolean closed;
+        String fill;
+        boolean stroke;
+        CapPath(double[][] points, boolean closed, String fill, boolean stroke) {
+            this.points = points; this.closed = closed; this.fill = fill; this.stroke = stroke;
+        }
+    }
+
+    private static final class CapShape {
+        double[] tip;
+        double[] direction;
+        double lineCut;
+        List<CapPath> paths = new ArrayList<>();
+        CapShape(double[] tip, double[] direction, double lineCut) {
+            this.tip = tip; this.direction = direction; this.lineCut = lineCut;
+        }
+    }
+
+    private static final double CAP_OPEN_LENGTH = 10;
+    private static final double CAP_OPEN_HALF_WIDTH = 4;
+    private static final double CAP_DIAMOND_LENGTH = 12;
+    private static final double CAP_DIAMOND_HALF_WIDTH = 4;
+    private static final double CAP_CIRCLE_RADIUS = 4.5;
+    private static final int CAP_CIRCLE_SEGMENTS = 20;
+
+    private static CapShape capShape(String cap, double[] tip, double[] direction) {
+        double ux = direction[0], uy = direction[1];
+        double px = -uy, py = ux;
+        if ("arrow".equals(cap)) {
+            CapShape shape = new CapShape(tip, direction, 0);
+            double[] arm1 = new double[]{tip[0] - ux * CAP_OPEN_LENGTH + px * CAP_OPEN_HALF_WIDTH, tip[1] - uy * CAP_OPEN_LENGTH + py * CAP_OPEN_HALF_WIDTH};
+            double[] arm2 = new double[]{tip[0] - ux * CAP_OPEN_LENGTH - px * CAP_OPEN_HALF_WIDTH, tip[1] - uy * CAP_OPEN_LENGTH - py * CAP_OPEN_HALF_WIDTH};
+            shape.paths.add(new CapPath(new double[][]{arm1, tip, arm2}, false, "none", true));
+            return shape;
+        }
+        if ("filledArrow".equals(cap) || "hollowTriangle".equals(cap)) {
+            CapShape shape = new CapShape(tip, direction, ARROW_LENGTH);
+            double half = ARROW_WIDTH / 2;
+            double[] a = new double[]{tip[0] - ux * ARROW_LENGTH + px * half, tip[1] - uy * ARROW_LENGTH + py * half};
+            double[] b = new double[]{tip[0] - ux * ARROW_LENGTH - px * half, tip[1] - uy * ARROW_LENGTH - py * half};
+            shape.paths.add(new CapPath(new double[][]{tip, a, b}, true, "filledArrow".equals(cap) ? "color" : "white", "hollowTriangle".equals(cap)));
+            return shape;
+        }
+        if ("diamond".equals(cap)) {
+            CapShape shape = new CapShape(tip, direction, CAP_DIAMOND_LENGTH);
+            double[] a = new double[]{tip[0] - ux * CAP_DIAMOND_LENGTH / 2 + px * CAP_DIAMOND_HALF_WIDTH, tip[1] - uy * CAP_DIAMOND_LENGTH / 2 + py * CAP_DIAMOND_HALF_WIDTH};
+            double[] b = new double[]{tip[0] - ux * CAP_DIAMOND_LENGTH, tip[1] - uy * CAP_DIAMOND_LENGTH};
+            double[] c = new double[]{tip[0] - ux * CAP_DIAMOND_LENGTH / 2 - px * CAP_DIAMOND_HALF_WIDTH, tip[1] - uy * CAP_DIAMOND_LENGTH / 2 - py * CAP_DIAMOND_HALF_WIDTH};
+            shape.paths.add(new CapPath(new double[][]{tip, a, b, c}, true, "color", false));
+            return shape;
+        }
+        CapShape shape = new CapShape(tip, direction, CAP_CIRCLE_RADIUS);
+        double[][] points = new double[CAP_CIRCLE_SEGMENTS][2];
+        for (int index = 0; index < CAP_CIRCLE_SEGMENTS; index++) {
+            double angle = index / (double) CAP_CIRCLE_SEGMENTS * Math.PI * 2;
+            points[index] = new double[]{tip[0] + Math.cos(angle) * CAP_CIRCLE_RADIUS, tip[1] + Math.sin(angle) * CAP_CIRCLE_RADIUS};
+        }
+        boolean hollow = "hollowCircle".equals(cap);
+        shape.paths.add(new CapPath(points, true, hollow ? "white" : "color", hollow));
+        return shape;
+    }
+
+    private static final int BEZIER_STEPS = 32;
+
+    private static double[][] connectorPathPoints(Map<String, Object> node, Map<Integer, Map<String, Object>> byId) {
         Map<?, ?> data = node.get("data") instanceof Map<?, ?> d ? d : Map.of();
         double x1, y1, x2, y2;
         double[] start = point(data.get("from"));
         double[] end = point(data.get("to"));
         if (start != null && end != null) {
-            x1 = start[0];
-            y1 = start[1];
-            x2 = end[0];
-            y2 = end[1];
+            x1 = start[0]; y1 = start[1]; x2 = end[0]; y2 = end[1];
         } else {
             Map<String, Object> from = byId.get(edge(data.get("fromNodeId")));
             Map<String, Object> to = byId.get(edge(data.get("toNodeId")));
@@ -245,58 +1208,139 @@ public class BoardExportController {
                 x2 = num(to.get("x")) + num(to.get("width")) / 2;
                 y2 = num(to.get("y")) + num(to.get("height")) / 2;
             } else {
-                x1 = num(node.get("x"));
-                y1 = num(node.get("y"));
-                x2 = x1 + num(node.get("width"));
-                y2 = y1 + num(node.get("height"));
+                x1 = num(node.get("x")); y1 = num(node.get("y"));
+                x2 = x1 + num(node.get("width")); y2 = y1 + num(node.get("height"));
             }
         }
         Map<?, ?> style = node.get("style") instanceof Map<?, ?> s ? s : Map.of();
-        g.setColor(color);
-        float width = (float) Math.max(1, style.get("strokeWidth") instanceof Number n ? n.doubleValue() : 2);
-        // A dashed line is drawn with dashes of eight and gaps of six, like the canvas.
-        boolean dashed = Boolean.TRUE.equals(style.get("dash"));
-        g.setStroke(dashed ? new BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 10f,
-                new float[]{8f, 6f}, 0f) : new BasicStroke(width));
-        String arrowStyle = style.get("arrow") == null ? "end" : String.valueOf(style.get("arrow"));
-        // The line, its arrowheads and the box they are drawn in share one origin, so the
-        // exported line ends exactly at the base of the arrowhead, like on the canvas.
-        double[][] points = linePoints(x1, y1, x2, y2, style, data);
-        double total = pathLength(points);
-        double[] tipTo = points[points.length - 1];
-        double[] dirTo = unit(tipTo[0] - points[points.length - 2][0], tipTo[1] - points[points.length - 2][1]);
-        double[] baseTo = new double[]{tipTo[0] - dirTo[0] * ARROW_LENGTH, tipTo[1] - dirTo[1] * ARROW_LENGTH};
-        double[] tipFrom = points[0];
-        double[] dirFrom = unit(tipFrom[0] - points[1][0], tipFrom[1] - points[1][1]);
-        double[] baseFrom = new double[]{tipFrom[0] - dirFrom[0] * ARROW_LENGTH, tipFrom[1] - dirFrom[1] * ARROW_LENGTH};
-        boolean arrowEnd = "end".equals(arrowStyle) || "both".equals(arrowStyle);
-        boolean arrowBoth = "both".equals(arrowStyle);
-        // The drawn line stops at the base of its arrowhead; the cut follows the length of
-        // the line, so a smooth bend is cut as far as a straight line.
-        java.util.List<double[]> stroke = new java.util.ArrayList<>();
-        int first = 0;
-        int last = points.length - 1;
-        if (arrowBoth && total > ARROW_LENGTH * 2) {
-            double[] cut = pointAtArc(points, ARROW_LENGTH);
-            stroke.add(baseFrom);
-            if (Math.hypot(cut[0] - baseFrom[0], cut[1] - baseFrom[1]) > 1e-6) stroke.add(cut);
-            first = (int) cut[2];
+        String shape = style.get("lineShape") == null ? "straight" : String.valueOf(style.get("lineShape"));
+        if ("elbow".equals(shape)) shape = "polyline";
+        if ("straight".equals(shape)) return new double[][]{{x1, y1}, {x2, y2}};
+        // PRD F-38: a connection attached at explicit ports routes from the port's outward
+        // direction (the direction is stored on the row, so no target lookup is needed).
+        double[] fromDir = portDirOf(data, "fromPortDir", "fromPort");
+        double[] toDir = portDirOf(data, "toPortDir", "toPort");
+        if (fromDir != null || toDir != null) return portRoutePoints(shape, x1, y1, x2, y2, fromDir, toDir);
+        double[] bend = bendOf(x1, y1, x2, y2, style, data);
+        if ("rightAngle".equals(shape)) {
+            java.util.List<double[]> points = new ArrayList<>();
+            points.add(new double[]{x1, y1});
+            double dx = Math.abs(x2 - x1), dy = Math.abs(y2 - y1);
+            double[][] mid = dx >= dy
+                    ? new double[][]{{bend[0], y1}, {bend[0], y2}}
+                    : new double[][]{{x1, bend[1]}, {x2, bend[1]}};
+            for (double[] p : mid) {
+                double[] last = points.get(points.size() - 1);
+                if (Math.hypot(last[0] - p[0], last[1] - p[1]) > 1e-6) points.add(p);
+            }
+            double[] last = points.get(points.size() - 1);
+            if (Math.hypot(last[0] - x2, last[1] - y2) > 1e-6) points.add(new double[]{x2, y2});
+            return points.toArray(new double[0][]);
         }
-        if (arrowEnd && total > ARROW_LENGTH) last = (int) pointAtArc(points, total - ARROW_LENGTH)[2];
-        for (int index = first; index < last; index++) stroke.add(points[index]);
-        if (arrowEnd && total > ARROW_LENGTH) {
-            double[] cut = pointAtArc(points, total - ARROW_LENGTH);
-            stroke.add(cut);
-            if (Math.hypot(cut[0] - baseTo[0], cut[1] - baseTo[1]) > 1e-6) stroke.add(baseTo);
-        } else {
-            stroke.add(points[points.length - 1]);
+        if ("curve".equals(shape)) {
+            double[] c1, c2;
+            if (Math.abs(x2 - x1) >= Math.abs(y2 - y1)) {
+                c1 = new double[]{bend[0], y1}; c2 = new double[]{bend[0], y2};
+            } else {
+                c1 = new double[]{x1, bend[1]}; c2 = new double[]{x2, bend[1]};
+            }
+            double[][] points = new double[BEZIER_STEPS + 1][];
+            for (int step = 0; step <= BEZIER_STEPS; step++) {
+                double t = step / (double) BEZIER_STEPS, rest = 1 - t;
+                points[step] = new double[]{
+                        rest * rest * rest * x1 + 3 * rest * rest * t * c1[0] + 3 * rest * t * t * c2[0] + t * t * t * x2,
+                        rest * rest * rest * y1 + 3 * rest * rest * t * c1[1] + 3 * rest * t * t * c2[1] + t * t * t * y2};
+            }
+            return points;
         }
-        Path2D.Double line = new Path2D.Double();
-        line.moveTo(stroke.get(0)[0], stroke.get(0)[1]);
-        for (int index = 1; index < stroke.size(); index++) line.lineTo(stroke.get(index)[0], stroke.get(index)[1]);
-        g.draw(line);
-        if (arrowEnd) arrowHead(g, tipTo[0], tipTo[1], dirTo[0], dirTo[1], color);
-        if (arrowBoth) arrowHead(g, tipFrom[0], tipFrom[1], dirFrom[0], dirFrom[1], color);
+        double[][] points = new double[CURVE_STEPS + 1][];
+        for (int step = 0; step <= CURVE_STEPS; step++) {
+            double t = step / (double) CURVE_STEPS, rest = 1 - t;
+            points[step] = new double[]{
+                    rest * rest * x1 + 2 * rest * t * bend[0] + t * t * x2,
+                    rest * rest * y1 + 2 * rest * t * bend[1] + t * t * y2};
+        }
+        return points;
+    }
+
+    private static final double LABEL_LINE_HEIGHT = 1.4;
+    private static final double LABEL_PADDING_X = 6;
+    private static final double LABEL_PADDING_Y = 3;
+
+    private static final class LabelLayout {
+        String text;
+        String[] lines;
+        double[] midpoint;
+        String color;
+        double fontSize;
+        boolean bold;
+        String align;
+        double lineHeight;
+        double x, y, width, height;
+    }
+
+    private static double estimateTextWidth(String text, double fontSize, boolean bold) {
+        double units = 0;
+        for (int offset = 0; offset < text.length(); ) {
+            int cp = text.codePointAt(offset);
+            offset += Character.charCount(cp);
+            if (cp == 32) units += 0.35;
+            else if ((cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff)
+                    || (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x3000 && cp <= 0x303f)) units += 1;
+            else if ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) units += 0.62;
+            else units += 0.5;
+        }
+        return units * fontSize * (bold ? 1.05 : 1);
+    }
+
+    private static LabelLayout labelLayout(Map<String, Object> node, double[][] path) {
+        Map<?, ?> data = node.get("data") instanceof Map<?, ?> d ? d : Map.of();
+        Object raw = data.get("label");
+        String text = raw instanceof String value ? value : "";
+        if (text.trim().isEmpty()) return null;
+        Map<?, ?> style = node.get("style") instanceof Map<?, ?> s ? s : Map.of();
+        LabelLayout layout = new LabelLayout();
+        layout.text = text;
+        layout.lines = text.split("\n", -1);
+        double total = pathLength(path);
+        double[] mid = pointAtArc(path, total / 2);
+        layout.midpoint = new double[]{mid[0], mid[1]};
+        layout.color = style.get("labelColor") instanceof String c && !c.isBlank() ? c : "#1f2329";
+        layout.fontSize = style.get("labelFontSize") instanceof Number n && n.doubleValue() > 0 ? n.doubleValue() : 12;
+        layout.bold = Boolean.TRUE.equals(style.get("labelBold"));
+        Object align = style.get("labelAlign");
+        layout.align = "left".equals(align) || "right".equals(align) ? String.valueOf(align) : "center";
+        layout.lineHeight = layout.fontSize * LABEL_LINE_HEIGHT;
+        double maxWidth = 1;
+        for (String line : layout.lines) maxWidth = Math.max(maxWidth, estimateTextWidth(line, layout.fontSize, layout.bold));
+        layout.width = maxWidth + LABEL_PADDING_X * 2;
+        layout.height = layout.lines.length * layout.lineHeight + LABEL_PADDING_Y * 2;
+        layout.x = layout.midpoint[0] - layout.width / 2;
+        layout.y = layout.midpoint[1] - layout.height / 2;
+        return layout;
+    }
+
+    private static void drawLabel(Graphics2D g, LabelLayout label) {
+        g.setColor(Color.WHITE);
+        g.fill(new RoundRectangle2D.Double(label.x, label.y, label.width, label.height, 8, 8));
+        g.setColor(color(label.color, new Color(0x1F2329)));
+        Font font = new Font(TEXT_FONT, label.bold ? Font.BOLD : Font.PLAIN, Math.max(1, (int) Math.round(label.fontSize)));
+        g.setFont(font);
+        FontMetrics metrics = g.getFontMetrics();
+        double innerX = label.x + LABEL_PADDING_X;
+        double innerW = Math.max(1, label.width - LABEL_PADDING_X * 2);
+        double innerY = label.y + LABEL_PADDING_Y;
+        double innerH = Math.max(1, label.height - LABEL_PADDING_Y * 2);
+        double top = innerY + Math.max(0, (innerH - label.lines.length * label.lineHeight) / 2);
+        for (int index = 0; index < label.lines.length; index++) {
+            String line = label.lines[index];
+            double width = metrics.stringWidth(line);
+            double tx = "left".equals(label.align) ? innerX
+                    : "right".equals(label.align) ? innerX + innerW - width
+                    : innerX + (innerW - width) / 2;
+            double baseline = top + index * label.lineHeight + (label.lineHeight - metrics.getHeight()) / 2 + metrics.getAscent();
+            g.drawString(line, (float) tx, (float) baseline);
+        }
     }
 
     /** How many points the smooth bend of a polyline is drawn with. */
@@ -356,6 +1400,219 @@ public class BoardExportController {
         return new double[]{dx / norm, dy / norm};
     }
 
+    private static final double PORT_STUB = 24;
+    private static final double PORT_ROUND_RADIUS = 12;
+    private static final int PORT_ROUND_STEPS = 8;
+    private static final double PORT_CURVE_MIN_HANDLE = 40;
+
+    /** The outward direction of a port: the stored `*PortDir`, or the port's local normal. */
+    private static double[] portDirOf(Map<?, ?> data, String dirKey, String portKey) {
+        double[] stored = normalizeDir(point(data.get(dirKey)));
+        if (stored != null) return stored;
+        Object port = data.get(portKey);
+        if (!(port instanceof String value)) return null;
+        return switch (value) {
+            case "top" -> new double[]{0, -1};
+            case "right" -> new double[]{1, 0};
+            case "bottom" -> new double[]{0, 1};
+            case "left" -> new double[]{-1, 0};
+            default -> null;
+        };
+    }
+
+    private static double[] normalizeDir(double[] value) {
+        if (value == null) return null;
+        double norm = Math.hypot(value[0], value[1]);
+        if (!Double.isFinite(norm) || norm < 1e-9) return null;
+        return new double[]{value[0] / norm, value[1] / norm};
+    }
+
+    /** The sharp orthogonal port route (PRD F-38), the same algorithm as `boardModel.ts`. */
+    private static List<double[]> portOrthogonalPoints(double x1, double y1, double x2, double y2,
+                                                       double[] fromDirRaw, double[] toDirRaw) {
+        double chord = Math.hypot(x2 - x1, y2 - y1);
+        double[] fallback = chord > 1e-9 ? new double[]{(x2 - x1) / chord, (y2 - y1) / chord} : new double[]{1, 0};
+        double[] fromFallback = normalizeDir(fromDirRaw);
+        double[] toFallback = normalizeDir(toDirRaw);
+        double[] f = fromFallback != null ? fromFallback : fallback;
+        double[] t = toFallback != null ? toFallback : fallback;
+        double stub = chord > 1e-6 ? Math.min(PORT_STUB, chord / 2) : 0;
+        double p1x = x1 + f[0] * stub, p1y = y1 + f[1] * stub;
+        double p2x = x2 + t[0] * stub, p2y = y2 + t[1] * stub;
+        List<double[]> route = new ArrayList<>();
+        route.add(new double[]{x1, y1});
+        route.add(new double[]{p1x, p1y});
+        java.util.function.Consumer<double[]> add = p -> {
+            double[] last = route.get(route.size() - 1);
+            if (Math.hypot(last[0] - p[0], last[1] - p[1]) > 1e-6) route.add(p);
+        };
+        boolean fh = Math.abs(f[0]) >= Math.abs(f[1]);
+        boolean th = Math.abs(t[0]) >= Math.abs(t[1]);
+        if (fh && th) {
+            int sxFrom = f[0] >= 0 ? 1 : -1;
+            int arrive = t[0] <= 0 ? 1 : -1;
+            if (sxFrom > 0 && arrive > 0) {
+                if (p1x <= p2x) {
+                    double mid = (p1x + p2x) / 2;
+                    add.accept(new double[]{mid, p1y});
+                    add.accept(new double[]{mid, p2y});
+                } else {
+                    double x = Math.max(p1x, p2x) + stub;
+                    add.accept(new double[]{x, p1y});
+                    add.accept(new double[]{x, p2y});
+                }
+            } else if (sxFrom < 0 && arrive < 0) {
+                if (p1x >= p2x) {
+                    double mid = (p1x + p2x) / 2;
+                    add.accept(new double[]{mid, p1y});
+                    add.accept(new double[]{mid, p2y});
+                } else {
+                    double x = Math.min(p1x, p2x) - stub;
+                    add.accept(new double[]{x, p1y});
+                    add.accept(new double[]{x, p2y});
+                }
+            } else if (sxFrom > 0) {
+                double x = Math.max(p1x, p2x);
+                add.accept(new double[]{x, p1y});
+                add.accept(new double[]{x, p2y});
+            } else {
+                double x = Math.min(p1x, p2x);
+                add.accept(new double[]{x, p1y});
+                add.accept(new double[]{x, p2y});
+            }
+            add.accept(new double[]{p2x, p2y});
+        } else if (!fh && !th) {
+            int syFrom = f[1] >= 0 ? 1 : -1;
+            int arrive = t[1] <= 0 ? 1 : -1;
+            if (syFrom > 0 && arrive > 0) {
+                if (p1y <= p2y) {
+                    double mid = (p1y + p2y) / 2;
+                    add.accept(new double[]{p1x, mid});
+                    add.accept(new double[]{p2x, mid});
+                } else {
+                    double y = Math.max(p1y, p2y) + stub;
+                    add.accept(new double[]{p1x, y});
+                    add.accept(new double[]{p2x, y});
+                }
+            } else if (syFrom < 0 && arrive < 0) {
+                if (p1y >= p2y) {
+                    double mid = (p1y + p2y) / 2;
+                    add.accept(new double[]{p1x, mid});
+                    add.accept(new double[]{p2x, mid});
+                } else {
+                    double y = Math.min(p1y, p2y) - stub;
+                    add.accept(new double[]{p1x, y});
+                    add.accept(new double[]{p2x, y});
+                }
+            } else if (syFrom > 0) {
+                double y = Math.max(p1y, p2y);
+                add.accept(new double[]{p1x, y});
+                add.accept(new double[]{p2x, y});
+            } else {
+                double y = Math.min(p1y, p2y);
+                add.accept(new double[]{p1x, y});
+                add.accept(new double[]{p2x, y});
+            }
+            add.accept(new double[]{p2x, p2y});
+        } else if (fh) {
+            int sxFrom = f[0] >= 0 ? 1 : -1;
+            if ((p2x - p1x) * sxFrom >= 0) add.accept(new double[]{p2x, p1y});
+            else add.accept(new double[]{p1x, p2y});
+            add.accept(new double[]{p2x, p2y});
+        } else {
+            int syFrom = f[1] >= 0 ? 1 : -1;
+            if ((p2y - p1y) * syFrom >= 0) add.accept(new double[]{p1x, p2y});
+            else add.accept(new double[]{p2x, p1y});
+            add.accept(new double[]{p2x, p2y});
+        }
+        add.accept(new double[]{x2, y2});
+        return simplifyPortRoute(route);
+    }
+
+    private static List<double[]> simplifyPortRoute(List<double[]> points) {
+        List<double[]> out = new ArrayList<>();
+        for (double[] point : points) {
+            if (!out.isEmpty()) {
+                double[] last = out.get(out.size() - 1);
+                if (Math.hypot(last[0] - point[0], last[1] - point[1]) < 1e-6) continue;
+            }
+            out.add(new double[]{point[0], point[1]});
+        }
+        for (int index = 1; index < out.size() - 1; ) {
+            double[] a = out.get(index - 1), b = out.get(index), c = out.get(index + 1);
+            double cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+            double dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]);
+            if (Math.abs(cross) < 1e-6 && dot >= 0) out.remove(index);
+            else index++;
+        }
+        return out;
+    }
+
+    /** The smooth polyline: the corners of the orthogonal route rounded (PRD F-34/F-38). */
+    private static List<double[]> roundPortCorners(List<double[]> points) {
+        if (points.size() <= 2) {
+            List<double[]> copy = new ArrayList<>();
+            for (double[] p : points) copy.add(new double[]{p[0], p[1]});
+            return copy;
+        }
+        List<double[]> result = new ArrayList<>();
+        result.add(new double[]{points.get(0)[0], points.get(0)[1]});
+        for (int index = 1; index < points.size() - 1; index++) {
+            double[] a = points.get(index - 1), b = points.get(index), c = points.get(index + 1);
+            double d1 = Math.hypot(b[0] - a[0], b[1] - a[1]);
+            double d2 = Math.hypot(c[0] - b[0], c[1] - b[1]);
+            double r = Math.min(Math.min(PORT_ROUND_RADIUS, d1 / 2), d2 / 2);
+            if (r < 1e-3 || d1 < 1e-9 || d2 < 1e-9) {
+                double[] last = result.get(result.size() - 1);
+                if (Math.hypot(last[0] - b[0], last[1] - b[1]) > 1e-6) result.add(new double[]{b[0], b[1]});
+                continue;
+            }
+            double sx = b[0] + (a[0] - b[0]) * r / d1, sy = b[1] + (a[1] - b[1]) * r / d1;
+            double ex = b[0] + (c[0] - b[0]) * r / d2, ey = b[1] + (c[1] - b[1]) * r / d2;
+            for (int step = 0; step <= PORT_ROUND_STEPS; step++) {
+                double t = step / (double) PORT_ROUND_STEPS, rest = 1 - t;
+                double[] p = new double[]{
+                        rest * rest * sx + 2 * rest * t * b[0] + t * t * ex,
+                        rest * rest * sy + 2 * rest * t * b[1] + t * t * ey};
+                double[] last = result.get(result.size() - 1);
+                if (Math.hypot(last[0] - p[0], last[1] - p[1]) > 1e-6) result.add(p);
+            }
+        }
+        double[] lastPoint = points.get(points.size() - 1);
+        double[] tail = result.get(result.size() - 1);
+        if (Math.hypot(tail[0] - lastPoint[0], tail[1] - lastPoint[1]) > 1e-6) {
+            result.add(new double[]{lastPoint[0], lastPoint[1]});
+        }
+        return result;
+    }
+
+    private static double[][] portRoutePoints(String shape, double x1, double y1, double x2, double y2,
+                                              double[] fromDir, double[] toDir) {
+        double chordLen = Math.hypot(x2 - x1, y2 - y1);
+        double[] chord = chordLen > 1e-9 ? new double[]{(x2 - x1) / chordLen, (y2 - y1) / chordLen} : new double[]{1, 0};
+        double[] f = normalizeDir(fromDir) != null ? normalizeDir(fromDir) : chord;
+        double[] t = normalizeDir(toDir) != null ? normalizeDir(toDir) : chord;
+        if ("rightAngle".equals(shape)) {
+            List<double[]> route = portOrthogonalPoints(x1, y1, x2, y2, f, t);
+            return route.toArray(new double[0][]);
+        }
+        if ("polyline".equals(shape)) {
+            List<double[]> route = roundPortCorners(portOrthogonalPoints(x1, y1, x2, y2, f, t));
+            return route.toArray(new double[0][]);
+        }
+        double handle = Math.max(PORT_CURVE_MIN_HANDLE, chordLen * 0.45);
+        double c1x = x1 + f[0] * handle, c1y = y1 + f[1] * handle;
+        double c2x = x2 + t[0] * handle, c2y = y2 + t[1] * handle;
+        double[][] points = new double[BEZIER_STEPS + 1][];
+        for (int step = 0; step <= BEZIER_STEPS; step++) {
+            double u = step / (double) BEZIER_STEPS, rest = 1 - u;
+            points[step] = new double[]{
+                    rest * rest * rest * x1 + 3 * rest * rest * u * c1x + 3 * rest * u * u * c2x + u * u * u * x2,
+                    rest * rest * rest * y1 + 3 * rest * rest * u * c1y + 3 * rest * u * u * c2y + u * u * u * y2};
+        }
+        return points;
+    }
+
     /** The corner of an elbow or a curve: the one the user moved, or the automatic one. */
     private static double[] bendOf(double x1, double y1, double x2, double y2, Map<?, ?> style, Map<?, ?> data) {
         double[] bend = point(data.get("bend"));
@@ -398,6 +1655,39 @@ public class BoardExportController {
     /** A connection end names a row; a negative client id is one the canvas has not stored. */
     private static int edge(Object raw) {
         return raw instanceof Number n ? n.intValue() : Integer.MIN_VALUE;
+    }
+
+    /** The border line style of a shape / note (PRD F-24): none / solid / dashed / dotted. */
+    private static String borderStyleOf(Map<?, ?> style) {
+        Object raw = style.get("strokeStyle");
+        if ("none".equals(raw)) return "none";
+        if (isNoColor(style.get("stroke"))) return "none";
+        return "dashed".equals(raw) || "dotted".equals(raw) ? String.valueOf(raw) : "solid";
+    }
+
+    private static java.awt.Stroke borderStroke(double width, String borderStyle) {
+        float lineWidth = (float) Math.max(1, width);
+        if ("dashed".equals(borderStyle)) {
+            return new BasicStroke(lineWidth, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 10f, new float[]{8f, 6f}, 0f);
+        }
+        if ("dotted".equals(borderStyle)) {
+            return new BasicStroke(lineWidth, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 10f, new float[]{2f, 4f}, 0f);
+        }
+        return new BasicStroke(lineWidth, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
+    }
+
+    private static boolean isNoColor(Object raw) {
+        if (!(raw instanceof String text)) return raw == null;
+        String clean = text.trim();
+        return clean.isEmpty() || "none".equals(clean) || "transparent".equals(clean);
+    }
+
+    /** The font size of an automatic note: scales with its box from the 170×150 default (14). */
+    private static double stickyAutoFontSize(double width, double height) {
+        double w = width > 0 ? width : 170;
+        double h = height > 0 ? height : 150;
+        double factor = Math.min(w / 170.0, h / 150.0);
+        return Math.max(8, Math.round(14 * factor * 100.0) / 100.0);
     }
 
     private static Color color(Object raw, Color fallback) {
