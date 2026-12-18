@@ -5,6 +5,7 @@
  * edited or deleted here, with the same API the page's comment panel uses.
  */
 import { computed, onMounted, ref, watch } from 'vue'
+import { ApiError } from '../api'
 import { useAuth } from '../stores/auth'
 import { relativeTime, toast } from '../utils'
 import type { Comment } from '../types'
@@ -18,7 +19,18 @@ import {
   updateBoardComment,
 } from './BoardComment'
 
-const props = defineProps<{ pageId: number; boardId: number; title: string; editable: boolean }>()
+/**
+ * Comment permission is separate from board editing (PRD §9.1, B7 ruling A): space readers
+ * may view and post comments while the board stays read-only. If the server refuses the
+ * account (401 / 403), the panel falls back to a read-only notice and shows the error.
+ */
+const props = withDefaults(defineProps<{
+  pageId: number
+  boardId: number
+  title: string
+  /** Whether this account may write comments (default: any account that may read the page). */
+  commentable?: boolean
+}>(), { commentable: true })
 const emit = defineEmits<{ (e: 'close'): void; (e: 'comments-changed'): void }>()
 
 const auth = useAuth()
@@ -31,6 +43,14 @@ const editingId = ref<number | null>(null)
 const editBody = ref('')
 const replyTo = ref<number | null>(null)
 const replyBody = ref('')
+const canComment = computed(() => props.commentable)
+/** The server said this account may not comment (401 / 403). */
+const commentDenied = ref(false)
+
+function noteError(e: unknown): void {
+  error.value = boardCommentError(e)
+  if (e instanceof ApiError && (e.status === 401 || e.status === 403)) commentDenied.value = true
+}
 
 const threads = computed(() => commentsOfBoard(all.value, props.boardId))
 const rows = computed(() => flattenThreads(threads.value))
@@ -41,14 +61,14 @@ async function load() {
   try {
     all.value = await listPageComments(props.pageId)
   } catch (e) {
-    error.value = boardCommentError(e)
+    noteError(e)
   } finally {
     loading.value = false
   }
 }
 
 async function submit() {
-  if (!props.editable || busy.value) return
+  if (!canComment.value || commentDenied.value || busy.value) return
   busy.value = true
   error.value = ''
   try {
@@ -58,14 +78,14 @@ async function submit() {
     emit('comments-changed')
     toast('评论已发布')
   } catch (e) {
-    error.value = boardCommentError(e)
+    noteError(e)
   } finally {
     busy.value = false
   }
 }
 
 async function submitReply(parentId: number) {
-  if (!props.editable || busy.value) return
+  if (!canComment.value || commentDenied.value || busy.value) return
   busy.value = true
   error.value = ''
   try {
@@ -75,7 +95,7 @@ async function submitReply(parentId: number) {
     await load()
     emit('comments-changed')
   } catch (e) {
-    error.value = boardCommentError(e)
+    noteError(e)
   } finally {
     busy.value = false
   }
@@ -87,6 +107,7 @@ function startEdit(comment: Comment) {
 }
 
 async function saveEdit(comment: Comment) {
+  if (!canComment.value || commentDenied.value) return
   busy.value = true
   error.value = ''
   try {
@@ -95,13 +116,14 @@ async function saveEdit(comment: Comment) {
     await load()
     emit('comments-changed')
   } catch (e) {
-    error.value = boardCommentError(e)
+    noteError(e)
   } finally {
     busy.value = false
   }
 }
 
 async function remove(comment: Comment) {
+  if (!canComment.value || commentDenied.value) return
   busy.value = true
   error.value = ''
   try {
@@ -110,7 +132,7 @@ async function remove(comment: Comment) {
     emit('comments-changed')
     toast('评论已删除')
   } catch (e) {
-    error.value = boardCommentError(e)
+    noteError(e)
   } finally {
     busy.value = false
   }
@@ -127,8 +149,8 @@ watch(() => props.boardId, load)
 <template>
   <aside class="board-comments" aria-label="画板评论" data-board-comments>
     <header class="board-comments-head">
-      <span>画板评论</span>
-      <button type="button" class="board-comments-close" title="关闭评论" aria-label="关闭评论" data-action="close-comments" @click="emit('close')">×</button>
+      <span class="board-comments-title">评论 ( {{ rows.length }} )</span>
+      <button type="button" class="board-comments-close" title="收起评论" aria-label="收起评论" data-action="close-comments" @click="emit('close')">×</button>
     </header>
     <div class="board-comments-list">
       <p v-if="loading" class="board-comments-empty">加载中…</p>
@@ -150,13 +172,13 @@ watch(() => props.boardId, load)
         <template v-else>
           <p class="board-comment-body">{{ row.comment.body }}</p>
           <div class="board-comment-actions">
-            <button type="button" class="board-comment-link" data-action="reply-comment" @click="replyTo = row.comment.id">回复</button>
-            <template v-if="isMine(row.comment) && editable">
+            <button v-if="canComment && !commentDenied" type="button" class="board-comment-link" data-action="reply-comment" @click="replyTo = row.comment.id">回复</button>
+            <template v-if="isMine(row.comment) && canComment && !commentDenied">
               <button type="button" class="board-comment-link" data-action="edit-comment" @click="startEdit(row.comment)">编辑</button>
               <button type="button" class="board-comment-link" data-action="delete-comment" @click="remove(row.comment)">删除</button>
             </template>
           </div>
-          <div v-if="replyTo === row.comment.id" class="board-comment-reply-form">
+          <div v-if="replyTo === row.comment.id && canComment && !commentDenied" class="board-comment-reply-form">
             <textarea v-model="replyBody" class="board-comment-input" placeholder="回复这条评论" data-reply-input />
             <button type="button" class="board-control" data-action="send-reply" @click="submitReply(row.comment.id)">发送</button>
           </div>
@@ -164,11 +186,11 @@ watch(() => props.boardId, load)
       </article>
     </div>
     <p v-if="error" class="board-comments-error" role="alert" data-comment-error>{{ error }}</p>
-    <div v-if="editable" class="board-comment-form">
+    <div v-if="canComment && !commentDenied" class="board-comment-form">
       <textarea v-model="body" class="board-comment-input" placeholder="对整块画板发表评论…" data-board-comment-input />
       <button type="button" class="board-control" :disabled="busy || !body.trim()" data-action="send-board-comment" @click="submit">发表评论</button>
     </div>
-    <p v-else class="board-comments-empty">只读，不能评论</p>
+    <p v-else class="board-comments-empty" data-comment-readonly>只读，不能评论</p>
   </aside>
 </template>
 
@@ -181,7 +203,7 @@ watch(() => props.boardId, load)
   z-index: 8;
   display: flex;
   flex-direction: column;
-  width: 300px;
+  width: 297px;
   border-left: 1px solid var(--line);
   background: #fff;
 }
@@ -189,9 +211,12 @@ watch(() => props.boardId, load)
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 12px;
+  height: 44px;
+  padding: 0 12px;
+  box-sizing: border-box;
   border-bottom: 1px solid var(--line);
   font-weight: 600;
+  font-size: 14px;
 }
 .board-comments-close {
   border: 0;

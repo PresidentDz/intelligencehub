@@ -21,6 +21,7 @@ export type BoardOpType =
   | 'transform'
   | 'updateText'
   | 'updateStyle'
+  | 'updateSubtype'
   | 'updateData'
   | 'reorder'
   | 'group'
@@ -201,6 +202,13 @@ export function updateTextOp(localId: string, text: string, before?: string): Lo
 export function updateStyleOp(localId: string, style: Record<string, unknown>, prior?: Record<string, unknown>): LocalOp {
   const op: LocalOp = { opId: newOpId(), type: 'updateStyle', localId, payload: { style: { ...style } } }
   if (prior) op.prior = { style: { ...prior } }
+  return op
+}
+
+/** Replaces the shape subtype of an object (PRD F-23「更改图形」); `before` is the old one. */
+export function updateSubtypeOp(localId: string, subtype: string, before?: string): LocalOp {
+  const op: LocalOp = { opId: newOpId(), type: 'updateSubtype', localId, payload: { subtype } }
+  if (before != null) op.prior = { subtype: before }
   return op
 }
 
@@ -466,15 +474,23 @@ export function toWireOps(
         const key = String(id)
         const keptRow = /^srv(\d+)$/.exec(key)
         // The row the store kept for the op (`prior.rows`, the row of its undo) wins over a
-        // canvas key that no longer names an object (AC-23).
+        // canvas key that no longer names an object (AC-23). A `srv<row>` key that still
+        // names a drawn object resolves through the store first: after a cut and undo the
+        // object keeps its old key but has been inserted as a new row (so the old row in the
+        // key is stale).
         const keptRows = op.prior?.rows as number[] | undefined ?? []
-        const row = numeric && id > 0 ? id : keptRow ? Number(keptRow[1]) : serverIdOf(key) ?? keptRows[0]
+        const resolved = numeric ? null : serverIdOf(key)
+        const row = numeric && id > 0 ? id
+          : resolved != null ? resolved
+            : keptRow ? Number(keptRow[1])
+              : keptRows[0]
         if (row != null && row > 0) return [row]
         if (temp) return [plannedNodeIds ? plannedNodeIds(op) : null].filter((v): v is number | string => v != null)
         return []
       })
       if (!ids.length) continue
-      wire.push({ opId: op.opId, type: 'remove', payload: { nodeIds: ids.filter((id): id is number => typeof id === 'number') } })
+      const rowIds = [...new Set(ids.filter((id): id is number => typeof id === 'number'))]
+      wire.push({ opId: op.opId, type: 'remove', payload: { nodeIds: rowIds } })
       continue
     }
     if (op.type === 'group') {
@@ -538,7 +554,11 @@ export function toWireOps(
     // An update names its object's row and its ends by rows: a client id of an insert of an
     // earlier batch has no meaning to the server (the first batch has written the values).
     const payload = op.type === 'updateData' && op.payload.data
-      ? { ...op.payload, data: Object.fromEntries(Object.entries(op.payload.data as Record<string, unknown>).map(([key, value]) => [key, dataValue(value)])) }
+      ? {
+        ...op.payload,
+        data: Object.fromEntries(Object.entries(op.payload.data as Record<string, unknown>)
+          .map(([key, value]) => [key, key === 'fromNodeId' || key === 'toNodeId' ? dataValue(value) : value])),
+      }
       : op.payload
     wire.push({ opId: op.opId, type: op.type, nodeId: serverId ?? undefined, payload })
   }
@@ -659,6 +679,12 @@ export function applyLocalOp(
       const node = nodes.get(op.localId)
       if (!node) break
       node.style = { ...node.style, ...(op.payload.style as BoardNode['style'] ?? {}) }
+      break
+    }
+    case 'updateSubtype': {
+      const node = nodes.get(op.localId)
+      if (!node) break
+      node.subtype = String(op.payload.subtype ?? node.subtype)
       break
     }
     case 'reorder': {

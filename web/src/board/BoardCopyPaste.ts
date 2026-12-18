@@ -6,7 +6,24 @@
  * paste gives every object a new local id and a small offset, and sends one insert per
  * object followed by the operation that links groups and connection ends.
  */
-import { connectorEnds, newLocalId, nodeToPayload, type BoardNode } from './boardModel'
+import {
+  anchorPointOn,
+  boxEdgePoint,
+  connectorAnchorFor,
+  connectorAnchorOf,
+  connectorEnds,
+  connectorPortAnchor,
+  connectorPortDirection,
+  connectorPortOf,
+  newLocalId,
+  nodeBounds,
+  nodeToPayload,
+  portPointOn,
+  unionBox,
+  type BoardBox,
+  type BoardNode,
+  type ConnectorAnchor,
+} from './boardModel'
 import { insertOp, newClientNodeId, updateDataOp, type LocalOp } from './boardOps'
 
 export interface ClipboardNode {
@@ -301,37 +318,65 @@ export function planPaste(clipboard: BoardClipboard, offset = COPY_OFFSET, clien
       { localId: node.localId, row: node.serverId != null && node.serverId > 0 ? node.serverId : null })
   }
   const attachments: PastePlan['attachments'] = []
+  // G-1: the box of a copied member (a group counts by the boxes of its copied members) for
+  // recomputing the copied line's ends on the copy, never the original's stored coordinates.
+  const copyTargetOf = (sourceId: string | null): { node: BoardNode; box: BoardBox } | null => {
+    if (!sourceId) return null
+    const localId = ids.get(sourceId)
+    const node = localId ? nodes.find((item) => item.localId === localId) : undefined
+    if (!node) return null
+    if (node.type === 'group') {
+      const members = nodes.filter((member) => member.localId !== node.localId && member.type !== 'connector' && isMemberOf(member, node))
+      if (members.length) {
+        return {
+          node,
+          box: unionBox(members.map((member) => nodeBounds(member))),
+        }
+      }
+    }
+    return { node, box: { x: node.x, y: node.y, width: node.width, height: node.height } }
+  }
+  const boxCenter = (box: BoardBox) => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 })
   for (const item of items) {
     if (item.node.type !== 'connector') continue
     const rawFrom = item.node.data?.fromNodeId
     const rawTo = item.node.data?.toNodeId
     const sourceFrom = sourceOfRow(clipboard.items, rawFrom)
     const sourceTo = sourceOfRow(clipboard.items, rawTo)
-    // A line of the copy starts and ends on objects of the copy (AC-29). An end that names
-    // a row or a local id of no copied object cannot be re-attached: the copy would keep a
-    // line that points nowhere (the old code wrote `undefined` here). Such a clipboard is
-    // built and planned by `makeClipboard` only after all three objects were on the board;
-    // if the plan meets it anyway, no copy is made rather than half a copy.
-    if ((rawFrom != null && !sourceFrom) || (rawTo != null && !sourceTo)) {
-      throw new Error('连接线端点在复制对象之外，未创建副本')
-    }
     const copy = nodes.find((node) => node.localId === ids.get(item.sourceId))!
-    // Both ends belong to the copy (a line with one end outside is not part of a copy). The
-    // ends name the client id of the copy, which the server resolves to the row of the
-    // insert in the same batch; an end it cannot name is dropped, never written as 0/NaN.
+    // An end that names an object outside this copy (a connector picked on its own, with
+    // its objects not selected) cannot be re-attached to the copy: the copied line keeps
+    // its offset point as a free end instead (PRD AC-37: a connector with its label can be
+    // copied on its own). The ends inside the copy name the client id of the copy, which the
+    // server resolves in the same batch; an end it cannot name is null, never 0/NaN.
     const fromClientId = sourceFrom ? groupClientIdOf(links, attachTarget(sourceFrom) ?? '') : null
     const toClientId = sourceTo ? groupClientIdOf(links, attachTarget(sourceTo) ?? '') : null
     if ((sourceFrom && fromClientId == null) || (sourceTo && toClientId == null)) {
       throw new Error('连接线端点没有可命名的副本，未创建副本')
+    }
+    const nextData = { ...copy.data, fromNodeId: fromClientId, toNodeId: toClientId } as Record<string, unknown>
+    if (!sourceFrom) {
+      nextData.fromNodeId = null
+      delete nextData.fromAnchor
+      delete nextData.fromPort
+      delete nextData.fromPortDir
+    }
+    if (!sourceTo) {
+      nextData.toNodeId = null
+      delete nextData.toAnchor
+      delete nextData.toPort
+      delete nextData.toPortDir
     }
     // The copied line is created (one row at a time) by its own insert, so both ends have to
     // be on that insert: an end left to the `updateData` is not on the row when the insert
     // is written, and the update that names the client id of the same batch arrives after
     // the server resolved the ends. The insert names the client ids, the server resolves them
     // to the copied rows, and `pasteOps` still lists the two links (one per end) as before.
-    copy.data = { ...copy.data, fromNodeId: fromClientId, toNodeId: toClientId }
+    copy.data = nextData as BoardNode['data']
     // The ends move with the objects (AC-29): the copy's line keeps its shape on the copy,
-    // not on the original.
+    // not on the original. An attached end is then recomputed from the copied member's box
+    // (G-1): when the source row stored a stale point, adding the paste offset kept it off
+    // the copy's border until the first drag.
     for (const key of ['from', 'to'] as const) {
       const point = copy.data[key] as { x?: unknown; y?: unknown } | undefined
       if (point && typeof point.x === 'number' && typeof point.y === 'number') {
@@ -343,6 +388,78 @@ export function planPaste(clipboard: BoardClipboard, offset = COPY_OFFSET, clien
         const end = connectorEnds(item.node)[key]
         copy.data[key] = { x: end.x + offset, y: end.y + offset }
       }
+    }
+    const ends = connectorEnds(copy)
+    const fromTarget = copyTargetOf(sourceFrom)
+    const toTarget = copyTargetOf(sourceTo)
+    const onBoxBorder = (box: BoardBox, point: { x: number; y: number }, tolerance = 0.75) => {
+      const inside = point.x >= box.x - tolerance && point.x <= box.x + box.width + tolerance
+        && point.y >= box.y - tolerance && point.y <= box.y + box.height + tolerance
+      const edge = Math.abs(point.x - box.x) <= tolerance
+        || Math.abs(point.x - (box.x + box.width)) <= tolerance
+        || Math.abs(point.y - box.y) <= tolerance
+        || Math.abs(point.y - (box.y + box.height)) <= tolerance
+      return inside && edge
+    }
+    let from = { ...ends.from }
+    let to = { ...ends.to }
+    // A recomputed anchor replaces a stale one (old rows get a centre anchor {u:.5,v:.5} from
+    // ensureConnectorAnchors when loaded); an anchor already on the border is kept as it is.
+    let fromAnchor: ConnectorAnchor | null = null
+    let toAnchor: ConnectorAnchor | null = null
+    if (fromTarget) {
+      const target = { ...fromTarget.node, ...fromTarget.box }
+      const anchor = connectorAnchorOf(item.node, 'from')
+      const port = connectorPortOf(item.node, 'from')
+      if (port) {
+        // An explicit connection point is copied onto the same point of the copied object.
+        from = portPointOn(target, port)
+        fromAnchor = connectorPortAnchor(port)
+        copy.data.fromPortDir = connectorPortDirection(port, target.rotation ?? 0)
+      } else if (anchor) {
+        const candidate = anchorPointOn(target, anchor)
+        if (onBoxBorder(fromTarget.box, candidate)) {
+          from = candidate
+        } else {
+          // BUG-AC03-01: an anchor that is not on the copy's border (a centre anchor from old
+          // data) would leave the pasted end inside the copy; recompute it on the border.
+          const other = toTarget ? boxCenter(toTarget.box) : to
+          from = boxEdgePoint(fromTarget.box, other, boxCenter(fromTarget.box), fromTarget.node)
+          fromAnchor = connectorAnchorFor(target, from)
+        }
+      } else {
+        const other = toTarget ? boxCenter(toTarget.box) : to
+        from = boxEdgePoint(fromTarget.box, other, boxCenter(fromTarget.box), fromTarget.node)
+      }
+    }
+    if (toTarget) {
+      const target = { ...toTarget.node, ...toTarget.box }
+      const anchor = connectorAnchorOf(item.node, 'to')
+      const port = connectorPortOf(item.node, 'to')
+      if (port) {
+        to = portPointOn(target, port)
+        toAnchor = connectorPortAnchor(port)
+        copy.data.toPortDir = connectorPortDirection(port, target.rotation ?? 0)
+      } else if (anchor) {
+        const candidate = anchorPointOn(target, anchor)
+        if (onBoxBorder(toTarget.box, candidate)) {
+          to = candidate
+        } else {
+          const other = fromTarget ? boxCenter(fromTarget.box) : from
+          to = boxEdgePoint(toTarget.box, other, boxCenter(toTarget.box), toTarget.node)
+          toAnchor = connectorAnchorFor(target, to)
+        }
+      } else {
+        const other = fromTarget ? boxCenter(fromTarget.box) : from
+        to = boxEdgePoint(toTarget.box, other, boxCenter(toTarget.box), toTarget.node)
+      }
+    }
+    copy.data = {
+      ...copy.data,
+      from,
+      to,
+      ...(fromAnchor ? { fromAnchor } : {}),
+      ...(toAnchor ? { toAnchor } : {}),
     }
     if (sourceFrom) attachments.push({ localId: copy.localId, end: 'from', targetSourceId: sourceFrom })
     if (sourceTo) attachments.push({ localId: copy.localId, end: 'to', targetSourceId: sourceTo })

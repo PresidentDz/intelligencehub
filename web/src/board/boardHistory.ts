@@ -23,6 +23,7 @@ import {
   transformOp,
   updateDataOp,
   updateStyleOp,
+  updateSubtypeOp,
   updateTextOp,
   type LocalOp,
   type RestoreEntry,
@@ -190,6 +191,10 @@ export function inverseOp(op: LocalOp, before: ReadonlyMap<string, unknown>): Lo
         if (previous !== undefined) style[key] = previous
       }
       return Object.keys(style).length ? updateStyleOp(op.localId, style) : null
+    }
+    case 'updateSubtype': {
+      const previous = op.prior?.subtype
+      return previous == null ? null : updateSubtypeOp(op.localId, String(previous))
     }
     case 'updateData': {
       const applied = op.payload.data as Record<string, unknown> | undefined

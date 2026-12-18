@@ -19,31 +19,77 @@
  *   attached object moves.
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import type { Component } from 'vue'
+import type { Component, CSSProperties } from 'vue'
 import { loadEngine } from './boardEngine'
 import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, setPressPoint, type GeometryPatch } from './boardInteraction'
+import { isShapeTool, shapeGeometry } from './shapes'
+import { hoverConnectableAt, isConnectableTarget } from './boardConnectorSnap'
+import {
+  BRUSH_HIT_EXTRA,
+  ERASER_RADIUS,
+  HIGHLIGHTER_OPACITY,
+  defaultBrushSettings,
+  freehandEffectiveWidth,
+  freehandLocalPoints,
+  freehandOpacity,
+  freehandStrokeColor,
+  type BrushPaintMode,
+  type BrushSettings,
+} from './boardBrush'
+import { QUICK_CREATE_DOT_RADIUS, canQuickCreate, quickCreateDotAt, quickCreateDotsFor, type QuickCreateDirection } from './boardQuickCreate'
 import { pointerDown, pointerScreen, setPointerClient, setPointerDown, setPointerScreen } from './boardViewport'
+import type { SearchHighlight } from './boardSearch'
 import BoardTextOverlay from './BoardTextOverlay.vue'
+import BoardConnectorLabelOverlay from './BoardConnectorLabelOverlay.vue'
+import BoardTableOverlay from './BoardTableOverlay.vue'
+import {
+  TABLE_HANDLE_RADIUS,
+  tableBandHandleAt,
+  tableBandHandles,
+  tableCellAtWorld,
+  tableLayout,
+  tableRectWorldConfig,
+  tableRenderModel,
+  tableSelectionLocalRect,
+  tableVisibleKey,
+  tableWorldToLocal,
+  type TableCellTarget,
+  type TableSelection,
+} from './boardTable'
 import {
   BOARD_FONT_FAMILY,
+  CONNECTOR_PORTS,
   TEXT_LINE_HEIGHT,
-  arrowHeadPoints,
-  connectorArrow,
-  connectorDash,
+  CONNECTOR_LABEL_LINE_HEIGHT,
+  connectorCaps,
+  connectorDashArray,
   connectorEnds,
   connectorGeometry,
+  connectorLabelLayout,
+  connectorRouteForTool,
+  isConnectorTool,
   lineLocalEnds,
+  colorWithAlpha,
   nodeBounds,
   nodeCenter,
   nodeFontSize,
+  nodeHasStroke,
+  nodeStrokeDashArray,
   nodeTextAlign,
+  nodeTextBackground,
   nodeTextColor,
+  nodeTextColorOpacity,
+  nodeTextContentBox,
+  nodeTextDecoration,
   nodeTextPadding,
+  portPointOn,
   rectFromPoints,
   selectionBoxOf,
   stickyColorOf,
   type BoardNode,
+  type BoardRect,
   type BoardTool,
+  type ConnectorPort,
   type Point,
   type ResizeHandle,
 } from './boardModel'
@@ -54,20 +100,46 @@ const props = withDefaults(defineProps<{
   editable?: boolean
   tool?: BoardTool
   editingTextId?: string | null
+  editingLabelId?: string | null
   scale: number
   pan: Point
   gridVisible?: boolean
   gridSize?: number
   /** The drawing revision of the board; the canvas redraws when it changes. */
   revision?: number
+  /** Whether the quick create dots of a selected object are shown (PRD F-40). */
+  quickCreateVisible?: boolean
+  /** Editor reading mode: selection, pan and zoom only; no edits/decorations (PRD F-10). */
+  readOnly?: boolean
+  /** Precise selection pref: marquee takes only fully contained objects (PRD F-19). */
+  preciseSelection?: boolean
+  /** Show the `W X H` size tag while resizing / rotating a single object (PRD F-21). */
+  showSize?: boolean
+  /** Search hits: current red, the others yellow (PRD F-11). Not part of any export. */
+  searchHighlights?: SearchHighlight[]
+  /** The selected cell / row / column of the selected table (PRD F-54). */
+  tableSelection?: TableSelection | null
+  /** The table cell being edited in the DOM overlay, if any (PRD F-53). */
+  tableEdit?: TableCellTarget | null
+  /** The brush sub-tool and its pen / highlighter colour and thickness (PRD F-58/F-59). */
+  brushSettings?: BrushSettings
 }>(), {
   selected: () => [],
   editable: true,
   tool: 'select',
+  brushSettings: () => defaultBrushSettings(),
   editingTextId: null,
-  gridVisible: true,
+  editingLabelId: null,
+  gridVisible: false,
   gridSize: 24,
   revision: 0,
+  quickCreateVisible: true,
+  readOnly: false,
+  preciseSelection: false,
+  showSize: true,
+  searchHighlights: () => [],
+  tableSelection: null,
+  tableEdit: null,
 })
 
 type LayerDirection = 'up' | 'down' | 'top' | 'bottom'
@@ -76,17 +148,46 @@ export type { LayerDirection }
 const emit = defineEmits<{
   (e: 'gesture-start'): void
   (e: 'update:selected', value: string[]): void
-  (e: 'create', payload: { kind: BoardTool; x: number; y: number }): void
+  (e: 'create', payload: { kind: BoardTool; x: number; y: number; box?: BoardRect | null }): void
+  /** A finished freehand stroke drawn with the brush or highlighter (PRD F-59). */
+  (e: 'create-freehand', payload: { points: Point[]; mode: BrushPaintMode; color: string; width: number }): void
+  /** The freehand strokes crossed by one eraser drag (PRD F-60). */
+  (e: 'erase-freehand', localIds: string[]): void
   /** A new connection: the line starts free at `from`, or on the object `fromLocalId`. */
-  (e: 'create-connector', payload: { from: Point; fromLocalId: string | null; to: Point; toLocalId: string | null }): void
+  (e: 'create-connector', payload: {
+    from: Point
+    fromLocalId: string | null
+    to: Point
+    toLocalId: string | null
+    fromPort?: ConnectorPort | null
+    toPort?: ConnectorPort | null
+    lineShape?: 'straight' | 'polyline' | 'rightAngle' | 'curve'
+  }): void
   (e: 'transform', payload: { localId: string; patch: GeometryPatch; items?: { localId: string; patch: GeometryPatch }[] }): void
   (e: 'preview-drag', items: { localId: string; patch: GeometryPatch }[]): void
   /** One user gesture: every change between these two events is one undo step. */
   (e: 'gesture-end'): void
-  /** The end of a connection line is attached to an object, or freed. */
-  (e: 'attach-connector', payload: { connectorId: string; end: 'from' | 'to'; targetId: string | null; point?: Point | null }): void
+  /** The end of a connection line is attached to an object (optionally a port), or freed. */
+  (e: 'attach-connector', payload: {
+    connectorId: string
+    end: 'from' | 'to'
+    targetId: string | null
+    point?: Point | null
+    port?: ConnectorPort | null
+  }): void
+  /** A quick create dot of the selected object was clicked (PRD F-40). */
+  (e: 'quick-create', payload: { localId: string; direction: QuickCreateDirection }): void
+  /** A connection line was double-clicked to insert a shape into it (PRD F-39). */
+  (e: 'insert-shape', payload: { connectorId: string; at: Point }): void
+  /** Right click (not a right-button drag) on the canvas: world point and hit object. */
+  (e: 'context-menu', payload: { client: Point; world: Point; localId: string | null }): void
+  /** A drawing tool clicked an existing object and returns to the select tool (F-15). */
+  (e: 'tool-change', tool: BoardTool): void
   (e: 'edit-text', localId: string): void
   (e: 'close-text'): void
+  (e: 'edit-label', localId: string): void
+  (e: 'close-label'): void
+  (e: 'label-change', payload: { localId: string; text: string }): void
   (e: 'text-change', payload: { localId: string; text: string }): void
   (e: 'resize-text', payload: { localId: string; height: number }): void
   (e: 'view-change', payload: { scale: number; pan: Point }): void
@@ -94,6 +195,14 @@ const emit = defineEmits<{
   (e: 'group-selection'): void
   (e: 'ungroup-selection'): void
   (e: 'layer', direction: LayerDirection): void
+  /** A click (no drag) on a cell of the already selected table. */
+  (e: 'table-select-cell', payload: { localId: string; r: number; c: number; shift: boolean }): void
+  /** A row / column selection dot was pressed or dragged over rows / columns. */
+  (e: 'table-select-band', payload: { localId: string; axis: 'row' | 'col'; index: number; shift: boolean; phase: 'start' | 'move' }): void
+  (e: 'table-edit-cell', payload: { localId: string; r: number; c: number }): void
+  (e: 'table-cell-change', payload: { localId: string; r: number; c: number; text: string }): void
+  (e: 'close-table-edit'): void
+  (e: 'table-limit'): void
 }>()
 
 /**
@@ -148,17 +257,28 @@ function rememberStage(instance: any) {
 const width = ref(0)
 const height = ref(0)
 
+/** True when the canvas may change objects (edit mode of an editable board). */
+const interactiveEdit = computed(() => props.editable && !props.readOnly)
+/** One press that returns a drawing tool to select reads the new tool synchronously. */
+let toolOverride: BoardTool | null = null
+
 const interaction = createBoardInteraction({
   // The canvas owns its press and its release; see `listenCanvasRelease`.
   canvas: stageRefName,
   nodes: () => props.nodes,
-  editable: () => props.editable,
-  tool: () => props.tool,
+  // Reading mode still allows selection, marquee, pan and zoom; edits are blocked by
+  // `readOnly`. A preview block (editable false, not readOnly) stays non-interactive.
+  editable: () => props.editable || props.readOnly,
+  readOnly: () => props.readOnly || !props.editable,
+  preciseSelection: () => !!props.preciseSelection,
+  tool: () => toolOverride ?? props.tool,
   scale: () => props.scale,
   pan: () => props.pan,
   selected: () => props.selected,
   setSelection: (next) => emit('update:selected', [...next]),
   pointer: () => pointerScreen(),
+  // The stage's own screen pixels: the stable frame a pan's delta is read in (F-02).
+  screenPoint: () => pointerScreen(),
   emitTransform: (payload) => emit('transform', payload),
   previewDrag: (items) => emit('preview-drag', items),
   startDrag: (payload) => {
@@ -177,9 +297,12 @@ const interaction = createBoardInteraction({
     lastGestureKind = null
     emit('gesture-end')
   },
-  emitCreate: (kind, at) => emit('create', { kind, x: at.x, y: at.y }),
-  emitCreateConnector: (payload) => emit('create-connector', payload),
+  emitCreate: (kind, at, box) => emit('create', { kind, x: at.x, y: at.y, box: box ?? null }),
+  emitCreateConnector: (payload) => emit('create-connector', { ...payload, lineShape: connectorRouteForTool(props.tool) }),
   emitAttachConnector: (payload) => emit('attach-connector', payload),
+  brush: () => props.brushSettings,
+  emitCreateFreehand: (payload) => emit('create-freehand', payload),
+  emitEraseFreehand: (localIds) => emit('erase-freehand', localIds),
   emitViewChange: (payload) => emit('view-change', payload),
   // The move step starts with the press (no change until the pointer really moves), so a
   // plain click does not leave an empty undo step.
@@ -199,6 +322,12 @@ const {
   multipleSelection,
   marquee,
   pendingLine,
+  pendingSnap,
+  pendingShape,
+  pendingTable,
+  pendingStroke,
+  erasedIds,
+  eraserPointer,
   resizableNode,
   rotatableNode,
 } = interaction
@@ -372,14 +501,17 @@ const stageConfig = computed(() => ({
   scaleY: props.scale,
 }))
 
+/** Dot grid (PRD F-22): 50 world-unit spacing, dots 3.4 world units across, #BFC2C7. */
+const GRID_SPACING_WORLD = 50
+const GRID_DOT_RADIUS_WORLD = 1.7
+const GRID_DOT_COLOR = '#BFC2C7'
 const gridStyle = computed(() => {
   if (!props.gridVisible) return {}
-  const size = props.gridSize * props.scale
+  const spacing = GRID_SPACING_WORLD * props.scale
+  const radius = Math.max(0.5, GRID_DOT_RADIUS_WORLD * props.scale)
   return {
-    backgroundImage:
-      'linear-gradient(to right, var(--board-grid) 1px, transparent 1px),' +
-      'linear-gradient(to bottom, var(--board-grid) 1px, transparent 1px)',
-    backgroundSize: `${size}px ${size}px`,
+    backgroundImage: `radial-gradient(circle, ${GRID_DOT_COLOR} ${radius}px, transparent ${radius + 0.5}px)`,
+    backgroundSize: `${spacing}px ${spacing}px`,
     backgroundPosition: `${props.pan.x}px ${props.pan.y}px`,
   }
 })
@@ -394,22 +526,29 @@ const editingNode = computed(() => {
   return props.nodes.find((node) => node.localId === props.editingTextId) ?? null
 })
 
+const editLabelNode = computed(() => {
+  if (!props.editingLabelId) return null
+  const node = props.nodes.find((item) => item.localId === props.editingLabelId) ?? null
+  return node && node.type === 'connector' ? node : null
+})
+
 /**
  * The objects in the order they are drawn (`drawOrder`): a board read again sends its rows in
  * row order, so an object sent to the bottom would be drawn on top after a reload (AC-18).
  */
 const nodes = computed(() => drawOrder(props.nodes))
 
-function outlineConfig(n: BoardNode) {
+function outlineConfig(n: BoardNode, multi = false) {
   const box = nodeBounds(n)
   return {
     x: box.x,
     y: box.y,
     width: box.width,
     height: box.height,
-    stroke: '#3370ff',
+    stroke: multi ? '#436FF6' : '#3370ff',
     strokeWidth: 1 / props.scale,
-    dash: [4 / props.scale, 3 / props.scale],
+    // A multi-selection draws a thin solid blue sub-frame around every object (PRD F-28).
+    dash: multi ? undefined : [4 / props.scale, 3 / props.scale],
     // A connection line and a drawn line have no box of their own: their ends are their
     // handles, so the frame and its eight squares would only be in the way of the line.
     visible: n.type !== 'connector' && n.subtype !== 'line',
@@ -429,11 +568,166 @@ const onlyConnectors = computed(() =>
 const selectedConnectorNodes = computed(() =>
   selectedNodes.value.filter((node) => node.type === 'connector'))
 
+/** The object the pointer is over (its connection points are shown, PRD F-38). */
+const hoveredId = ref<string | null>(null)
+
+/** The four connection points of the hovered / selected objects (PRD F-38). */
+const connectorPortDots = computed(() => {
+  if (!interactiveEdit.value || props.editingTextId) return []
+  const ids = new Set<string>()
+  const targets: BoardNode[] = []
+  const add = (node: BoardNode | undefined | null) => {
+    if (!node || !isConnectableTarget(node) || ids.has(node.localId)) return
+    ids.add(node.localId)
+    targets.push(node)
+  }
+  if (hoveredId.value) {
+    const hovered = props.nodes.find((node) => node.localId === hoveredId.value)
+    if (hovered) add(hovered)
+  }
+  for (const node of selectedNodes.value) add(node)
+  return targets.flatMap((node) => CONNECTOR_PORTS.map((port) => ({
+    localId: node.localId,
+    port,
+    ...portPointOn(node, port),
+  })))
+})
+
+function connectorPortDotConfig(dot: { localId: string; port: ConnectorPort; x: number; y: number }) {
+  return {
+    x: dot.x,
+    y: dot.y,
+    radius: 4 / props.scale,
+    fill: '#ffffff',
+    stroke: '#3370ff',
+    strokeWidth: 1.5 / props.scale,
+    listening: false,
+    name: `connector-port-${dot.localId}-${dot.port}`,
+  }
+}
+
+/** The blue ring on the connection point a dragged end snaps to (PRD F-38). */
+const snapRingConfig = computed(() => {
+  const snap = pendingSnap.value
+  if (!snap) return null
+  return {
+    x: snap.x,
+    y: snap.y,
+    radius: 8 / props.scale,
+    fill: 'rgba(51, 112, 255, 0.12)',
+    stroke: '#3370ff',
+    strokeWidth: 2 / props.scale,
+    listening: false,
+    name: 'connector-snap-ring',
+  }
+})
+
+/** The `W X H` tag while a single object is resized / rotated (PRD F-21). */
+const sizeTag = computed(() => {
+  if (!props.showSize || !interactiveEdit.value) return null
+  const state = interaction.interaction.value
+  if (state.kind !== 'resize' && state.kind !== 'rotate') return null
+  if (selectedNodes.value.length !== 1) return null
+  const node = selectedNodes.value[0]
+  if (node.type === 'connector' || node.type === 'group' || node.subtype === 'line') return null
+  const box = selectionBounds.value ?? nodeBounds(node)
+  return {
+    text: `${Math.round(node.width)} X ${Math.round(node.height)}`,
+    style: {
+      left: `${(box.x + box.width) * props.scale + props.pan.x + 6}px`,
+      top: `${(box.y + box.height) * props.scale + props.pan.y + 6}px`,
+    },
+  }
+})
+
+/** The single selected object that shows quick create dots, if any (PRD F-40). */
+const quickCreateNode = computed<BoardNode | null>(() => {
+  if (!interactiveEdit.value || !props.quickCreateVisible) return null
+  if (props.editingTextId || props.editingLabelId) return null
+  if (props.tool !== 'select') return null
+  if (selectedNodes.value.length !== 1) return null
+  const node = selectedNodes.value[0]
+  return canQuickCreate(node) ? node : null
+})
+
+const quickCreateDots = computed(() => {
+  const node = quickCreateNode.value
+  if (!node) return []
+  return quickCreateDotsFor(node, props.scale)
+})
+
+function quickCreateDotConfig(dot: { direction: QuickCreateDirection; x: number; y: number }) {
+  return {
+    x: dot.x,
+    y: dot.y,
+    radius: QUICK_CREATE_DOT_RADIUS / props.scale,
+    fill: '#BECDF9',
+    stroke: undefined,
+    strokeWidth: 0,
+    listening: false,
+    name: `quick-create-${dot.direction}`,
+  }
+}
+
 /** The style of the pointer over the canvas. */
+const ERASER_CURSOR = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M5 14.5l7.5-8.5 6.5 5.5-7.5 8.5H7.5z" fill="#FFD6E7" stroke="#E5528F" stroke-width="1.6" stroke-linejoin="round"/><path d="M5 14.5l5.5 4.5" fill="none" stroke="#E5528F" stroke-width="1.6"/></svg>')}") 4 19, crosshair`
 const cursorStyle = computed(() => {
-  if (interaction.spaceDown.value) return 'grab'
+  if (interaction.spaceDown.value || props.tool === 'hand') return 'grab'
+  if (props.tool === 'brush') {
+    if (props.brushSettings?.mode === 'eraser') return ERASER_CURSOR
+    return 'crosshair'
+  }
   if (props.tool !== 'select') return 'crosshair'
   return 'default'
+})
+
+/** The stroke being drawn with the pen / highlighter, drawn above the objects (F-59). */
+const pendingStrokeLine = computed(() => {
+  const stroke = pendingStroke.value
+  if (!stroke || stroke.points.length < 2) return null
+  const visualWidth = stroke.width * (stroke.mode === 'highlighter' ? 2 : 1)
+  return {
+    points: stroke.points.flatMap((point) => [point.x, point.y]),
+    stroke: stroke.color,
+    strokeWidth: visualWidth,
+    opacity: stroke.mode === 'highlighter' ? HIGHLIGHTER_OPACITY : 1,
+    lineCap: 'round',
+    lineJoin: 'round',
+    listening: false,
+    name: 'pending-stroke',
+  }
+})
+
+const pendingStrokeDot = computed(() => {
+  const stroke = pendingStroke.value
+  if (!stroke || stroke.points.length !== 1) return null
+  const visualWidth = stroke.width * (stroke.mode === 'highlighter' ? 2 : 1)
+  const point = stroke.points[0]
+  return {
+    x: point.x,
+    y: point.y,
+    radius: Math.max(0.5, visualWidth / 2),
+    fill: stroke.color,
+    opacity: stroke.mode === 'highlighter' ? HIGHLIGHTER_OPACITY : 1,
+    listening: false,
+    name: 'pending-stroke-dot',
+  }
+})
+
+/** The circle around the pointer while the eraser sub-tool is armed (F-60). */
+const eraserRingConfig = computed(() => {
+  const at = eraserPointer.value
+  if (!at) return null
+  return {
+    x: at.x,
+    y: at.y,
+    radius: ERASER_RADIUS / Math.max(0.01, props.scale),
+    fill: 'rgba(245, 74, 69, 0.06)',
+    stroke: '#E5528F',
+    strokeWidth: 1.5 / Math.max(0.01, props.scale),
+    listening: false,
+    name: 'eraser-ring',
+  }
 })
 
 const marqueeConfig = computed(() => {
@@ -491,9 +785,10 @@ const selectionFrameConfig = computed(() => {
     y: box.y,
     width: box.width,
     height: box.height,
-    stroke: '#3370ff',
+    stroke: '#436FF6',
     strokeWidth: 1 / props.scale,
-    dash: [4 / props.scale, 3 / props.scale],
+    // The outer frame of a multi-selection is a solid blue box (PRD F-28).
+    dash: undefined,
     listening: false,
   }
 })
@@ -512,22 +807,29 @@ function rotateAround(point: Point, center: Point, degree: number): Point {
 const resizeHandles = computed(() => onlyConnectors.value ? [] : resizeHandlePoints(
   selectedNodes.value,
   selectionBounds.value,
-  (node) => nodeBounds(node),
+  // A single rotated object's handles sit on its own (unrotated) box, turned by its rotation
+  // in `resizeHandlePoints`; `nodeBounds` would already be the rotated bounding box.
+  (node) => ({ x: node.x, y: node.y, width: node.width, height: node.height }),
   (node) => nodeCenter(node),
 ))
 
 const rotateHandlePosition = computed(() => {
+  if (!interactiveEdit.value || props.tool !== 'select') return null
   if (onlyConnectors.value || singleLineShape.value) return null
   const box = selectionBounds.value
   if (!box) return null
   const nodes = selectedNodes.value
   // A locked object shows no rotation handle either (AC-32).
   if (nodes[0]?.data?.locked) return null
-  if (!multipleSelection.value && nodes[0] && nodes[0].type !== 'group' && nodes[0].rotation) {
-    const top = { x: nodes[0].x, y: nodes[0].y - ROTATE_HANDLE_OFFSET / props.scale }
-    return rotateAround(top, nodeCenter(nodes[0]), nodes[0].rotation)
+  // The rotation handle sits outside the bottom-left corner for single and multiple
+  // selections alike (PRD §3.3 / F-28; 飞书实测位置), clear of the floating toolbar above
+  // the selection.
+  const reach = ROTATE_HANDLE_OFFSET / Math.SQRT2 / props.scale
+  if (!multipleSelection.value && nodes[0] && nodes[0].type !== 'group') {
+    const corner = { x: nodes[0].x - reach, y: nodes[0].y + nodes[0].height + reach }
+    return nodes[0].rotation ? rotateAround(corner, nodeCenter(nodes[0]), nodes[0].rotation) : corner
   }
-  return { x: box.x + box.width / 2, y: box.y - ROTATE_HANDLE_OFFSET / props.scale }
+  return { x: box.x - reach, y: box.y + box.height + reach }
 })
 
 /** The dot on the end of a drawn line; dragging it moves that end. */
@@ -546,6 +848,8 @@ function lineEndHandleConfig(point: { handle: ResizeHandle; x: number; y: number
     fill: isPicked ? '#3370ff' : '#ffffff',
     stroke: '#3370ff',
     strokeWidth: handleStroke.value,
+    visible: interactiveEdit.value && props.tool === 'select',
+    listening: interactiveEdit.value && props.tool === 'select',
     name: `handle-${point.handle}`,
     hitStrokeWidth: 0,
     onMousedown: (event: any) =>
@@ -570,7 +874,10 @@ function handleConfigAt(point: { handle: ResizeHandle; x: number; y: number }) {
     cornerRadius: 2 / props.scale,
     rotation: target?.rotation ?? 0,
     // A selected line's handles are not drawn: its ends are the handles (see the ends below).
-    visible: target?.type !== 'connector',
+    visible: interactiveEdit.value && props.tool === 'select' && target?.type !== 'connector',
+    // The mid-edge handles of a very thin freehand stroke sit on the stroke itself; a press
+    // there belongs to the stroke (drag to move), so they take no press of their own.
+    listening: interactiveEdit.value && props.tool === 'select' && !thinFreehandHandle(point.handle),
     name: `handle-${point.handle}`,
     hitStrokeWidth: 0,
     onMousedown: (event: any) => {
@@ -584,14 +891,18 @@ const rotateStemConfig = computed(() => {
   const point = rotateHandlePosition.value
   if (!box || !point) return {}
   const nodes = selectedNodes.value
-  const center = !multipleSelection.value && nodes[0] && nodes[0].type !== 'group'
-    ? nodeCenter(nodes[0])
-    : { x: box.x + box.width / 2, y: box.y }
-  const top = !multipleSelection.value && nodes[0] && nodes[0].type !== 'group' && nodes[0].rotation
-    ? rotateAround({ x: nodes[0].x + nodes[0].width / 2, y: nodes[0].y }, nodeCenter(nodes[0]), nodes[0].rotation)
-    : { x: box.x + box.width / 2, y: box.y }
+  const singleObject = !multipleSelection.value && nodes[0] && nodes[0].type !== 'group'
+  const center = singleObject ? nodeCenter(nodes[0]) : { x: box.x + box.width / 2, y: box.y }
+  // The stem joins the bottom-left corner of the selection box (turned with a rotated
+  // object) to the handle outside it.
+  const corner = singleObject
+    ? { x: nodes[0].x, y: nodes[0].y + nodes[0].height }
+    : { x: box.x, y: box.y + box.height }
+  const anchor = singleObject && nodes[0].rotation
+    ? rotateAround(corner, nodeCenter(nodes[0]), nodes[0].rotation)
+    : corner
   return {
-    points: [top.x, top.y, point.x, point.y],
+    points: [anchor.x, anchor.y, point.x, point.y],
     stroke: '#3370ff',
     strokeWidth: 1 / props.scale,
     listening: false,
@@ -630,7 +941,7 @@ function findNode(localId: string): BoardNode | undefined {
  * never compared with a page point, which missed every handle by the canvas' offset.
  */
 function onHandlePress(event: MouseEvent): boolean {
-  if (!props.editable || event.button !== 0 || props.tool !== 'select' || !root.value) return false
+  if (!interactiveEdit.value || event.button !== 0 || props.tool !== 'select' || !root.value) return false
   const kindBefore = interaction.interaction.value.kind
   // The pixels of a handle are screen pixels of this canvas: the stage's own scale, not the
   // board's zoom alone. A browser page zoom (or the CSS size of the canvas) makes the stage
@@ -753,7 +1064,7 @@ function onHandlePress(event: MouseEvent): boolean {
   // a resize: a small selected box's rounded corner spot hangs over its edge, and the press
   // there lands on the object (AC-29). A press on another object's corner is still the resize
   // of the selection frame drawn over it.
-  if (bodyUnder(point)) return false
+  if (bodyUnder(point, point.handle)) return false
   event.preventDefault()
   event.stopPropagation()
   setPointerClient({ x: event.clientX, y: event.clientY })
@@ -772,11 +1083,27 @@ function onHandlePress(event: MouseEvent): boolean {
  * there is a press on the object. The body is the box without the border of the handle, so
  * a press on the handle's outer half is still the handle.
  */
-function bodyUnder(spot: Point): boolean {
+/** Whether a handle sits on a thin freehand stroke and must leave the press to the stroke. */
+function thinFreehandHandle(handle: ResizeHandle): boolean {
+  const nodes = selectedNodes.value
+  if (nodes.length !== 1) return false
+  const node = nodes[0]
+  if (node.type !== 'shape' || node.subtype !== 'freehand') return false
+  const thinAcross = node.height * props.scale < 12
+  const thinSide = node.width * props.scale < 12
+  return ((handle === 'n' || handle === 's') && thinAcross) || ((handle === 'e' || handle === 'w') && thinSide)
+}
+
+function bodyUnder(spot: Point, handle?: ResizeHandle): boolean {
   const inset = HANDLE_SIZE / 4 / props.scale
   return selectedNodes.value.some((node) => {
     if (node.type === 'connector' || node.type === 'group') return false
     const box = selectionBoxOf(node, props.nodes)
+    // A freehand stroke is often a line a pixel or two thick: the mid-edge handles of its
+    // frame sit right on the stroke, so a press on the stroke itself (the middle of a
+    // horizontal stroke is its n / s handle) must drag the stroke, not flatten its height.
+    // The corners still resize it; a stroke with room around it keeps all eight handles.
+    if (handle && thinFreehandHandle(handle)) return true
     return spot.x > box.x + inset && spot.x < box.x + box.width - inset
       && spot.y > box.y + inset && spot.y < box.y + box.height - inset
   })
@@ -837,10 +1164,67 @@ let lastMoveScreen: Point | null = null
  * point of its `pointermove` (its page point, before Konva rewrites it on a forwarded copy).
  */
 let lastPointerStep: string | null = null
+/** Right-button press tracking: >3px is a pan, otherwise a context menu (PRD F-15/F-18). */
+let rightPress: { clientX: number; clientY: number; world: Point; startScreen: Point | null; startPan: Point; dragging: boolean } | null = null
+let suppressContextUntil = 0
 /** Where a drag of the selection began, and the objects it moves with their positions then. */
 let lastDragStart: { start: Point; items: { localId: string; patch: { x: number; y: number } }[] } | null = null
 
+/** The press on the already selected table, kept to turn a click (no drag) into a cell selection. */
+let tableClickStart: { localId: string; world: Point; wasSelected: boolean; shift: boolean; locked: boolean } | null = null
+/** The last two presses on a table, so a double click only edits a cell when both landed in it. */
+let lastTablePress: { localId: string; world: Point; time: number } | null = null
+let previousTablePress: { localId: string; world: Point; time: number } | null = null
+/** The row / column selection dot being dragged over the table (PRD F-54). */
+let tableBandDrag: { localId: string; axis: 'row' | 'col'; current: number } | null = null
+
 function onStageMouseMoveNative(event: MouseEvent) {
+  if (tableBandDrag && pointerDown()) {
+    const drag = tableBandDrag
+    const node = props.nodes.find((item) => item.localId === drag.localId)
+    const world = worldFromNative(event)
+    if (node && node.type === 'table' && world) {
+      const layout = tableLayout(node)
+      const local = tableWorldToLocal(node, world)
+      const count = drag.axis === 'row' ? layout.rows : layout.cols
+      const edges = drag.axis === 'row' ? layout.edgeY : layout.edgeX
+      const coordinate = drag.axis === 'row' ? local.y : local.x
+      let index = 0
+      for (let i = 0; i < count; i += 1) {
+        if (coordinate >= edges[i]) index = i
+      }
+      index = Math.max(0, Math.min(count - 1, index))
+      if (index !== drag.current) {
+        drag.current = index
+        emit('table-select-band', { localId: drag.localId, axis: drag.axis, index, shift: false, phase: 'move' })
+      }
+    }
+    return
+  }
+  if (rightPress) {
+    const dx = event.clientX - rightPress.clientX
+    const dy = event.clientY - rightPress.clientY
+    if (!rightPress.dragging && Math.hypot(dx, dy) > 3) {
+      rightPress.dragging = true
+      setPointerDown(true)
+      setPressedByNative(true)
+      interaction.claimCanvas()
+      interaction.beginRightPan(rightPress.world, rightPress.startScreen, rightPress.startPan)
+    }
+    if (rightPress.dragging) {
+      if (event.type === 'pointermove' || event.type === 'mousemove') {
+        const world = worldFromNative(event)
+        const screen = stageFromNative(event)
+        if (world && screen) {
+          setPointerClient({ x: event.clientX, y: event.clientY })
+          setPointerScreen(screen)
+          lastMoveScreen = world
+          interaction.onStageMouseMove(event.shiftKey, world, screen)
+        }
+      }
+      return
+    }
+  }
   // A move that arrives without the button held no longer belongs to a drag: the browser
   // may deliver one after a release, and it must not move the object again.
   let progress = true
@@ -865,7 +1249,30 @@ function onStageMouseMoveNative(event: MouseEvent) {
   // preview. The `pointermove` is the source of a pan, a marquee and a connection: its
   // client point is the page point the user moved to. The compatibility `mousemove` is not a
   // second step of it (and Konva's copy of a move in `onStageMove` is not one either).
-  if (!progress || !props.editable) return
+  if (!progress || !(props.editable || props.readOnly)) return
+  // Track which object the pointer hovers for its connection points (PRD F-38). The
+  // gesture's own moves still update it while a connector is being drawn / re-attached.
+  if (interactiveEdit.value) {
+    const hoverBox = root.value?.getBoundingClientRect()
+    const inside = !!hoverBox && event.clientX >= hoverBox.left && event.clientX <= hoverBox.right
+      && event.clientY >= hoverBox.top && event.clientY <= hoverBox.bottom
+    const hoverWorld = inside ? worldFromNative(event) : null
+    const hoverKind = interaction.interaction.value.kind
+    if (hoverWorld && (hoverKind === 'none' || hoverKind === 'draw-connector' || hoverKind === 'connect')) {
+      interaction.setBrushHover(
+        props.tool === 'brush' && props.brushSettings?.mode === 'eraser' ? hoverWorld : null,
+      )
+      let hovered = hoverConnectableAt(props.nodes, hoverWorld)?.localId ?? null
+      if (!hovered && props.tool === 'select' && !props.editingTextId && !props.editingLabelId && !props.tableEdit) {
+        const candidates = [...props.nodes]
+          .filter((node) => node.type === 'table' && !node.data?.locked)
+          .sort((a, b) => b.zIndex - a.zIndex || a.localId.localeCompare(b.localId))
+        const tableNode = candidates.find((node) => tableBandHandleAt(node, hoverWorld, props.scale))
+        if (tableNode) hovered = tableNode.localId
+      }
+      hoveredId.value = hovered
+    }
+  }
   if (pointerDown() && interaction.interaction.value.kind !== 'none') {
     // One move reaches the page several times: as its `pointermove`, as the compatibility
     // `mousemove`, and again on the window of every stage that re-dispatches the browser's
@@ -885,7 +1292,8 @@ function onStageMouseMoveNative(event: MouseEvent) {
     // to the press and to the Konva handlers: a move of a pan does not write it.
     if (interaction.interaction.value.kind !== 'pan' && interaction.interaction.value.kind !== 'marquee') setPointerScreen(stageFromNative(event))
     lastMoveScreen = screen
-    interaction.onStageMouseMove(event.shiftKey, screen)
+    // The stage point stays fixed under the pointer while the pan moves the stage (F-02).
+    interaction.onStageMouseMove(event.shiftKey, screen, stageFromNative(event))
   }
 }
 
@@ -898,16 +1306,36 @@ function onStageMouseMoveNative(event: MouseEvent) {
  * the same press is not classified again (`beginPress`).
  */
 function onNativePress(event: PointerEvent) {
+  if (event.button === 2) {
+    const el = event.target as HTMLElement | null
+    if (props.editingTextId || props.editingLabelId || el?.closest('textarea,input,[contenteditable="true"]')) return
+    if (!(props.editable || props.readOnly)) return
+    const world = worldFromNative(event)
+    if (!world) return
+    event.preventDefault()
+    rightPress = {
+      clientX: event.clientX,
+      clientY: event.clientY,
+      world,
+      startScreen: stageFromNative(event),
+      startPan: { ...props.pan },
+      dragging: false,
+    }
+    interaction.claimCanvas()
+    return
+  }
   // The point of the press is read where it lands: Konva's own page handlers reach the same
   // element after this listener and may move the pointer, and the object's press then reads
   // the first moves of the drag at the corner (D1). The object's handler finds the press here.
   nativePressAt = { x: event.clientX, y: event.clientY }
+  tableClickStart = null
   // A plain copy of a `PointerEvent` loses its accessors (`target` and `preventDefault` are
   // on the prototype and do not survive the spread), and the press would then be read as
   // none of this canvas'. The copy names what a press needs.
   const copy = {
     type: event.type, button: event.button, clientX: event.clientX, clientY: event.clientY,
-    shiftKey: event.shiftKey, target: event.target,
+    shiftKey: event.shiftKey, metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey,
+    target: event.target,
     preventDefault: () => event.preventDefault(), stopPropagation: () => event.stopPropagation(),
   } as unknown as PointerEvent
   onNativePressClassify(copy as PointerEvent)
@@ -919,7 +1347,7 @@ function onNativePressClassify(event: PointerEvent) {
   // to the page (its `target` is null): the canvas whose content holds the point answers it,
   // and a page press outside the canvas does not (D1: the drawing tool and the object's
   // press went by the order these copies arrived in).
-  if (event.button !== 0 || !props.editable) return
+  if (event.button !== 0 || !(props.editable || props.readOnly)) return
   const box = root.value?.getBoundingClientRect()
   const content = stageNode()?.content as HTMLElement | null | undefined
   if (!box || box.width <= 0 || box.height <= 0) return
@@ -945,7 +1373,7 @@ function onNativePressClassify(event: PointerEvent) {
   // puts its end at the very point the handle sits on. The press must drag the handle of
   // the selected object, so the attached connection follows; grabbing the connection end
   // instead detached it from the object the user was editing.
-  const end = props.tool === 'select' ? interaction.connectorEndAt(world) : null
+  const end = interactiveEdit.value && props.tool === 'select' ? interaction.connectorEndAt(world) : null
   const connectorSelected = !!end && props.selected.includes(end.connectorId)
   const scale = (stageNode()?.scaleX?.() as number | undefined) ?? props.scale
   const handleSize = HANDLE_TOLERANCE / scale
@@ -967,12 +1395,40 @@ function onNativePressClassify(event: PointerEvent) {
     interaction.onConnectorEndMouseDown(world)
     return
   }
+  // Row / column selection dots of the selected table (PRD F-54): they sit outside the
+  // table box, so a press on one is read before the handles and the object.
+  if (interactiveEdit.value && props.tool === 'select' && !props.editingTextId && !props.editingLabelId && !props.tableEdit) {
+    const tableNode = selectedTableForHandles(world)
+    if (tableNode) {
+      const handle = tableBandHandleAt(tableNode, world, scale)
+      if (handle) {
+        if (!(props.selected.length === 1 && props.selected[0] === tableNode.localId)) {
+          interaction.setSelection([tableNode.localId])
+        }
+        event.preventDefault()
+        event.stopPropagation()
+        setPointerClient({ x: event.clientX, y: event.clientY })
+        setPointerScreen(stageFromNative(event))
+        setPointerDown(true)
+        setPressedByNative(true)
+        setNativePress(true)
+        interaction.claimCanvas()
+        interaction.takeHandlePress()
+        tableBandDrag = { localId: tableNode.localId, axis: handle.axis, current: handle.index }
+        emit('table-select-band', {
+          localId: tableNode.localId, axis: handle.axis, index: handle.index,
+          shift: event.shiftKey, phase: 'start',
+        })
+        return
+      }
+    }
+  }
   // The handle comes first, on every entry of the same press: the first entry may arrive
   // before the selection that the press made is drawn, and Konva's synthesized `mousedown`
   // repeats the press on this same root. A repeat that now sees the handle must still resize
   // (the selection is there by then), not be dropped because the press was already recorded.
   pressStartedAt = { ...world }
-  if (props.tool === 'select' && onHandlePress(event)) {
+  if (interactiveEdit.value && props.tool === 'select' && onHandlePress(event)) {
     interaction.takeHandlePress()
     // The handle press is a press of this canvas: the release of the pointer ends the
     // resize it started. Without it the resize stayed open until the next move of the
@@ -982,14 +1438,126 @@ function onNativePressClassify(event: PointerEvent) {
     interaction.claimCanvas()
     return
   }
+  // Quick create dots come after the connection-line ends / handles and before an object
+  // or the empty canvas (PRD A-12). They are drawn outside the object's box.
+  if (interactiveEdit.value && props.tool === 'select' && quickCreateNode.value) {
+    const quickNode = quickCreateNode.value
+    const direction = quickCreateDotAt(quickNode, world, scale)
+    if (direction) {
+      event.preventDefault()
+      event.stopPropagation()
+      setPointerClient({ x: event.clientX, y: event.clientY })
+      setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setPressedByNative(true)
+      setNativePress(true)
+      interaction.claimCanvas()
+      interaction.takeHandlePress()
+      emit('quick-create', { localId: quickNode.localId, direction })
+      return
+    }
+  }
+  // Shift+click on a cell of the already selected table extends the cell selection; it must
+  // not toggle the table out of the selection (the object's press would do that).
+  if (interactiveEdit.value && props.tool === 'select' && event.shiftKey && props.selected.length === 1
+    && !props.editingTextId && !props.editingLabelId && !props.tableEdit) {
+    const selectedTable = props.nodes.find((item) => item.localId === props.selected[0] && item.type === 'table')
+    if (selectedTable && !selectedTable.data?.locked && tableCellAtWorld(selectedTable, world)) {
+      event.preventDefault()
+      event.stopPropagation()
+      setPointerClient({ x: event.clientX, y: event.clientY })
+      setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setPressedByNative(true)
+      setNativePress(true)
+      interaction.claimCanvas()
+      interaction.takeHandlePress()
+      tableClickStart = { localId: selectedTable.localId, world, wasSelected: true, shift: true, locked: false }
+      return
+    }
+  }
   // `beginPress` is called only when no handle was hit: it records the press once, and its
   // `false` keeps the object's own handler from treating Konva's repeat as a new gesture.
   const fresh = interaction.beginPress(world)
   if (!fresh) return
   // A drawing tool places the new object at the exact press, before Konva has moved its
-  // pointer (PRD F-6).
-  if (props.tool !== 'select') {
-    emit('create', { kind: props.tool, x: world.x, y: world.y })
+  // pointer (PRD F-6). A shape tool drags a box out from the press (PRD F-32).
+  const activeTool = interactiveEdit.value ? props.tool : 'select'
+  // The brush draws over everything: its press never selects the object under the pointer
+  // and never starts a move (PRD F-59). It is claimed before any object check.
+  if (activeTool === 'brush') {
+    event.preventDefault()
+    event.stopPropagation()
+    setPointerClient({ x: event.clientX, y: event.clientY })
+    setPointerScreen(stageFromNative(event))
+    setPointerDown(true)
+    setNativePress(true)
+    interaction.claimCanvas()
+    interaction.onBrushMouseDown(world)
+    return
+  }
+  // F-15 ⑥: a drawing tool (shape / text / sticky) clicking an existing object returns to
+  // the select tool and selects that object instead of drawing a new one on top of it.
+  if (interactiveEdit.value && activeTool !== 'select' && !isConnectorTool(activeTool)
+    && activeTool !== 'hand' && activeTool !== 'table'
+    && (isShapeTool(activeTool) || activeTool === 'text' || activeTool === 'sticky') && layerHitAt(world)) {
+    const target = contextTargetAt(world)
+    toolOverride = 'select'
+    emit('tool-change', 'select')
+    if (target) {
+      event.preventDefault()
+      event.stopPropagation()
+      setPointerClient({ x: event.clientX, y: event.clientY })
+      setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setNativePress(true)
+      interaction.claimCanvas()
+      interaction.onNodeMouseDown(target, {
+        evt: { preventDefault() {}, button: 0, metaKey: event.metaKey, ctrlKey: event.ctrlKey, shiftKey: event.shiftKey },
+        cancelBubble: false,
+      })
+      setTimeout(() => { toolOverride = null }, 0)
+      return
+    }
+    queueMicrotask(() => { toolOverride = null })
+    return
+  }
+  if (activeTool !== 'select') {
+    if (activeTool === 'hand') {
+      setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setNativePress(true)
+      interaction.claimCanvas()
+      interaction.onEmptyMouseDown(event.shiftKey, world)
+      return
+    }
+    if (activeTool === 'table') {
+      setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setNativePress(true)
+      interaction.onTableMouseDown(world)
+      return
+    }
+    if (isShapeTool(activeTool)) {
+      setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setNativePress(true)
+      interaction.onShapeMouseDown(world)
+      return
+    }
+    if (isConnectorTool(activeTool)) {
+      // A press on a shape is handed to that shape's own press handler (Konva); an empty
+      // press starts a free connection line right here.
+      if (!layerHitAt(world)) {
+        setPointerScreen(stageFromNative(event))
+        setPointerDown(true)
+        setNativePress(true)
+        interaction.claimCanvas()
+        interaction.onConnectorToolMouseDown(world)
+      }
+      return
+    }
+    emit('create', { kind: activeTool, x: world.x, y: world.y })
     return
   }
   // A press on an object belongs to the object's own Konva handler (it reads the point this
@@ -998,9 +1566,11 @@ function onNativePressClassify(event: PointerEvent) {
   // The empty press is the pan's (with Space) or the selection rectangle's, and Konva may
   // answer no press for it at all: every move of this gesture must reach the canvas, so the
   // press stays recorded until the gesture ends (a move away from it is not "a new press").
-  interaction.onEmptyMouseDown(event.shiftKey)
-  setPointerDown(true)
+  // Record the press's own stage point first: the pan/marquee starts from it, and the world
+  // point of the press is handed in explicitly (it is the selection rectangle's frame).
   setPointerScreen(stageFromNative(event))
+  interaction.onEmptyMouseDown(event.shiftKey, world, { contain: event.metaKey || event.ctrlKey })
+  setPointerDown(true)
   setNativePress(true)
   interaction.claimCanvas()
 }
@@ -1044,7 +1614,7 @@ function layerHitAt(world: Point): boolean {
  * another one is covered by it, not drawn.
  */
 function unselectedCornerAt(world: Point, scale: number): { localId: string; handle: ResizeHandle } | null {
-  if (!props.editable || props.tool !== 'select' || resizeHandles.value.length) return null
+  if (!interactiveEdit.value || props.tool !== 'select' || resizeHandles.value.length) return null
   // The handle's own round spot at the corner of the object (see the corner fallback above).
   const half = HANDLE_SIZE / 2 / (scale > 0 ? scale : 1)
   const nodes = props.nodes
@@ -1086,13 +1656,73 @@ const markPressDown = () => {
   interaction.claimCanvas()
 }
 
+/** The object under a world point for the context menu: topmost connector stroke or object. */
+function contextTargetAt(world: Point): BoardNode | null {
+  const list = nodes.value
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const item = list[index]
+    if (item.type === 'group') continue
+    if (item.type === 'connector') {
+      if (isLineHit(item, world)) return interaction.selectableNode(item)
+      continue
+    }
+    if (insideObjectBox(item, world)) return interaction.selectableNode(item)
+  }
+  return null
+}
+
+function emitContextMenu(client: Point, world: Point) {
+  if (props.editingTextId || props.editingLabelId) return
+  const target = contextTargetAt(world)
+  emit('context-menu', { client: { x: client.x, y: client.y }, world, localId: target?.localId ?? null })
+}
+
+/** The browser's contextmenu: text editing keeps the native menu; otherwise our own menu. */
+function onRootContextMenu(event: MouseEvent) {
+  const target = event.target as HTMLElement | null
+  if (props.editingTextId || props.editingLabelId) return
+  if (target?.closest('textarea,input,[contenteditable="true"]')) return
+  if (!(props.editable || props.readOnly)) return
+  event.preventDefault()
+  if (rightPress) return
+  if (Date.now() < suppressContextUntil) return
+  const world = worldFromNative(event)
+  if (!world) return
+  emitContextMenu({ x: event.clientX, y: event.clientY }, world)
+}
+
 /** The window release, scoped to this canvas (see `listenCanvasRelease`). */
 let canvasRelease: { dispose(): void } | null = null
+
+function finishRightPress(ev?: Event) {
+  const press = rightPress
+  rightPress = null
+  if (!press) return
+  if (press.dragging) {
+    setPressedByNative(false)
+    setPointerDown(false)
+    setNativePress(false)
+    const release = worldFromNative(ev as MouseEvent) ?? press.world
+    interaction.endInteraction(false, release, release)
+    suppressContextUntil = Date.now() + 300
+    return
+  }
+  suppressContextUntil = Date.now() + 80
+  const mouse = ev as MouseEvent | undefined
+  emitContextMenu(
+    { x: mouse?.clientX ?? press.clientX, y: mouse?.clientY ?? press.clientY },
+    press.world,
+  )
+}
 
 function onPointerUp(ev?: Event) {
   if (!ev) return
   // Konva may forward its own end event; it is not a release of the pointer.
   if (ev && ev.type !== 'pointerup' && ev.type !== 'pointercancel') return
+  if (rightPress) {
+    finishRightPress(ev)
+    return
+  }
   // The pointer capture of the last (compatibility) move of a click is still on the canvas:
   // the release of the click is delivered there, and a move that still leaves is the move
   // of the page under a pointer the drag already reported.
@@ -1122,6 +1752,22 @@ function finishPress(release?: Point | null, movedTo?: Point | null) {
   // never moved) leaves no record for the next press.
   if (interaction.interaction.value.kind === 'none') lastDragStart = null
   interaction.endInteraction(false, release, movedTo)
+  const click = tableClickStart
+  tableClickStart = null
+  if (click && release && props.tool === 'select' && interactiveEdit.value) {
+    const dx = (release.x - click.world.x) * props.scale
+    const dy = (release.y - click.world.y) * props.scale
+    if (Math.hypot(dx, dy) <= 3.5 && click.wasSelected && !click.locked) {
+      const node = props.nodes.find((item) => item.localId === click.localId)
+      if (node && node.type === 'table') {
+        const cell = tableCellAtWorld(node, release)
+        if (cell) {
+          emit('table-select-cell', { localId: node.localId, r: cell.r, c: cell.c, shift: click.shift })
+        }
+      }
+    }
+  }
+  tableBandDrag = null
   pressStartedAt = null
   // The press the object took belongs to the gesture that has just ended: a press after it
   // is a new one, and a handle (or a line end) under it must be classified, not dropped as
@@ -1175,6 +1821,7 @@ function onStageMove(event: any) {
 }
 
 function onNodePress(node: BoardNode, event: any) {
+  if (event?.evt?.button === 2 || event?.button === 2) return
   // The object under the press is the live one: a board read again draws its rows under new
   // keys, and the handler of an old config would move an object the canvas no longer shows.
   const live = findNode(node.localId)
@@ -1184,8 +1831,22 @@ function onNodePress(node: BoardNode, event: any) {
   const pressEvent = nativePressAt
     ? { type: event?.evt?.type, clientX: nativePressAt.x, clientY: nativePressAt.y } as MouseEvent
     : event?.evt
-  worldFromNative(pressEvent)
+  const pressWorld = worldFromNative(pressEvent)
   setPointerScreen(stageFromNative(pressEvent))
+  if (node.type === 'table' && props.tool === 'select' && interactiveEdit.value && pressWorld) {
+    previousTablePress = lastTablePress
+    lastTablePress = { localId: node.localId, world: pressWorld, time: Date.now() }
+    tableClickStart = {
+      localId: node.localId,
+      world: pressWorld,
+      wasSelected: props.selected.length === 1 && props.selected[0] === node.localId,
+      shift: !!event?.evt?.shiftKey,
+      locked: !!node.data?.locked,
+    }
+  } else if (node.type !== 'table') {
+    lastTablePress = null
+    previousTablePress = null
+  }
   interaction.onNodeMouseDown(node, resolvedEvent(event))
   // The pointer listener records where the press landed; that is the state every release
   // clears. A press on a shape is a native press of this canvas as well.
@@ -1224,13 +1885,21 @@ function groupConfig(n: BoardNode) {
     }
   }
   // The object rotates around its centre, so the group sits on the centre and is offset by
-  // half of its size; the children are drawn with the top-left corner at (0, 0).
+  // half of its size; the children are drawn with the top-left corner at (0, 0). A flip
+  // (PRD F-20) mirrors the local frame around the centre (data.scaleX/scaleY = -1) before
+  // the rotation is applied.
+  const flipX = Number(n.data?.scaleX)
+  const flipY = Number(n.data?.scaleY)
   return {
     x: n.x + n.width / 2,
     y: n.y + n.height / 2,
     offsetX: n.width / 2,
     offsetY: n.height / 2,
+    scaleX: Number.isFinite(flipX) && flipX !== 0 ? Math.sign(flipX) : 1,
+    scaleY: Number.isFinite(flipY) && flipY !== 0 ? Math.sign(flipY) : 1,
     rotation: n.rotation,
+    // An eraser drag hides the strokes it crossed at once; the remove op arrives on release.
+    visible: !erasedIds.value.has(n.localId),
     // A locked object (F-25) still answers a press so it can be selected and then unlocked;
     // the interaction refuses every drag of it.
     listening: true,
@@ -1267,21 +1936,30 @@ function strokeWidthOf(n: BoardNode): number {
   return Number.isFinite(value) ? value : 2
 }
 
+/** Whether the shape / note draws its border (PRD F-24: style 无 or a transparent colour). */
+function strokeVisible(n: BoardNode): boolean {
+  return nodeHasStroke(n)
+}
+
 function opacityOf(n: BoardNode): number {
   const value = Number(n.style.opacity)
   return Number.isFinite(value) ? value : 1
 }
 
 function rectConfig(n: BoardNode) {
+  const cornerRadius = n.subtype === 'roundRect' ? 12
+    : n.subtype === 'roundRectFull' ? Math.min(n.width, n.height) / 2
+      : n.type === 'sticky' ? 3 : 0
   return {
     x: 0,
     y: 0,
     width: n.width,
     height: n.height,
-    cornerRadius: n.subtype === 'roundRect' ? 12 : n.type === 'sticky' ? 3 : 0,
+    cornerRadius,
     fill: fillOf(n),
-    stroke: strokeOf(n),
-    strokeWidth: strokeWidthOf(n),
+    stroke: strokeVisible(n) ? strokeOf(n) : undefined,
+    strokeWidth: strokeVisible(n) ? strokeWidthOf(n) : 0,
+    dash: nodeStrokeDashArray(n),
     opacity: opacityOf(n),
     // The note's shadow is drawn by the canvas, so it has to be reached by a click as well.
     shadowColor: n.type === 'sticky' ? 'rgba(31, 35, 41, 0.16)' : undefined,
@@ -1297,8 +1975,9 @@ function ellipseConfig(n: BoardNode) {
     radiusX: n.width / 2,
     radiusY: n.height / 2,
     fill: fillOf(n),
-    stroke: strokeOf(n),
-    strokeWidth: strokeWidthOf(n),
+    stroke: strokeVisible(n) ? strokeOf(n) : undefined,
+    strokeWidth: strokeVisible(n) ? strokeWidthOf(n) : 0,
+    dash: nodeStrokeDashArray(n),
     opacity: opacityOf(n),
   }
 }
@@ -1309,12 +1988,59 @@ function lineConfig(n: BoardNode) {
   const ends = lineLocalEnds(n)
   return {
     points: [ends.from.x, ends.from.y, ends.to.x, ends.to.y],
-    stroke: strokeOf(n),
-    strokeWidth: strokeWidthOf(n),
+    stroke: strokeVisible(n) ? strokeOf(n) : undefined,
+    strokeWidth: strokeVisible(n) ? strokeWidthOf(n) : 0,
+    dash: nodeStrokeDashArray(n),
     lineCap: 'round',
     lineJoin: 'round',
     hitStrokeWidth: 14,
     opacity: opacityOf(n),
+  }
+}
+
+/** The line of a freehand stroke (PRD F-59): round caps and joins, opacity for the highlighter. */
+function freehandLineConfig(n: BoardNode) {
+  const points = freehandLocalPoints(n)
+  const visualWidth = freehandEffectiveWidth(n)
+  return {
+    points: points.flatMap((point) => [point.x, point.y]),
+    stroke: freehandStrokeColor(n),
+    strokeWidth: visualWidth,
+    opacity: freehandOpacity(n),
+    lineCap: 'round',
+    lineJoin: 'round',
+    // Pick tolerance is the stroke width plus 4 world units on either side (F-61).
+    hitStrokeWidth: 2 * (visualWidth + BRUSH_HIT_EXTRA),
+    listening: true,
+    name: `freehand-${n.localId}`,
+  }
+}
+
+/** A one-point stroke is a dot at its point. */
+function freehandDotConfig(n: BoardNode) {
+  const point = freehandLocalPoints(n)[0] ?? { x: 0, y: 0 }
+  const visualWidth = freehandEffectiveWidth(n)
+  return {
+    x: point.x,
+    y: point.y,
+    radius: Math.max(0.01, visualWidth / 2),
+    fill: freehandStrokeColor(n),
+    opacity: freehandOpacity(n),
+    listening: false,
+    name: `freehand-dot-${n.localId}`,
+  }
+}
+
+/** A transparent, wider dot so a one-point stroke can be clicked and dragged. */
+function freehandDotHitConfig(n: BoardNode) {
+  const point = freehandLocalPoints(n)[0] ?? { x: 0, y: 0 }
+  return {
+    x: point.x,
+    y: point.y,
+    radius: Math.max(0.01, freehandEffectiveWidth(n) + BRUSH_HIT_EXTRA),
+    fill: 'rgba(0, 0, 0, 0.001)',
+    listening: true,
+    name: `freehand-dot-hit-${n.localId}`,
   }
 }
 
@@ -1329,7 +2055,7 @@ function connectorConfig(n: BoardNode) {
   return {
     points,
     // A dashed line is drawn with dashes of eight and gaps of six.
-    dash: connectorDash(n) ? [8, 6] : [],
+    dash: connectorDashArray(n),
     stroke: strokeOf(n),
     strokeWidth: strokeWidthOf(n),
     lineCap: 'round',
@@ -1361,7 +2087,7 @@ function connectorSelectionLineConfig(n: BoardNode) {
     points: geometry.stroke.flatMap((point) => [point.x, point.y]),
     stroke: '#3370ff',
     strokeWidth: Math.max(strokeWidthOf(n) + 1 / props.scale, 2.5 / props.scale),
-    dash: connectorDash(n) ? [8, 6] : [],
+    dash: connectorDashArray(n),
     lineCap: 'round',
     lineJoin: 'round',
     listening: false,
@@ -1370,16 +2096,7 @@ function connectorSelectionLineConfig(n: BoardNode) {
 }
 
 function connectorSelectionHeadConfigs(n: BoardNode) {
-  const geometry = connectorGeometry(n)
-  return geometry.heads.map((head) => ({
-    points: arrowHeadPoints(head.tip, head.direction),
-    closed: true,
-    fill: '#3370ff',
-    stroke: '#3370ff',
-    strokeWidth: 1 / props.scale,
-    listening: false,
-    name: `connector-selected-arrow-${head.end}-${n.localId}`,
-  }))
+  return connectorCapConfigs(n, '#3370ff')
 }
 
 function connectorSelectionEndConfigs(n: BoardNode) {
@@ -1397,20 +2114,78 @@ function connectorSelectionEndConfigs(n: BoardNode) {
 }
 
 /**
- * The arrowheads of a connection line: at the end (the target of the line), at both
- * ends or at none. The head is drawn as a filled triangle whose tip is on the end
- * of the line, so the line keeps pointing at the object it is attached to.
+ * The start/end caps of a connection line, in the group's coordinates. Every cap style is a
+ * list of paths (open V, triangle, diamond, sampled circle); they are drawn after the line
+ * so the line never covers them.
  */
-function connectorArrowConfigs(n: BoardNode): { points: number[]; name: string }[] {
+function connectorCapConfigs(n: BoardNode, colorOverride?: string): Record<string, unknown>[] {
   const geometry = connectorGeometry(n)
-  if (!geometry.heads.length) return []
   const origin = geometry.origin
-  return geometry.heads.map((head) => {
-    const raw = arrowHeadPoints(head.tip, head.direction)
-    // The triangle is placed in the group of the line, so its points are relative to it.
-    const points = raw.map((value, index) => (index % 2 === 0 ? value - origin.x : value - origin.y))
-    return { points, name: `connector-arrow-${head.end}-${n.localId}` }
-  })
+  const lineColor = colorOverride ?? strokeOf(n)
+  const configs: Record<string, unknown>[] = []
+  for (const cap of geometry.caps) {
+    for (let index = 0; index < cap.paths.length; index += 1) {
+      const path = cap.paths[index]
+      configs.push({
+        points: path.points.flatMap((point) => [point.x - origin.x, point.y - origin.y]),
+        closed: path.closed,
+        fill: path.fill === 'color' ? lineColor : path.fill === 'white' ? '#ffffff' : undefined,
+        stroke: path.stroke ? lineColor : undefined,
+        strokeWidth: path.stroke ? strokeWidthOf(n) : 0,
+        lineCap: 'round',
+        lineJoin: 'round',
+        opacity: colorOverride ? 1 : opacityOf(n),
+        listening: false,
+        name: `connector-cap-${cap.end}-${index}-${n.localId}`,
+      })
+    }
+  }
+  return configs
+}
+
+/** The label of a connection line: a white rounded backdrop with the text centred on the path. */
+function connectorLabelConfig(n: BoardNode) {
+  const layout = connectorLabelLayout(n)
+  if (!layout) return null
+  return {
+    group: {
+      x: layout.box.x,
+      y: layout.box.y,
+      width: layout.width,
+      height: layout.height,
+      listening: true,
+      name: `connector-label-${n.localId}`,
+      // The label is part of the connector: a press selects the line, a double-click edits
+      // the label (PRD F-37).
+      onMousedown: (event: any) => onNodePress(findNode(n.localId) ?? n, event),
+      onDblclick: (event: any) => {
+        if (event?.cancelBubble) event.cancelBubble = true
+        emit('edit-label', n.localId)
+      },
+    },
+    rect: {
+      x: 0, y: 0, width: layout.width, height: layout.height,
+      cornerRadius: 4, fill: '#ffffff', listening: true,
+      name: `connector-label-bg-${n.localId}`,
+    },
+    text: {
+      x: layout.paddingX,
+      y: layout.paddingY,
+      width: Math.max(1, layout.width - layout.paddingX * 2),
+      height: Math.max(1, layout.height - layout.paddingY * 2),
+      text: layout.lines.join('\n'),
+      fontSize: layout.fontSize,
+      fontFamily: BOARD_FONT_FAMILY,
+      fontStyle: layout.bold ? 'bold' : 'normal',
+      lineHeight: CONNECTOR_LABEL_LINE_HEIGHT,
+      fill: layout.color,
+      align: layout.align,
+      verticalAlign: 'middle',
+      wrap: 'none',
+      listening: false,
+      name: `connector-label-text-${n.localId}`,
+    },
+  }
 }
 
 /** The group of the end dots: the same top-left the line group is placed at. */
@@ -1420,11 +2195,10 @@ function connectorEndsGroupConfig(n: BoardNode) {
   return { x: box.x, y: box.y, listening: false }
 }
 
-/** True when an arrowhead sits on that end: the dot would hide the arrow. */
+/** True when a cap sits on that end: no extra endpoint dot is drawn there. */
 function connectorEndHasArrow(n: BoardNode, end: 'from' | 'to'): boolean {
-  const arrow = connectorArrow(n)
-  if (arrow === 'both') return true
-  return arrow === 'end' && end === 'to'
+  const caps = connectorCaps(n)
+  return (end === 'from' ? caps.start : caps.end) !== 'none'
 }
 
 /** The dots that show the two ends of a connection line. */
@@ -1460,20 +2234,199 @@ function connectorEndConfig(n: BoardNode, end: 'from' | 'to') {
   }
 }
 
-function diamondConfig(n: BoardNode) {
-  const w = n.width
-  const h = n.height
+/** The closed outline of a shape drawn as a polygon/path (all shapes besides the native ones). */
+function shapeOutlineConfig(n: BoardNode) {
+  const geometry = shapeGeometry(n.subtype, n.width, n.height)
   return {
-    points: [w / 2, 0, w, h / 2, w / 2, h, 0, h / 2],
+    points: geometry.outline.flatMap((point) => [point.x, point.y]),
     closed: true,
     fill: fillOf(n),
-    stroke: strokeOf(n),
-    strokeWidth: strokeWidthOf(n),
+    stroke: strokeVisible(n) ? strokeOf(n) : undefined,
+    strokeWidth: strokeVisible(n) ? strokeWidthOf(n) : 0,
+    dash: nodeStrokeDashArray(n),
     opacity: opacityOf(n),
+    lineJoin: 'round',
   }
 }
 
-function textConfig(n: BoardNode) {
+/** Extra stroke-only paths of a shape (the cylinder's top ellipse arc). */
+function shapeDetailConfigs(n: BoardNode) {
+  const geometry = shapeGeometry(n.subtype, n.width, n.height)
+  return geometry.details.map((detail) => ({
+    points: detail.flatMap((point) => [point.x, point.y]),
+    closed: false,
+    stroke: strokeVisible(n) ? strokeOf(n) : undefined,
+    strokeWidth: strokeVisible(n) ? strokeWidthOf(n) : 0,
+    dash: nodeStrokeDashArray(n),
+    opacity: opacityOf(n),
+    lineCap: 'round',
+    lineJoin: 'round',
+    listening: false,
+  }))
+}
+
+/** The search hit frames drawn above everything, never part of an export (PRD F-11). */
+function searchHighlightConfig(highlight: SearchHighlight) {
+  return {
+    x: highlight.x,
+    y: highlight.y,
+    width: Math.max(1, highlight.width),
+    height: Math.max(1, highlight.height),
+    fill: highlight.current ? 'rgba(245, 74, 69, 0.2)' : 'rgba(255, 214, 10, 0.28)',
+    stroke: highlight.current ? '#F54A45' : '#F5B400',
+    strokeWidth: 2 / props.scale,
+    cornerRadius: 3 / props.scale,
+    listening: false,
+    name: highlight.current ? 'search-highlight-current' : 'search-highlight-other',
+  }
+}
+
+/** The outline of the shape being dragged out with a shape tool (PRD F-32 preview). */
+const pendingShapeParts = computed(() => {
+  const preview = pendingShape.value
+  if (!preview) return null
+  const geometry = shapeGeometry(preview.kind, preview.box.width, preview.box.height)
+  return {
+    x: preview.box.x,
+    y: preview.box.y,
+    outline: geometry.outline.flatMap((point) => [point.x, point.y]),
+    details: geometry.details.map((detail) => detail.flatMap((point) => [point.x, point.y])),
+  }
+})
+
+/** The table's fills, grid lines, texts and its transparent hit rectangle (local coords). */
+function tableSkipKey(node: BoardNode): string | null {
+  const edit = props.tableEdit
+  if (!edit || edit.localId !== node.localId) return null
+  const layout = tableLayout(node)
+  return tableVisibleKey(layout.data, edit.r, edit.c)
+}
+
+function tableFillConfigs(node: BoardNode) {
+  const model = tableRenderModel(node, { skipTextKey: tableSkipKey(node) })
+  return model.fills.map((fill) => ({
+    x: fill.x, y: fill.y, width: Math.max(0, fill.width), height: Math.max(0, fill.height),
+    fill: fill.fill, opacity: fill.opacity, listening: false, name: fill.name,
+  }))
+}
+
+function tableLineConfigs(node: BoardNode) {
+  const model = tableRenderModel(node, { skipTextKey: tableSkipKey(node) })
+  return model.lines.map((line) => ({
+    points: line.points, stroke: line.stroke, strokeWidth: line.strokeWidth,
+    dash: line.dash, opacity: line.opacity, lineCap: 'butt', listening: false, name: line.name,
+  }))
+}
+
+function tableTextConfigs(node: BoardNode) {
+  const model = tableRenderModel(node, { skipTextKey: tableSkipKey(node) })
+  return model.texts.map((text) => {
+    const config: Record<string, unknown> = {
+      x: text.x, y: text.y, width: text.width, height: text.height,
+      text: text.text, fontSize: text.fontSize, fontFamily: text.fontFamily,
+      fontStyle: text.fontStyle, lineHeight: text.lineHeight, fill: text.fill,
+      align: text.align, verticalAlign: text.verticalAlign, wrap: text.wrap,
+      opacity: text.opacity, listening: false, name: text.name,
+    }
+    if (text.decoration) config.textDecoration = text.decoration
+    return config
+  })
+}
+
+function tableHitConfig(node: BoardNode) {
+  return {
+    x: 0, y: 0, width: Math.max(1, node.width), height: Math.max(1, node.height),
+    fill: 'rgba(0,0,0,0)', listening: true, name: `table-${node.localId}`,
+  }
+}
+
+/** The box of the table being dragged out with the table tool (PRD F-52 preview). */
+const pendingTableConfig = computed(() => {
+  const box = pendingTable.value
+  if (!box) return null
+  return {
+    x: box.x, y: box.y, width: Math.max(1, box.width), height: Math.max(1, box.height),
+    fill: 'rgba(51, 112, 255, 0.08)', stroke: '#3370ff', strokeWidth: 1 / props.scale,
+    dash: [4 / props.scale, 3 / props.scale], listening: false, name: 'table-preview',
+  }
+})
+
+/** The blue frame of the selected cell / row / column of the table (PRD F-53/F-54). */
+const tableSelectionConfigs = computed(() => {
+  const selection = props.tableSelection
+  if (!selection) return []
+  const node = props.nodes.find((item) => item.localId === selection.localId)
+  if (!node || node.type !== 'table') return []
+  const local = tableSelectionLocalRect(node, selection)
+  const world = tableRectWorldConfig(node, local)
+  return [{
+    x: world.x, y: world.y, width: Math.max(1, world.width), height: Math.max(1, world.height),
+    offsetX: Math.max(1, world.width) / 2, offsetY: Math.max(1, world.height) / 2,
+    rotation: world.rotation,
+    fill: selection.kind === 'cell' ? 'rgba(51, 112, 255, 0.06)' : 'rgba(51, 112, 255, 0.10)',
+    stroke: '#3370ff', strokeWidth: 1.5 / props.scale, listening: false,
+    name: `table-selection-${selection.kind}`,
+  }]
+})
+
+/** The table that currently shows its row / column dots: the selected one, or the hovered one. */
+function tableHandleTarget(): BoardNode | null {
+  if (!interactiveEdit.value || props.readOnly || props.tool !== 'select') return null
+  if (props.editingTextId || props.editingLabelId || props.tableEdit) return null
+  if (props.selected.length === 1) {
+    const node = props.nodes.find((item) => item.localId === props.selected[0])
+    if (node && node.type === 'table' && !node.data?.locked) return node
+  }
+  if (hoveredId.value) {
+    const node = props.nodes.find((item) => item.localId === hoveredId.value)
+    if (node && node.type === 'table' && !node.data?.locked) return node
+  }
+  return null
+}
+
+/** The row / column selection dots of the selected (or hovered) table (PRD F-54). */
+const tableHandleDots = computed(() => {
+  const node = tableHandleTarget()
+  if (!node) return []
+  const handles = tableBandHandles(node, props.scale)
+  return [
+    ...handles.rows.map((handle) => ({ axis: 'row' as const, index: handle.index, x: handle.x, y: handle.y })),
+    ...handles.cols.map((handle) => ({ axis: 'col' as const, index: handle.index, x: handle.x, y: handle.y })),
+  ]
+})
+
+function tableHandleConfig(dot: { axis: 'row' | 'col'; index: number; x: number; y: number }) {
+  return {
+    x: dot.x, y: dot.y, radius: TABLE_HANDLE_RADIUS / props.scale,
+    fill: '#3370ff', stroke: '#ffffff', strokeWidth: 1 / props.scale, listening: false,
+    name: `table-handle-${dot.axis}-${dot.index}`,
+  }
+}
+
+/** The table node whose row / column dots a press at `world` can hit. */
+function selectedTableForHandles(world?: Point): BoardNode | null {
+  const target = tableHandleTarget()
+  if (target && (!world || tableBandHandleAt(target, world, props.scale))) return target
+  if (!interactiveEdit.value || props.readOnly || props.tool !== 'select') return null
+  if (props.editingTextId || props.editingLabelId || props.tableEdit) return null
+  if (!world) return null
+  const candidates = [...props.nodes]
+    .filter((node) => node.type === 'table' && !node.data?.locked)
+    .sort((a, b) => b.zIndex - a.zIndex || b.localId.localeCompare(a.localId))
+  for (const node of candidates) {
+    if (tableBandHandleAt(node, world, props.scale)) return node
+  }
+  return null
+}
+
+const tableEditNode = computed<BoardNode | null>(() => {
+  const edit = props.tableEdit
+  if (!edit) return null
+  const node = props.nodes.find((item) => item.localId === edit.localId)
+  return node && node.type === 'table' ? node : null
+})
+
+function textConfig(n: BoardNode, overrideText?: string) {
   const isShape = n.type === 'shape'
   const padding = nodeTextPadding(n)
   const fontSize = nodeFontSize(n)
@@ -1481,19 +2434,21 @@ function textConfig(n: BoardNode) {
     x: padding,
     y: padding,
     width: Math.max(10, n.width - padding * 2),
-    text: n.text,
+    text: overrideText ?? n.text,
     fontSize,
     fontFamily: BOARD_FONT_FAMILY,
-    fontStyle: n.style.bold ? 'bold' : 'normal',
+    fontStyle: [n.style.bold ? 'bold' : '', n.style.italic ? 'italic' : ''].filter(Boolean).join(' ') || 'normal',
     // Konva's `lineHeight` is a factor of the font size and not a pixel value: passing
     // pixels here would make every line taller than the box and cut the text off.
     lineHeight: TEXT_LINE_HEIGHT,
-    fill: nodeTextColor(n),
+    fill: colorWithAlpha(nodeTextColor(n), opacityOf(n) * nodeTextColorOpacity(n)),
     align: nodeTextAlign(n),
     verticalAlign: isShape ? 'middle' : 'top',
-    wrap: 'word',
+    wrap: isShape || n.type === 'sticky' ? 'char' : 'word',
     listening: false,
   }
+  const decoration = nodeTextDecoration(n)
+  if (decoration) config.textDecoration = decoration
   // The box of a shape or a note is fixed, so its text is cut off at the edge of the box.
   // A text box grows with its content instead, so Konva is left to measure its height.
   if (isShape) config.height = Math.max(10, n.height - padding * 2)
@@ -1501,12 +2456,93 @@ function textConfig(n: BoardNode) {
   return config
 }
 
+/** The background colour behind the whole text (PRD F-42), in the node's local coordinates. */
+function textBackgroundConfig(n: BoardNode) {
+  const background = nodeTextBackground(n)
+  if (!background) return null
+  const box = nodeTextContentBox(n)
+  return {
+    x: box.x,
+    y: box.y,
+    width: box.width,
+    height: box.height,
+    fill: colorWithAlpha(background, opacityOf(n)),
+    cornerRadius: 2,
+    listening: false,
+  }
+}
+
+/** Selected empty shapes / notes show a grey 「输入文本」 placeholder (PRD F-45). */
+const emptyPlaceholders = computed(() => {
+  if (!interactiveEdit.value || props.editingTextId) return []
+  if (selectedNodes.value.length !== 1 || props.tool !== 'select') return []
+  const node = selectedNodes.value[0]
+  if (!((node.type === 'shape' && node.subtype !== 'line' && node.subtype !== 'freehand') || node.type === 'sticky')) return []
+  if (node.text.trim()) return []
+  const pad = nodeTextPadding(node)
+  const inBox = node.type === 'shape' || node.type === 'sticky'
+  const fontSize = nodeFontSize(node) * props.scale
+  return [{
+    localId: node.localId,
+    text: '输入文本',
+    style: {
+      left: `${node.x * props.scale + props.pan.x}px`,
+      top: `${node.y * props.scale + props.pan.y}px`,
+      width: `${node.width * props.scale}px`,
+      height: `${node.height * props.scale}px`,
+      transform: `rotate(${node.rotation}deg)`,
+      transformOrigin: 'center center',
+      padding: `${(inBox ? pad : 0) * props.scale}px`,
+      fontSize: `${Math.max(10, fontSize)}px`,
+      lineHeight: `${TEXT_LINE_HEIGHT}`,
+      justifyContent: node.type === 'shape' ? 'center' : 'flex-start',
+      alignItems: node.type === 'shape' ? 'center' : 'flex-start',
+      textAlign: nodeTextAlign(node),
+      color: '#BBBFC4',
+      boxSizing: 'border-box',
+    } as CSSProperties,
+  }]
+})
+
 function onNodeDoubleClick(node: BoardNode, event: any) {
   event.cancelBubble = true
-  if (!props.editable) return
+  if (!interactiveEdit.value) return
+  // A modified click (multi-select / penetration) never opens the text editor, even when the
+  // browser counts two rapid clicks on the same object as a double click.
+  if (event?.evt?.metaKey || event?.evt?.ctrlKey || event?.evt?.shiftKey || event?.evt?.altKey) return
   // A group has no text of its own; a member can only be edited on its own.
-  // A group has no text of its own; its member is edited after ungrouping.
-  if (node.type === 'group' || node.type === 'connector') return
+  if (node.type === 'group') return
+  // A freehand stroke carries no text.
+  if (node.subtype === 'freehand') return
+  if (node.type === 'table') {
+    const world = event?.evt ? worldFromNative(event.evt) : null
+    if (!world) return
+    const live = findNode(node.localId) ?? node
+    if (live.data?.locked) return
+    const cell = tableCellAtWorld(live, world)
+    if (!cell) return
+    // A double click on two different cells (two quick single clicks) is not a cell edit.
+    const previous = previousTablePress
+    if (!previous || previous.localId !== live.localId || Date.now() - previous.time > 1200) return
+    const firstCell = tableCellAtWorld(live, previous.world)
+    if (!firstCell || firstCell.r !== cell.r || firstCell.c !== cell.c) return
+    emit('table-edit-cell', { localId: live.localId, r: cell.r, c: cell.c })
+    return
+  }
+  if (node.type === 'connector') {
+    // PRD F-37: double-clicking the label edits it. PRD F-39: double-clicking the line or
+    // its middle pops the insert-shape panel at the click point.
+    const world = event?.evt ? worldFromNative(event.evt) : null
+    if (!world) return
+    const layout = connectorLabelLayout(node)
+    if (layout && world.x >= layout.box.x && world.x <= layout.box.x + layout.box.width
+      && world.y >= layout.box.y && world.y <= layout.box.y + layout.box.height) {
+      emit('edit-label', node.localId)
+      return
+    }
+    emit('insert-shape', { connectorId: node.localId, at: { x: world.x, y: world.y } })
+    return
+  }
   emit('edit-text', node.localId)
 }
 
@@ -1517,8 +2553,6 @@ function onDocumentKeyDown(event: KeyboardEvent) {
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
-  // The style panel's controls are a toolbar: the board's keys stay the board's there.
-  if (target.closest('.board-style-panel')) return false
   const tag = target.tagName
   return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable
 }
@@ -1642,6 +2676,12 @@ onMounted(() => {
         const node = props.nodes.find((n) => n.localId === localId)
         return { box: node ? nodeBounds(node) : null, bounds: selectionBounds.value, multiple: multipleSelection.value }
       },
+      quickDots: () => quickCreateDots.value.map((dot) => ({ ...dot })),
+      rotate: () => (rotateHandlePosition.value ? { ...rotateHandlePosition.value } : null),
+      rotateConfig: () => JSON.parse(JSON.stringify(rotateHandleConfig.value)),
+      ports: () => connectorPortDots.value.map((dot) => ({ ...dot })),
+      snap: () => (snapRingConfig.value ? { ...snapRingConfig.value } : null),
+      searchHighlights: () => (props.searchHighlights ?? []).map((item) => ({ ...item })),
       reset: () => { lastDragStart = null; lastGestureKind = null },
     }
   }
@@ -1663,7 +2703,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="board-stage" :style="{ cursor: cursorStyle, ...gridStyle }">
+  <div ref="root" class="board-stage" :style="{ cursor: cursorStyle, ...gridStyle }" @mouseleave="hoveredId = null"
+       @contextmenu="onRootContextMenu">
     <!--
       The move is a native DOM listener: Konva delivers `mousemove` only to the Konva node
       under the pointer (it computes the target itself), so a listener on the Stage or the
@@ -1688,17 +2729,35 @@ onBeforeUnmount(() => {
         <VGroup v-for="node in nodes" :key="`node-${node.localId}`" :config="groupConfig(node)">
           <template v-if="node.type === 'connector'">
             <VLine :config="connectorConfig(node)" />
-            <VLine v-for="head in connectorArrowConfigs(node)" :key="head.name"
-                   :config="{ points: head.points, closed: true, fill: strokeOf(node),
-                              stroke: strokeOf(node), strokeWidth: 1, opacity: opacityOf(node),
-                              listening: false, name: head.name }" />
+            <VLine v-for="cap in connectorCapConfigs(node)" :key="cap.name" :config="cap" />
+          </template>
+          <template v-else-if="node.type === 'table'">
+            <VRect v-for="fill in tableFillConfigs(node)" :key="fill.name" :config="fill" />
+            <VLine v-for="line in tableLineConfigs(node)" :key="line.name" :config="line" />
+            <VText v-for="text in tableTextConfigs(node)" :key="text.name" :config="text" />
+            <VRect :config="tableHitConfig(node)" />
           </template>
           <template v-else>
-            <VRect v-if="node.subtype === 'rect' || node.subtype === 'roundRect' || node.type === 'sticky'"
+            <VRect v-if="node.type === 'sticky' || node.subtype === 'rect' || node.subtype === 'roundRect' || node.subtype === 'roundRectFull'"
                    :config="rectConfig(node)" />
             <VEllipse v-else-if="node.subtype === 'ellipse'" :config="ellipseConfig(node)" />
             <VLine v-else-if="node.subtype === 'line'" :config="lineConfig(node)" />
-            <VLine v-else-if="node.subtype === 'diamond'" :config="diamondConfig(node)" />
+            <template v-else-if="node.subtype === 'freehand'">
+              <template v-if="freehandLocalPoints(node).length === 1">
+                <VCircle :config="freehandDotHitConfig(node)" />
+                <VCircle :config="freehandDotConfig(node)" />
+              </template>
+              <VLine v-else :config="freehandLineConfig(node)" />
+            </template>
+            <template v-else>
+              <!-- The box is the press target of a shape (as it is for every object on the
+                   board); a concave shape such as a brace still takes a press and a double
+                   click at its centre to select and edit its text. -->
+              <VRect :config="{ x: 0, y: 0, width: Math.max(1, node.width), height: Math.max(1, node.height), fill: 'rgba(0,0,0,0)', listening: true }" />
+              <VLine :config="shapeOutlineConfig(node)" />
+              <VLine v-for="(part, index) in shapeDetailConfigs(node)" :key="index" :config="part" />
+            </template>
+            <VRect v-if="node.text && textBackgroundConfig(node)" :config="textBackgroundConfig(node)" />
             <VText v-if="node.text && node.localId !== editingTextId" :config="textConfig(node)" />
           </template>
         </VGroup>
@@ -1734,17 +2793,49 @@ onBeforeUnmount(() => {
                      :config="end" />
           </template>
           <VRect v-for="node in selectedNodes" :key="`outline-${node.localId}`"
-                 :config="outlineConfig(node)" :name="`outline-${node.localId}`" />
+                 :config="outlineConfig(node, multipleSelection)" :name="`outline-${node.localId}`" />
           <VRect :config="selectionFrameConfig" name="selection-outline" />
+          <!-- Connection points of the hovered / selected objects (PRD F-38). -->
+          <VCircle v-for="dot in connectorPortDots" :key="`port-${dot.localId}-${dot.port}`"
+                   :config="connectorPortDotConfig(dot)" />
+          <!-- Quick create dots of the single selected object (PRD F-40). -->
+          <VCircle v-for="dot in quickCreateDots" :key="`quick-${dot.direction}-${selected.join(',')}`"
+                   :config="quickCreateDotConfig(dot)" />
+          <VRect v-for="(config, index) in tableSelectionConfigs" :key="`table-selection-${index}`" :config="config" />
+          <VCircle v-for="dot in tableHandleDots" :key="`table-handle-${dot.axis}-${dot.index}`" :config="tableHandleConfig(dot)" />
         <VRect v-for="point in resizeHandles" v-if="!singleLineShape" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="handleConfigAt(point)" />
           <VCircle v-for="point in resizeHandles" v-if="singleLineShape" :key="`${point.handle}-${revision}-${selected.join(',')}`" :config="lineEndHandleConfig(point)" />
-          <VLine :config="rotateStemConfig" />
-          <VEllipse :config="rotateHandleConfig" />
+          <VLine v-if="rotateHandlePosition" :config="rotateStemConfig" />
+          <VEllipse v-if="rotateHandlePosition" :config="rotateHandleConfig" />
         </VGroup>
+      </VLayer>
+      <!-- Connector labels sit above the line and the selection highlight so the text is
+           always readable and takes a double-click to edit (PRD F-37). -->
+      <VLayer :config="{ listening: true }">
+        <template v-for="node in nodes" :key="`connector-label-layer-${node.localId}`">
+          <template v-if="node.type === 'connector' && connectorLabelConfig(node)">
+            <VGroup :config="connectorLabelConfig(node)!.group">
+              <VRect :config="connectorLabelConfig(node)!.rect" />
+              <VText :config="connectorLabelConfig(node)!.text" />
+            </VGroup>
+          </template>
+        </template>
       </VLayer>
       <VLayer :config="{ listening: false }">
         <VRect v-if="marquee" :config="marqueeConfig" />
         <VLine v-if="pendingLine" :config="pendingLineConfig" />
+        <VLine v-if="pendingStrokeLine" :config="pendingStrokeLine" />
+        <VCircle v-if="pendingStrokeDot" :config="pendingStrokeDot" />
+        <VCircle v-if="eraserRingConfig" :config="eraserRingConfig" />
+        <VCircle v-if="snapRingConfig" :config="snapRingConfig" />
+        <VRect v-for="(highlight, index) in searchHighlights" :key="`search-highlight-${index}`"
+               :config="searchHighlightConfig(highlight)" />
+        <VRect v-if="pendingTableConfig" :config="pendingTableConfig" />
+        <VGroup v-if="pendingShapeParts" :config="{ x: pendingShapeParts.x, y: pendingShapeParts.y, listening: false }" name="shape-preview">
+          <VLine :config="{ points: pendingShapeParts.outline, closed: true, fill: 'rgba(51, 112, 255, 0.08)', stroke: '#3370ff', strokeWidth: 1 / scale, dash: [4 / scale, 3 / scale], lineJoin: 'round', listening: false }" />
+          <VLine v-for="(points, index) in pendingShapeParts.details" :key="index"
+                 :config="{ points, closed: false, stroke: '#3370ff', strokeWidth: 1 / scale, lineCap: 'round', lineJoin: 'round', listening: false }" />
+        </VGroup>
       </VLayer>
     </VStage>
     </div>
@@ -1753,5 +2844,47 @@ onBeforeUnmount(() => {
                       @close="emit('close-text')"
                       @composing="emit('composing', $event)"
                       @resize="emit('resize-text', { localId: editingNode!.localId, height: $event })" />
+    <BoardConnectorLabelOverlay v-if="editLabelNode" :node="editLabelNode" :scale="scale" :pan="pan"
+                                @change="emit('label-change', { localId: editLabelNode!.localId, text: $event })"
+                                @close="emit('close-label')"
+                                @composing="emit('composing', $event)" />
+    <BoardTableOverlay v-if="tableEditNode && tableEdit" :node="tableEditNode" :r="tableEdit.r" :c="tableEdit.c"
+                       :scale="scale" :pan="pan"
+                       @change="emit('table-cell-change', { localId: tableEditNode.localId, r: tableEdit.r, c: tableEdit.c, text: $event })"
+                       @close="emit('close-table-edit')"
+                       @composing="emit('composing', $event)"
+                       @limit="emit('table-limit')" />
+    <div v-for="placeholder in emptyPlaceholders" :key="`empty-${placeholder.localId}`"
+         class="board-empty-placeholder" data-empty-placeholder :data-placeholder-node="placeholder.localId"
+         :style="placeholder.style">{{ placeholder.text }}</div>
+    <div v-if="sizeTag" class="board-size-tag" data-size-tag :style="sizeTag.style">{{ sizeTag.text }}</div>
   </div>
 </template>
+
+<style scoped>
+.board-empty-placeholder {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  overflow: hidden;
+  pointer-events: none;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: none;
+}
+.board-size-tag {
+  position: absolute;
+  z-index: 6;
+  height: 17px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  border-radius: 4px;
+  background: #436ff6;
+  color: #fff;
+  font-size: 12px;
+  line-height: 17px;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateY(0);
+}
+</style>

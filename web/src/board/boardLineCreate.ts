@@ -8,7 +8,17 @@
  * names an object that waits for its row by the client id of its insert, in the same step,
  * so the line is readable as soon as the batch is written.
  */
-import { boxEdgePoint, connectorAnchorFor, nodeCenter, type BoardNode, type Point } from './boardModel'
+import {
+  boxEdgePoint,
+  connectorAnchorFor,
+  connectorPortAnchor,
+  connectorPortDirection,
+  nodeCenter,
+  portPointOn,
+  type BoardNode,
+  type ConnectorPort,
+  type Point,
+} from './boardModel'
 
 export interface DrawnLineEnds {
   /** The object the start was drawn on (a local id of the canvas), or null. */
@@ -29,34 +39,60 @@ export function drawnLineEnds(payload: { fromLocalId?: string | null; toLocalId?
   return { from: drawnEndId(payload.fromLocalId), to: drawnEndId(payload.toLocalId) }
 }
 
+export interface DrawnLinePayload {
+  from: Point
+  to: Point
+  fromLocalId?: string | null
+  toLocalId?: string | null
+  fromPort?: ConnectorPort | null
+  toPort?: ConnectorPort | null
+}
+
 /**
- * The line with the ends the canvas drew: an attached end is pinned to the edge of its
- * object at the point the user drew it (the way a released end is stored), so the insert
- * carries both `fromNodeId` / `toNodeId` and the two points as it is sent.
+ * The line with the ends the canvas drew: an attached end is pinned to the connection point
+ * of its object when the canvas reports a port (PRD F-38), otherwise to the edge of its
+ * object at the point the user drew it (the way a released end is stored). The insert
+ * carries both `fromNodeId` / `toNodeId`, the port and the anchor as it is sent.
  */
 export function withDrawnEnds(
   line: BoardNode,
-  payload: { from: Point; to: Point; fromLocalId?: string | null; toLocalId?: string | null },
+  payload: DrawnLinePayload,
   objects: readonly BoardNode[],
 ): BoardNode {
   const ends = drawnLineEnds(payload)
   const objectOf = (localId: string | null) => (localId == null ? null : objects.find((node) => node.localId === localId) ?? null)
   const fromObject = objectOf(ends.from)
   const toObject = objectOf(ends.to)
+  const fromPort = fromObject ? payload.fromPort ?? null : null
+  const toPort = toObject ? payload.toPort ?? null : null
   const from = fromObject
-    ? boxEdgePoint({ x: fromObject.x, y: fromObject.y, width: fromObject.width, height: fromObject.height },
-      toObject ? nodeCenter(toObject) : payload.to, nodeCenter(fromObject), fromObject)
+    ? fromPort
+      ? portPointOn(fromObject, fromPort)
+      : boxEdgePoint({ x: fromObject.x, y: fromObject.y, width: fromObject.width, height: fromObject.height },
+        toObject ? nodeCenter(toObject) : payload.to, nodeCenter(fromObject), fromObject)
     : { ...payload.from }
   const to = toObject
-    ? boxEdgePoint({ x: toObject.x, y: toObject.y, width: toObject.width, height: toObject.height },
-      fromObject ? nodeCenter(fromObject) : payload.from, nodeCenter(toObject), toObject)
+    ? toPort
+      ? portPointOn(toObject, toPort)
+      : boxEdgePoint({ x: toObject.x, y: toObject.y, width: toObject.width, height: toObject.height },
+        fromObject ? nodeCenter(fromObject) : payload.from, nodeCenter(toObject), toObject)
     : { ...payload.to }
   // The anchor keeps an attached end at the same spot on its object when that object moves.
-  const fromAnchor = fromObject ? connectorAnchorFor(fromObject, from) : null
-  const toAnchor = toObject ? connectorAnchorFor(toObject, to) : null
+  const fromAnchor = fromObject ? (fromPort ? connectorPortAnchor(fromPort) : connectorAnchorFor(fromObject, from)) : null
+  const toAnchor = toObject ? (toPort ? connectorPortAnchor(toPort) : connectorAnchorFor(toObject, to)) : null
+  const portData: Record<string, unknown> = {}
+  if (fromObject && fromPort) {
+    portData.fromPort = fromPort
+    portData.fromPortDir = connectorPortDirection(fromPort, fromObject.rotation ?? 0)
+  }
+  if (toObject && toPort) {
+    portData.toPort = toPort
+    portData.toPortDir = connectorPortDirection(toPort, toObject.rotation ?? 0)
+  }
+  const extra = { from, to, fromAnchor, toAnchor, ...portData }
   return line.data === undefined || line.data === null
-    ? { ...line, data: { fromNodeId: null, toNodeId: null, from, to, fromAnchor, toAnchor } }
+    ? { ...line, data: { fromNodeId: null, toNodeId: null, ...extra } }
     : (line.data.fromNodeId === undefined && line.data.toNodeId === undefined)
-      ? { ...line, data: { ...line.data, fromNodeId: null, toNodeId: null, from, to, fromAnchor, toAnchor } }
-      : { ...line, data: { ...line.data, from, to, fromAnchor, toAnchor } }
+      ? { ...line, data: { ...line.data, fromNodeId: null, toNodeId: null, ...extra } }
+      : { ...line, data: { ...line.data, ...extra } }
 }

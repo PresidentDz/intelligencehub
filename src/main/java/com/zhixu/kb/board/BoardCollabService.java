@@ -356,6 +356,13 @@ public class BoardCollabService {
                 applied.put("nodeId", nodeId);
                 applied.put("payload", Map.of("style", styleMap));
             }
+            case "updateSubtype" -> {
+                int nodeId = nodeId(op);
+                String subtype = text(payload.get("subtype"));
+                boards.updateSubtype(boardId, nodeId, subtype);
+                applied.put("nodeId", nodeId);
+                applied.put("payload", Map.of("subtype", subtype));
+            }
             case "updateData" -> {
                 int nodeId = nodeId(op);
                 Object rawData = payload.get("data");
