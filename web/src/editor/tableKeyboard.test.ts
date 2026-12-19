@@ -12,6 +12,7 @@ import {
   keyboardTableLayout,
   planTableArrowMove,
   planTableModA,
+  planTablePageScroll,
   planTableTabMove,
 } from './tableKeyboard'
 import { blockCommands, commandsForTableCellContext } from './commands'
@@ -150,6 +151,41 @@ assert.equal(isImeCompositionEvent({ isComposing: true, keyCode: 13, key: 'Enter
 assert.equal(isImeCompositionEvent({ keyCode: 229, key: 'Process' }), true)
 assert.equal(isImeCompositionEvent({ key: 'Process' }), true)
 assert.equal(isImeCompositionEvent({ keyCode: 65, key: 'a' }), false)
+
+// --- F-203 / AC-208 PageUp / PageDown ------------------------------------------------
+
+{
+  const viewport = { scrollTop: 1000, clientHeight: 600, maxScrollTop: 3000 }
+  assert.deepEqual(
+    planTablePageScroll({ key: 'PageDown' }, viewport),
+    { direction: 'down', scrollTop: 1580 },
+    'PageDown advances by the reading viewport height minus a 20px overlap',
+  )
+  assert.deepEqual(
+    planTablePageScroll({ key: 'PageUp' }, viewport),
+    { direction: 'up', scrollTop: 420 },
+  )
+  assert.deepEqual(
+    planTablePageScroll({ key: 'PageDown' }, { ...viewport, scrollTop: 2900 }),
+    { direction: 'down', scrollTop: 3000 },
+    'PageDown clamps at the page bottom without changing the active cell plan',
+  )
+  assert.deepEqual(
+    planTablePageScroll({ key: 'PageUp' }, { ...viewport, scrollTop: 40 }),
+    { direction: 'up', scrollTop: 0 },
+    'PageUp clamps at the page top',
+  )
+  assert.deepEqual(
+    planTablePageScroll({ key: 'PageDown' }, { ...viewport, overlapPx: 0 }),
+    { direction: 'down', scrollTop: 1600 },
+  )
+  assert.equal(planTablePageScroll({ key: 'PageDown', shiftKey: true }, viewport), null)
+  assert.equal(planTablePageScroll({ key: 'PageUp', metaKey: true }, viewport), null)
+  assert.equal(planTablePageScroll({ key: 'PageDown', ctrlKey: true }, viewport), null)
+  assert.equal(planTablePageScroll({ key: 'PageDown', altKey: true }, viewport), null)
+  assert.equal(planTablePageScroll({ key: 'PageDown', isComposing: true }, viewport), null)
+  assert.equal(planTablePageScroll({ key: 'ArrowDown' }, viewport), null)
+}
 
 // --- F-19 menu filtering --------------------------------------------------------------
 

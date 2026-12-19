@@ -349,6 +349,260 @@ export interface SelectionRectLike {
   right: number
 }
 
+/**
+ * Intersection of arbitrary DOM-like rectangles. Returns null when there is no visible
+ * area, so callers can hide controls instead of anchoring them to off-screen table edges.
+ */
+export function intersectTableRects(
+  ...rects: Array<SelectionRectLike | null | undefined>
+): SelectionRectLike | null {
+  let top = -Infinity
+  let bottom = Infinity
+  let left = -Infinity
+  let right = Infinity
+  let count = 0
+  for (const rect of rects) {
+    if (!rect) continue
+    if (
+      !Number.isFinite(rect.top) ||
+      !Number.isFinite(rect.bottom) ||
+      !Number.isFinite(rect.left) ||
+      !Number.isFinite(rect.right)
+    ) return null
+    top = Math.max(top, rect.top)
+    bottom = Math.min(bottom, rect.bottom)
+    left = Math.max(left, rect.left)
+    right = Math.min(right, rect.right)
+    count += 1
+  }
+  if (count === 0 || bottom <= top || right <= left) return null
+  return { top, bottom, left, right }
+}
+
+export interface TableRevealScrollInput {
+  /** Target cell in client coordinates. */
+  rectTop: number
+  rectBottom: number
+  viewportTop: number
+  viewportBottom: number
+  scrollTop: number
+  maxScrollTop: number
+  /** Sticky header and/or floating toolbar reserved at the top of the reading viewport. */
+  topInset?: number
+  bottomInset?: number
+}
+
+/**
+ * Minimal page-scroll adjustment that reveals a cell inside the safe reading rectangle.
+ * Only moves when the cell crosses the viewport edge; clamps at the page boundaries.
+ */
+export function tableRevealScrollTop(input: TableRevealScrollInput): number {
+  const finite = [
+    input.rectTop,
+    input.rectBottom,
+    input.viewportTop,
+    input.viewportBottom,
+    input.scrollTop,
+    input.maxScrollTop,
+  ].every(Number.isFinite)
+  if (!finite) return Number.isFinite(input.scrollTop) ? input.scrollTop : 0
+  const maxScrollTop = Math.max(0, input.maxScrollTop)
+  const current = Math.min(maxScrollTop, Math.max(0, input.scrollTop))
+  const topInset = Number.isFinite(input.topInset) ? Math.max(0, input.topInset ?? 0) : 0
+  const bottomInset = Number.isFinite(input.bottomInset) ? Math.max(0, input.bottomInset ?? 0) : 0
+  const safeTop = input.viewportTop + topInset
+  const safeBottom = input.viewportBottom - bottomInset
+  let next = current
+  if (safeBottom <= safeTop) {
+    if (input.rectTop < input.viewportTop) next = current - (input.viewportTop - input.rectTop)
+    else if (input.rectBottom > input.viewportBottom) next = current + (input.rectBottom - input.viewportBottom)
+  } else if (input.rectTop < safeTop) {
+    next = current - (safeTop - input.rectTop)
+  } else if (input.rectBottom > safeBottom) {
+    next = current + (input.rectBottom - safeBottom)
+  }
+  return Math.min(maxScrollTop, Math.max(0, next))
+}
+
+export interface TableHorizontalRevealInput {
+  rectLeft: number
+  rectRight: number
+  viewportLeft: number
+  viewportRight: number
+  scrollLeft: number
+  maxScrollLeft: number
+  leftInset?: number
+  rightInset?: number
+}
+
+/**
+ * Minimal local horizontal scroll inside a wide table, keeping the target cell clear of a
+ * sticky column. Vertical page position is never touched by this calculation.
+ */
+export function tableRevealScrollLeft(input: TableHorizontalRevealInput): number {
+  const finite = [
+    input.rectLeft,
+    input.rectRight,
+    input.viewportLeft,
+    input.viewportRight,
+    input.scrollLeft,
+    input.maxScrollLeft,
+  ].every(Number.isFinite)
+  if (!finite) return Number.isFinite(input.scrollLeft) ? input.scrollLeft : 0
+  const maxScrollLeft = Math.max(0, input.maxScrollLeft)
+  const current = Math.min(maxScrollLeft, Math.max(0, input.scrollLeft))
+  const leftInset = Number.isFinite(input.leftInset) ? Math.max(0, input.leftInset ?? 0) : 0
+  const rightInset = Number.isFinite(input.rightInset) ? Math.max(0, input.rightInset ?? 0) : 0
+  const safeLeft = input.viewportLeft + leftInset
+  const safeRight = input.viewportRight - rightInset
+  let next = current
+  if (safeRight <= safeLeft) {
+    if (input.rectLeft < input.viewportLeft) next = current - (input.viewportLeft - input.rectLeft)
+    else if (input.rectRight > input.viewportRight) next = current + (input.rectRight - input.viewportRight)
+  } else if (input.rectLeft < safeLeft) {
+    next = current - (safeLeft - input.rectLeft)
+  } else if (input.rectRight > safeRight) {
+    next = current + (input.rectRight - safeRight)
+  }
+  return Math.min(maxScrollLeft, Math.max(0, next))
+}
+
+/**
+ * Floating table toolbar reference rectangle. A visible selection stays anchored to its
+ * own box; a long selection crossing the viewport collapses to its visible top edge so the
+ * toolbar cannot be pushed above the page by a huge off-screen bounding box.
+ */
+export function tableToolbarAnchorRect(
+  selection: SelectionRectLike | null | undefined,
+  visibleTable: SelectionRectLike,
+  maxAnchorHeight = 160,
+): SelectionRectLike {
+  const clipped = selection ? intersectTableRects(selection, visibleTable) : null
+  const rect = clipped ?? visibleTable
+  const maxHeight = Number.isFinite(maxAnchorHeight) ? Math.max(0, maxAnchorHeight) : 160
+  return {
+    top: rect.top,
+    bottom: rect.bottom - rect.top <= maxHeight ? rect.bottom : rect.top,
+    left: rect.left,
+    right: rect.right,
+  }
+}
+
+// --- F-13/F-205 single table entry handle -------------------------------------------
+
+export type BlockHandleKind = 'table' | 'code' | 'board' | 'divider'
+
+export interface BlockHandleBehavior {
+  kind: BlockHandleKind
+  /** `handle` means the block drag handle is the one and only visible menu entry. */
+  menuEntry: 'handle' | 'none'
+  /** The legacy separate `.table-block-menu-trigger` button is never rendered. */
+  separateMenuTrigger: false
+  clickAction: 'toggle-menu' | 'none'
+  dragAction: 'drag-block'
+  /** Whether the handle renders the six-dot grip beside its block icon. */
+  showGrip: boolean
+  ariaHasPopup?: 'menu'
+  ariaExpanded?: boolean
+}
+
+/**
+ * A table exposes its block menu through the existing drag handle instead of a second
+ * icon, so there is never more than one visible entry per table. Other block kinds keep
+ * their drag-only handle.
+ */
+export function resolveBlockHandleBehavior(
+  kind: BlockHandleKind,
+  menuOpen: boolean,
+): BlockHandleBehavior {
+  if (kind !== 'table') {
+    return {
+      kind,
+      menuEntry: 'none',
+      separateMenuTrigger: false,
+      clickAction: 'none',
+      dragAction: 'drag-block',
+      showGrip: true,
+    }
+  }
+  return {
+    kind,
+    menuEntry: 'handle',
+    separateMenuTrigger: false,
+    clickAction: 'toggle-menu',
+    dragAction: 'drag-block',
+    // The table handle is a single table icon; a grip would read as a second icon.
+    showGrip: false,
+    ariaHasPopup: 'menu',
+    ariaExpanded: menuOpen === true,
+  }
+}
+
+export type BlockHandleGestureOutcome = 'toggle-menu' | 'drag' | 'ignore'
+
+export interface BlockHandleGestureInput {
+  kind: BlockHandleKind
+  /** Whether pointer travel crossed the drag threshold. */
+  moved: boolean
+  cancelled?: boolean
+  /** Primary pointer button is 0; keyboard/assistive activation leaves it undefined. */
+  button?: number
+}
+
+/**
+ * Resolves a completed primary-pointer gesture on the unified handle: an unmoved press
+ * toggles the table menu, travel drags the block, and cancelling never opens the menu.
+ * Drag-only block handles ignore a plain click.
+ */
+export function resolveBlockHandleGesture(input: BlockHandleGestureInput): BlockHandleGestureOutcome {
+  if (input.cancelled) return 'ignore'
+  if (input.kind !== 'table') return input.moved ? 'drag' : 'ignore'
+  if (input.button != null && input.button !== 0) return 'ignore'
+  return input.moved ? 'drag' : 'toggle-menu'
+}
+
+export interface TableHandleMenuPlacementInput {
+  handleTop: number
+  handleLeft: number
+  handleHeight: number
+  containerWidth: number
+  menuWidth: number
+  gap?: number
+  edgePadding?: number
+}
+
+export interface TableHandleMenuPlacement {
+  menuTop: number
+  menuLeft: number
+}
+
+/**
+ * Anchors the table menu panel to the single handle's live position. The panel shares
+ * the handle's horizontal origin (clamped inside the editor) and opens just below it, so
+ * both controls follow the same viewport-clamped anchor while the page scrolls.
+ */
+export function tableHandleMenuPlacement(
+  input: TableHandleMenuPlacementInput,
+): TableHandleMenuPlacement | null {
+  if (
+    ![
+      input.handleTop,
+      input.handleLeft,
+      input.handleHeight,
+      input.containerWidth,
+      input.menuWidth,
+    ].every(Number.isFinite)
+  ) return null
+  const gap = Number.isFinite(input.gap) ? Math.max(0, input.gap ?? 0) : 4
+  const edge = Number.isFinite(input.edgePadding) ? Math.max(0, input.edgePadding ?? 0) : 8
+  const maxLeft = Math.max(edge, input.containerWidth - input.menuWidth - edge)
+  const menuLeft = Math.min(maxLeft, Math.max(edge, input.handleLeft))
+  return {
+    menuTop: input.handleTop + input.handleHeight + gap,
+    menuLeft,
+  }
+}
+
 export interface TableSelectionDescription {
   mode: TableToolbarMode
   rowsSelected: boolean
