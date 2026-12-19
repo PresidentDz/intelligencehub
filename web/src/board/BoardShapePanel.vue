@@ -2,7 +2,7 @@
 /**
  * The 25-shape panel (PRD F-31).
  *
- * A 5×5 grid of 32×32 cell buttons with 24×24 icons, in the row-major order of the Feishu
+ * A 5×5 grid of 32×32 cell buttons with 24×24 line icons, in the row-major order of the Feishu
  * shape panel (B3 §3.1 / `shape_cells.json`). Each cell carries its Chinese name and (for
  * R/S/O/D) the shortcut in its tooltip. The 「更多图形」 button and the 260px sidebar are
  * deliberately not rendered (PRD F-31 / D-6). The component is self-contained so the M3
@@ -30,8 +30,8 @@ function tooltip(id: ShapeId): string {
               :title="tooltip(shape.id)" :aria-label="tooltip(shape.id)"
               :aria-pressed="props.current === shape.id"
               @click="emit('select', shape.id)">
-        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
-          <path :d="shapeSvgPath(shape.id, 3, 3, 18, 18)" fill="none" stroke="currentColor"
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path :d="shapeSvgPath(shape.id, 3, 5, 18, 14)" fill="none" stroke="currentColor"
                 stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </button>

@@ -150,7 +150,9 @@ watch(() => props.boardId, load)
   <aside class="board-comments" aria-label="画板评论" data-board-comments>
     <header class="board-comments-head">
       <span class="board-comments-title">评论 ( {{ rows.length }} )</span>
-      <button type="button" class="board-comments-close" title="收起评论" aria-label="收起评论" data-action="close-comments" @click="emit('close')">×</button>
+      <button type="button" class="board-comments-close" title="收起评论" aria-label="收起评论" data-action="close-comments" @click="emit('close')">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
     </header>
     <div class="board-comments-list">
       <p v-if="loading" class="board-comments-empty">加载中…</p>
@@ -219,8 +221,13 @@ watch(() => props.boardId, load)
   font-size: 14px;
 }
 .board-comments-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
   border: 0;
   background: none;
+  color: inherit;
   font-size: 18px;
   cursor: pointer;
 }

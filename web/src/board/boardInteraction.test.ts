@@ -1075,6 +1075,55 @@ assert.deepEqual(lineEndPick({ localId: 'a', index: 0 }, 'b', 0), { next: { loca
     'the end re-attaches to another object connection point')
 }
 
+// E8: a connector drag shows only the dashed pending line (and the snap ring), never the blue
+// selection rectangle. The straight line tool (draw-shape 'line') shows only its shape preview.
+{
+  const a = node({ type: 'shape', subtype: 'rect', localId: 'a', x: 100, y: 100, width: 120, height: 80, serverId: 1, zIndex: 1 })
+  for (const tool of ['connector', 'connectorPolyline', 'connectorCurve'] as BoardTool[]) {
+    const h = harness([a], { tool })
+    // From empty canvas.
+    assert.equal(h.interaction.beginPress({ x: 400, y: 300 }), true)
+    h.interaction.onConnectorToolMouseDown({ x: 400, y: 300 })
+    assert.equal(h.interaction.interaction.value.kind, 'draw-connector')
+    h.move({ x: 520, y: 380 })
+    assert.equal(h.interaction.marquee.value, null, `${tool}: no marquee while dragging from empty canvas`)
+    assert.deepEqual(h.interaction.pendingLine.value, { from: { x: 400, y: 300 }, to: { x: 520, y: 380 } },
+      `${tool}: the dashed pending line follows the pointer from empty canvas`)
+    assert.equal(h.interaction.pendingSnap.value, null, `${tool}: no snap ring on empty canvas`)
+    h.release({ x: 520, y: 380 })
+    assert.equal(h.interaction.marquee.value, null, `${tool}: no marquee after release`)
+    assert.equal(h.interaction.interaction.value.kind, 'none')
+
+    // From a shape port (and dragging onto another port shows the ring, still no marquee).
+    assert.equal(h.interaction.beginPress({ x: 218, y: 141 }), true)
+    h.interaction.onNodeMouseDown(a, { evt: { preventDefault() {} }, cancelBubble: false })
+    assert.equal((h.interaction.interaction.value as any).kind, 'draw-connector')
+    h.move({ x: 300, y: 260 })
+    assert.equal(h.interaction.marquee.value, null, `${tool}: no marquee while dragging from a shape port`)
+    assert.ok(h.interaction.pendingLine.value, `${tool}: the pending line shows from a shape port`)
+    h.release({ x: 300, y: 260 })
+  }
+
+  // A real marquee still reports its blue rectangle.
+  const hm = harness([a])
+  assert.equal(hm.interaction.beginPress({ x: 40, y: 40 }), true)
+  hm.interaction.onEmptyMouseDown(false, { x: 40, y: 40 })
+  assert.equal(hm.interaction.interaction.value.kind, 'marquee')
+  hm.move({ x: 160, y: 120 })
+  assert.deepEqual(hm.interaction.marquee.value, { x: 40, y: 40, width: 120, height: 80 },
+    'a real marquee still reports its rectangle')
+  hm.release({ x: 160, y: 120 })
+  assert.equal(hm.interaction.marquee.value, null, 'the marquee clears on release')
+
+  // The straight line tool (L) previews a shape, not a marquee.
+  const hl = harness([], { tool: 'line' })
+  hl.interaction.onShapeMouseDown({ x: 100, y: 100 })
+  hl.move({ x: 260, y: 160 })
+  assert.equal(hl.interaction.marquee.value, null, 'the line tool shows no marquee')
+  assert.equal(hl.interaction.pendingShape.value?.kind, 'line', 'the line tool previews the line shape')
+  hl.release({ x: 260, y: 160 })
+}
+
 // E3b (F-33/F-38): drawing with the connector tool from a port to a port attaches both ends
 // to those ports; releasing on empty canvas leaves the end free.
 {

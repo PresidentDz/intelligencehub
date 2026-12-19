@@ -86,28 +86,25 @@ watch(() => props.settings.mode, () => { popover.value = null })
       <button type="button" class="bb-tool bb-tool-pen" :class="{ 'is-active': settings.mode === 'pen' }"
               title="画笔" aria-label="画笔" :aria-pressed="settings.mode === 'pen' ? 'true' : 'false'"
               data-brush-subtool="pen" @click="pickMode('pen')">
-        <svg viewBox="0 0 28 28" width="26" height="26" aria-hidden="true">
-          <path d="M19.8 3.6l4.6 4.6-9.8 10.6-4.9 1.5 1.5-4.9z" fill="#F54A45" stroke="#B8322E" stroke-width="1.2" stroke-linejoin="round" />
-          <path d="M5 23.2c2.4.7 5-.4 5.7-2.3l1.6-4.3 4.3 3.4-2.3 1.6c-1.9 1.8-5.6 2.6-9.3 1.6z" fill="#2B2F36" />
-          <path d="M11.4 15.7l4.2 3.3" stroke="#fff" stroke-width="1" opacity="0.55" />
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 19l1.2-4.2L17.2 4a1.9 1.9 0 012.7 2.7L9 17.8 5 19zM14.6 6.6l2.8 2.8"
+                fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </button>
       <button type="button" class="bb-tool bb-tool-highlighter" :class="{ 'is-active': settings.mode === 'highlighter' }"
               title="荧光笔" aria-label="荧光笔" :aria-pressed="settings.mode === 'highlighter' ? 'true' : 'false'"
               data-brush-subtool="highlighter" @click="pickMode('highlighter')">
-        <svg viewBox="0 0 28 28" width="26" height="26" aria-hidden="true">
-          <path d="M16.2 4.2l6.8 6.2-8.4 9.2-4.6 1 1-4.6z" fill="#FFE928" stroke="#C7A800" stroke-width="1.2" stroke-linejoin="round" />
-          <path d="M9.4 15.8l5 4.6-1.5 1.6H8l-1.4-3.2z" fill="#F5B400" stroke="#C7A800" stroke-width="1.2" stroke-linejoin="round" />
-          <path d="M5 24.2h13" stroke="#FFE928" stroke-width="3.4" stroke-linecap="round" />
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14.4 4.4l5.2 5.2-8 8H6l-1.4-4 9.8-9.2zM11.6 7.2l5.2 5.2M4 20.5h16"
+                fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </button>
       <button type="button" class="bb-tool bb-tool-eraser" :class="{ 'is-active': settings.mode === 'eraser' }"
               title="橡皮擦" aria-label="橡皮擦" :aria-pressed="settings.mode === 'eraser' ? 'true' : 'false'"
               data-brush-subtool="eraser" @click="pickMode('eraser')">
-        <svg viewBox="0 0 28 28" width="26" height="26" aria-hidden="true">
-          <path d="M5.2 17.2l8.4-9.4 8 6.6-8.4 9.4H8.4z" fill="#FFD6E7" stroke="#E5528F" stroke-width="1.3" stroke-linejoin="round" />
-          <path d="M5.2 17.2l6.2 5.2" stroke="#E5528F" stroke-width="1.3" />
-          <path d="M11.4 23.8H22" stroke="#E5528F" stroke-width="1.6" stroke-linecap="round" />
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 19l-4.5-4.5a1.4 1.4 0 010-2l7.5-7.5a1.4 1.4 0 012 0l4.5 4.5a1.4 1.4 0 010 2L11 19H9zM8.5 10l5.5 5.5M11 19h9"
+                fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </button>
     </div>
@@ -117,8 +114,8 @@ watch(() => props.settings.mode, () => { popover.value = null })
         <button type="button" class="bb-btn bb-thickness" :class="{ 'is-active': popover === 'thickness', 'is-disabled': isEraser }"
                 title="粗细" aria-label="粗细" :aria-expanded="popover === 'thickness' ? 'true' : 'false'"
                 :disabled="isEraser" data-brush-action="thickness" @click="toggle('thickness')">
-          <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-            <path d="M3 6h14M3 10h14M3 14h14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <span class="bb-caret" aria-hidden="true">▾</span>
         </button>
@@ -149,8 +146,8 @@ watch(() => props.settings.mode, () => { popover.value = null })
       </div>
       <button type="button" class="bb-btn bb-exit" title="退出画笔" aria-label="退出画笔" data-brush-exit
               @click="emit('exit')">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </button>
     </div>

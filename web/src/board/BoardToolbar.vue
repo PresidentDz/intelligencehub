@@ -38,36 +38,36 @@ const tools: ToolItem[] = [
             :title="item.shortcut ? `${item.label} (${item.shortcut})` : item.label"
             :aria-label="item.label" :aria-pressed="tool === item.tool"
             @click="emit('change', item.tool)">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
         <template v-if="item.tool === 'select'">
-          <path d="M5 3l9 8-4 .6 2.2 4.2-1.7.9-2.1-4.2L5 16z" />
+          <path d="M5 3l13 10-5.6.8 3 5.6-2.4 1.2-3-5.6L5 20z" />
         </template>
         <template v-else-if="item.tool === 'rect'">
-          <rect x="3.5" y="5" width="13" height="10" />
+          <rect x="4" y="6" width="16" height="12" />
         </template>
         <template v-else-if="item.tool === 'roundRect'">
-          <rect x="3.5" y="5" width="13" height="10" rx="3" />
+          <rect x="4" y="6" width="16" height="12" rx="3.5" />
         </template>
         <template v-else-if="item.tool === 'ellipse'">
-          <ellipse cx="10" cy="10" rx="6.5" ry="5.5" />
+          <ellipse cx="12" cy="12" rx="8" ry="6.5" />
         </template>
         <template v-else-if="item.tool === 'diamond'">
-          <path d="M10 3.5l6.5 6.5-6.5 6.5L3.5 10z" />
+          <path d="M12 4l8 8-8 8-8-8z" />
         </template>
         <template v-else-if="item.tool === 'line'">
-          <path d="M3.5 14.5L16.5 5.5" />
+          <path d="M4 18L20 6" />
         </template>
         <template v-else-if="item.tool === 'connector'">
-          <circle cx="4.5" cy="15" r="1.6" />
-          <circle cx="15.5" cy="5" r="1.6" />
-          <path d="M5.6 13.9L14.4 6.1" />
+          <circle cx="5.5" cy="18" r="1.8" />
+          <circle cx="18.5" cy="6" r="1.8" />
+          <path d="M6.8 16.7l10.4-9.4" />
         </template>
         <template v-else-if="item.tool === 'sticky'">
-          <path d="M4 4.5h12v8.5l-3.5 3H4z" />
-          <path d="M12.5 16v-3h3.5" />
+          <path d="M5 5h14v10l-4 4H5z" />
+          <path d="M15 19v-4h4" />
         </template>
         <template v-else>
-          <path d="M4 4.5h12M10 4.5v11M7 15.5h6" />
+          <path d="M5 6h14M12 6v12M9 18h6" />
         </template>
       </svg>
       <span class="board-tool-label">{{ item.label }}</span>

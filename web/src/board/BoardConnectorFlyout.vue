@@ -9,10 +9,10 @@ const props = withDefaults(defineProps<{ current?: BoardTool | null }>(), { curr
 const emit = defineEmits<{ (e: 'select', tool: BoardTool): void }>()
 
 const ITEMS: { tool: BoardTool; label: string; shortcut?: string; title: string; icon: string }[] = [
-  { tool: 'line', label: '直线', shortcut: 'L', title: '直线 L', icon: 'M4 19L19 5' },
-  { tool: 'connector', label: '直线连接线', title: '直线连接线', icon: 'M4 18L16 8M18 6L12 7.5L15 10.5' },
-  { tool: 'connectorPolyline', label: '折线连接线', shortcut: 'A', title: '折线连接线 A', icon: 'M4 18L9 9L13 14L17 7M18 5L12.5 6.8L15.5 9.6' },
-  { tool: 'connectorCurve', label: '曲线连接线', title: '曲线连接线', icon: 'M4 18C9 7 12 18 17 8M18 6L12.5 7.5L15.5 10.4' },
+  { tool: 'line', label: '直线', shortcut: 'L', title: '直线 L', icon: 'M4 19L20 5' },
+  { tool: 'connector', label: '直线连接线', title: '直线连接线', icon: 'M4 19L18 6M16.6 11.1L18 6l-5.2 1' },
+  { tool: 'connectorPolyline', label: '折线连接线', shortcut: 'A', title: '折线连接线 A', icon: 'M4 19L9 11l4 4 5-8M18.4 11.2L18 6l-4.4 2.8' },
+  { tool: 'connectorCurve', label: '曲线连接线', title: '曲线连接线', icon: 'M4 19C8 8 12 16 18 6M17.9 11.3L18 6l-4.5 2.3' },
 ]
 void props
 </script>
@@ -23,7 +23,7 @@ void props
             :class="{ 'is-active': props.current === item.tool }" :title="item.title" :aria-label="item.title"
             :aria-pressed="props.current === item.tool" :data-connector-tool="item.tool"
             @click="emit('select', item.tool)">
-      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
         <path :d="item.icon" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </button>

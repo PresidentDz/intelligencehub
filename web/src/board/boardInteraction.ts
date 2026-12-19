@@ -930,7 +930,6 @@ export function createBoardInteraction(host: BoardInteractionHost) {
   const marquee: ComputedRef<BoardRect | null> = computed(() => {
     const state = interaction.value
     if (state.kind === 'marquee' && state.moved) return state.box
-    if (state.kind === 'draw-connector' && state.moved) return rectFromPoints(state.from, state.to)
     return null
   })
 

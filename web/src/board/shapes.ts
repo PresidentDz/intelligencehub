@@ -385,14 +385,55 @@ export function shapeEdgeIntersection(id: string, box: ShapeBox, from: ShapePoin
   return nearest
 }
 
-/** The SVG path of a shape icon in a 24×24 viewBox (used by the shape panel and the toolbar). */
-export function shapeSvgPath(id: string, x = 3, y = 3, width = 18, height = 18): string {
-  if (id === 'line') return `M${x.toFixed(2)} ${(y + height * 0.83).toFixed(2)}L${(x + width).toFixed(2)} ${(y + height * 0.17).toFixed(2)}`
-  const geometry = shapeGeometry(id, width, height)
+/**
+ * The center line of a left curly brace (top hook → tip → bottom hook), normalized to the
+ * icon box. The closed icon path offsets this line by a hair on both sides so the stroked
+ * ribbon reads as one clean line at 20–24 px while staying a closed path.
+ */
+const BRACE_ICON_LINE: ShapePoint[] = [
+  { x: 0.93, y: 0.03 }, { x: 0.83, y: 0.045 }, { x: 0.76, y: 0.09 }, { x: 0.72, y: 0.17 },
+  { x: 0.71, y: 0.28 }, { x: 0.70, y: 0.36 }, { x: 0.65, y: 0.43 }, { x: 0.57, y: 0.47 },
+  { x: 0.44, y: 0.492 }, { x: 0.17, y: 0.50 }, { x: 0.44, y: 0.508 }, { x: 0.57, y: 0.53 },
+  { x: 0.65, y: 0.57 }, { x: 0.70, y: 0.64 }, { x: 0.71, y: 0.72 }, { x: 0.72, y: 0.83 },
+  { x: 0.76, y: 0.91 }, { x: 0.83, y: 0.955 }, { x: 0.93, y: 0.97 },
+]
+
+/**
+ * The SVG path of a shape icon in a 24×24 viewBox (used by the shape panel and the toolbar).
+ * The icon box is normally 18×14 (4:3, matching the default 120×80 object), so the rounded
+ * rectangle, pill and ellipse stay distinct at 20–24 px. Only the icon changes here: the
+ * canvas and export geometry still come from `shapeGeometry`.
+ */
+export function shapeSvgPath(id: string, x = 3, y = 5, width = 18, height = 14): string {
   const fmt = (value: number) => (Math.round((value + Number.EPSILON) * 100) / 100).toString()
   const toPath = (points: ShapePoint[], closed: boolean) => points.map((point, index) =>
     `${index === 0 ? 'M' : 'L'}${fmt(x + point.x)} ${fmt(y + point.y)}`).join('') + (closed ? 'Z' : '')
-  return toPath(geometry.outline, true) + geometry.details.map((detail) => toPath(detail, false)).join('')
+  if (id === 'line') return `M${fmt(x)} ${fmt(y + height * 0.83)}L${fmt(x + width)} ${fmt(y + height * 0.17)}`
+  if (id === 'braceLeft' || id === 'braceRight') {
+    const mirror = id === 'braceRight'
+    const eps = 0.014
+    const ribbon = [
+      ...BRACE_ICON_LINE.map((point) => ({ x: point.x - eps, y: point.y })),
+      ...[...BRACE_ICON_LINE].reverse().map((point) => ({ x: point.x + eps, y: point.y })),
+    ]
+    const points = ribbon.map((point) => ({
+      x: (mirror ? 1 - point.x : point.x) * width,
+      y: point.y * height,
+    }))
+    return toPath(points, true)
+  }
+  let outline: ShapePoint[]
+  let details: ShapePoint[][] = []
+  if (id === 'roundRect') {
+    outline = roundRectRing(width, height, Math.min(3.2, width / 2, height / 2), 6)
+  } else if (id === 'roundRectFull') {
+    outline = roundRectRing(width, height, Math.min(width / 2, height / 2), 10)
+  } else {
+    const geometry = shapeGeometry(id, width, height)
+    outline = geometry.outline
+    details = geometry.details
+  }
+  return toPath(outline, true) + details.map((detail) => toPath(detail, false)).join('')
 }
 
 // ---------------------------------------------------------------------------------------

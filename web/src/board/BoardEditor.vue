@@ -1435,10 +1435,10 @@ function onTableStylePatch(patch: Record<string, unknown>): void {
 // Connector toolbar, direction swap and label editing (PRD F-26/F-35/F-37)
 // ---------------------------------------------------------------------------------------
 const CONNECTOR_ICONS: Record<string, string> = {
-  line: 'M4 19L19 5',
-  connectorPolyline: 'M4 18L9 9L13 14L17 7M18 5L12.5 6.8L15.5 9.6',
-  connectorCurve: 'M4 18C9 7 12 18 17 8M18 6L12.5 7.5L15.5 10.4',
-  connector: 'M4 18L16 8M18 6L12 7.5L15 10.5',
+  line: 'M4 19L20 5',
+  connectorPolyline: 'M4 19L9 11l4 4 5-8M18.4 11.2L18 6l-4.4 2.8',
+  connectorCurve: 'M4 19C8 8 12 16 18 6M17.9 11.3L18 6l-4.5 2.3',
+  connector: 'M4 19L18 6M16.6 11.1L18 6l-5.2 1',
 }
 const connectorButtonIcon = computed(() => CONNECTOR_ICONS[String(tool.value)] ?? CONNECTOR_ICONS.connector)
 
@@ -2877,7 +2877,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
       <div class="board-top-left" data-top-left>
         <button type="button" class="board-exit-button" data-action="exit-board"
                 title="退出画板（Esc）" aria-label="退出画板" @click="close">
-          <span class="board-exit-x" aria-hidden="true">×</span><span>退出</span>
+          <svg class="board-exit-x" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18" /></svg><span>退出</span>
         </button>
         <span class="board-top-divider" aria-hidden="true"></span>
         <span class="board-editor-title" data-board-title>{{ title }}</span>
@@ -2890,13 +2890,13 @@ function captureStageDataURL(pixelRatio = 2): string | null {
           <button type="button" class="board-mode-button" data-action="mode-menu"
                   :title="viewMode === 'read' ? '阅读模式' : '编辑模式'" :aria-expanded="editMenuOpen ? 'true' : 'false'"
                   @click="editMenuOpen = !editMenuOpen">
-            <svg class="board-mode-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+            <svg class="board-mode-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
               <template v-if="viewMode === 'read'">
-                <path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z" fill="none" stroke="currentColor" stroke-width="1.5" />
-                <circle cx="10" cy="10" r="2.2" fill="currentColor" />
+                <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" />
+                <circle cx="12" cy="12" r="2.6" />
               </template>
               <template v-else>
-                <path d="M4 16l1-4 8.5-8.5a1.4 1.4 0 012 2L7 14l-3 2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                <path d="M4 20l1-4.5L16.5 4a2.1 2.1 0 013 3L8 18.5 4 20zM14.5 6.5l3 3" />
               </template>
             </svg>
             <span class="board-mode-label">{{ viewMode === 'read' ? '阅读' : '编辑' }}</span>
@@ -2907,7 +2907,9 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     :class="{ 'is-current': viewMode === 'edit', 'is-disabled': !props.editable }"
                     :disabled="!props.editable" :aria-checked="viewMode === 'edit' ? 'true' : 'false'"
                     data-mode="edit" @click="selectViewMode('edit')">
-              <span class="board-check" aria-hidden="true">{{ viewMode === 'edit' ? '✓' : '' }}</span>
+              <span class="board-check" aria-hidden="true">
+                <svg v-if="viewMode === 'edit'" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+              </span>
               <span class="board-mode-text">
                 <span class="board-mode-name">编辑</span>
                 <span class="board-mode-desc">可编辑画板</span>
@@ -2917,7 +2919,9 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     :class="{ 'is-current': viewMode === 'read' }"
                     :aria-checked="viewMode === 'read' ? 'true' : 'false'"
                     data-mode="read" @click="selectViewMode('read')">
-              <span class="board-check" aria-hidden="true">{{ viewMode === 'read' ? '✓' : '' }}</span>
+              <span class="board-check" aria-hidden="true">
+                <svg v-if="viewMode === 'read'" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+              </span>
               <span class="board-mode-text">
                 <span class="board-mode-name">阅读</span>
                 <span class="board-mode-desc">仅阅读或评论画板</span>
@@ -2928,22 +2932,24 @@ function captureStageDataURL(pixelRatio = 2): string | null {
         <button type="button" class="board-icon-button board-search-button" data-action="search"
                 title="搜索 (⌘F)" aria-label="搜索" :class="{ 'is-on': searchOpen }"
                 :aria-expanded="searchOpen ? 'true' : 'false'" @click="toggleSearch">
-          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-            <circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6" />
-            <path d="M13.2 13.2L17 17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="6.5" />
+            <path d="M15.8 15.8L20 20" />
           </svg>
         </button>
         <button type="button" class="board-icon-button board-comment-button" data-action="comment-top"
                 title="评论 (C)" aria-label="评论" :class="{ 'is-on': commentsOpen }" @click="toggleComments">
-          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-            <path d="M3 4.5h14v9H8l-4 3v-3H3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-            <path d="M6 8h8M6 10.5h5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 5h14a2 2 0 012 2v8a2 2 0 01-2 2h-6l-4 3v-3H5a2 2 0 01-2-2V7a2 2 0 012-2z" />
+            <path d="M8 9.5h8M8 13h5" />
           </svg>
         </button>
         <div class="board-more-wrap">
           <button type="button" class="board-icon-button board-more-button" data-action="more" title="更多" aria-label="更多"
                   :class="{ 'is-on': settingsOpen }" :aria-expanded="settingsOpen ? 'true' : 'false'"
-                  @click="settingsOpen = !settingsOpen; exportSubOpen = false; exportDialogOpen = false">···</button>
+                  @click="settingsOpen = !settingsOpen; exportSubOpen = false; exportDialogOpen = false">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+          </button>
           <div v-if="settingsOpen" class="board-menu board-more-menu" role="menu" data-more-menu>
             <button v-for="row in settingsItems" :key="row.key" type="button" class="board-menu-row board-setting-row"
                     role="menuitemcheckbox" :aria-checked="row.value ? 'true' : 'false'" :data-setting="row.key"
@@ -2955,7 +2961,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
             <div class="board-export-row-wrap" @mouseenter="exportSubOpen = true">
               <button type="button" class="board-menu-row" role="menuitem" data-action="settings-export"
                       :aria-expanded="exportSubOpen ? 'true' : 'false'" @click="exportSubOpen = true">
-                <span class="board-menu-label">导出</span><span class="board-menu-arrow" aria-hidden="true">›</span>
+                <span class="board-menu-label">导出</span><svg class="board-menu-arrow" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
               </button>
               <div v-if="exportSubOpen" class="board-menu board-export-submenu" role="menu" data-export-submenu>
                 <button type="button" class="board-menu-row" role="menuitem" data-action="download-image"
@@ -2974,8 +2980,8 @@ function captureStageDataURL(pixelRatio = 2): string | null {
             <h2 class="board-export-title">导出为图片</h2>
             <button type="button" class="board-export-close" data-action="export-close" title="关闭" aria-label="关闭"
                     @click="closeExportDialog()">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 6l12 12M18 6L6 18" />
               </svg>
             </button>
           </div>
@@ -3026,9 +3032,9 @@ function captureStageDataURL(pixelRatio = 2): string | null {
            @keydown="onSearchKeyDown">
         <div class="board-search-head">
           <div class="board-search-input-wrap">
-            <svg class="board-search-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-              <circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6" />
-              <path d="M13.2 13.2L17 17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            <svg class="board-search-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="M15.8 15.8L20 20" />
             </svg>
             <input ref="searchInputRef" v-model="searchQuery" type="text" class="board-search-input"
                    placeholder="搜索" data-search-input autocomplete="off" spellcheck="false"
@@ -3039,12 +3045,12 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                   :class="{ 'is-active': searchReplaceOpen }" data-action="search-replace-toggle"
                   title="替换" aria-label="替换" :aria-pressed="searchReplaceOpen"
                   @click="toggleSearchReplace">
-            <span class="board-search-replace-glyph" aria-hidden="true">A≡</span>
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M14 5l3 3-3 3M20 16H7M10 13l-3 3 3 3" /></svg>
           </button>
           <button type="button" class="board-search-icon-btn" data-action="search-close"
                   title="关闭" aria-label="关闭" @click="closeSearch">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-              <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 6l12 12M18 6L6 18" />
             </svg>
           </button>
         </div>
@@ -3065,11 +3071,13 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                   :data-search-result="index" :data-result-local-id="match.localId" :data-result-field="match.field"
                   :title="match.text" @mousedown.prevent @click="selectSearchMatch(index)">
             <span class="board-search-result-icon" aria-hidden="true">
-              <svg v-if="match.field === 'label'" viewBox="0 0 20 20" width="18" height="18">
-                <path d="M3 15l5-5 4 3 5-6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              <svg v-if="match.field === 'label'" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 5h7.5L20 13.5 12.5 21 4 13.5z" />
+                <circle cx="8.5" cy="9.5" r="1.2" />
               </svg>
-              <svg v-else viewBox="0 0 20 20" width="18" height="18">
-                <rect x="3.5" y="4.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+              <svg v-else viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="5" width="16" height="14" rx="2" />
+                <path d="M8 10h8M8 14h5" />
               </svg>
             </span>
             <span class="board-search-result-text">
@@ -3091,8 +3099,8 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     title="图形 (M)" aria-label="图形 (M)" aria-keyshortcuts="M"
                     :aria-pressed="isShapeTool(tool) && tool !== 'line' ? 'true' : 'false'" data-tool="shape"
                     data-shelf-tool="shape" @click="openShapePanel">
-              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                <path :d="shapeSvgPath(lastShapeTool, 3, 3, 18, 18)" fill="none" stroke="currentColor"
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path :d="shapeSvgPath(lastShapeTool, 3, 5, 18, 14)" fill="none" stroke="currentColor"
                       stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </button>
@@ -3109,7 +3117,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     title="文本 (T)" aria-label="文本 (T)" aria-keyshortcuts="T"
                     :aria-pressed="tool === 'text' ? 'true' : 'false'" data-tool="text" data-shelf-tool="text"
                     @click="setTool('text')">
-              <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M4 5h12M10 5v11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M12 6v12" /></svg>
             </button>
             <span class="board-tooltip">文本 <kbd>T</kbd></span>
           </div>
@@ -3118,8 +3126,8 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     title="便签 (N)" aria-label="便签 (N)" aria-keyshortcuts="N"
                     :aria-pressed="tool === 'sticky' ? 'true' : 'false'" data-tool="sticky" data-shelf-tool="sticky"
                     @click="onStickyButtonClick">
-              <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                <path d="M4 4h12v8.5L12.5 16H4zM12.5 16v-3.5H16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 4h14v10.5L14.5 19H5zM14.5 19v-4.5H19" />
               </svg>
             </button>
             <span class="board-tooltip">便签 <kbd>N</kbd></span>
@@ -3136,7 +3144,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     :class="{ 'is-active': isConnectorTool(tool) || tool === 'line' }"
                     title="连接线 (A)" aria-label="连接线" data-tool="connector" data-shelf-tool="connector"
                     :aria-pressed="isConnectorTool(tool) || tool === 'line' ? 'true' : 'false'" @click="onConnectorButtonClick">
-              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                 <path :d="connectorButtonIcon" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </button>
@@ -3152,9 +3160,9 @@ function captureStageDataURL(pixelRatio = 2): string | null {
             <button type="button" class="board-shelf-button" :class="{ 'is-active': tool === 'table' }"
                     title="表格" aria-label="表格" :aria-pressed="tool === 'table' ? 'true' : 'false'"
                     data-tool="table" data-shelf-tool="table" @click="setTool('table')">
-              <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                <rect x="3.5" y="4.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" />
-                <path d="M3.5 8h13M3.5 12h13M8 4.5v11M12.5 4.5v11" fill="none" stroke="currentColor" stroke-width="1.2" />
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="5" width="16" height="14" rx="2" />
+                <path d="M4 10h16M4 14.5h16M9.5 5v14M14.5 5v14" />
               </svg>
             </button>
             <span class="board-tooltip">表格</span>
@@ -3164,16 +3172,14 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     title="画笔 (P)" aria-label="画笔 (P)" aria-keyshortcuts="P"
                     :aria-pressed="tool === 'brush' ? 'true' : 'false'" data-tool="brush" data-shelf-tool="brush"
                     :data-brush-mode="brushMode" @click="setTool('brush')">
-              <svg v-if="brushMode === 'pen'" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                <path d="M13.5 3.5l3 3-7.5 7.5-3 1 1-3zM4 16.5c1.5.4 3-.2 3.5-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" />
+              <svg v-if="brushMode === 'pen'" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 19l1.2-4.2L17.2 4a1.9 1.9 0 012.7 2.7L9 17.8 5 19zM14.6 6.6l2.8 2.8" />
               </svg>
-              <svg v-else-if="brushMode === 'highlighter'" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                <path d="M11.5 3.5l4 4-5.5 5.5-2.5.5.5-2.5zM7 15.5h8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" />
-                <path d="M6 15.5h10" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity="0.45" />
+              <svg v-else-if="brushMode === 'highlighter'" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14.4 4.4l5.2 5.2-8 8H6l-1.4-4 9.8-9.2zM11.6 7.2l5.2 5.2M4 20.5h16" />
               </svg>
-              <svg v-else viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-                <path d="M4.5 12.5l6-6.5 5 4.5-6 6.5H6z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                <path d="M4.5 12.5l4 3.5M9 16.5h6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              <svg v-else viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 19l-4.5-4.5a1.4 1.4 0 010-2l7.5-7.5a1.4 1.4 0 012 0l4.5 4.5a1.4 1.4 0 010 2L11 19H9zM8.5 10l5.5 5.5M11 19h9" />
               </svg>
             </button>
             <span class="board-tooltip">画笔 <kbd>P</kbd></span>
@@ -3185,9 +3191,9 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                   title="评论 (C)" aria-label="评论 (C)" aria-keyshortcuts="C"
                   :aria-pressed="commentsOpen ? 'true' : 'false'" data-tool="comment" data-shelf-tool="comment"
                   @click="toggleComments">
-            <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-              <path d="M3 4.5h14v9H8l-4 3v-3H3z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-              <path d="M6 8h8M6 10.5h5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 5h14a2 2 0 012 2v8a2 2 0 01-2 2h-6l-4 3v-3H5a2 2 0 01-2-2V7a2 2 0 012-2z" />
+              <path d="M8 9.5h8M8 13h5" />
             </svg>
           </button>
           <span class="board-tooltip">评论 <kbd>C</kbd></span>
@@ -3199,11 +3205,11 @@ function captureStageDataURL(pixelRatio = 2): string | null {
         <div v-if="canEditMode" ref="historyBar" class="board-control-group board-history-group" role="group" aria-label="撤销重做">
           <button type="button" class="board-icon-button" data-action="undo" title="撤销（⌘Z）" aria-label="撤销"
                   :disabled="undoDisabled" @click="undo">
-            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M6 6H3.5V3.5M3.8 6.2A6.5 6.5 0 1110 16.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7H5V3M5.2 7.1A8 8 0 1112 20" /></svg>
           </button>
           <button type="button" class="board-icon-button" data-action="redo" title="重做（⌘⇧Z）" aria-label="重做"
                   :disabled="redoDisabled" @click="redo">
-            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M14 6h2.5V3.5M16.2 6.2A6.5 6.5 0 1010 16.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 7h4V3M18.8 7.1A8 8 0 1012 20" /></svg>
           </button>
           <span class="board-group-divider" role="separator" />
         </div>
@@ -3211,13 +3217,17 @@ function captureStageDataURL(pixelRatio = 2): string | null {
           <button type="button" class="board-icon-button" :class="{ 'is-on': tool === 'hand' }" data-action="hand"
                   title="手型平移 (H)" aria-label="手型平移" :aria-pressed="tool === 'hand' ? 'true' : 'false'"
                   @click="toggleHandTool">
-            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M7 10V5.2a1 1 0 012 0V9m0-4.6a1 1 0 012 0V9m0-3.6a1 1 0 012 0V11m0-3.6a1 1 0 012 0v4.3c0 2.8-1.9 4.8-4.6 4.8-2 0-3.3-.9-4.4-2.6L5 11.3a1 1 0 011.6-1.2L7 11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12V6.5a1.2 1.2 0 012.4 0V11m0-5.5a1.2 1.2 0 012.4 0V11m0-4.5a1.2 1.2 0 012.4 0v5m0-4a1.2 1.2 0 012.4 0v5.5c0 3.4-2.3 5.7-5.5 5.7-2.4 0-4-1.1-5.3-3.2l-2.3-3.5a1.2 1.2 0 011.9-1.4L8 12.5" /></svg>
           </button>
           <span class="board-group-divider" role="separator" />
-          <button type="button" class="board-icon-button" data-action="zoom-out" title="缩小" aria-label="缩小" @click="zoomOut">－</button>
+          <button type="button" class="board-icon-button" data-action="zoom-out" title="缩小" aria-label="缩小" @click="zoomOut">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /></svg>
+          </button>
           <button type="button" class="board-zoom-value" data-action="zoom-value" title="缩放"
                   :aria-expanded="zoomMenuOpen ? 'true' : 'false'" @click="zoomMenuOpen = !zoomMenuOpen">{{ percent }}</button>
-          <button type="button" class="board-icon-button" data-action="zoom-in" title="放大" aria-label="放大" @click="zoomIn">＋</button>
+          <button type="button" class="board-icon-button" data-action="zoom-in" title="放大" aria-label="放大" @click="zoomIn">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14" /></svg>
+          </button>
           <div v-if="zoomMenuOpen" class="board-menu board-zoom-menu" role="menu" data-zoom-menu>
             <button type="button" class="board-menu-row" role="menuitem" data-action="zoom-100" @click="zoomToPercent">
               <span class="board-menu-label">缩放至 100%</span><span class="board-menu-shortcut">⌘0</span>
@@ -3233,7 +3243,9 @@ function captureStageDataURL(pixelRatio = 2): string | null {
         </div>
         <div class="board-control-group board-help-wrap" role="group" aria-label="帮助">
           <button type="button" class="board-icon-button board-help-button" data-action="help" title="帮助" aria-label="帮助"
-                  :aria-expanded="helpMenuOpen ? 'true' : 'false'" @click="helpMenuOpen = !helpMenuOpen">?</button>
+                  :aria-expanded="helpMenuOpen ? 'true' : 'false'" @click="helpMenuOpen = !helpMenuOpen">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5" /><path d="M9.4 9.5a2.7 2.7 0 115 1.4c-.6.8-1.7 1.3-2.1 2.3-.15.4-.2.8-.2 1.2" /><circle cx="12" cy="17.2" r="0.8" /></svg>
+          </button>
           <div v-if="helpMenuOpen" class="board-menu board-help-menu" role="menu" data-help-menu>
             <button type="button" class="board-menu-row" role="menuitem" data-action="shortcuts" @click="openShortcuts">快捷键</button>
           </div>
@@ -3335,7 +3347,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
   cursor: pointer;
 }
 .board-exit-button:hover { background: #eff0f1; }
-.board-exit-x { font-size: 17px; line-height: 1; color: #2b2f36; }
+.board-exit-x { display: block; width: 16px; height: 16px; color: #2b2f36; flex: none; }
 .board-top-divider { width: 1px; height: 18px; background: #dee0e3; }
 .board-editor-title { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
 .board-editor-status.board-save-status {
@@ -3383,7 +3395,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
   cursor: pointer;
 }
 .board-mode-button:hover { background: #eff0f1; }
-.board-mode-icon { color: #2b2f36; }
+.board-mode-icon { display: block; color: #2b2f36; }
 .board-caret { font-size: 10px; color: #646a73; }
 .board-icon-button {
   display: inline-flex;
@@ -3399,6 +3411,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
   font-size: 16px;
   cursor: pointer;
 }
+.board-icon-button svg { display: block; }
 .board-icon-button:hover { background: #eff0f1; }
 .board-icon-button.is-on, .board-icon-button.is-active { background: rgba(20, 86, 240, 0.1); color: #1456f0; }
 .board-icon-button:disabled { color: #bbbfc4; cursor: default; background: transparent; }
@@ -3437,7 +3450,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
 .board-mode-item:hover:not(:disabled) { background: #eff0f1; }
 .board-mode-item.is-current { color: #1456f0; }
 .board-mode-item.is-disabled, .board-mode-item:disabled { color: #bbbfc4; cursor: default; }
-.board-check { width: 14px; flex: none; color: #1456f0; font-size: 13px; line-height: 20px; }
+.board-check { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 20px; flex: none; color: #1456f0; font-size: 13px; line-height: 20px; }
 .board-mode-text { display: flex; flex-direction: column; gap: 2px; }
 .board-mode-name { font-size: 14px; font-weight: 500; }
 .board-mode-desc { font-size: 12px; color: #8f959e; }
@@ -3464,7 +3477,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
 .board-menu-row:disabled, .board-menu-row.is-disabled { color: #bbbfc4; cursor: default; }
 .board-menu-label { flex: 1; white-space: nowrap; }
 .board-menu-shortcut { flex: none; color: #8f959e; font-size: 12px; }
-.board-menu-arrow { flex: none; color: #646a73; font-size: 16px; line-height: 1; }
+.board-menu-arrow { flex: none; display: block; color: #646a73; }
 .board-menu-divider { height: 1px; margin: 5px 0; background: #dee0e3; }
 .board-more-menu { top: 48px; right: 0; width: 196px; }
 .board-export-row-wrap { position: relative; }

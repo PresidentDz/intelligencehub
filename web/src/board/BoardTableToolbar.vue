@@ -123,7 +123,9 @@ function openMore(event: MouseEvent) {
       <span class="otb-divider" role="separator" />
       <div class="otb-slot">
         <button type="button" class="otb-btn otb-more" data-action="object-more" title="更多" aria-label="更多"
-                @click="openMore">···</button>
+                @click="openMore">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+        </button>
       </div>
     </div>
   </BoardFloatingToolbar>
@@ -149,6 +151,7 @@ function openMore(event: MouseEvent) {
   cursor: pointer;
 }
 .otb-btn:hover, .otb-btn.is-active { background: #eff0f1; }
+.otb-btn svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .otb-caret { font-size: 9px; color: #646a73; line-height: 1; }
 .otb-divider { width: 1px; height: 24px; margin: 0 3px; background: #dee0e3; flex: none; }
 .otb-dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px #bbb; display: block; }
