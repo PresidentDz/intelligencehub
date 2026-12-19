@@ -77,3 +77,21 @@ export function isBodyEditorFocusTarget(active: Element | null): boolean {
 export function titleBlurClearsCursor(active: Element | null): boolean {
   return !isBodyEditorFocusTarget(active)
 }
+
+/**
+ * Whether the body editor should re-announce its current selection when the tab becomes
+ * visible again (or comes back from the back-forward cache).
+ *
+ * The hidden tab clears its cursor, and browsers usually do not fire another focus or
+ * selection event when a tab is restored, so the focused editor has to report its caret
+ * again. It must only do so while the body is editable, really owns focus and the page is
+ * visible; otherwise it would put a stale caret on other readers' screens.
+ */
+export function bodyCursorRefreshable(input: {
+  editable: boolean
+  hasFocus: boolean
+  visibilityState: string
+  suppressed?: boolean
+}): boolean {
+  return input.editable && input.hasFocus && input.visibilityState === 'visible' && !input.suppressed
+}
