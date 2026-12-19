@@ -17,7 +17,7 @@ import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
 import { isAtomicBlockElement } from '../editor/cursorPosition'
 import BoardEditor from '../board/BoardEditor.vue'
-import { emitBoardExit, openBoardId } from '../board/boardEvents'
+import { emitBoardExit, openBoardId, titleBlurClearsCursor } from '../board/boardEvents'
 import {
   cursorColor, effectiveEditingBoardId, presencePayload, presenceReaders, presenceStateKey, selfUserId,
 } from '../board/boardPresence'
@@ -558,11 +558,12 @@ function onTitleBlur() {
   scheduleTitleVisuals()
   // Keep the cosmetic slug in the address bar in sync once the title edit settles.
   if (page.value) canonicalizePageUrl({ ...page.value, title: title.value })
-  // Moving into the article lets the editor announce its own caret; clearing here could race
-  // with that update and leave readers without a cursor until the next movement.
+  // Moving into the text editor itself lets it announce its own caret; clearing here could
+  // race with that update and leave readers without a cursor until the next movement. Any
+  // other focus target — including node views inside .doc-body such as the embedded board
+  // preview canvas, which never report a body cursor — must clear the title cursor.
   window.setTimeout(() => {
-    const active = document.activeElement
-    if (active instanceof HTMLElement && active.closest('.doc-body')) return
+    if (!titleBlurClearsCursor(document.activeElement)) return
     onCursor(null)
   }, 0)
 }

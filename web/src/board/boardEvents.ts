@@ -57,3 +57,23 @@ export function onBoardExit(fn: ExitHandler): () => void {
 export function emitBoardExit(): void {
   exitHandler?.()
 }
+
+/**
+ * Whether focus moved to the ProseMirror editing root itself, which announces the body caret
+ * through BlockEditor's focus/selection handlers.
+ *
+ * Atomic node views inside the document (the embedded board preview canvas, embeds, media
+ * controls) also live under `.doc-body`, but taking focus there does not move the ProseMirror
+ * selection or fire an editor focus event, so they never report a body cursor. A title blur
+ * that lands on one of them must clear the title cursor instead of waiting for the editor.
+ */
+export function isBodyEditorFocusTarget(active: Element | null): boolean {
+  return active != null &&
+    active.classList.contains('doc-body') &&
+    active.getAttribute('contenteditable') === 'true'
+}
+
+/** Whether a title blur should explicitly clear the title cursor for the newly focused element. */
+export function titleBlurClearsCursor(active: Element | null): boolean {
+  return !isBodyEditorFocusTarget(active)
+}
