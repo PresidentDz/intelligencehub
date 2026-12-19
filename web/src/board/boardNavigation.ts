@@ -8,9 +8,10 @@
  * origin.
  */
 import {
-  connectorEnds,
+  connectorObstacles,
+  connectorPath,
+  connectorPathBox,
   nodeBounds,
-  rectFromPoints,
   selectionBoxOf,
   unionBox,
   type BoardNode,
@@ -39,11 +40,15 @@ export function clampZoom(scale: number): number {
   return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, scale))
 }
 
-/** The visual box of one object: a connector by its ends, the rest by its box. */
+/**
+ * The visual box of one object: a connector by its actual (obstacle-avoiding) route, the
+ * rest by its box. `all` supplies the obstacles the route was planned around (E12).
+ */
 export function objectVisualBox(node: BoardNode, all: readonly BoardNode[] = [node]): BoardRect {
   if (node.type === 'connector') {
-    const ends = connectorEnds(node)
-    return rectFromPoints(ends.from, ends.to)
+    const path = connectorPath(node, connectorObstacles(all))
+    if (!path.length) return nodeBounds(node)
+    return connectorPathBox(path)
   }
   if (node.type === 'group') return selectionBoxOf(node, all)
   return nodeBounds(node)

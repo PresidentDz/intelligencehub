@@ -19,6 +19,13 @@ import {
 
 export type { BoardShapeKind } from './shapes'
 
+import {
+  connectorAutoBend,
+  connectorRoutePoints,
+  type ConnectorObstacle,
+  type ConnectorRouteOptions,
+} from './boardRouting'
+
 export type BoardNodeType = 'shape' | 'text' | 'sticky' | 'connector' | 'group' | 'table'
 
 export type BoardTextAlign = 'left' | 'center' | 'right'
@@ -523,17 +530,6 @@ export function connectorDashArray(node: { style?: BoardStyle }): number[] {
   return []
 }
 
-/**
- * The corner of a polyline: the line leaves the start horizontally (or vertically)
- * and turns towards the end in the middle of the way.
- */
-export function connectorAutoBend(from: Point, to: Point): Point {
-  const dx = Math.abs(to.x - from.x)
-  const dy = Math.abs(to.y - from.y)
-  if (dx >= dy) return { x: (from.x + to.x) / 2, y: from.y }
-  return { x: from.x, y: (from.y + to.y) / 2 }
-}
-
 /** The bend of a polyline: the one the user moved, or the automatic one. */
 export function connectorBend(node: BoardBox & { data?: Record<string, unknown> }, from: Point, to: Point): Point {
   const raw = node.data?.bend
@@ -546,74 +542,34 @@ export function connectorBend(node: BoardBox & { data?: Record<string, unknown> 
   return connectorAutoBend(from, to)
 }
 
-/** How many points the smooth bend of a polyline is drawn with (old `elbow`). */
-export const CONNECTOR_CURVE_STEPS = 24
-/** How many points a cubic Bézier curve route is sampled with. */
-export const CONNECTOR_BEZIER_STEPS = 32
+export {
+  CONNECTOR_BEZIER_STEPS,
+  CONNECTOR_CURVE_STEPS,
+  CONNECTOR_PORT_CURVE_MIN_HANDLE,
+  CONNECTOR_PORT_ROUND_RADIUS,
+  CONNECTOR_PORT_ROUND_STEPS,
+  CONNECTOR_PORT_STUB,
+  CONNECTOR_ROUTE_CURVE_RADIUS,
+  CONNECTOR_ROUTE_EPS,
+  CONNECTOR_ROUTE_MARGIN,
+  CONNECTOR_ROUTE_MIN_CLEARANCE,
+  CONNECTOR_ROUTE_STUB,
+  CONNECTOR_ROUTE_TURN_PENALTY,
+  connectorAutoBend,
+  connectorCubicPoints,
+  connectorCurveControls,
+  connectorCurvePoints,
+  connectorPortOrthogonalPoints,
+  connectorPortRoutePoints,
+  connectorRightAnglePoints,
+  connectorRoundCorners,
+  connectorRoutePoints,
+  routeConnectorAvoiding,
+} from './boardRouting'
+export type { ConnectorObstacle, ConnectorRouteOptions, RoutingRoute } from './boardRouting'
 
-/**
- * The points of the smooth bend of a polyline: a quadratic curve from the start to the
- * end with the bend as its control point.
- */
-export function connectorCurvePoints(from: Point, bend: Point, to: Point, steps = CONNECTOR_CURVE_STEPS): Point[] {
-  const points: Point[] = []
-  for (let step = 0; step <= steps; step += 1) {
-    const t = step / steps
-    const rest = 1 - t
-    points.push({
-      x: rest * rest * from.x + 2 * rest * t * bend.x + t * t * to.x,
-      y: rest * rest * from.y + 2 * rest * t * bend.y + t * t * to.y,
-    })
-  }
-  return points
-}
-
-/** The two control points of the cubic Bézier route (PRD A-2). */
-export function connectorCurveControls(from: Point, to: Point, bend: Point): { c1: Point; c2: Point } {
-  const horizontal = Math.abs(to.x - from.x) >= Math.abs(to.y - from.y)
-  if (horizontal) return { c1: { x: bend.x, y: from.y }, c2: { x: bend.x, y: to.y } }
-  return { c1: { x: from.x, y: bend.y }, c2: { x: to.x, y: bend.y } }
-}
-
-/** Sample a cubic Bézier curve. */
-export function connectorCubicPoints(from: Point, c1: Point, c2: Point, to: Point, steps = CONNECTOR_BEZIER_STEPS): Point[] {
-  const points: Point[] = []
-  for (let step = 0; step <= steps; step += 1) {
-    const t = step / steps
-    const rest = 1 - t
-    points.push({
-      x: rest * rest * rest * from.x + 3 * rest * rest * t * c1.x + 3 * rest * t * t * c2.x + t * t * t * to.x,
-      y: rest * rest * rest * from.y + 3 * rest * rest * t * c1.y + 3 * rest * t * t * c2.y + t * t * t * to.y,
-    })
-  }
-  return points
-}
-
-/** The sharp orthogonal points of the right-angle route (PRD F-34). */
-export function connectorRightAnglePoints(from: Point, to: Point, bend: Point): Point[] {
-  const points: Point[] = [{ ...from }]
-  const push = (point: Point) => {
-    const last = points[points.length - 1]
-    if (!samePoint(last, point)) points.push(point)
-  }
-  if (Math.abs(to.x - from.x) >= Math.abs(to.y - from.y)) {
-    push({ x: bend.x, y: from.y })
-    push({ x: bend.x, y: to.y })
-  } else {
-    push({ x: from.x, y: bend.y })
-    push({ x: to.x, y: bend.y })
-  }
-  push({ ...to })
-  return points
-}
-
-/** The distance a port route first leaves the connection point before turning (F-38). */
-export const CONNECTOR_PORT_STUB = 24
-/** The corner radius of the smooth polyline route when it comes from ports. */
-export const CONNECTOR_PORT_ROUND_RADIUS = 12
-export const CONNECTOR_PORT_ROUND_STEPS = 8
-/** The smallest tangent handle of the port-aware curve route. */
-export const CONNECTOR_PORT_CURVE_MIN_HANDLE = 40
+/** Either a plain obstacle list or a full routing scene (E12). */
+export type ConnectorObstacleSource = readonly ConnectorObstacle[] | ConnectorRouteOptions | null 
 
 function directionOrNull(value: Point | null | undefined): Point | null {
   if (!value) return null
@@ -622,203 +578,12 @@ function directionOrNull(value: Point | null | undefined): Point | null {
   return { x: value.x / norm, y: value.y / norm }
 }
 
-function simplifyPortRoute(points: Point[]): Point[] {
-  const out: Point[] = []
-  for (const point of points) {
-    const last = out[out.length - 1]
-    if (last && Math.hypot(last.x - point.x, last.y - point.y) < 1e-6) continue
-    out.push({ x: point.x, y: point.y })
-  }
-  for (let index = 1; index < out.length - 1;) {
-    const a = out[index - 1], b = out[index], c = out[index + 1]
-    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-    const dot = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y)
-    if (Math.abs(cross) < 1e-6 && dot >= 0) out.splice(index, 1)
-    else index += 1
-  }
-  return out
-}
-
-/**
- * The sharp orthogonal route from one connection point to another (PRD F-38). The line
- * leaves the start along its port's outward direction, turns only at right angles between
- * the two stubs, and arrives at the end from the outside of its port. Basic L / Z routing
- * only: no global obstacle avoidance (out of scope for this round).
- */
-export function connectorPortOrthogonalPoints(
-  from: Point,
-  to: Point,
-  fromDir: Point | null | undefined,
-  toDir: Point | null | undefined,
-): Point[] {
-  const chord = Math.hypot(to.x - from.x, to.y - from.y)
-  const fallback = chord > 1e-9 ? { x: (to.x - from.x) / chord, y: (to.y - from.y) / chord } : { x: 1, y: 0 }
-  const f = directionOrNull(fromDir) ?? fallback
-  const t = directionOrNull(toDir) ?? fallback
-  const stub = chord > 1e-6 ? Math.min(CONNECTOR_PORT_STUB, chord / 2) : 0
-  const p1 = { x: from.x + f.x * stub, y: from.y + f.y * stub }
-  const p2 = { x: to.x + t.x * stub, y: to.y + t.y * stub }
-  const route: Point[] = [{ x: from.x, y: from.y }]
-  const add = (point: Point) => {
-    const last = route[route.length - 1]
-    if (Math.hypot(last.x - point.x, last.y - point.y) > 1e-6) route.push(point)
-  }
-  add(p1)
-  const fh = Math.abs(f.x) >= Math.abs(f.y)
-  const th = Math.abs(t.x) >= Math.abs(t.y)
-  if (fh && th) {
-    const sxFrom = f.x >= 0 ? 1 : -1
-    // The direction the line travels into the target after passing the to-port stub.
-    const arrive = t.x <= 0 ? 1 : -1
-    if (sxFrom > 0 && arrive > 0) {
-      if (p1.x <= p2.x) {
-        const mid = (p1.x + p2.x) / 2
-        add({ x: mid, y: p1.y }); add({ x: mid, y: p2.y })
-      } else {
-        const x = Math.max(p1.x, p2.x) + stub
-        add({ x, y: p1.y }); add({ x, y: p2.y })
-      }
-    } else if (sxFrom < 0 && arrive < 0) {
-      if (p1.x >= p2.x) {
-        const mid = (p1.x + p2.x) / 2
-        add({ x: mid, y: p1.y }); add({ x: mid, y: p2.y })
-      } else {
-        const x = Math.min(p1.x, p2.x) - stub
-        add({ x, y: p1.y }); add({ x, y: p2.y })
-      }
-    } else if (sxFrom > 0 && arrive < 0) {
-      const x = Math.max(p1.x, p2.x)
-      add({ x, y: p1.y }); add({ x, y: p2.y })
-    } else {
-      const x = Math.min(p1.x, p2.x)
-      add({ x, y: p1.y }); add({ x, y: p2.y })
-    }
-    add(p2)
-  } else if (!fh && !th) {
-    const syFrom = f.y >= 0 ? 1 : -1
-    const arrive = t.y <= 0 ? 1 : -1
-    if (syFrom > 0 && arrive > 0) {
-      if (p1.y <= p2.y) {
-        const mid = (p1.y + p2.y) / 2
-        add({ x: p1.x, y: mid }); add({ x: p2.x, y: mid })
-      } else {
-        const y = Math.max(p1.y, p2.y) + stub
-        add({ x: p1.x, y }); add({ x: p2.x, y })
-      }
-    } else if (syFrom < 0 && arrive < 0) {
-      if (p1.y >= p2.y) {
-        const mid = (p1.y + p2.y) / 2
-        add({ x: p1.x, y: mid }); add({ x: p2.x, y: mid })
-      } else {
-        const y = Math.min(p1.y, p2.y) - stub
-        add({ x: p1.x, y }); add({ x: p2.x, y })
-      }
-    } else if (syFrom > 0 && arrive < 0) {
-      const y = Math.max(p1.y, p2.y)
-      add({ x: p1.x, y }); add({ x: p2.x, y })
-    } else {
-      const y = Math.min(p1.y, p2.y)
-      add({ x: p1.x, y }); add({ x: p2.x, y })
-    }
-    add(p2)
-  } else if (fh) {
-    const sxFrom = f.x >= 0 ? 1 : -1
-    if ((p2.x - p1.x) * sxFrom >= 0) {
-      add({ x: p2.x, y: p1.y })
-    } else {
-      add({ x: p1.x, y: p2.y })
-    }
-    add(p2)
-  } else {
-    const syFrom = f.y >= 0 ? 1 : -1
-    if ((p2.y - p1.y) * syFrom >= 0) {
-      add({ x: p1.x, y: p2.y })
-    } else {
-      add({ x: p2.x, y: p1.y })
-    }
-    add(p2)
-  }
-  add(to)
-  return simplifyPortRoute(route)
-}
-
-/** Rounds the corners of an orthogonal route into a smooth polyline (PRD F-34/F-38). */
-export function connectorRoundCorners(
-  points: Point[],
-  radius = CONNECTOR_PORT_ROUND_RADIUS,
-  steps = CONNECTOR_PORT_ROUND_STEPS,
-): Point[] {
-  if (points.length <= 2) return points.map((point) => ({ ...point }))
-  const result: Point[] = [{ ...points[0] }]
-  for (let index = 1; index < points.length - 1; index += 1) {
-    const a = points[index - 1], b = points[index], c = points[index + 1]
-    const d1 = Math.hypot(b.x - a.x, b.y - a.y)
-    const d2 = Math.hypot(c.x - b.x, c.y - b.y)
-    const r = Math.min(radius, d1 / 2, d2 / 2)
-    if (r < 1e-3 || d1 < 1e-9 || d2 < 1e-9) {
-      const last = result[result.length - 1]
-      if (Math.hypot(last.x - b.x, last.y - b.y) > 1e-6) result.push({ ...b })
-      continue
-    }
-    const start = { x: b.x + (a.x - b.x) * r / d1, y: b.y + (a.y - b.y) * r / d1 }
-    const end = { x: b.x + (c.x - b.x) * r / d2, y: b.y + (c.y - b.y) * r / d2 }
-    for (let step = 0; step <= steps; step += 1) {
-      const t = step / steps
-      const rest = 1 - t
-      const point = {
-        x: rest * rest * start.x + 2 * rest * t * b.x + t * t * end.x,
-        y: rest * rest * start.y + 2 * rest * t * b.y + t * t * end.y,
-      }
-      const last = result[result.length - 1]
-      if (!last || Math.hypot(last.x - point.x, last.y - point.y) > 1e-6) result.push(point)
-    }
-  }
-  const lastPoint = points[points.length - 1]
-  const tail = result[result.length - 1]
-  if (Math.hypot(tail.x - lastPoint.x, tail.y - lastPoint.y) > 1e-6) result.push({ ...lastPoint })
-  return result
-}
-
-/** The points of a route that leaves and arrives along connection-point directions. */
-export function connectorPortRoutePoints(
-  route: ConnectorRoute,
-  from: Point,
-  to: Point,
-  fromDir: Point | null | undefined,
-  toDir: Point | null | undefined,
-): Point[] {
-  if (route === 'straight') return [from, to]
-  const chordLen = Math.hypot(to.x - from.x, to.y - from.y)
-  const chord = chordLen > 1e-9 ? { x: (to.x - from.x) / chordLen, y: (to.y - from.y) / chordLen } : { x: 1, y: 0 }
-  const f = directionOrNull(fromDir) ?? chord
-  const t = directionOrNull(toDir) ?? chord
-  if (route === 'rightAngle') return connectorPortOrthogonalPoints(from, to, f, t)
-  if (route === 'polyline') return connectorRoundCorners(connectorPortOrthogonalPoints(from, to, f, t))
-  const handle = Math.max(CONNECTOR_PORT_CURVE_MIN_HANDLE, chordLen * 0.45)
-  const c1 = { x: from.x + f.x * handle, y: from.y + f.y * handle }
-  const c2 = { x: to.x + t.x * handle, y: to.y + t.y * handle }
-  return connectorCubicPoints(from, c1, c2, to)
-}
-
-/** The route points of a connection line, by route kind. */
-export function connectorRoutePoints(
-  route: ConnectorRoute,
-  from: Point,
-  to: Point,
-  bend?: Point,
-  directions?: { from?: Point | null; to?: Point | null },
-): Point[] {
-  if (route === 'straight') return [from, to]
-  if (directions && (directionOrNull(directions.from) || directionOrNull(directions.to))) {
-    return connectorPortRoutePoints(route, from, to, directions.from, directions.to)
-  }
-  const control = bend ?? connectorAutoBend(from, to)
-  if (route === 'rightAngle') return connectorRightAnglePoints(from, to, control)
-  if (route === 'curve') {
-    const { c1, c2 } = connectorCurveControls(from, to, control)
-    return connectorCubicPoints(from, c1, c2, to)
-  }
-  return connectorCurvePoints(from, control, to)
+/** The raw link id of one end (`data.fromNodeId` / `toNodeId`), including pending client ids. */
+function connectorLinkIdRaw(node: { data?: Record<string, unknown> }, end: 'from' | 'to'): string | number | null {
+  const value = node.data?.[`${end}NodeId`]
+  if (typeof value === 'number' && Number.isFinite(value) && value !== 0) return value
+  if (typeof value === 'string' && value) return value
+  return null
 }
 
 /** The port stored on one end of a connection line, or null when it has none. */
@@ -839,14 +604,69 @@ export function connectorPortDirectionOf(node: { data?: Record<string, unknown> 
   return port ? connectorPortDirection(port, 0) : null
 }
 
-/** The points of a connection line (PRD F-34 four routes, F-38 port routing). */
-export function connectorPath(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): Point[] {
+/**
+ * The obstacle boxes of a board for connector routing (E12): every closed shape, text,
+ * note and table, as an axis-aligned box (rotation included). Connectors, groups and the
+ * legacy line / freehand strokes (whose boxes are mostly empty space) are not obstacles.
+ * Source and target objects are kept in the list so a route can never cut back through
+ * them; the router recognises them by their row / client id.
+ */
+export function connectorObstacles(nodes: readonly BoardNode[]): ConnectorObstacle[] {
+  const obstacles: ConnectorObstacle[] = []
+  for (const node of nodes) {
+    if (!node || node.type === 'connector' || node.type === 'group') continue
+    if (node.type === 'shape' && (node.subtype === 'line' || node.subtype === 'freehand')) continue
+    const box = nodeBounds(node)
+    const aliases: (string | number)[] = []
+    if (node.serverId != null) aliases.push(node.serverId)
+    if (node.tempId != null) aliases.push(node.tempId)
+    if (node.localId) aliases.push(node.localId)
+    obstacles.push({
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      id: node.serverId ?? node.tempId ?? node.localId,
+      aliases,
+    })
+  }
+  return obstacles
+}
+
+const connectorPathCache = new WeakMap<readonly ConnectorObstacle[], Map<string, Point[]>>()
+
+/**
+ * The points of a connection line (PRD F-34 four routes, F-38 port routing, E12 obstacle
+ * avoidance). Without `obstacles` (or with an empty list) the old route is returned
+ * exactly; with obstacles the route is planned around them when needed.
+ */
+export function connectorPath(
+  node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> },
+  obstacles?: ConnectorObstacleSource,
+): Point[] {
   const { from, to } = connectorEnds(node)
   const route = connectorLineShape(node)
-  return connectorRoutePoints(route, from, to, connectorBend(node, from, to), {
-    from: connectorPortDirectionOf(node, 'from'),
-    to: connectorPortDirectionOf(node, 'to'),
-  })
+  const fromDir = connectorPortDirectionOf(node, 'from')
+  const toDir = connectorPortDirectionOf(node, 'to')
+  const bend = connectorBend(node, from, to)
+  const list = !obstacles ? null : Array.isArray(obstacles) ? (obstacles as readonly ConnectorObstacle[]) : (obstacles as ConnectorRouteOptions).obstacles ?? null
+  if (!list || !list.length) {
+    return connectorRoutePoints(route, from, to, bend, { from: fromDir, to: toDir })
+  }
+  const rawFrom = connectorLinkIdRaw(node, 'from')
+  const rawTo = connectorLinkIdRaw(node, 'to')
+  const key = `${route}|${from.x},${from.y}|${to.x},${to.y}|${fromDir ? `${fromDir.x},${fromDir.y}` : '-'}|${toDir ? `${toDir.x},${toDir.y}` : '-'}|${bend.x},${bend.y}|${rawFrom ?? '-'}|${rawTo ?? '-'}`
+  let cache = connectorPathCache.get(list)
+  if (!cache) {
+    cache = new Map()
+    connectorPathCache.set(list, cache)
+  }
+  const cached = cache.get(key)
+  if (cached) return cached
+  const options: ConnectorRouteOptions = { obstacles: list, fromNodeId: rawFrom, toNodeId: rawTo }
+  const path = connectorRoutePoints(route, from, to, bend, { from: fromDir, to: toDir }, options)
+  cache.set(key, path)
+  return path
 }
 
 /** The box that holds every point of a connection line. */
@@ -996,8 +816,11 @@ function pointAtArc(path: Point[], distance: number): { point: Point; index: num
 }
 
 /** The point at the middle of the path by its arc length (the label anchor). */
-export function connectorMidpoint(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): Point {
-  const path = connectorPath(node)
+export function connectorMidpoint(
+  node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> },
+  obstacles?: ConnectorObstacleSource,
+): Point {
+  const path = connectorPath(node, obstacles)
   if (!path.length) return { x: node.x, y: node.y }
   const total = pathLength(path)
   return pointAtArc(path, total / 2).point
@@ -1028,11 +851,14 @@ export function connectorEndDirection(path: Point[], end: 'from' | 'to'): Point 
   return { x: first.x - next.x, y: first.y - next.y }
 }
 
-/** The caps of a connector placed on its path. */
-export function connectorCapShapes(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): ConnectorCapShape[] {
-  const path = connectorPath(node)
+/** The caps of a connector placed on one concrete path. */
+function capShapesForPath(
+  node: { style?: BoardStyle; data?: Record<string, unknown> },
+  path: Point[],
+): ConnectorCapShape[] {
   const caps = connectorCaps(node)
   const shapes: ConnectorCapShape[] = []
+  if (!path.length) return shapes
   if (caps.start !== 'none') {
     shapes.push(connectorCapGeometry(caps.start, 'from', path[0], unitVector(connectorEndDirection(path, 'from'))))
   }
@@ -1042,15 +868,26 @@ export function connectorCapShapes(node: BoardBox & { style?: BoardStyle; data?:
   return shapes
 }
 
+/** The caps of a connector placed on its path. */
+export function connectorCapShapes(
+  node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> },
+  obstacles?: ConnectorObstacleSource,
+): ConnectorCapShape[] {
+  return capShapesForPath(node, connectorPath(node, obstacles))
+}
+
 /**
  * The geometry of a connection line: the group origin, the line itself, the caps and the
  * legacy arrow head records.
  */
-export function connectorGeometry(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): ConnectorGeometry {
-  const path = connectorPath(node)
+export function connectorGeometry(
+  node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> },
+  obstacles?: ConnectorObstacleSource,
+): ConnectorGeometry {
+  const path = connectorPath(node, obstacles)
   const box = connectorPathBox(path)
   const origin = { x: box.x, y: box.y }
-  const caps = connectorCapShapes(node)
+  const caps = capShapesForPath(node, path)
   const heads: ConnectorHead[] = caps
     .filter((shape) => shape.cap !== 'none')
     .map((shape) => ({
@@ -1095,8 +932,11 @@ export function connectorGeometry(node: BoardBox & { style?: BoardStyle; data?: 
 }
 
 /** The line as it is drawn: the part under a cap is left out, so the cap is not covered. */
-export function connectorStrokePath(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): Point[] {
-  return connectorGeometry(node).stroke
+export function connectorStrokePath(
+  node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> },
+  obstacles?: ConnectorObstacleSource,
+): Point[] {
+  return connectorGeometry(node, obstacles).stroke
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1161,7 +1001,10 @@ export interface ConnectorLabelLayout {
 }
 
 /** The label layout in world coordinates, or null when the label is empty. */
-export function connectorLabelLayout(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): ConnectorLabelLayout | null {
+export function connectorLabelLayout(
+  node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> },
+  obstacles?: ConnectorObstacleSource,
+): ConnectorLabelLayout | null {
   const text = connectorLabelText(node)
   if (!text.trim()) return null
   const style = connectorLabelStyle(node)
@@ -1170,7 +1013,7 @@ export function connectorLabelLayout(node: BoardBox & { style?: BoardStyle; data
   const textWidth = Math.max(1, ...lines.map((line) => estimateTextWidth(line, style.fontSize, style.bold)))
   const width = textWidth + CONNECTOR_LABEL_PADDING_X * 2
   const height = lines.length * lineHeight + CONNECTOR_LABEL_PADDING_Y * 2
-  const midpoint = connectorMidpoint(node)
+  const midpoint = connectorMidpoint(node, obstacles)
   return {
     text, lines, midpoint, ...style, lineHeight,
     paddingX: CONNECTOR_LABEL_PADDING_X,
@@ -1181,15 +1024,18 @@ export function connectorLabelLayout(node: BoardBox & { style?: BoardStyle; data
 }
 
 /** The visual bounds of a connector: path, caps and the label box (used for export bounds). */
-export function connectorVisualBounds(node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> }): BoardRect {
-  const path = connectorPath(node)
+export function connectorVisualBounds(
+  node: BoardBox & { style?: BoardStyle; data?: Record<string, unknown> },
+  obstacles?: ConnectorObstacleSource,
+): BoardRect {
+  const path = connectorPath(node, obstacles)
   const boxes: BoardRect[] = [connectorPathBox(path)]
-  for (const cap of connectorCapShapes(node)) {
+  for (const cap of capShapesForPath(node, path)) {
     for (const shape of cap.paths) {
       if (shape.points.length) boxes.push(connectorPathBox(shape.points))
     }
   }
-  const label = connectorLabelLayout(node)
+  const label = connectorLabelLayout(node, obstacles)
   if (label) boxes.push(label.box)
   const left = Math.min(...boxes.map((box) => box.x))
   const top = Math.min(...boxes.map((box) => box.y))
@@ -1633,7 +1479,13 @@ export function groupContentBounds(
   if (id == null) return nodeBounds(group)
   const members = list.filter((node) => node.parentId === id && node.localId !== group.localId)
   if (!members.length) return nodeBounds(group)
-  return unionBox(members.map((member) => nodeBounds(member)))
+  return unionBox(members.map((member) => {
+    if (member.type === 'connector') {
+      const path = connectorPath(member, connectorObstacles(list))
+      if (path.length) return connectorPathBox(path)
+    }
+    return nodeBounds(member)
+  }))
 }
 
 /**

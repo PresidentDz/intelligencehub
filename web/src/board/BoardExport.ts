@@ -7,9 +7,9 @@
  * at twice the world size; the PDF puts the same image on one A4 page.
  */
 import { BOARD_FONT_FAMILY, CONNECTOR_LABEL_LINE_HEIGHT, colorWithAlpha, connectorCaps, connectorDashArray, connectorEnds, connectorGeometry,
-  connectorLabelLayout, connectorVisualBounds, GROUP_FRAME, groupContentBounds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextBackground,
+  connectorLabelLayout, connectorObstacles, connectorVisualBounds, GROUP_FRAME, groupContentBounds, nodeBounds, nodeFontSize, nodeTextAlign, nodeTextBackground,
   nodeTextColor, nodeTextColorOpacity, nodeTextContentBox, nodeTextDecoration, nodeHasStroke, nodeStrokeDashArray,
-  lineLocalEnds, nodeTextPadding, stickyColorOf, type BoardNode } from './boardModel'
+  lineLocalEnds, nodeTextPadding, stickyColorOf, type BoardNode, type ConnectorObstacle } from './boardModel'
 import { shapeGeometry } from './shapes'
 import { tableRenderModel } from './boardTable'
 import {
@@ -81,9 +81,9 @@ interface StageLike {
 }
 
 /** The box an object occupies for an export, rotation included. */
-export function exportBoxOf(node: BoardNode): ExportBox {
+export function exportBoxOf(node: BoardNode, obstacles?: readonly ConnectorObstacle[] | null): ExportBox {
   if (node.type === 'connector') {
-    const box = connectorVisualBounds(node)
+    const box = connectorVisualBounds(node, obstacles)
     // A straight line has no area: the content box keeps a few pixels around it.
     return { x: box.x - 1, y: box.y - 1, width: box.width + 2, height: box.height + 2 }
   }
@@ -94,7 +94,8 @@ export function exportBoxOf(node: BoardNode): ExportBox {
 export function contentBounds(nodes: readonly BoardNode[], padding = EXPORT_PADDING): ExportBox | null {
   // A group only draws its members' frame: its own row adds no content of its own (a group
   // without members is not drawn and makes no picture).
-  const boxes = nodes.filter((node) => node.type !== 'group').map(exportBoxOf)
+  const obstacles = connectorObstacles(nodes)
+  const boxes = nodes.filter((node) => node.type !== 'group').map((node) => exportBoxOf(node, obstacles))
   if (!boxes.length) return null
   const left = Math.min(...boxes.map((box) => box.x))
   const top = Math.min(...boxes.map((box) => box.y))
@@ -165,7 +166,13 @@ function opacityOf(node: BoardNode): number {
   return Number.isFinite(value) ? value : 1
 }
 
-function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNode[]): void {
+function drawNode(
+  konva: any,
+  layer: any,
+  node: BoardNode,
+  all: readonly BoardNode[],
+  obstacles?: readonly ConnectorObstacle[],
+): void {
   // The same stack as the canvas (boardModel.ts BOARD_FONT_FAMILY), so the Latin glyphs of
   // the export measure and wrap exactly like the text drawn on the canvas (D-E5-2).
   const fontFamily = BOARD_FONT_FAMILY
@@ -187,8 +194,10 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
     return
   }
   if (node.type === 'connector') {
-    // The line, its caps and the label are drawn from the same geometry as the canvas.
-    const geometry = connectorGeometry(node)
+    // The line, its caps and the label are drawn from the same geometry as the canvas,
+    // including the obstacle-avoiding route (E12).
+    const routeObstacles = obstacles ?? connectorObstacles(all)
+    const geometry = connectorGeometry(node, routeObstacles)
     const origin = geometry.origin
     const points = geometry.stroke.flatMap((point) => [point.x - origin.x, point.y - origin.y])
     layer.add(new konva.Line({
@@ -220,7 +229,7 @@ function drawNode(konva: any, layer: any, node: BoardNode, all: readonly BoardNo
         }))
       }
     }
-    const label = connectorLabelLayout(node)
+    const label = connectorLabelLayout(node, routeObstacles)
     if (label) {
       layer.add(new konva.Rect({
         x: label.box.x,
@@ -465,7 +474,8 @@ export async function renderBoardPng(
       }))
     }
     const ordered = [...nodes].sort((a, b) => a.zIndex - b.zIndex)
-    for (const node of ordered) drawNode(konva, layer, node, nodes)
+    const obstacles = connectorObstacles(nodes)
+    for (const node of ordered) drawNode(konva, layer, node, nodes, obstacles)
     for (const node of ordered) {
       if (node.type === 'connector') drawConnectorEndDots(konva, layer, node)
     }

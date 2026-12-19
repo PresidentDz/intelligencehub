@@ -41,6 +41,7 @@ import {
   connectorCurvePoints,
   connectorDash,
   connectorGeometry,
+  connectorObstacles,
   connectorStrokePath,
   CONNECTOR_PORTS,
   connectorPortAnchor,
@@ -113,6 +114,7 @@ import {
 } from './shapes'
 import { connectorPortsVisible, hoverConnectableAt, isConnectableTarget, snapPortAt } from './boardConnectorSnap'
 import { resizeHandlePoints } from './boardInteraction'
+import { CONNECTOR_ROUTE_MARGIN, CONNECTOR_ROUTE_MIN_CLEARANCE, CONNECTOR_ROUTE_STUB, routeConnectorAvoiding, type ConnectorObstacle } from './boardRouting'
 import {
   QUICK_CREATE_ARROW_COLOR,
   QUICK_CREATE_ARROW_LENGTH,
@@ -2186,6 +2188,281 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
 }
 
 
+// E12: deterministic obstacle-avoiding connector routing (polyline / rightAngle / curve;
+// straight stays straight; no-obstacle paths unchanged; deterministic; bounds follow route).
+{
+  const mkShape = (
+    localId: string, serverId: number, x: number, y: number, width: number, height: number,
+    extra: Partial<BoardNode> = {},
+  ): BoardNode => ({
+    localId, serverId, tempId: null, type: 'shape', subtype: 'rect', x, y, width, height,
+    rotation: 0, zIndex: 1, text: '', style: {}, data: {}, parentId: null, ...extra,
+  })
+  const segHitsOpenRect = (
+    a: { x: number; y: number }, b: { x: number; y: number },
+    box: { x: number; y: number; width: number; height: number }, inflate = 0,
+  ): boolean => {
+    const eps = 1e-6
+    const left = box.x - inflate + eps
+    const right = box.x + box.width + inflate - eps
+    const top = box.y - inflate + eps
+    const bottom = box.y + box.height + inflate - eps
+    if (right <= left || bottom <= top) return false
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    let t0 = 0
+    let t1 = 1
+    const clip = (p: number, q: number): boolean => {
+      if (Math.abs(p) < 1e-12) return q >= 0
+      const r = q / p
+      if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r }
+      else { if (r < t0) return false; if (r < t1) t1 = r }
+      return true
+    }
+    if (!clip(-dx, a.x - left) || !clip(dx, right - a.x) || !clip(-dy, a.y - top) || !clip(dy, bottom - a.y)) return false
+    return t1 - t0 > 1e-9
+  }
+  const pathHitsAny = (
+    path: { x: number; y: number }[], boxes: readonly { x: number; y: number; width: number; height: number }[], inflate = 0,
+  ): string | null => {
+    for (let index = 0; index + 1 < path.length; index += 1) {
+      for (let k = 0; k < boxes.length; k += 1) {
+        if (segHitsOpenRect(path[index], path[index + 1], boxes[k], inflate)) return `${index}:${k}`
+      }
+    }
+    return null
+  }
+  const routedConnector = (
+    route: 'straight' | 'polyline' | 'rightAngle' | 'curve',
+    from: { x: number; y: number }, to: { x: number; y: number },
+    data: Record<string, unknown> = {},
+  ): BoardNode => {
+    const node = createConnectorNode(from, to, 5, { lineShape: route })
+    node.localId = 'conn'
+    node.serverId = 100
+    node.tempId = null
+    node.data = {
+      ...node.data,
+      fromPort: 'right', toPort: 'left',
+      fromPortDir: { x: 1, y: 0 }, toPortDir: { x: -1, y: 0 },
+      fromNodeId: 1, toNodeId: 2,
+      ...data,
+    }
+    return node
+  }
+
+  // Scene: A (0..120 x 0..80) -> B (400..520 x 0..80), C (220..340 x 0..80) blocks the line.
+  const A = mkShape('a', 1, 0, 0, 120, 80)
+  const C = mkShape('c', 3, 220, 0, 120, 80)
+  const B = mkShape('b', 2, 400, 0, 120, 80)
+  const nodes = [A, C, B]
+  const obstacles = connectorObstacles(nodes)
+  const from = { x: 120, y: 40 }
+  const to = { x: 400, y: 40 }
+
+  check('connectorObstacles keeps closed shapes/text/notes/tables and skips connectors/groups/line/freehand',
+    connectorObstacles([
+      A,
+      { ...mkShape('grp', 4, 0, 0, 10, 10, { type: 'group', subtype: 'group' }) },
+      { ...mkShape('ln', 5, 0, 0, 80, 50, { subtype: 'line' }) },
+      { ...mkShape('fh', 6, 0, 0, 80, 50, { subtype: 'freehand' }) },
+      { ...mkShape('tx', 7, 0, 0, 80, 30, { type: 'text', subtype: 'text' }) },
+      { ...mkShape('st', 8, 0, 0, 80, 50, { type: 'sticky', subtype: 'note' }) },
+      { ...mkShape('tb', 9, 0, 0, 120, 80, { type: 'table', subtype: 'table' }) },
+      { ...mkShape('cn', 10, 0, 0, 100, 0, { type: 'connector', subtype: 'connector' }) },
+    ]).length === 4)
+
+  // No obstacle: the old path is returned unchanged (both empty obstacles and a far obstacle).
+  for (const route of ['polyline', 'rightAngle', 'curve', 'straight'] as const) {
+    const conn = routedConnector(route, from, to)
+    const old = connectorPath(conn)
+    const far = connectorObstacles([A, B, mkShape('far', 9, 900, 900, 50, 50)])
+    check(`${route}: without obstacles (or with a far obstacle) the old path is unchanged`,
+      JSON.stringify(connectorPath(conn)) === JSON.stringify(old)
+      && JSON.stringify(connectorPath(conn, [])) === JSON.stringify(old)
+      && JSON.stringify(connectorPath(conn, far)) === JSON.stringify(old))
+  }
+
+  // Right angle: obstacle C forces a detour; every segment orthogonal, clear by the margin.
+  const rightConn = routedConnector('rightAngle', from, to)
+  const rightOld = connectorPath(rightConn)
+  const rightPath = connectorPath(rightConn, obstacles)
+  let rightOrthogonal = true
+  for (let index = 1; index < rightPath.length; index += 1) {
+    const a = rightPath[index - 1], b = rightPath[index]
+    if (Math.abs(a.x - b.x) > 1e-6 && Math.abs(a.y - b.y) > 1e-6) rightOrthogonal = false
+  }
+  check('rightAngle: obstacle between the ports re-plans the route',
+    JSON.stringify(rightPath) !== JSON.stringify(rightOld)
+    && rightOrthogonal && rightPath.length >= 4, rightPath)
+  pointNear(rightPath[0], from, 'rightAngle avoiding route starts at the source port')
+  pointNear(rightPath[rightPath.length - 1], to, 'rightAngle avoiding route ends at the target port')
+  check('rightAngle avoiding route leaves right port (+x) and enters left port from the left',
+    rightPath[1].x > rightPath[0].x && near(rightPath[1].y, 40)
+    && rightPath[rightPath.length - 2].x < 400 && near(rightPath[rightPath.length - 2].y, 40),
+    rightPath.slice(0, 2).concat(rightPath.slice(-2)))
+  check('rightAngle avoiding route does not enter any obstacle AABB (source, target, blocker)',
+    pathHitsAny(rightPath, [A, C, B]) === null, pathHitsAny(rightPath, [A, C, B]))
+  check('rightAngle avoiding route keeps the 12-unit margin from the blocker',
+    pathHitsAny(rightPath, [C], CONNECTOR_ROUTE_MARGIN - 1e-4) === null, rightPath)
+
+  // Pure function with plain boxes (no ids) matches the node-scene route.
+  const plainObstacles: ConnectorObstacle[] = [A, C, B].map((n) => ({ x: n.x, y: n.y, width: n.width, height: n.height }))
+  const purePath = routeConnectorAvoiding('rightAngle', from, to, { x: 1, y: 0 }, { x: -1, y: 0 },
+    connectorAutoBend(from, to), plainObstacles)
+  check('routeConnectorAvoiding with plain obstacle boxes gives the same path as connectorPath',
+    JSON.stringify(purePath) === JSON.stringify(rightPath), { purePath, rightPath })
+  const shuffledObstacles: ConnectorObstacle[] = [plainObstacles[2], plainObstacles[0], plainObstacles[1]]
+  check('routeConnectorAvoiding is deterministic regardless of obstacle order',
+    JSON.stringify(routeConnectorAvoiding('rightAngle', from, to, { x: 1, y: 0 }, { x: -1, y: 0 },
+      connectorAutoBend(from, to), shuffledObstacles)) === JSON.stringify(purePath)
+    && JSON.stringify(connectorPath(rightConn, obstacles)) === JSON.stringify(rightPath))
+
+  // Polyline and curve: smooth sampled paths that clear the original obstacle boxes.
+  for (const route of ['polyline', 'curve'] as const) {
+    const conn = routedConnector(route, from, to)
+    const old = connectorPath(conn)
+    const path = connectorPath(conn, obstacles)
+    let diagonal = false
+    for (let index = 1; index < path.length; index += 1) {
+      if (Math.abs(path[index].x - path[index - 1].x) > 1e-4 && Math.abs(path[index].y - path[index - 1].y) > 1e-4) diagonal = true
+    }
+    check(`${route}: obstacle re-plans to a smooth sampled route that clears every obstacle box`,
+      JSON.stringify(path) !== JSON.stringify(old)
+      && path.length > 4 && diagonal
+      && pathHitsAny(path, [A, C, B]) === null
+      && pathHitsAny(path, [C], CONNECTOR_ROUTE_MIN_CLEARANCE - 0.1) === null,
+      { length: path.length, hit: pathHitsAny(path, [A, C, B]), marginHit: pathHitsAny(path, [C], CONNECTOR_ROUTE_MIN_CLEARANCE - 0.1) })
+    pointNear(path[0], from, `${route}: avoiding route starts at the source port`)
+    pointNear(path[path.length - 1], to, `${route}: avoiding route ends at the target port`)
+    check(`${route}: route ends leave / enter along the port directions`,
+      path[1].x >= path[0].x - 1e-6 && path[path.length - 2].x <= path[path.length - 1].x + 1e-6)
+  }
+
+  // Straight is defined as a straight line: obstacles do not bend it.
+  const straightConn = routedConnector('straight', from, to)
+  check('straight route stays the two-point line even with a blocking obstacle',
+    JSON.stringify(connectorPath(straightConn, obstacles)) === JSON.stringify(connectorPath(straightConn))
+    && connectorPath(straightConn, obstacles).length === 2
+    && JSON.stringify(routeConnectorAvoiding('straight', from, to, { x: 1, y: 0 }, { x: -1, y: 0 },
+      connectorAutoBend(from, to), obstacles)) === JSON.stringify([from, to]))
+
+  // Target approached from the right: route must go around the target, not through it.
+  const rightTarget = routedConnector('rightAngle', { x: 100, y: 30 }, { x: 350, y: 30 }, {
+    fromPort: 'right', toPort: 'right', fromPortDir: { x: 1, y: 0 }, toPortDir: { x: 1, y: 0 },
+    fromNodeId: 21, toNodeId: 22,
+  })
+  const A2 = mkShape('a2', 21, 0, 0, 100, 60)
+  const B2 = mkShape('b2', 22, 250, 0, 100, 60)
+  const C2 = mkShape('c2', 23, 150, 0, 60, 60)
+  const targetRightPath = connectorPath(rightTarget, connectorObstacles([A2, C2, B2]))
+  check('right port -> right port goes around the target and never enters source/target/blocker',
+    targetRightPath.length >= 4 && pathHitsAny(targetRightPath, [A2, B2, C2]) === null
+    && targetRightPath[targetRightPath.length - 2].x > targetRightPath[targetRightPath.length - 1].x,
+    targetRightPath)
+
+  // Rotated port direction (diagonal stub) and rotated source AABB.
+  const diagFrom = { x: 0, y: 0 }
+  const diagTo = { x: 200, y: 100 }
+  const diagDir = { x: Math.SQRT1_2, y: Math.SQRT1_2 }
+  const diagBlock = { x: 80, y: 20, width: 60, height: 40 }
+  const diagPath = routeConnectorAvoiding('rightAngle', diagFrom, diagTo, diagDir, { x: -1, y: 0 },
+    connectorAutoBend(diagFrom, diagTo), [diagBlock])
+  pointNear(diagPath[0], diagFrom, 'rotated port direction: route starts at from')
+  check('rotated port direction: the first stub follows fromDir and the route avoids the obstacle',
+    Math.hypot(diagPath[1].x - diagFrom.x - diagDir.x * CONNECTOR_ROUTE_STUB, diagPath[1].y - diagFrom.y - diagDir.y * CONNECTOR_ROUTE_STUB) < 1e-6
+    && pathHitsAny(diagPath, [diagBlock]) === null, diagPath)
+  const rotatedSource = mkShape('rs', 31, 100, 100, 120, 80, { rotation: 45 })
+  const rotatedTarget = mkShape('rt', 32, 420, 180, 120, 80)
+  const rotFrom = portPointOn(rotatedSource, 'right')
+  const rotDir = connectorPortDirection('right', 45)
+  const rotTo = portPointOn(rotatedTarget, 'left')
+  const rotConn = routedConnector('rightAngle', rotFrom, rotTo, {
+    fromPort: 'right', toPort: 'left', fromPortDir: rotDir, toPortDir: { x: -1, y: 0 },
+    fromNodeId: 31, toNodeId: 32,
+  })
+  const rotBlocker = mkShape('rb', 33, 290, 150, 50, 100)
+  const rotObstacles = connectorObstacles([rotatedSource, rotBlocker, rotatedTarget, C2])
+  const rotOld = connectorPath(rotConn)
+  const rotPath = connectorPath(rotConn, rotObstacles)
+  const rotStubLen = Math.hypot(rotPath[1].x - rotPath[0].x, rotPath[1].y - rotPath[0].y)
+  check('rotated source/target: obstacle re-plans the route, stub exits the rotated AABB margin, no other box entered',
+    JSON.stringify(rotPath) !== JSON.stringify(rotOld)
+    && rotPath.length >= 5
+    && Math.hypot(rotPath[0].x - rotFrom.x, rotPath[0].y - rotFrom.y) < 1e-6
+    && Math.hypot(rotPath[rotPath.length - 1].x - rotTo.x, rotPath[rotPath.length - 1].y - rotTo.y) < 1e-6
+    && rotStubLen > 24
+    && rotPath[1].x > rotFrom.x && rotPath[1].y > rotFrom.y
+    && pathHitsAny(rotPath.slice(1), [rotatedSource, rotBlocker, rotatedTarget, C2]) === null,
+    { path: rotPath, stub: rotStubLen, hit: pathHitsAny(rotPath.slice(1), [rotatedSource, rotBlocker, rotatedTarget, C2]) })
+
+  // Legacy / free-ended connector without port directions still avoids an obstacle.
+  const legacyConn = (() => {
+    const node = createConnectorNode(from, to, 5, { lineShape: 'polyline' })
+    node.localId = 'legacy'
+    node.serverId = 101
+    node.tempId = null
+    return node
+  })()
+  const legacyOld = connectorPath(legacyConn)
+  const legacyPath = connectorPath(legacyConn, obstacles)
+  check('legacy connector without ports/directions is re-planned around the blocker',
+    JSON.stringify(legacyPath) !== JSON.stringify(legacyOld)
+    && pathHitsAny(legacyPath, [C]) === null
+    && Math.hypot(legacyPath[0].x - from.x, legacyPath[0].y - from.y) < 1e-6
+    && Math.hypot(legacyPath[legacyPath.length - 1].x - to.x, legacyPath[legacyPath.length - 1].y - to.y) < 1e-6,
+    legacyPath)
+
+  // Multiple obstacles: path clears all of them.
+  const M1 = mkShape('m1', 41, 170, -60, 60, 90)
+  const M2 = mkShape('m2', 42, 170, 50, 60, 90)
+  const M3 = mkShape('m3', 43, 270, 10, 70, 60)
+  const multiPath = connectorPath(routedConnector('rightAngle', from, to), connectorObstacles([A, M1, M2, M3, B]))
+  check('multiple obstacles (blocking above, below and middle) are all avoided',
+    multiPath.length >= 4 && pathHitsAny(multiPath, [A, M1, M2, M3, B]) === null,
+    { path: multiPath, hit: pathHitsAny(multiPath, [A, M1, M2, M3, B]) })
+
+  // No way out: an obstacle right in front of the port makes the search fail -> old path fallback.
+  const trappedA = mkShape('ta', 51, 0, 0, 100, 60)
+  const trappedB = mkShape('tb', 52, 300, 0, 100, 60)
+  const wall = mkShape('wall', 53, 105, -20, 60, 100)
+  const trappedConn = routedConnector('rightAngle', { x: 100, y: 30 }, { x: 300, y: 30 }, {
+    fromNodeId: 51, toNodeId: 52,
+  })
+  const trappedOld = connectorPath(trappedConn)
+  const trappedPath = connectorPath(trappedConn, connectorObstacles([trappedA, wall, trappedB]))
+  check('when no route around exists the old route is returned as a safe fallback',
+    JSON.stringify(trappedPath) === JSON.stringify(trappedOld)
+    && pathHitsAny(trappedOld, [wall]) !== null, { trappedPath, trappedOld })
+
+  // Geometry, label midpoint, visual bounds and navigation bounds use the routed path.
+  const labelled = routedConnector('rightAngle', from, to, { label: '绕行说明' })
+  const geometry = connectorGeometry(labelled, obstacles)
+  const pathBox = connectorPathBox(rightPath)
+  const label = connectorLabelLayout(labelled, obstacles)!
+  const visual = connectorVisualBounds(labelled, obstacles)
+  check('geometry origin / label midpoint / visual bounds follow the routed path',
+    near(geometry.origin.x, pathBox.x) && near(geometry.origin.y, pathBox.y)
+    && label.midpoint.x >= pathBox.x - 1e-6 && label.midpoint.x <= pathBox.x + pathBox.width + 1e-6
+    && (label.midpoint.y <= 40 - 1 || label.midpoint.y >= pathBox.y - 1e-6),
+    { origin: geometry.origin, pathBox, labelMid: label.midpoint })
+  check('visual bounds of the routed connector include the detour beyond the old ends box',
+    visual.y <= pathBox.y + 1e-6 && visual.y + visual.height >= pathBox.y + pathBox.height - 1e-6
+    && visual.height > 0 && pathBox.y < 40,
+    { visual, pathBox })
+  check('connector midpoint uses the routed path',
+    Math.hypot(connectorMidpoint(labelled, obstacles).x - connectorMidpoint(labelled).x,
+      connectorMidpoint(labelled, obstacles).y - connectorMidpoint(labelled).y) > 1)
+  const navNodes = [A, C, B, { ...labelled, x: 120, y: 40, width: 280, height: 0 }]
+  const selBounds = selectionBoundsOf(navNodes, [labelled.localId])!
+  const fit = fitAllView(navNodes, { width: 1000, height: 600 })
+  check('selection bounds / fit all of a routed connector use the detour path, not the old ends box',
+    selBounds.y <= pathBox.y + 1e-6 && selBounds.height >= pathBox.height - 1e-6 && fit.scale > 0,
+    { selBounds, pathBox })
+  check('connectorVisualBounds without obstacles keeps the old route bounds',
+    JSON.stringify(connectorPath(labelled)) === JSON.stringify(connectorPath(labelled, [])))
+}
+
 if (failures.length) {
   // A connection line between A (100..280) and B (600..760), mid heights 250. Each end
 // snaps to the border of its own object on the axis towards the other object's centre;
@@ -2478,6 +2755,7 @@ check('F-42 text content box is inset by the shape padding', nodeTextContentBox(
       ['2', 90, 0], ['3', 0, 90], ['4', 90, 90],
     ]), t4)
 }
+
 
 console.error(`boardModel tests: ${failures.length} of ${count} failed`)
   for (const failure of failures) console.error(`  ✗ ${failure}`)

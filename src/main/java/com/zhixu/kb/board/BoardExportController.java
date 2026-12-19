@@ -1220,8 +1220,19 @@ public class BoardExportController {
         // direction (the direction is stored on the row, so no target lookup is needed).
         double[] fromDir = portDirOf(data, "fromPortDir", "fromPort");
         double[] toDir = portDirOf(data, "toPortDir", "toPort");
-        if (fromDir != null || toDir != null) return portRoutePoints(shape, x1, y1, x2, y2, fromDir, toDir);
         double[] bend = bendOf(x1, y1, x2, y2, style, data);
+        double[][] base = (fromDir != null || toDir != null)
+                ? portRoutePoints(shape, x1, y1, x2, y2, fromDir, toDir)
+                : legacyRoutePoints(shape, x1, y1, x2, y2, bend);
+        List<RouteObstacle> obstacles = routingObstacles(byId);
+        if (obstacles.isEmpty()) return base;
+        int fromId = linkId(data.get("fromNodeId"));
+        int toId = linkId(data.get("toNodeId"));
+        return routeAvoiding(shape, x1, y1, x2, y2, fromDir, toDir, bend, base, obstacles, fromId, toId);
+    }
+
+    /** The legacy bend route (no explicit ports): exact old behaviour for rightAngle / curve / polyline. */
+    private static double[][] legacyRoutePoints(String shape, double x1, double y1, double x2, double y2, double[] bend) {
         if ("rightAngle".equals(shape)) {
             java.util.List<double[]> points = new ArrayList<>();
             points.add(new double[]{x1, y1});
@@ -1261,6 +1272,488 @@ public class BoardExportController {
                     rest * rest * y1 + 2 * rest * t * bend[1] + t * t * y2};
         }
         return points;
+    }
+
+    // ---- E12: deterministic obstacle-avoiding routing (mirrors web/src/board/boardRouting.ts) ----
+    private static final double ROUTE_MARGIN = 12;
+    private static final double ROUTE_STUB = 32;
+    private static final double ROUTE_MIN_CLEARANCE = 8;
+    private static final double ROUTE_TURN_PENALTY = 20;
+    private static final double ROUTE_CURVE_RADIUS = 16;
+    private static final double ROUTE_EPS = 1e-9;
+
+    private static final class RouteRect {
+        final double x, y, width, height;
+        RouteRect(double x, double y, double width, double height) {
+            this.x = x; this.y = y; this.width = width; this.height = height;
+        }
+    }
+
+    private static final class RouteObstacle {
+        final double x, y, width, height;
+        final int id;
+        RouteObstacle(double x, double y, double width, double height, int id) {
+            this.x = x; this.y = y; this.width = width; this.height = height; this.id = id;
+        }
+    }
+
+    private static RouteRect inflate(RouteObstacle obstacle, double margin) {
+        return new RouteRect(obstacle.x - margin, obstacle.y - margin,
+                obstacle.width + margin * 2, obstacle.height + margin * 2);
+    }
+
+    /** The obstacle boxes of the board: closed shapes, text, notes and tables (AABB, rotation included). */
+    private static List<RouteObstacle> routingObstacles(Map<Integer, Map<String, Object>> byId) {
+        List<RouteObstacle> out = new ArrayList<>();
+        for (Map.Entry<Integer, Map<String, Object>> entry : byId.entrySet()) {
+            Map<String, Object> node = entry.getValue();
+            String type = String.valueOf(node.get("type"));
+            String subtype = String.valueOf(node.get("subtype"));
+            if ("connector".equals(type) || "group".equals(type)) continue;
+            if ("shape".equals(type) && ("line".equals(subtype) || "freehand".equals(subtype))) continue;
+            double x = num(node.get("x")), y = num(node.get("y"));
+            double w = num(node.get("width")), h = num(node.get("height"));
+            double rotation = num(node.get("rotation"));
+            double bx = x, by = y, bw = w, bh = h;
+            if (rotation != 0) {
+                double rad = rotation * Math.PI / 180.0;
+                double cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
+                bw = w * cos + h * sin;
+                bh = w * sin + h * cos;
+                bx = x + w / 2 - bw / 2;
+                by = y + h / 2 - bh / 2;
+            }
+            out.add(new RouteObstacle(bx, by, bw, bh, entry.getKey()));
+        }
+        return out;
+    }
+
+    private static int linkId(Object raw) {
+        if (raw instanceof Number n) {
+            double value = n.doubleValue();
+            if (Double.isFinite(value) && value != 0) return (int) value;
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    private static boolean containsInclusive(RouteObstacle obstacle, double x, double y) {
+        return x >= obstacle.x - ROUTE_EPS && x <= obstacle.x + obstacle.width + ROUTE_EPS
+                && y >= obstacle.y - ROUTE_EPS && y <= obstacle.y + obstacle.height + ROUTE_EPS;
+    }
+
+    private static int findOwnObstacle(List<RouteObstacle> obstacles, double x, double y, int id) {
+        if (id != Integer.MIN_VALUE) {
+            for (int index = 0; index < obstacles.size(); index++) {
+                if (obstacles.get(index).id == id) return index;
+            }
+        }
+        int best = -1;
+        double bestArea = Double.POSITIVE_INFINITY;
+        for (int index = 0; index < obstacles.size(); index++) {
+            RouteObstacle obstacle = obstacles.get(index);
+            if (!containsInclusive(obstacle, x, y)) continue;
+            double area = obstacle.width * obstacle.height;
+            if (best < 0 || area < bestArea - 1e-9
+                    || (Math.abs(area - bestArea) <= 1e-9 && (obstacle.x < obstacles.get(best).x
+                    || (obstacle.x == obstacles.get(best).x && obstacle.y < obstacles.get(best).y)))) {
+                best = index;
+                bestArea = area;
+            }
+        }
+        return best;
+    }
+
+    private static boolean segmentIntersectsRectInterior(double[] a, double[] b, RouteRect rect) {
+        double left = rect.x + ROUTE_EPS;
+        double right = rect.x + rect.width - ROUTE_EPS;
+        double top = rect.y + ROUTE_EPS;
+        double bottom = rect.y + rect.height - ROUTE_EPS;
+        if (right <= left || bottom <= top) return false;
+        double dx = b[0] - a[0], dy = b[1] - a[1];
+        double[] t = new double[]{0, 1};
+        if (!clipSegment(t, -dx, a[0] - left)) return false;
+        if (!clipSegment(t, dx, right - a[0])) return false;
+        if (!clipSegment(t, -dy, a[1] - top)) return false;
+        if (!clipSegment(t, dy, bottom - a[1])) return false;
+        return t[1] - t[0] > 1e-12;
+    }
+
+    private static boolean clipSegment(double[] t, double p, double q) {
+        if (Math.abs(p) < 1e-12) return q >= 0;
+        double r = q / p;
+        if (p < 0) {
+            if (r > t[1]) return false;
+            if (r > t[0]) t[0] = r;
+        } else {
+            if (r < t[0]) return false;
+            if (r < t[1]) t[1] = r;
+        }
+        return true;
+    }
+
+    private static boolean pointInsideRectInterior(double x, double y, RouteRect rect) {
+        return x > rect.x + ROUTE_EPS && x < rect.x + rect.width - ROUTE_EPS
+                && y > rect.y + ROUTE_EPS && y < rect.y + rect.height - ROUTE_EPS;
+    }
+
+    private static boolean pathClearOfBoxes(double[][] path, List<RouteRect> boxes, int ownFrom, int ownTo) {
+        if (path.length < 2) return true;
+        int lastSegment = path.length - 2;
+        int allowFromEnd = -1;
+        if (ownFrom >= 0 && ownFrom < boxes.size()) {
+            int index = 0;
+            while (index <= lastSegment && segmentIntersectsRectInterior(path[index], path[index + 1], boxes.get(ownFrom))) index++;
+            allowFromEnd = index - 1;
+        }
+        int allowToStart = lastSegment + 1;
+        if (ownTo >= 0 && ownTo < boxes.size()) {
+            int index = lastSegment;
+            while (index >= 0 && segmentIntersectsRectInterior(path[index], path[index + 1], boxes.get(ownTo))) index--;
+            allowToStart = index + 1;
+        }
+        for (int index = 0; index < path.length - 1; index++) {
+            double[] a = path[index], b = path[index + 1];
+            for (int k = 0; k < boxes.size(); k++) {
+                if (k == ownFrom && index <= allowFromEnd) continue;
+                if (k == ownTo && index >= allowToStart) continue;
+                if (segmentIntersectsRectInterior(a, b, boxes.get(k))) return false;
+            }
+        }
+        return true;
+    }
+
+    private static double rayExitDistance(double[] point, double[] direction, RouteRect rect) {
+        double left = rect.x, right = rect.x + rect.width, top = rect.y, bottom = rect.y + rect.height;
+        if (!(point[0] >= left - ROUTE_EPS && point[0] <= right + ROUTE_EPS
+                && point[1] >= top - ROUTE_EPS && point[1] <= bottom + ROUTE_EPS)) return 0;
+        double best = Double.POSITIVE_INFINITY;
+        if (direction[0] > ROUTE_EPS) best = Math.min(best, (right - point[0]) / direction[0]);
+        else if (direction[0] < -ROUTE_EPS) best = Math.min(best, (left - point[0]) / direction[0]);
+        if (direction[1] > ROUTE_EPS) best = Math.min(best, (bottom - point[1]) / direction[1]);
+        else if (direction[1] < -ROUTE_EPS) best = Math.min(best, (top - point[1]) / direction[1]);
+        return best == Double.POSITIVE_INFINITY ? 0 : Math.max(0, best);
+    }
+
+    private static double stubLength(double[] point, double[] direction, RouteRect ownInflated) {
+        if (ownInflated == null) return ROUTE_STUB;
+        double exit = rayExitDistance(point, direction, ownInflated);
+        return Math.max(ROUTE_STUB, Math.ceil(exit + 1e-6) + 1);
+    }
+
+    private static boolean stubClear(double[] a, double[] b, int ownIndex, List<RouteRect> inflated) {
+        for (int index = 0; index < inflated.size(); index++) {
+            if (index == ownIndex) continue;
+            if (segmentIntersectsRectInterior(a, b, inflated.get(index))) return false;
+        }
+        return true;
+    }
+
+    private static boolean pointFree(double[] point, List<RouteRect> inflated) {
+        for (RouteRect rect : inflated) {
+            if (pointInsideRectInterior(point[0], point[1], rect)) return false;
+        }
+        return true;
+    }
+
+    private static double[] sortedUnique(List<Double> values) {
+        java.util.Collections.sort(values);
+        List<Double> out = new ArrayList<>();
+        for (Double value : values) {
+            if (out.isEmpty() || Math.abs(value - out.get(out.size() - 1)) > 1e-6) out.add(value);
+        }
+        double[] result = new double[out.size()];
+        for (int index = 0; index < out.size(); index++) result[index] = out.get(index);
+        return result;
+    }
+
+    private static int coordIndex(double[] values, double target) {
+        int best = -1;
+        double bestDistance = Double.POSITIVE_INFINITY;
+        for (int index = 0; index < values.length; index++) {
+            double distance = Math.abs(values[index] - target);
+            if (distance <= 1e-6 && distance < bestDistance) {
+                best = index;
+                bestDistance = distance;
+            }
+        }
+        return best;
+    }
+
+    private static int gridNeighbor(int node, int dir, int width, int height, boolean[] hOpen, boolean[] vOpen) {
+        int i = node % width;
+        int j = (node - i) / width;
+        if (dir == 0) {
+            if (i + 1 >= width || !hOpen[j * (width - 1) + i]) return -1;
+            return node + 1;
+        }
+        if (dir == 2) {
+            if (i <= 0 || !hOpen[j * (width - 1) + i - 1]) return -1;
+            return node - 1;
+        }
+        if (dir == 1) {
+            if (j + 1 >= height || !vOpen[j * width + i]) return -1;
+            return node + width;
+        }
+        if (j <= 0 || !vOpen[(j - 1) * width + i]) return -1;
+        return node - width;
+    }
+
+    private static double gridEdgeLength(int node, int dir, int width, double[] xs, double[] ys) {
+        int i = node % width;
+        int j = (node - i) / width;
+        if (dir == 0) return xs[i + 1] - xs[i];
+        if (dir == 2) return xs[i] - xs[i - 1];
+        if (dir == 1) return ys[j + 1] - ys[j];
+        return ys[j] - ys[j - 1];
+    }
+
+    private static final class RouteHeap {
+        private int[] states = new int[64];
+        private double[] costs = new double[64];
+        private int size = 0;
+        int poppedState;
+        double poppedCost;
+
+        private static boolean less(double costA, int stateA, double costB, int stateB) {
+            return costA < costB || (costA == costB && stateA < stateB);
+        }
+
+        void push(int state, double cost) {
+            if (size == states.length) {
+                states = Arrays.copyOf(states, size * 2);
+                costs = Arrays.copyOf(costs, size * 2);
+            }
+            int index = size++;
+            states[index] = state;
+            costs[index] = cost;
+            while (index > 0) {
+                int parent = (index - 1) >> 1;
+                if (!less(costs[index], states[index], costs[parent], states[parent])) break;
+                int ts = states[parent]; states[parent] = states[index]; states[index] = ts;
+                double tc = costs[parent]; costs[parent] = costs[index]; costs[index] = tc;
+                index = parent;
+            }
+        }
+
+        boolean pop() {
+            if (size == 0) return false;
+            poppedState = states[0];
+            poppedCost = costs[0];
+            size -= 1;
+            if (size > 0) {
+                int lastState = states[size];
+                double lastCost = costs[size];
+                states[0] = lastState;
+                costs[0] = lastCost;
+                int index = 0;
+                for (;;) {
+                    int left = index * 2 + 1;
+                    int right = left + 1;
+                    int smallest = index;
+                    if (left < size && less(costs[left], states[left], costs[smallest], states[smallest])) smallest = left;
+                    if (right < size && less(costs[right], states[right], costs[smallest], states[smallest])) smallest = right;
+                    if (smallest == index) break;
+                    int ts = states[smallest]; states[smallest] = states[index]; states[index] = ts;
+                    double tc = costs[smallest]; costs[smallest] = costs[index]; costs[index] = tc;
+                    index = smallest;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static List<double[]> gridRoute(double[] startPoint, double[] goalPoint, List<RouteRect> inflated) {
+        List<Double> xsRaw = new ArrayList<>();
+        List<Double> ysRaw = new ArrayList<>();
+        xsRaw.add(startPoint[0]); xsRaw.add(goalPoint[0]);
+        ysRaw.add(startPoint[1]); ysRaw.add(goalPoint[1]);
+        for (RouteRect rect : inflated) {
+            xsRaw.add(rect.x); xsRaw.add(rect.x + rect.width);
+            ysRaw.add(rect.y); ysRaw.add(rect.y + rect.height);
+        }
+        double[] xs = sortedUnique(xsRaw);
+        double[] ys = sortedUnique(ysRaw);
+        int width = xs.length;
+        int height = ys.length;
+        if (width == 0 || height == 0) return null;
+        int nodeCount = width * height;
+        boolean[] free = new boolean[nodeCount];
+        for (int j = 0; j < height; j++) {
+            for (int i = 0; i < width; i++) {
+                boolean blocked = false;
+                for (RouteRect rect : inflated) {
+                    if (pointInsideRectInterior(xs[i], ys[j], rect)) { blocked = true; break; }
+                }
+                free[j * width + i] = !blocked;
+            }
+        }
+        int hWidth = Math.max(0, width - 1);
+        boolean[] hOpen = new boolean[height * hWidth];
+        for (int j = 0; j < height; j++) {
+            for (int i = 0; i < width - 1; i++) {
+                if (!free[j * width + i] || !free[j * width + i + 1]) continue;
+                double[] a = new double[]{xs[i], ys[j]};
+                double[] b = new double[]{xs[i + 1], ys[j]};
+                boolean open = true;
+                for (RouteRect rect : inflated) {
+                    if (segmentIntersectsRectInterior(a, b, rect)) { open = false; break; }
+                }
+                hOpen[j * hWidth + i] = open;
+            }
+        }
+        boolean[] vOpen = new boolean[Math.max(0, height - 1) * width];
+        for (int j = 0; j < height - 1; j++) {
+            for (int i = 0; i < width; i++) {
+                if (!free[j * width + i] || !free[(j + 1) * width + i]) continue;
+                double[] a = new double[]{xs[i], ys[j]};
+                double[] b = new double[]{xs[i], ys[j + 1]};
+                boolean open = true;
+                for (RouteRect rect : inflated) {
+                    if (segmentIntersectsRectInterior(a, b, rect)) { open = false; break; }
+                }
+                vOpen[j * width + i] = open;
+            }
+        }
+        int si = coordIndex(xs, startPoint[0]);
+        int sj = coordIndex(ys, startPoint[1]);
+        int gi = coordIndex(xs, goalPoint[0]);
+        int gj = coordIndex(ys, goalPoint[1]);
+        if (si < 0 || sj < 0 || gi < 0 || gj < 0) return null;
+        int startNode = sj * width + si;
+        int goalNode = gj * width + gi;
+        if (!free[startNode] || !free[goalNode]) return null;
+        List<double[]> single = new ArrayList<>();
+        if (startNode == goalNode) {
+            single.add(new double[]{xs[si], ys[sj]});
+            return single;
+        }
+        int stateCount = nodeCount * 4;
+        double[] dist = new double[stateCount];
+        Arrays.fill(dist, Double.POSITIVE_INFINITY);
+        int[] prev = new int[stateCount];
+        Arrays.fill(prev, -1);
+        RouteHeap heap = new RouteHeap();
+        for (int dir = 0; dir < 4; dir++) {
+            int next = gridNeighbor(startNode, dir, width, height, hOpen, vOpen);
+            if (next < 0) continue;
+            int state = next * 4 + dir;
+            double cost = gridEdgeLength(startNode, dir, width, xs, ys);
+            if (cost < dist[state] - ROUTE_EPS) {
+                dist[state] = cost;
+                prev[state] = -1;
+                heap.push(state, cost);
+            }
+        }
+        int goalState = -1;
+        while (heap.pop()) {
+            int state = heap.poppedState;
+            double cost = heap.poppedCost;
+            if (cost > dist[state] + 1e-9) continue;
+            int node = state >> 2;
+            int dir = state & 3;
+            if (node == goalNode) { goalState = state; break; }
+            for (int nextDir = 0; nextDir < 4; nextDir++) {
+                if (nextDir == (dir + 2) % 4) continue;
+                int next = gridNeighbor(node, nextDir, width, height, hOpen, vOpen);
+                if (next < 0) continue;
+                double turn = nextDir == dir ? 0 : ROUTE_TURN_PENALTY;
+                double candidate = cost + gridEdgeLength(node, nextDir, width, xs, ys) + turn;
+                int nextState = next * 4 + nextDir;
+                if (candidate < dist[nextState] - ROUTE_EPS) {
+                    dist[nextState] = candidate;
+                    prev[nextState] = state;
+                    heap.push(nextState, candidate);
+                }
+            }
+        }
+        if (goalState < 0) return null;
+        List<Integer> nodes = new ArrayList<>();
+        int current = goalState;
+        while (current >= 0) {
+            nodes.add(current >> 2);
+            current = prev[current];
+        }
+        java.util.Collections.reverse(nodes);
+        nodes.add(0, startNode);
+        List<double[]> out = new ArrayList<>();
+        for (int node : nodes) {
+            int i = node % width;
+            int j = (node - i) / width;
+            out.add(new double[]{xs[i], ys[j]});
+        }
+        return out;
+    }
+
+    private static double[][] roundedSafe(List<double[]> base, double preferredRadius,
+                                          List<RouteObstacle> obstacles, int ownFrom, int ownTo) {
+        List<RouteRect> clearance = new ArrayList<>();
+        for (RouteObstacle obstacle : obstacles) clearance.add(inflate(obstacle, ROUTE_MIN_CLEARANCE));
+        double radius = preferredRadius;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            if (radius < 1e-3) return copyPoints(base);
+            List<double[]> rounded = roundPortCorners(base, radius);
+            double[][] roundedArray = rounded.toArray(new double[0][]);
+            if (pathClearOfBoxes(roundedArray, clearance, ownFrom, ownTo)) return roundedArray;
+            radius /= 2;
+        }
+        return copyPoints(base);
+    }
+
+    private static double[][] copyPoints(List<double[]> points) {
+        double[][] out = new double[points.size()][];
+        for (int index = 0; index < points.size(); index++) {
+            out[index] = new double[]{points.get(index)[0], points.get(index)[1]};
+        }
+        return out;
+    }
+
+    private static double[][] routeAvoiding(String route, double x1, double y1, double x2, double y2,
+                                            double[] fromDir, double[] toDir, double[] bend, double[][] base,
+                                            List<RouteObstacle> obstacles, int fromId, int toId) {
+        if ("straight".equals(route) || obstacles.isEmpty()) return base;
+        double chordLen = Math.hypot(x2 - x1, y2 - y1);
+        if (chordLen < ROUTE_EPS) return base;
+        int ownFrom = findOwnObstacle(obstacles, x1, y1, fromId);
+        int ownTo = findOwnObstacle(obstacles, x2, y2, toId);
+        List<RouteRect> inflated = new ArrayList<>();
+        for (RouteObstacle obstacle : obstacles) inflated.add(inflate(obstacle, ROUTE_MARGIN));
+        if (pathClearOfBoxes(base, inflated, ownFrom, ownTo)) return base;
+        double[] chord = chordLen > ROUTE_EPS
+                ? new double[]{(x2 - x1) / chordLen, (y2 - y1) / chordLen}
+                : new double[]{1, 0};
+        double[] fNormal = normalizeDir(fromDir);
+        double[] tNormal = normalizeDir(toDir);
+        double[] f = fNormal != null ? fNormal : chord;
+        double[] t = tNormal != null ? tNormal : chord;
+        double[] fromPoint = new double[]{x1, y1};
+        double[] toPoint = new double[]{x2, y2};
+        double stubFromDist = stubLength(fromPoint, f, ownFrom >= 0 ? inflated.get(ownFrom) : null);
+        double stubToDist = stubLength(toPoint, t, ownTo >= 0 ? inflated.get(ownTo) : null);
+        double[] stubFrom = new double[]{x1 + f[0] * stubFromDist, y1 + f[1] * stubFromDist};
+        double[] stubTo = new double[]{x2 + t[0] * stubToDist, y2 + t[1] * stubToDist};
+        if (!stubClear(fromPoint, stubFrom, ownFrom, inflated)) return base;
+        if (!stubClear(stubTo, toPoint, ownTo, inflated)) return base;
+        if (!pointFree(stubFrom, inflated) || !pointFree(stubTo, inflated)) return base;
+        List<double[]> grid = gridRoute(stubFrom, stubTo, inflated);
+        if (grid == null) return base;
+        List<double[]> points = new ArrayList<>();
+        points.add(new double[]{fromPoint[0], fromPoint[1]});
+        addPoint(points, stubFrom);
+        for (double[] point : grid) addPoint(points, point);
+        addPoint(points, stubTo);
+        addPoint(points, toPoint);
+        List<double[]> orthogonal = simplifyPortRoute(points);
+        if ("rightAngle".equals(route)) return orthogonal.toArray(new double[0][]);
+        if ("polyline".equals(route)) return roundedSafe(orthogonal, PORT_ROUND_RADIUS, obstacles, ownFrom, ownTo);
+        if ("curve".equals(route)) return roundedSafe(orthogonal, ROUTE_CURVE_RADIUS, obstacles, ownFrom, ownTo);
+        return orthogonal.toArray(new double[0][]);
+    }
+
+    private static void addPoint(List<double[]> points, double[] point) {
+        double[] last = points.get(points.size() - 1);
+        if (Math.hypot(last[0] - point[0], last[1] - point[1]) > 1e-6) {
+            points.add(new double[]{point[0], point[1]});
+        }
     }
 
     private static final double LABEL_LINE_HEIGHT = 1.4;
@@ -1550,6 +2043,10 @@ public class BoardExportController {
 
     /** The smooth polyline: the corners of the orthogonal route rounded (PRD F-34/F-38). */
     private static List<double[]> roundPortCorners(List<double[]> points) {
+        return roundPortCorners(points, PORT_ROUND_RADIUS);
+    }
+
+    private static List<double[]> roundPortCorners(List<double[]> points, double radius) {
         if (points.size() <= 2) {
             List<double[]> copy = new ArrayList<>();
             for (double[] p : points) copy.add(new double[]{p[0], p[1]});
@@ -1561,7 +2058,7 @@ public class BoardExportController {
             double[] a = points.get(index - 1), b = points.get(index), c = points.get(index + 1);
             double d1 = Math.hypot(b[0] - a[0], b[1] - a[1]);
             double d2 = Math.hypot(c[0] - b[0], c[1] - b[1]);
-            double r = Math.min(Math.min(PORT_ROUND_RADIUS, d1 / 2), d2 / 2);
+            double r = Math.min(Math.min(radius, d1 / 2), d2 / 2);
             if (r < 1e-3 || d1 < 1e-9 || d2 < 1e-9) {
                 double[] last = result.get(result.size() - 1);
                 if (Math.hypot(last[0] - b[0], last[1] - b[1]) > 1e-6) result.add(new double[]{b[0], b[1]});

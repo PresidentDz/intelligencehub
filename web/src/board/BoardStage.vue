@@ -78,6 +78,8 @@ import {
   connectorEnds,
   connectorGeometry,
   connectorLabelLayout,
+  connectorObstacles,
+  connectorPath,
   connectorRouteForTool,
   isConnectorTool,
   lineLocalEnds,
@@ -549,6 +551,19 @@ const editLabelNode = computed(() => {
  * row order, so an object sent to the bottom would be drawn on top after a reload (AC-18).
  */
 const nodes = computed(() => drawOrder(props.nodes))
+
+/**
+ * The obstacle boxes of the current board for connector routing (E12). Read in the render
+ * of every connector geometry call, so moving / resizing / rotating an object re-plans the
+ * affected routes immediately (also while a drag preview is in flight).
+ */
+const connectorRoutingObstacles = computed(() => connectorObstacles(props.nodes))
+function connectorGeometryFor(n: BoardNode) {
+  return connectorGeometry(n, connectorRoutingObstacles.value)
+}
+function connectorLabelFor(n: BoardNode) {
+  return connectorLabelLayout(n, connectorRoutingObstacles.value)
+}
 
 function outlineConfig(n: BoardNode, multi = false) {
   const box = nodeBounds(n)
@@ -1671,7 +1686,7 @@ function layerHitAt(world: Point): boolean {
   // the press can hit. The list is read once, so an object's box and the membership it is
   // tested with are the same read.
   const nodes = props.nodes ?? []
-  if (nodes.some((node) => insideObjectBox(node, world) || isLineHit(node, world))) return true
+  if (nodes.some((node) => insideObjectBox(node, world) || isLineHit(node, world, props.nodes))) return true
   // A press inside a group frame on empty canvas would otherwise clear the selection (and
   // start a rectangle) although the group is selected and its frame is drawn: it belongs to
   // the selected group, like a press on one of its members (R-a).
@@ -1741,7 +1756,7 @@ function contextTargetAt(world: Point): BoardNode | null {
     const item = list[index]
     if (item.type === 'group') continue
     if (item.type === 'connector') {
-      if (isLineHit(item, world)) return interaction.selectableNode(item)
+      if (isLineHit(item, world, props.nodes)) return interaction.selectableNode(item)
       continue
     }
     if (insideObjectBox(item, world)) return interaction.selectableNode(item)
@@ -1950,7 +1965,7 @@ function groupConfig(n: BoardNode) {
   // A connection line is drawn straight from its ends. An attached line follows its objects
   // while they move, so it is positioned at the top-left of its ends, not at its stored box.
   if (n.type === 'connector') {
-    const geometry = connectorGeometry(n)
+    const geometry = connectorGeometryFor(n)
     return {
       x: geometry.origin.x,
       y: geometry.origin.y,
@@ -2124,7 +2139,7 @@ function freehandDotHitConfig(n: BoardNode) {
 
 function connectorConfig(n: BoardNode) {
   // The line stops at the arrowhead, so the arrow lies in front of the line.
-  const geometry = connectorGeometry(n)
+  const geometry = connectorGeometryFor(n)
   // The line and its arrowheads are drawn in the group of the line, so their points are
   // relative to the same origin: the line ends exactly at the base of the arrowhead.
   const origin = geometry.origin
@@ -2146,7 +2161,7 @@ function connectorConfig(n: BoardNode) {
 }
 
 function connectorSelectionHaloConfig(n: BoardNode) {
-  const geometry = connectorGeometry(n)
+  const geometry = connectorGeometryFor(n)
   return {
     points: geometry.stroke.flatMap((point) => [point.x, point.y]),
     stroke: '#3370ff',
@@ -2160,7 +2175,7 @@ function connectorSelectionHaloConfig(n: BoardNode) {
 }
 
 function connectorSelectionLineConfig(n: BoardNode) {
-  const geometry = connectorGeometry(n)
+  const geometry = connectorGeometryFor(n)
   return {
     points: geometry.stroke.flatMap((point) => [point.x, point.y]),
     stroke: '#3370ff',
@@ -2197,7 +2212,7 @@ function connectorSelectionEndConfigs(n: BoardNode) {
  * so the line never covers them.
  */
 function connectorCapConfigs(n: BoardNode, colorOverride?: string): Record<string, unknown>[] {
-  const geometry = connectorGeometry(n)
+  const geometry = connectorGeometryFor(n)
   const origin = geometry.origin
   const lineColor = colorOverride ?? strokeOf(n)
   const configs: Record<string, unknown>[] = []
@@ -2223,7 +2238,7 @@ function connectorCapConfigs(n: BoardNode, colorOverride?: string): Record<strin
 
 /** The label of a connection line: a white rounded backdrop with the text centred on the path. */
 function connectorLabelConfig(n: BoardNode) {
-  const layout = connectorLabelLayout(n)
+  const layout = connectorLabelFor(n)
   if (!layout) return null
   return {
     group: {
@@ -2612,7 +2627,7 @@ function onNodeDoubleClick(node: BoardNode, event: any) {
     // its middle pops the insert-shape panel at the click point.
     const world = event?.evt ? worldFromNative(event.evt) : null
     if (!world) return
-    const layout = connectorLabelLayout(node)
+    const layout = connectorLabelFor(node)
     if (layout && world.x >= layout.box.x && world.x <= layout.box.x + layout.box.width
       && world.y >= layout.box.y && world.y <= layout.box.y + layout.box.height) {
       emit('edit-label', node.localId)
@@ -2754,6 +2769,11 @@ onMounted(() => {
         const node = props.nodes.find((n) => n.localId === localId)
         return { box: node ? nodeBounds(node) : null, bounds: selectionBounds.value, multiple: multipleSelection.value }
       },
+      connectorPath: (localId: string) => {
+        const node = props.nodes.find((item) => item.localId === localId)
+        return node && node.type === 'connector' ? connectorPath(node, connectorRoutingObstacles.value).map((point) => ({ ...point })) : null
+      },
+      connectorObstacles: () => connectorRoutingObstacles.value.map((item) => ({ ...item })),
       quickDots: () => quickCreateDots.value.map((dot) => ({ ...dot })),
       rotate: () => (rotateHandlePosition.value ? { ...rotateHandlePosition.value } : null),
       rotateConfig: () => JSON.parse(JSON.stringify(rotateHandleConfig.value)),
@@ -2929,7 +2949,7 @@ onBeforeUnmount(() => {
                       @close="emit('close-text')"
                       @composing="emit('composing', $event)"
                       @resize="emit('resize-text', { localId: editingNode!.localId, height: $event })" />
-    <BoardConnectorLabelOverlay v-if="editLabelNode" :node="editLabelNode" :scale="scale" :pan="pan"
+    <BoardConnectorLabelOverlay v-if="editLabelNode" :node="editLabelNode" :obstacles="connectorRoutingObstacles" :scale="scale" :pan="pan"
                                 @change="emit('label-change', { localId: editLabelNode!.localId, text: $event })"
                                 @close="emit('close-label')"
                                 @composing="emit('composing', $event)" />
