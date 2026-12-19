@@ -17,12 +17,19 @@ export type RoutingRoute = 'straight' | 'polyline' | 'rightAngle' | 'curve'
 /** An axis-aligned obstacle box (world units) with optional identity used to recognise the
  * source / target objects whose own port stubs may cross their margin. */
 export interface ConnectorObstacle {
+  /** Axis-aligned obstacle box (world units): the inflated gap of third-party obstacles. */
   x: number
   y: number
   width: number
   height: number
   id?: string | number
   aliases?: readonly (string | number)[]
+  /**
+   * The unrotated box and rotation of the object (E12 D1b). Used only when the obstacle is
+   * the source or target of the line, so the route may pass the empty corners of its
+   * rotated AABB while still avoiding the actual rotated rectangle.
+   */
+  obb?: { x: number; y: number; width: number; height: number; rotation: number }
 }
 
 export interface ConnectorRouteOptions {
@@ -415,6 +422,84 @@ function pointInsideRectInterior(point: RoutePoint, rect: Rect): boolean {
     && point.y > rect.y + CONNECTOR_ROUTE_EPS && point.y < rect.y + rect.height - CONNECTOR_ROUTE_EPS
 }
 
+interface ObbRect {
+  cx: number
+  cy: number
+  halfWidth: number
+  halfHeight: number
+  cos: number
+  sin: number
+}
+
+function obbOfObstacle(obstacle: ConnectorObstacle): ObbRect {
+  const box = obstacle.obb ?? {
+    x: obstacle.x, y: obstacle.y, width: obstacle.width, height: obstacle.height, rotation: 0,
+  }
+  const rad = (box.rotation ?? 0) * Math.PI / 180
+  return {
+    cx: box.x + box.width / 2,
+    cy: box.y + box.height / 2,
+    halfWidth: box.width / 2,
+    halfHeight: box.height / 2,
+    cos: Math.cos(rad),
+    sin: Math.sin(rad),
+  }
+}
+
+function toObbLocal(point: RoutePoint, obb: ObbRect): RoutePoint {
+  const dx = point.x - obb.cx
+  const dy = point.y - obb.cy
+  return { x: dx * obb.cos + dy * obb.sin, y: -dx * obb.sin + dy * obb.cos }
+}
+
+function pointInsideObbInterior(point: RoutePoint, obb: ObbRect): boolean {
+  if (obb.halfWidth <= CONNECTOR_ROUTE_EPS || obb.halfHeight <= CONNECTOR_ROUTE_EPS) return false
+  const local = toObbLocal(point, obb)
+  return local.x > -obb.halfWidth + CONNECTOR_ROUTE_EPS && local.x < obb.halfWidth - CONNECTOR_ROUTE_EPS
+    && local.y > -obb.halfHeight + CONNECTOR_ROUTE_EPS && local.y < obb.halfHeight - CONNECTOR_ROUTE_EPS
+}
+
+function segmentIntersectsObbInterior(a: RoutePoint, b: RoutePoint, obb: ObbRect): boolean {
+  if (obb.halfWidth <= CONNECTOR_ROUTE_EPS || obb.halfHeight <= CONNECTOR_ROUTE_EPS) return false
+  const localA = toObbLocal(a, obb)
+  const localB = toObbLocal(b, obb)
+  return segmentIntersectsRectInterior(localA, localB, {
+    x: -obb.halfWidth, y: -obb.halfHeight, width: obb.halfWidth * 2, height: obb.halfHeight * 2,
+  })
+}
+
+/**
+ * Own source/target actual outlines: the path may leave the source and enter the target
+ * (the connected initial/final segments), but must not cross the actual shape anywhere else
+ * (a rotated AABB's empty corners are not blocked at all — D1b).
+ */
+function pathClearOfOwnObbs(
+  path: readonly RoutePoint[],
+  ownFromObb: ObbRect | null,
+  ownToObb: ObbRect | null,
+): boolean {
+  if ((!ownFromObb && !ownToObb) || path.length < 2) return true
+  const lastSegment = path.length - 2
+  let allowFromEnd = -1
+  if (ownFromObb) {
+    let index = 0
+    while (index <= lastSegment && segmentIntersectsObbInterior(path[index], path[index + 1], ownFromObb)) index += 1
+    allowFromEnd = index - 1
+  }
+  let allowToStart = lastSegment + 1
+  if (ownToObb) {
+    let index = lastSegment
+    while (index >= 0 && segmentIntersectsObbInterior(path[index], path[index + 1], ownToObb)) index -= 1
+    allowToStart = index + 1
+  }
+  for (let index = 0; index < path.length - 1; index += 1) {
+    const a = path[index], b = path[index + 1]
+    if (ownFromObb && index > allowFromEnd && segmentIntersectsObbInterior(a, b, ownFromObb)) return false
+    if (ownToObb && index < allowToStart && segmentIntersectsObbInterior(a, b, ownToObb)) return false
+  }
+  return true
+}
+
 function containsInclusive(point: RoutePoint, obstacle: ConnectorObstacle): boolean {
   return point.x >= obstacle.x - CONNECTOR_ROUTE_EPS && point.x <= obstacle.x + obstacle.width + CONNECTOR_ROUTE_EPS
     && point.y >= obstacle.y - CONNECTOR_ROUTE_EPS && point.y <= obstacle.y + obstacle.height + CONNECTOR_ROUTE_EPS
@@ -478,6 +563,8 @@ function pathClearOfBoxes(
   boxes: readonly Rect[],
   ownFrom: number,
   ownTo: number,
+  ownFromObb: ObbRect | null = null,
+  ownToObb: ObbRect | null = null,
 ): boolean {
   if (path.length < 2) return true
   const lastSegment = path.length - 2
@@ -501,7 +588,7 @@ function pathClearOfBoxes(
       if (segmentIntersectsRectInterior(a, b, boxes[k])) return false
     }
   }
-  return true
+  return pathClearOfOwnObbs(path, ownFromObb, ownToObb)
 }
 
 function rayExitDistance(point: RoutePoint, direction: RoutePoint, rect: Rect): number {
@@ -567,12 +654,19 @@ function gridRoute(
   startPoint: RoutePoint,
   goalPoint: RoutePoint,
   inflated: readonly Rect[],
+  oriented: readonly ObbRect[] = [],
 ): RoutePoint[] | null {
   const xsRaw: number[] = [startPoint.x, goalPoint.x]
   const ysRaw: number[] = [startPoint.y, goalPoint.y]
   for (const rect of inflated) {
     xsRaw.push(rect.x, rect.x + rect.width)
     ysRaw.push(rect.y, rect.y + rect.height)
+  }
+  for (const obb of oriented) {
+    const hx = obb.halfWidth * Math.abs(obb.cos) + obb.halfHeight * Math.abs(obb.sin)
+    const hy = obb.halfWidth * Math.abs(obb.sin) + obb.halfHeight * Math.abs(obb.cos)
+    xsRaw.push(obb.cx - hx, obb.cx + hx)
+    ysRaw.push(obb.cy - hy, obb.cy + hy)
   }
   const xs = sortedUnique(xsRaw)
   const ys = sortedUnique(ysRaw)
@@ -588,6 +682,11 @@ function gridRoute(
       for (const rect of inflated) {
         if (pointInsideRectInterior(point, rect)) { blocked = true; break }
       }
+      if (!blocked) {
+        for (const obb of oriented) {
+          if (pointInsideObbInterior(point, obb)) { blocked = true; break }
+        }
+      }
       free[j * width + i] = blocked ? 0 : 1
     }
   }
@@ -602,6 +701,11 @@ function gridRoute(
       for (const rect of inflated) {
         if (segmentIntersectsRectInterior(a, b, rect)) { open = false; break }
       }
+      if (open) {
+        for (const obb of oriented) {
+          if (segmentIntersectsObbInterior(a, b, obb)) { open = false; break }
+        }
+      }
       hOpen[j * hWidth + i] = open ? 1 : 0
     }
   }
@@ -614,6 +718,11 @@ function gridRoute(
       let open = true
       for (const rect of inflated) {
         if (segmentIntersectsRectInterior(a, b, rect)) { open = false; break }
+      }
+      if (open) {
+        for (const obb of oriented) {
+          if (segmentIntersectsObbInterior(a, b, obb)) { open = false; break }
+        }
       }
       vOpen[j * width + i] = open ? 1 : 0
     }
@@ -762,13 +871,15 @@ function roundedSafe(
   ownFrom: number,
   ownTo: number,
   clearance = CONNECTOR_ROUTE_MIN_CLEARANCE,
+  ownFromObb: ObbRect | null = null,
+  ownToObb: ObbRect | null = null,
 ): RoutePoint[] {
   const clearanceBoxes = obstacles.map((obstacle) => inflate(obstacle, clearance))
   let radius = preferredRadius
   for (let attempt = 0; attempt < 10; attempt += 1) {
     if (radius < 1e-3) return base.map((point) => ({ ...point }))
     const rounded = connectorRoundCorners(base as RoutePoint[], radius)
-    if (pathClearOfBoxes(rounded, clearanceBoxes, ownFrom, ownTo)) return rounded
+    if (pathClearOfBoxes(rounded, clearanceBoxes, ownFrom, ownTo, ownFromObb, ownToObb)) return rounded
     radius /= 2
   }
   return base.map((point) => ({ ...point }))
@@ -827,18 +938,18 @@ function normalOrthogonalRoute(
  * enters the interior (including rays running along the boundary).
  */
 function rayBlockedDistance(point: RoutePoint, direction: RoutePoint, rect: Rect): number {
-  const left = rect.x + CONNECTOR_ROUTE_EPS
-  const right = rect.x + rect.width - CONNECTOR_ROUTE_EPS
-  const top = rect.y + CONNECTOR_ROUTE_EPS
-  const bottom = rect.y + rect.height - CONNECTOR_ROUTE_EPS
+  const left = rect.x
+  const right = rect.x + rect.width
+  const top = rect.y
+  const bottom = rect.y + rect.height
   if (right <= left || bottom <= top) return Infinity
-  if (point.x > left && point.x < right && point.y > top && point.y < bottom) return -1
+  if (pointInsideRectInterior(point, rect)) return -1
   let tMin = -Infinity
   let tMax = Infinity
   const dx = direction.x
   const dy = direction.y
   if (Math.abs(dx) < 1e-12) {
-    if (point.x <= left || point.x >= right) return Infinity
+    if (!(point.x > left + CONNECTOR_ROUTE_EPS && point.x < right - CONNECTOR_ROUTE_EPS)) return Infinity
   } else {
     let t1 = (left - point.x) / dx
     let t2 = (right - point.x) / dx
@@ -847,7 +958,7 @@ function rayBlockedDistance(point: RoutePoint, direction: RoutePoint, rect: Rect
     if (t2 < tMax) tMax = t2
   }
   if (Math.abs(dy) < 1e-12) {
-    if (point.y <= top || point.y >= bottom) return Infinity
+    if (!(point.y > top + CONNECTOR_ROUTE_EPS && point.y < bottom - CONNECTOR_ROUTE_EPS)) return Infinity
   } else {
     let t1 = (top - point.y) / dy
     let t2 = (bottom - point.y) / dy
@@ -899,9 +1010,16 @@ function flexibleOrthogonalRoute(
   const third: (Rect | null)[] = obstacles.map((obstacle, index) => (
     index === ownFrom || index === ownTo ? null : inflate(obstacle, margin)
   ))
+  const ownFromObb = ownFrom >= 0 ? obbOfObstacle(obstacles[ownFrom]) : null
+  const ownToObb = ownTo >= 0 ? obbOfObstacle(obstacles[ownTo]) : null
+  const ownObbs: ObbRect[] = []
+  if (ownFromObb) ownObbs.push(ownFromObb)
+  if (ownToObb && ownTo !== ownFrom) ownObbs.push(ownToObb)
   const maxFrom = maxStubBeforeBlocks(from, f, third)
   const maxTo = maxStubBeforeBlocks(to, t, third)
   if (maxFrom < 0 || maxTo < 0) return null
+  // A stub normally leaves the own box's margin, unless a third-party obstacle ahead clamps
+  // it sooner (D1 / D1b). The grid itself avoids the own shape by its real oriented outline.
   const ownExit = (point: RoutePoint, direction: RoutePoint, ownIndex: number): number => {
     if (ownIndex < 0) return CONNECTOR_ROUTE_STUB
     const exit = rayExitDistance(point, direction, inflate(obstacles[ownIndex], margin))
@@ -915,17 +1033,15 @@ function flexibleOrthogonalRoute(
   const stubTo = { x: to.x + t.x * stubToDist, y: to.y + t.y * stubToDist }
   if (!segmentClearOfBlocks(from, stubFrom, third)) return null
   if (!segmentClearOfBlocks(stubTo, to, third)) return null
+  if (ownFromObb && segmentIntersectsObbInterior(from, stubFrom, ownFromObb)) return null
+  if (ownToObb && segmentIntersectsObbInterior(stubTo, to, ownToObb)) return null
   const blocked: Rect[] = []
   for (let index = 0; index < obstacles.length; index += 1) {
-    const obstacle = obstacles[index]
-    if (index === ownFrom || index === ownTo) {
-      blocked.push({ x: obstacle.x, y: obstacle.y, width: obstacle.width, height: obstacle.height })
-    } else {
-      const inflated = third[index]
-      if (inflated) blocked.push(inflated)
-    }
+    if (index === ownFrom || index === ownTo) continue
+    const inflated = third[index]
+    if (inflated) blocked.push(inflated)
   }
-  const grid = gridRoute(stubFrom, stubTo, blocked)
+  const grid = gridRoute(stubFrom, stubTo, blocked, ownObbs)
   if (!grid) return null
   // The grid start/end nodes are the stub points on the merged coordinate grid (within 1e-6);
   // using them keeps the first/last segments exactly collinear with the port direction.
@@ -937,7 +1053,8 @@ function flexibleOrthogonalRoute(
   for (const point of grid) add(point)
   add(to)
   const orthogonal = simplifyPortRoute(points)
-  const clearance = Math.max(0, Math.min(CONNECTOR_ROUTE_MIN_CLEARANCE, margin - 4))
+  if (!pathClearOfOwnObbs(orthogonal, ownFromObb, ownToObb)) return null
+  const clearance = Math.max(0, Math.min(CONNECTOR_ROUTE_MIN_CLEARANCE, margin))
   return { points: orthogonal, clearance }
 }
 
@@ -948,13 +1065,15 @@ function shapeAvoidingPath(
   ownFrom: number,
   ownTo: number,
   clearance: number,
+  ownFromObb: ObbRect | null = null,
+  ownToObb: ObbRect | null = null,
 ): RoutePoint[] {
   if (route === 'rightAngle') return orthogonal
   if (route === 'polyline') {
-    return roundedSafe(orthogonal, CONNECTOR_PORT_ROUND_RADIUS, obstacles, ownFrom, ownTo, clearance)
+    return roundedSafe(orthogonal, CONNECTOR_PORT_ROUND_RADIUS, obstacles, ownFrom, ownTo, clearance, ownFromObb, ownToObb)
   }
   if (route === 'curve') {
-    return roundedSafe(orthogonal, CONNECTOR_ROUTE_CURVE_RADIUS, obstacles, ownFrom, ownTo, clearance)
+    return roundedSafe(orthogonal, CONNECTOR_ROUTE_CURVE_RADIUS, obstacles, ownFrom, ownTo, clearance, ownFromObb, ownToObb)
   }
   return orthogonal
 }
@@ -995,15 +1114,17 @@ export function routeConnectorAvoiding(
   const t = directionOrNull(toDir) ?? chord
   const ownFrom = findOwnObstacle(obstacles, from, scene.fromNodeId ?? null, f)
   const ownTo = findOwnObstacle(obstacles, to, scene.toNodeId ?? null, t)
+  const ownFromObb = ownFrom >= 0 ? obbOfObstacle(obstacles[ownFrom]) : null
+  const ownToObb = ownTo >= 0 ? obbOfObstacle(obstacles[ownTo]) : null
   const inflated = obstacles.map((obstacle) => inflate(obstacle, CONNECTOR_ROUTE_MARGIN))
-  if (pathClearOfBoxes(base, inflated, ownFrom, ownTo)) return base
+  if (pathClearOfBoxes(base, inflated, ownFrom, ownTo, ownFromObb, ownToObb)) return base
   const normal = normalOrthogonalRoute(from, to, f, t, obstacles, ownFrom, ownTo, CONNECTOR_ROUTE_MARGIN)
-  if (normal) {
-    return shapeAvoidingPath(route, normal, obstacles, ownFrom, ownTo, CONNECTOR_ROUTE_MIN_CLEARANCE)
+  if (normal && pathClearOfOwnObbs(normal, ownFromObb, ownToObb)) {
+    return shapeAvoidingPath(route, normal, obstacles, ownFrom, ownTo, CONNECTOR_ROUTE_MIN_CLEARANCE, ownFromObb, ownToObb)
   }
   for (const margin of CONNECTOR_ROUTE_FALLBACK_MARGINS) {
     const flexible = flexibleOrthogonalRoute(from, to, f, t, obstacles, ownFrom, ownTo, margin)
-    if (flexible) return shapeAvoidingPath(route, flexible.points, obstacles, ownFrom, ownTo, flexible.clearance)
+    if (flexible) return shapeAvoidingPath(route, flexible.points, obstacles, ownFrom, ownTo, flexible.clearance, ownFromObb, ownToObb)
   }
   return base
 }

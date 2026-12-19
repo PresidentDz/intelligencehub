@@ -628,6 +628,7 @@ export function connectorObstacles(nodes: readonly BoardNode[]): ConnectorObstac
       height: box.height,
       id: node.serverId ?? node.tempId ?? node.localId,
       aliases,
+      obb: { x: node.x, y: node.y, width: node.width, height: node.height, rotation: node.rotation ?? 0 },
     })
   }
   return obstacles
