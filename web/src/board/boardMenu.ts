@@ -31,6 +31,8 @@ export interface ContextMenuOptions {
   commentsOpen?: boolean
   quickCreateVisible?: boolean
   gridVisible?: boolean
+  /** The right-clicked object is a section (PRD board-section-and-exit-view F-10..F-13). */
+  section?: boolean
 }
 
 export interface ContextMenuModel {
@@ -89,8 +91,34 @@ export function buildContextMenu(options: ContextMenuOptions): ContextMenuModel 
       ],
     }
   }
+  if (options.section) {
+    // A section menu (PRD F-10 / F-12 / F-13): copy / paste / duplicate, layer, delete (with
+    // descendants) and 移除分区 (drops only the frame). Sections are created from the left
+    // shelf (F-2); the multi-selection menu keeps 组合 and no 「创建分区」 entry (F-28/P1 F-22).
+    return {
+      kind: 'object',
+      items: [
+        item('copy', '复制', '⌘C'),
+        item('paste', '粘贴', '⌘V', { disabled: !options.canPaste }),
+        item('duplicate', '创建副本', '⌘D'),
+        divider,
+        item('layer', '层级', undefined, {
+          submenu: [
+            item('layer-up', '上移一层', '⌘⌥]'),
+            item('layer-down', '下移一层', '⌘⌥['),
+            item('layer-top', '置于顶层', '⌘]'),
+            item('layer-bottom', '置于底层', '⌘['),
+          ],
+        }),
+        divider,
+        item('delete', '删除', '⌫'),
+        item('remove-section', '移除分区'),
+      ],
+    }
+  }
   if (options.kind === 'multi') {
-    // PRD F-28: the multi-selection `···` menu has 组合 and no 「创建分区」 entry.
+    // PRD F-28: the multi-selection `···` menu has 组合 and no 「创建分区」 entry; a section
+    // is inserted from the left shelf's 分区 button (PRD board-section-and-exit-view AC-2).
     return {
       kind: 'multi',
       items: [

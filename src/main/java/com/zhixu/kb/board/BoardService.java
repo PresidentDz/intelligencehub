@@ -41,7 +41,9 @@ public class BoardService {
     public static final int MAX_TEXT_LENGTH = 1500;
     public static final int MAX_TITLE = 120;
     public static final int MAX_THEME = 16;
-    private static final List<String> NODE_TYPES = List.of("shape", "text", "sticky", "connector", "group", "table");
+    private static final List<String> NODE_TYPES = List.of("shape", "text", "sticky", "connector", "group", "table", "section");
+    /** A section title holds at most this many characters (PRD board-section-and-exit-view F-5). */
+    public static final int MAX_SECTION_TITLE = 1024;
     /** The object columns a recovered object is written with (AC-23). */
     private static final List<String> NODE_COLUMNS = List.of("parent_id", "type", "subtype", "x", "y", "width",
             "height", "rotation", "z_index", "text", "style", "data");
@@ -224,8 +226,13 @@ public class BoardService {
         if (parentId != null && !exists(boardId, parentId)) {
             throw ApiException.badRequest("父对象不存在");
         }
+        if ("section".equals(type) && parentId != null) {
+            throw ApiException.badRequest("分区不能嵌套");
+        }
+        if (parentId != null) assertContainer(boardId, parentId);
         validateConnector(boardId, type, node.get("data"), rowOfBatch);
         if ("table".equals(type)) validateTable(node.get("data"));
+        if ("section".equals(type)) validateSection(node.get("data"));
         int zIndex = node.containsKey("zIndex") ? integer(node.get("zIndex")) : 0;
         String content = text(node.get("text"));
         if (content.length() > MAX_TEXT_LENGTH) {
@@ -338,6 +345,7 @@ public class BoardService {
         merged.putAll(data);
         for (String key : remove) merged.remove(key);
         if ("table".equals(type)) validateTable(merged);
+        if ("section".equals(type)) validateSection(merged);
         return jdbc.update("UPDATE board_nodes SET data=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id=?",
                 writeObject(merged), boardId, nodeId) > 0;
     }
@@ -623,18 +631,64 @@ public class BoardService {
         if (parentId != null && !exists(boardId, parentId)) {
             throw ApiException.badRequest("父对象不存在");
         }
-        if (parentId != null) {
+        if (parentId != null) assertContainer(boardId, parentId);
+        for (Integer id : members) {
             Integer count = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND id=? AND type='group'",
-                    Integer.class, boardId, parentId);
-            if (count == null || count == 0) throw ApiException.badRequest("分组对象不存在");
+                    "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND id=? AND type='section'",
+                    Integer.class, boardId, id);
+            if (count != null && count > 0) throw ApiException.badRequest("分区不能嵌套");
         }
+        // Only existing rows are touched: a section that is its own parent is not written.
+        jdbc.update("UPDATE board_nodes SET parent_id=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id IN ("
+                + placeholders(members.size()) + ")", combineArgs(parentId, boardId, members));
+    }
+
+    /** A parent must be a group or a section (PRD F-1: section/group containers only). */
+    private void assertContainer(int boardId, int parentId) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND id=? AND type IN ('group','section')",
+                Integer.class, boardId, parentId);
+        if (count == null || count == 0) throw ApiException.badRequest("父对象必须是分区或分组");
+    }
+
+    private static Object[] combineArgs(Integer parentId, int boardId, List<Integer> members) {
         List<Object> args = new ArrayList<>();
         args.add(parentId);
         args.add(boardId);
-        for (Integer id : members) args.add(id);
-        jdbc.update("UPDATE board_nodes SET parent_id=?,updated_at=CURRENT_TIMESTAMP WHERE board_id=? AND id IN ("
-                + placeholders(members.size()) + ")", args.toArray());
+        args.addAll(members);
+        return args.toArray();
+    }
+
+    /** Validates the data of a section: title length and the fill colour / opacity. */
+    private static void validateSection(Object raw) {
+        if (!(raw instanceof Map<?, ?> data)) return;
+        if (data.containsKey("title") && data.get("title") != null) {
+            String title = String.valueOf(data.get("title"));
+            if (title.length() > MAX_SECTION_TITLE) {
+                throw ApiException.badRequest("分区标题最多 " + MAX_SECTION_TITLE + " 个字符");
+            }
+        }
+        if (data.containsKey("fillColor") && data.get("fillColor") != null) {
+            String fill = String.valueOf(data.get("fillColor")).trim();
+            if (!fill.isEmpty() && !fill.matches("#[0-9a-fA-F]{6}")) {
+                throw ApiException.badRequest("分区填充颜色无效");
+            }
+        }
+        if (data.containsKey("fillOpacity") && data.get("fillOpacity") != null) {
+            double opacity;
+            if (data.get("fillOpacity") instanceof Number number) {
+                opacity = number.doubleValue();
+            } else {
+                try {
+                    opacity = Double.parseDouble(String.valueOf(data.get("fillOpacity")).trim());
+                } catch (NumberFormatException e) {
+                    throw ApiException.badRequest("分区透明度无效");
+                }
+            }
+            if (!Double.isFinite(opacity) || opacity < 0 || opacity > 1) {
+                throw ApiException.badRequest("分区透明度无效");
+            }
+        }
     }
 
     public boolean exists(int boardId, int nodeId) {

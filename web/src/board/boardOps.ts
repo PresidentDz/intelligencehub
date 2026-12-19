@@ -26,6 +26,8 @@ export type BoardOpType =
   | 'reorder'
   | 'group'
   | 'ungroup'
+  /** Attaches / detaches objects to a section or group (PRD board-section-and-view F-9). */
+  | 'reparent'
   /** Undo of a remove: inserts complete objects again. Never spans a user action alone. */
   | 'restore'
   /** Undo of an insert (AC-23): the row stays on the server, hidden, until a redo. */
@@ -272,6 +274,28 @@ export function groupOp(groupLocalId: string, memberLocalIds: string[], parentId
   return op
 }
 
+/**
+ * Moves objects under a container (a section / group) or to the top level (`parent`: null).
+ * The frontend names the parent by its local id (`parentLocalId`); `toWireOps` turns that
+ * into the row or the client id of an insert in the same batch. `prior.parents` keeps each
+ * member's previous parent link for a one-step undo.
+ */
+export function reparentOp(
+  parentLocalId: string | null,
+  memberLocalIds: string[],
+  parentId: number | null = null,
+  prior?: Record<string, unknown>,
+): LocalOp {
+  const op: LocalOp = {
+    opId: newOpId(),
+    type: 'reparent',
+    localId: parentLocalId ?? '',
+    payload: { memberIds: [...memberLocalIds], parentId, parentLocalId },
+  }
+  if (prior) op.prior = prior
+  return op
+}
+
 /** Detaches the members of a group. */
 export function ungroupOp(groupLocalId: string, memberLocalIds: string[], parentId?: number, prior?: Record<string, unknown>): LocalOp {
   const op: LocalOp = { opId: newOpId(), type: 'ungroup', localId: groupLocalId, payload: { memberIds: [...memberLocalIds] } }
@@ -287,7 +311,7 @@ export function ungroupOp(groupLocalId: string, memberLocalIds: string[], parent
 export function mergeOps(previous: LocalOp, next: LocalOp): LocalOp {
   if (previous.type !== next.type) return next
   if (previous.localId !== next.localId) return next
-  if (next.type === 'undoRemove' || next.type === 'group' || next.type === 'ungroup' || next.type === 'restore') return next
+  if (next.type === 'undoRemove' || next.type === 'group' || next.type === 'ungroup' || next.type === 'restore' || next.type === 'reparent') return next
   if (next.type === 'remove') {
     const ids = new Set([
       ...(previous.payload.nodeIds as string[] | undefined ?? []),
@@ -357,6 +381,7 @@ export function toWireOps(
   rowOfClientId?: (clientId: number) => number | null,
 ): WireOp[] {
   const wire: WireOp[] = []
+  const restoredClientIds = new Map<string, number>()
   const plannedInserts = new Map<string, LocalOp>()
   for (const op of ops) if (op.type === 'insert') plannedInserts.set(op.localId, op)
   const planned = (op: LocalOp | undefined): number | null => {
@@ -450,6 +475,8 @@ export function toWireOps(
       const entries = op.payload.entries as { localId?: string; node: Record<string, unknown> }[] | undefined ?? []
       // The object an undo brings back has no id of its own: it is planned like an insert.
       const planned = plannedNodeIds?.(op) ?? newClientNodeId()
+      let nextId = Number(planned)
+      if (!Number.isFinite(nextId)) nextId = newClientNodeId()
       const restored: LocalOp = {
         ...op,
         payload: {
@@ -458,8 +485,12 @@ export function toWireOps(
             const node = { ...entry.node }
             // Every restored object is a new row: the id it had (a removed row, or the
             // client id of an earlier insert) is never forwarded as the row's id.
-            if (planned != null) node.id = planned
-            return { ...entry, node, localId: entry.localId ?? op.localId }
+            const own = Number(node.id)
+            const id = Number.isFinite(own) && own < 0 ? own : nextId--
+            node.id = id
+            const localId = entry.localId ?? op.localId
+            restoredClientIds.set(localId, id)
+            return { ...entry, node, localId }
           }),
         },
       }
@@ -479,7 +510,7 @@ export function toWireOps(
     }
     // A remove may name the rows of its objects directly (the objects are gone from the
     // canvas); it needs no row for a local id of its own.
-    if (serverId == null && op.type !== 'group' && op.type !== 'ungroup' && op.type !== 'remove') continue
+    if (serverId == null && op.type !== 'group' && op.type !== 'ungroup' && op.type !== 'remove' && op.type !== 'reparent') continue
     if (op.type === 'remove') {
       // A remove normally names local ids; an inverse built from row ids (`inverseStep`)
       // names the rows themselves.
@@ -511,6 +542,32 @@ export function toWireOps(
       if (!ids.length) continue
       const rowIds = [...new Set(ids.filter((id): id is number => typeof id === 'number'))]
       wire.push({ opId: op.opId, type: 'remove', payload: { nodeIds: rowIds } })
+      continue
+    }
+    if (op.type === 'reparent') {
+      const memberIds = op.payload.memberIds as string[] | undefined ?? []
+      const parentLocalId = op.payload.parentLocalId as string | null | undefined
+      let parentId: number | null = null
+      if (parentLocalId != null && parentLocalId !== '') {
+        const copyRow = clientRowOf(parentLocalId)
+        const restored = restoredClientIds.get(parentLocalId)
+        const resolved = copyRow ?? restored ?? serverIdOf(parentLocalId)
+        if (resolved == null) continue
+        parentId = resolved
+      } else if (typeof op.payload.parentId === 'number') {
+        parentId = op.payload.parentId as number
+      }
+      const members = memberIds.map((localId) => {
+        const copyRow = clientRowOf(localId)
+        if (copyRow != null) return copyRow
+        const restored = restoredClientIds.get(localId)
+        if (restored != null) return restored
+        const waiting = clientIdOf ? clientIdOf(localId) : null
+        if (waiting != null && waiting < 0) return waiting
+        return serverIdOf(localId)
+      }).filter((id): id is number => id != null)
+      if (members.length !== memberIds.length) continue
+      wire.push({ opId: op.opId, type: 'reparent', payload: { parentId, memberIds: members } })
       continue
     }
     if (op.type === 'group') {
@@ -596,15 +653,20 @@ export function restoreWireOps(op: LocalOp, serverIdOf: (localId: string) => num
   const used = new Set<number>()
   for (const entry of entries) {
     const node = { ...entry.node }
-    const parentId = entry.parentLocalId == null ? null : serverIdOf(entry.parentLocalId)
-    if (entry.parentLocalId != null && parentId == null) {
-      // The group of this object is restored by the same action and has no row yet: the
-      // object is created at the root (the group carries its member list) and attached
-      // when the group exists.
-      node.parentId = null
-    } else {
-      node.parentId = parentId
+    // A parent restored by the same action is named by the negative client id of its insert
+    // (resolved inside the batch); a stored parent by its row. A section and its descendants
+    // restore with their parent chain intact even if the old row of the section is still
+    // remembered in `serverIds`.
+    const parentEntry = entry.parentLocalId == null ? null
+      : entries.find((other) => (other.localId ?? op.localId) === entry.parentLocalId)
+    let parentId: number | null = null
+    if (parentEntry) {
+      const client = Number(parentEntry.node?.id)
+      parentId = Number.isFinite(client) && client < 0 ? client : null
+    } else if (entry.parentLocalId != null) {
+      parentId = serverIdOf(entry.parentLocalId)
     }
+    node.parentId = parentId
     // Every restored object is a new row: the id of the object as it was stored is the id
     // of a row that no longer exists and must not be sent as the new row's id.
     node.id = freshClientNodeId(node.id)
@@ -711,6 +773,14 @@ export function applyLocalOp(
       const node = nodes.get(op.localId)
       if (!node) break
       node.zIndex = Number(op.payload.zIndex ?? node.zIndex)
+      break
+    }
+    case 'reparent': {
+      const payloadParent = op.payload.parentId as number | null | undefined
+      for (const memberId of (op.payload.memberIds as string[] | undefined ?? [])) {
+        const member = nodes.get(memberId)
+        if (member) member.parentId = payloadParent == null ? null : Number(payloadParent)
+      }
       break
     }
     case 'group':

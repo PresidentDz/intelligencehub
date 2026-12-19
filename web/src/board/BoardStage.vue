@@ -21,8 +21,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { Component, CSSProperties } from 'vue'
 import { loadEngine } from './boardEngine'
-import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, setPressPoint, type GeometryPatch } from './boardInteraction'
+import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, resizeHandlePoints, setPressPoint, type GeometryPatch } from './boardInteraction'
 import { isShapeTool, shapeGeometry } from './shapes'
+import { containerKeys, sectionTitle, sectionVisual } from './boardSection'
 import { connectorPortsVisible, hoverConnectableAt, isConnectableTarget } from './boardConnectorSnap'
 import {
   BRUSH_HIT_EXTRA,
@@ -115,6 +116,7 @@ const props = withDefaults(defineProps<{
   tool?: BoardTool
   editingTextId?: string | null
   editingLabelId?: string | null
+  editingSectionTitleId?: string | null
   scale: number
   pan: Point
   gridVisible?: boolean
@@ -154,6 +156,7 @@ const props = withDefaults(defineProps<{
   brushSettings: () => defaultBrushSettings(),
   editingTextId: null,
   editingLabelId: null,
+  editingSectionTitleId: null,
   gridVisible: false,
   gridSize: 24,
   revision: 0,
@@ -215,6 +218,9 @@ const emit = defineEmits<{
   (e: 'close-text'): void
   (e: 'edit-label', localId: string): void
   (e: 'close-label'): void
+  (e: 'edit-section-title', localId: string): void
+  (e: 'section-title-commit', payload: { localId: string; text: string }): void
+  (e: 'close-section-title'): void
   (e: 'label-change', payload: { localId: string; text: string }): void
   (e: 'text-change', payload: { localId: string; text: string }): void
   (e: 'resize-text', payload: { localId: string; height: number }): void
@@ -353,6 +359,7 @@ const {
   pendingSnap,
   pendingShape,
   pendingTable,
+  pendingSection,
   pendingStroke,
   erasedIds,
   eraserPointer,
@@ -409,13 +416,12 @@ function putInDrawOrder() {
   // The object a child draws: Konva numbers a child as the list does (`index`), and the list
   // is in row order (see `nodes`).
   const rows = props.nodes
+  const rank = new Map(nodes.value.map((node, index) => [node.localId, index]))
   const placed = [...children].sort((a: any, b: any) => {
     const nodeA = rows[children.indexOf(a)]
     const nodeB = rows[children.indexOf(b)]
     if (!nodeA || !nodeB) return 0
-    const orderA = orderOf(nodeA)
-    const orderB = orderOf(nodeB)
-    return orderA - orderB || String(nodeA.localId).localeCompare(String(nodeB.localId))
+    return (rank.get(nodeA.localId) ?? 0) - (rank.get(nodeB.localId) ?? 0)
   })
   ;(window as any).__S1o = ((window as any).__S1o ?? 0) + 1
   if (placed.every((child: any, index: number) => children[index] === child)) {
@@ -557,6 +563,54 @@ const editingNode = computed(() => {
   return props.nodes.find((node) => node.localId === props.editingTextId) ?? null
 })
 
+/** Inline title editor of a section (PRD F-5): single line, Enter / blur commit, Esc cancel. */
+const sectionTitleDraft = ref('')
+let sectionTitleCancelled = false
+const sectionTitleEditNode = computed(() => {
+  if (!props.editingSectionTitleId) return null
+  const node = props.nodes.find((item) => item.localId === props.editingSectionTitleId) ?? null
+  return node && node.type === 'section' ? node : null
+})
+const sectionTitleInput = ref<HTMLInputElement | null>(null)
+watch(() => props.editingSectionTitleId, async (id) => {
+  const node = id ? props.nodes.find((item) => item.localId === id) ?? null : null
+  if (!node || node.type !== 'section') {
+    sectionTitleDraft.value = ''
+    return
+  }
+  sectionTitleDraft.value = sectionTitle(node)
+  sectionTitleCancelled = false
+  await nextTick()
+  sectionTitleInput.value?.focus()
+  sectionTitleInput.value?.select()
+})
+const sectionTitleEditorStyle = computed<CSSProperties>(() => {
+  const node = sectionTitleEditNode.value
+  if (!node) return {}
+  const visual = sectionVisual(node)
+  const width = Math.max(120, Math.round(visual.capsule.width * props.scale))
+  const height = Math.round(visual.capsule.height * props.scale)
+  return {
+    left: `${visual.capsule.x * props.scale + props.pan.x}px`,
+    top: `${visual.capsule.y * props.scale + props.pan.y}px`,
+    width: `${width}px`,
+    height: `${Math.max(20, height)}px`,
+    fontSize: `${Math.max(10, Math.round(12 * props.scale))}px`,
+  }
+})
+function commitSectionTitle() {
+  if (sectionTitleCancelled) return
+  const node = sectionTitleEditNode.value
+  if (!node) return
+  sectionTitleCancelled = true
+  emit('section-title-commit', { localId: node.localId, text: sectionTitleDraft.value })
+  emit('close-section-title')
+}
+function cancelSectionTitle() {
+  sectionTitleCancelled = true
+  emit('close-section-title')
+}
+
 const editLabelNode = computed(() => {
   if (!props.editingLabelId) return null
   const node = props.nodes.find((item) => item.localId === props.editingLabelId) ?? null
@@ -566,8 +620,34 @@ const editLabelNode = computed(() => {
 /**
  * The objects in the order they are drawn (`drawOrder`): a board read again sends its rows in
  * row order, so an object sent to the bottom would be drawn on top after a reload (AC-18).
+ *
+ * Sections draw as a unit: a section frame (background + title capsule) is drawn at its own
+ * place among the top-level objects, and its descendants are drawn right after it, so a
+ * child is always above its section background (PRD F-4 / F-13).
  */
-const nodes = computed(() => drawOrder(props.nodes))
+const nodes = computed(() => {
+  const ordered = drawOrder(props.nodes)
+  if (!ordered.some((node) => node.type === 'section')) return ordered
+  const byId = new Map(ordered.map((node) => [node.localId, node]))
+  const childrenOf = (parent: BoardNode) => {
+    const keys = containerKeys(parent)
+    return ordered.filter((node) => node.parentId != null && keys.includes(node.parentId) && node.localId !== parent.localId)
+  }
+  const used = new Set<string>()
+  const out: BoardNode[] = []
+  const visit = (node: BoardNode) => {
+    if (used.has(node.localId)) return
+    const current = byId.get(node.localId) ?? node
+    used.add(current.localId)
+    out.push(current)
+    if (current.type === 'section' || current.type === 'group') {
+      for (const child of childrenOf(current)) visit(child)
+    }
+  }
+  for (const node of ordered) if (node.parentId == null) visit(node)
+  for (const node of ordered) if (!used.has(node.localId)) visit(node)
+  return out
+})
 
 /**
  * The obstacle boxes of the current board for connector routing (E12). Read in the render
@@ -591,8 +671,9 @@ function outlineConfig(n: BoardNode, multi = false) {
     height: box.height,
     stroke: multi ? '#436FF6' : '#3370ff',
     strokeWidth: 1 / props.scale,
-    // A multi-selection draws a thin solid blue sub-frame around every object (PRD F-28).
-    dash: multi ? undefined : [4 / props.scale, 3 / props.scale],
+    // A multi-selection draws a thin solid blue sub-frame around every object (PRD F-28);
+    // a selected section has a solid blue frame and no rotation handle (PRD F-7).
+    dash: multi || n.type === 'section' ? undefined : [4 / props.scale, 3 / props.scale],
     // A connection line and a drawn line have no box of their own: their ends are their
     // handles, so the frame and its eight squares would only be in the way of the line.
     visible: n.type !== 'connector' && n.subtype !== 'line',
@@ -926,6 +1007,8 @@ const rotateHandlePosition = computed(() => {
   const nodes = selectedNodes.value
   // A locked object shows no rotation handle either (AC-32).
   if (nodes[0]?.data?.locked) return null
+  // A section cannot rotate (PRD F-7): no rotation handle is shown.
+  if (nodes.some((node) => node.type === 'section')) return null
   // The rotation handle sits outside the bottom-left corner for single and multiple
   // selections alike (PRD §3.3 / F-28; 飞书实测位置), clear of the floating toolbar above
   // the selection.
@@ -1648,6 +1731,14 @@ function onNativePressClassify(event: PointerEvent) {
       setPointerDown(true)
       setNativePress(true)
       interaction.onTableMouseDown(world)
+      return
+    }
+    if (activeTool === 'section') {
+      setPointerScreen(stageFromNative(event))
+      setPointerDown(true)
+      setNativePress(true)
+      interaction.claimCanvas()
+      interaction.onSectionMouseDown(world)
       return
     }
     if (isShapeTool(activeTool)) {
@@ -2456,6 +2547,56 @@ function tableHitConfig(node: BoardNode) {
   }
 }
 
+/** The background / border of a section (PRD F-4, §5.1). */
+function sectionBackgroundConfig(n: BoardNode) {
+  const visual = sectionVisual(n)
+  return {
+    x: 0, y: 0, width: Math.max(1, n.width), height: Math.max(1, n.height),
+    cornerRadius: visual.cornerRadius,
+    fill: visual.fill ?? 'rgba(0, 0, 0, 0)',
+    stroke: visual.borderColor,
+    strokeWidth: visual.borderWidth,
+    dash: visual.borderDash,
+    opacity: visual.opacity,
+    listening: true,
+    name: `section-bg-${n.localId}`,
+  }
+}
+
+/** The title capsule outside the top-left corner of a section. */
+function sectionTitleConfig(n: BoardNode) {
+  const visual = sectionVisual(n)
+  if (!visual.titleVisible) return null
+  return {
+    rect: {
+      x: 0, y: -visual.capsule.height - 4,
+      width: visual.capsule.width, height: visual.capsule.height,
+      cornerRadius: 4, fill: visual.capsuleBg, listening: true,
+      name: `section-title-bg-${n.localId}`,
+    },
+    text: {
+      x: 8, y: -visual.capsule.height - 4,
+      width: visual.capsuleTextWidth, height: visual.capsule.height,
+      text: visual.title,
+      fontSize: 12, fontFamily: BOARD_FONT_FAMILY,
+      fill: '#ffffff', align: 'left', verticalAlign: 'middle',
+      wrap: 'none', ellipsis: true, listening: false,
+      name: `section-title-text-${n.localId}`,
+    },
+  }
+}
+
+/** The box of the section being dragged out with the section tool (PRD F-2 preview). */
+const pendingSectionConfig = computed(() => {
+  const box = pendingSection.value
+  if (!box) return null
+  return {
+    x: box.x, y: box.y, width: Math.max(1, box.width), height: Math.max(1, box.height),
+    fill: 'rgba(51, 112, 255, 0.06)', stroke: '#3370ff', strokeWidth: 1 / props.scale,
+    dash: [4 / props.scale, 3 / props.scale], listening: false, name: 'section-preview',
+  }
+})
+
 /** The box of the table being dragged out with the table tool (PRD F-52 preview). */
 const pendingTableConfig = computed(() => {
   const box = pendingTable.value
@@ -2632,6 +2773,20 @@ function onNodeDoubleClick(node: BoardNode, event: any) {
   // A modified click (multi-select / penetration) never opens the text editor, even when the
   // browser counts two rapid clicks on the same object as a double click.
   if (event?.evt?.metaKey || event?.evt?.ctrlKey || event?.evt?.shiftKey || event?.evt?.altKey) return
+  // A section has no text; double-clicking its title capsule edits the title (PRD F-5).
+  if (node.type === 'section') {
+    const world = event?.evt ? worldFromNative(event.evt) : null
+    if (!world) return
+    const live = findNode(node.localId) ?? node
+    if (!sectionTitle(live)) return
+    const capsule = sectionVisual(live).capsule
+    if (world.x >= capsule.x && world.x <= capsule.x + capsule.width
+      && world.y >= capsule.y && world.y <= capsule.y + capsule.height) {
+      stopNative()
+      emit('edit-section-title', live.localId)
+    }
+    return
+  }
   // A group has no text of its own; a member can only be edited on its own.
   if (node.type === 'group') return
   // A freehand stroke carries no text.
@@ -2861,7 +3016,14 @@ onBeforeUnmount(() => {
            order draws the object sent to the bottom below the one above it (AC-18). -->
       <VLayer :config="{ listening: true, name: 'objects' }">
         <VGroup v-for="node in nodes" :key="`node-${node.localId}`" :config="groupConfig(node)">
-          <template v-if="node.type === 'connector'">
+          <template v-if="node.type === 'section'">
+            <VRect :config="sectionBackgroundConfig(node)" />
+            <template v-if="node.localId !== editingSectionTitleId && sectionTitleConfig(node)">
+              <VRect :config="sectionTitleConfig(node)!.rect" />
+              <VText :config="sectionTitleConfig(node)!.text" />
+            </template>
+          </template>
+          <template v-else-if="node.type === 'connector'">
             <VLine :config="connectorConfig(node)" />
             <VLine v-for="cap in connectorCapConfigs(node)" :key="cap.name" :config="cap" />
           </template>
@@ -2972,6 +3134,7 @@ onBeforeUnmount(() => {
         <VRect v-for="(highlight, index) in searchHighlights" :key="`search-highlight-${index}`"
                :config="searchHighlightConfig(highlight)" />
         <VRect v-if="pendingTableConfig" :config="pendingTableConfig" />
+        <VRect v-if="pendingSectionConfig" :config="pendingSectionConfig" />
         <VGroup v-if="pendingShapeParts" :config="{ x: pendingShapeParts.x, y: pendingShapeParts.y, listening: false }" name="shape-preview">
           <VLine :config="{ points: pendingShapeParts.outline, closed: true, fill: 'rgba(51, 112, 255, 0.08)', stroke: '#3370ff', strokeWidth: 1 / scale, dash: [4 / scale, 3 / scale], lineJoin: 'round', listening: false }" />
           <VLine v-for="(points, index) in pendingShapeParts.details" :key="index"
@@ -2999,6 +3162,14 @@ onBeforeUnmount(() => {
          class="board-empty-placeholder" data-empty-placeholder :data-placeholder-node="placeholder.localId"
          :style="placeholder.style">{{ placeholder.text }}</div>
     <div v-if="sizeTag" class="board-size-tag" data-size-tag :style="sizeTag.style">{{ sizeTag.text }}</div>
+    <input v-if="sectionTitleEditNode" ref="sectionTitleInput" class="board-section-title-input"
+           data-section-title-input :value="sectionTitleDraft" maxlength="1024" spellcheck="false"
+           :style="sectionTitleEditorStyle" aria-label="分区标题"
+           @input="sectionTitleDraft = ($event.target as HTMLInputElement).value.slice(0, 1024)"
+           @keydown.enter.prevent="commitSectionTitle"
+           @keydown.esc.prevent.stop="cancelSectionTitle"
+           @blur="commitSectionTitle"
+           @mousedown.stop @click.stop @dblclick.stop @keydown.stop />
   </div>
 </template>
 
@@ -3012,6 +3183,19 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   word-break: break-all;
   user-select: none;
+}
+.board-section-title-input {
+  position: absolute;
+  z-index: 7;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border: 1px solid #3370ff;
+  border-radius: 4px;
+  background: #3370ff;
+  color: #ffffff;
+  font-family: inherit;
+  line-height: 1.4;
+  outline: none;
 }
 .board-size-tag {
   position: absolute;

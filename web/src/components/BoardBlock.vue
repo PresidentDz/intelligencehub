@@ -22,6 +22,7 @@ import type { DecorationSource, EditorView } from '@tiptap/pm/view'
 import type { DecorationWithType, Editor } from '@tiptap/core'
 import type { Node as TiptapNode } from '@tiptap/core'
 import BoardStage from '../board/BoardStage.vue'
+import { dropSectionTarget, entityCenter, owningSectionOf } from '../board/boardSection'
 import { documentEditable, emitBoardEnter, openBoardId } from '../board/boardEvents'
 import {
   beginInlineEdit, boardEditors, clearInlineEdit, editorAvatars, editorColor, editorLabel, editorTitle,
@@ -433,7 +434,22 @@ async function onGestureEnd() {
   gestureInterrupted = false
   const at = stageView.value?.lastDragEnd?.() ?? null
   const origins = stageView.value?.lastDragStart?.() ?? null
-  if (at && origins) store.finishMove(id, at, origins)
+  if (at && origins) {
+    store.finishMove(id, at, origins)
+    // Section ownership after a drag in the embedded preview (PRD F-9): same centre rules.
+    if (editable.value) {
+      const current = store.nodesOf(id)
+      for (const localId of [...selected.value]) {
+        const entity = store.nodeById(id, localId)
+        if (!entity || entity.type === 'section') continue
+        const result = dropSectionTarget(current, entity, entityCenter(entity, current))
+        if (!result) continue
+        const targetId = result.target?.localId ?? null
+        const currentSection = owningSectionOf(current, entity.localId)
+        if ((currentSection?.localId ?? null) !== targetId) store.reparentMembers(id, [entity.localId], targetId)
+      }
+    }
+  }
   dragPreview.value = null
   store.clearDragPreview(id)
   // A drag in the preview ends: refresh the fit layout for the new content (PRD F-18).

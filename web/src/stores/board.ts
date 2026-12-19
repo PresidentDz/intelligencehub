@@ -45,12 +45,20 @@ import {
   type Point,
 } from '../board/boardModel'
 import {
+  containerKeys,
+  descendantIds,
+  directChildIds,
+  parentLinkOf,
+} from '../board/boardSection'
+import {
   insertOp,
   mergeOps,
   nodeFromPayload,
   newClientNodeId,
   redoInsertOp,
   removeOp,
+  reparentOp,
+  restoreOp,
   undoRemoveOp,
   reorderOp,
   toWireOps,
@@ -725,7 +733,7 @@ export const useBoardStore = defineStore('board', () => {
 
   /** A group's insert was answered: members linked by its temp id now link by its row. */
   function syncGroupMembers(doc: BoardDoc, node: BoardNode, batch: LocalOp[] = [], step?: HistoryStep): void {
-    if (node.type !== 'group' || node.serverId == null) return
+    if ((node.type !== 'group' && node.type !== 'section') || node.serverId == null) return
     // The inserts of this batch and of the queue, by the object they create: a paste's member
     // names the group by the client id its own insert carried (`parentId`), which the member's
     // object does not keep after the answer (`nodeFromPayload` reads the object, not the wire).
@@ -742,7 +750,7 @@ export const useBoardStore = defineStore('board', () => {
       keys.add(node.serverId)
       keys.add(-node.serverId)
     }
-    if (node.tempId != null) keys.add(node.tempId)
+    if (node.tempId != null) { keys.add(node.tempId); keys.add(-node.tempId) }
     if (node.parentId != null) keys.add(Number(node.parentId))
     for (const group of doc.nodes.values()) {
       if (group.localId === node.localId || group.type !== 'group' || group.serverId !== node.serverId) continue
@@ -784,7 +792,8 @@ export const useBoardStore = defineStore('board', () => {
       return Number.isFinite(temp) && temp < 0 ? temp : null
     }
     for (const member of doc.nodes.values()) {
-      if (member === node || member.type === 'group') continue
+      if (member === node) continue
+      if (node.type === 'group' && member.type === 'group') continue
       const own = memberNamed(member)
       if (member.parentId != null && (keys.has(Number(member.parentId)) || (own != null && Number(member.parentId) === -own))) member.parentId = node.serverId
     }
@@ -1530,7 +1539,7 @@ export const useBoardStore = defineStore('board', () => {
         node.tempId = Number((op.payload.node as { id?: unknown } | undefined)?.id) || null
         copies[op.localId] = cloneNode(node)
       }
-      if (op.type !== 'insert' && !doc.nodes.has(op.localId)) continue
+      if (op.type !== 'insert' && op.type !== 'reparent' && !doc.nodes.has(op.localId)) continue
       // The same drawing path as a single op: the canvas holds the objects at once.
       applyLocal(doc, op)
       doc.revision += 1
@@ -1611,6 +1620,18 @@ export const useBoardStore = defineStore('board', () => {
         if (!node) return
         if (op.prior == null) op.prior = { zIndex: node.zIndex }
         node.zIndex = Number(op.payload.zIndex ?? node.zIndex)
+        break
+      }
+      case 'reparent': {
+        const parentLocalId = op.payload.parentLocalId as string | null | undefined
+        const parent = parentLocalId ? doc.nodes.get(parentLocalId) : null
+        const link = parent
+          ? (parent.serverId ?? (parent.tempId != null && parent.tempId < 0 ? -parent.tempId : parent.tempId) ?? null)
+          : (typeof op.payload.parentId === 'number' ? op.payload.parentId as number : null)
+        for (const memberId of (op.payload.memberIds as string[] | undefined ?? [])) {
+          const member = doc.nodes.get(memberId)
+          if (member) member.parentId = link
+        }
         break
       }
       default:
@@ -1806,6 +1827,7 @@ export const useBoardStore = defineStore('board', () => {
       // an insert of this batch when it has no row yet (the line ends of a line just drawn).
       const ownInsert = plannedInserts.some((item) => item.localId === op.localId)
       if (op.type !== 'insert' && !ownInsert && !isReady(doc, op)) return false
+      if (op.type === 'reparent') return true
       if (op.type !== 'group') return true
       // A group link of the head's own step is a paste (it waits for its members' rows until
       // those answers are in) or the group row of a paste; it is sent only with every member.
@@ -2125,6 +2147,9 @@ export const useBoardStore = defineStore('board', () => {
       const ids = (op.payload.nodeIds as string[] | undefined ?? [])
       return ids.length > 0 && ids.every((localId) => serverIdOf(doc, localId) != null || doc.restoreCopies.has(localId))
     }
+    // A reparent joins the batch of the inserts / restores it names (a new section and its
+    // absorbed objects, a copied section and its children): `toWireOps` resolves them.
+    if (op.type === 'reparent') return true
     if (op.type === 'group' || op.type === 'ungroup') {
       const members = (op.payload.memberIds as string[] | undefined ?? [])
       if (!members.length) return false
@@ -2265,6 +2290,8 @@ export const useBoardStore = defineStore('board', () => {
       const local = batch.find((item) => item.opId === op.opId) ?? batch.find((item) => item.opId === String(op.opId).replace(/-[a-z0-9]+$/, ''))
       if (!Number.isFinite(serverId)) continue
       if (restoreLocalId) {
+        const live = doc.nodes.get(restoreLocalId)
+        const oldTemp = live?.tempId ?? null
         for (const step of [...historyOf(doc).undo, ...historyOf(doc).redo]) {
           const copy = step.copies?.[restoreLocalId]
           if (copy) {
@@ -2277,9 +2304,22 @@ export const useBoardStore = defineStore('board', () => {
           copy.serverId = serverId
           copy.tempId = null
         }
+        if (live) {
+          live.serverId = serverId
+          live.tempId = null
+        }
         rememberRow(doc, restoreLocalId, serverId)
         const active = localIdOfRow(doc, serverId)
         if (active) rememberRow(doc, active, serverId)
+        // A restored section / group: children linked by its restored temp id move to its row.
+        if (live && oldTemp != null) {
+          for (const child of doc.nodes.values()) {
+            if (child.localId !== live.localId && child.parentId != null
+              && (child.parentId === oldTemp || child.parentId === -oldTemp)) {
+              child.parentId = serverId
+            }
+          }
+        }
         continue
       }
       let rowKey: string | null = null
@@ -2604,6 +2644,15 @@ export const useBoardStore = defineStore('board', () => {
     const drafts = localIds.filter((localId) => rawDocOf(doc).draftIds.has(localId))
     for (const localId of drafts) discardDraftNode(boardId, localId)
     localIds = localIds.filter((localId) => !drafts.includes(localId))
+    const expanded: string[] = []
+    for (const localId of localIds) {
+      if (!expanded.includes(localId)) expanded.push(localId)
+      const node = doc.nodes.get(localId)
+      if (node?.type === 'section') {
+        for (const child of descendantIds([...doc.nodes.values()], localId)) if (!expanded.includes(child)) expanded.push(child)
+      }
+    }
+    localIds = expanded
     const present = localIds.filter((localId) => doc.nodes.has(localId))
     // A row the undo of a new object keeps (`undoRemove`, AC-23) is not drawn: an object
     // that no longer had a server row (`serverIds` names it) is still the row the undo
@@ -2632,6 +2681,84 @@ export const useBoardStore = defineStore('board', () => {
     pushStep(doc, step)
     doc.opCount += 1
     doc.pending.push(op)
+    requestFlush(doc)
+  }
+
+  /** Creates a section and absorbs the top-level objects whose centre lies inside it, one step. */
+  function addSection(boardId: number, node: BoardNode, absorbIds: string[] = []): string {
+    const doc = ensureDoc(boardId)
+    const ops: LocalOp[] = [insertOp(node)]
+    const link = parentLinkOf(node)
+    for (const memberId of absorbIds) {
+      const member = doc.nodes.get(memberId)
+      if (!member || member.parentId != null || member.type === 'section') continue
+      ops.push(reparentOp(node.localId, [memberId], link, { parents: { [memberId]: null } }))
+    }
+    enqueueOps(boardId, ops)
+    return node.localId
+  }
+
+  /**
+   * Moves objects under a section (or to the top level when `targetLocalId` is null). Joins
+   * the open gesture step when there is one, so a drag that changes ownership is one undo.
+   */
+  function reparentMembers(boardId: number, memberIds: string[], targetLocalId: string | null): void {
+    const doc = ensureDoc(boardId)
+    const target = targetLocalId ? doc.nodes.get(targetLocalId) : null
+    if (targetLocalId && (!target || (target.type !== 'section' && target.type !== 'group'))) return
+    const members = memberIds.filter((localId) => {
+      const node = doc.nodes.get(localId)
+      return !!node && node.type !== 'section' && node.localId !== targetLocalId
+    })
+    if (!members.length) return
+    const link = target ? parentLinkOf(target) : null
+    if (members.every((localId) => doc.nodes.get(localId)!.parentId === link)) return
+    const parents: Record<string, number | null> = {}
+    for (const localId of members) parents[localId] = doc.nodes.get(localId)!.parentId
+    const op = reparentOp(targetLocalId, members, link, { parents })
+    const open = openSteps.get(toRaw(doc))
+    if (open) {
+      enqueue(doc, op, { step: open })
+      return
+    }
+    enqueue(doc, op)
+  }
+
+  /**
+   * Deletes a section: `delete` removes the section and all descendants, `remove` (移除分区)
+   * only drops the frame and leaves the children at the top level. Both are one undo step.
+   */
+  function removeSection(boardId: number, localId: string, mode: 'delete' | 'remove'): void {
+    const doc = ensureDoc(boardId)
+    const section = doc.nodes.get(localId)
+    if (!section || section.type !== 'section') return
+    if (mode === 'delete') {
+      const subtree = [localId, ...descendantIds([...doc.nodes.values()], localId)]
+      removeNodes(boardId, subtree)
+      return
+    }
+    const children = directChildIds([...doc.nodes.values()], section)
+    const step = newStep(doc)
+    if (children.length) {
+      const parents: Record<string, number | null> = {}
+      for (const child of children) parents[child] = doc.nodes.get(child)?.parentId ?? null
+      const detach = reparentOp(null, children, null, { parents })
+      applyLocal(doc, detach)
+      detach.step = step.step
+      step.forward.push(detach)
+      doc.pending.push(detach)
+    }
+    const rows = rowsOf(doc, localId)
+    const remove = removeOp([localId])
+    remove.payload = { ...remove.payload, rows }
+    remove.prior = { rows, copies: [localId] }
+    applyLocal(doc, remove)
+    remove.step = step.step
+    step.forward.push(remove)
+    doc.pending.push(remove)
+    step.copies = toRaw({ [localId]: cloneNode(section, localId) })
+    pushStep(doc, step)
+    doc.opCount += 1
     requestFlush(doc)
   }
 
@@ -3043,8 +3170,14 @@ export const useBoardStore = defineStore('board', () => {
     const picked = localIds.map((localId) => doc.nodes.get(localId)).filter((node): node is BoardNode => !!node)
     if (!picked.length) return
     const step = newStep(doc)
-    const list = [...doc.nodes.values()].sort((a, b) => a.zIndex - b.zIndex)
-    for (const node of picked) {
+    // A section only changes its order among the top-level objects (PRD F-13): its children
+    // keep their relative order and always draw above the section background.
+    const sectionMode = picked.some((node) => node.type === 'section')
+    const list = [...doc.nodes.values()]
+      .filter((node) => !sectionMode || node.parentId == null)
+      .sort((a, b) => a.zIndex - b.zIndex)
+    const targets = sectionMode ? picked.filter((node) => node.parentId == null) : picked
+    for (const node of targets) {
       const from = list.indexOf(node)
       if (from < 0) continue
       const to = direction === 'top' ? list.length - 1
@@ -3442,11 +3575,65 @@ export const useBoardStore = defineStore('board', () => {
       }
       // A removed group comes back with its members attached; a plain object alone.
       const groupMembers = op.prior?.copies as string[] | undefined ?? []
+      const copied = groupMembers.map((member) => copies[member]).filter((node): node is BoardNode => !!node)
+      const parentInCopy = (node: BoardNode): BoardNode | undefined => copied.find((other) => other.localId !== node.localId
+        && node.parentId != null && containerKeys(other).includes(node.parentId))
+      const internal = copied.some((node) => !!parentInCopy(node))
+      const hasSection = copied.some((node) => node.type === 'section')
+      if (hasSection || internal) {
+        // Restore the subtree with its parent chain: entries are parents-first, each node with
+        // a fresh negative client id, and children name their restored parent by its local id
+        // (`restoreWireOps` resolves the negative client id inside the batch).
+        const ordered: BoardNode[] = []
+        const seen = new Set<string>()
+        const visit = (node: BoardNode) => {
+          if (seen.has(node.localId)) return
+          const parent = parentInCopy(node)
+          if (parent) visit(parent)
+          seen.add(node.localId)
+          ordered.push(node)
+        }
+        for (const node of copied) visit(node)
+        const entries = ordered.map((node) => {
+          const copy = cloneNode(node, node.localId)
+          copy.serverId = null
+          copy.tempId = newTempId()
+          delete (copy as unknown as Record<string, unknown>).id
+          const parent = parentInCopy(node)
+          return { node: copy, parentLocalId: parent ? parent.localId : null, localId: copy.localId }
+        })
+        return [restoreOp(entries)]
+      }
       const entries = groupMembers.map((member) => {
         const node = copies[member]
         return node ? insertOp(node) : null
       }).filter((item): item is LocalOp => !!item)
       return entries
+    }
+    if (kind === 'reparent') {
+      const memberIds = op.payload.memberIds as string[] | undefined ?? []
+      const priorParents = (op.prior?.parents ?? {}) as Record<string, number | null>
+      const groups = new Map<string, { parentId: number | null; memberIds: string[] }>()
+      for (const memberId of memberIds) {
+        const previous = priorParents[memberId] ?? null
+        const key = previous == null ? 'null' : String(previous)
+        const group = groups.get(key) ?? { parentId: previous, memberIds: [] }
+        group.memberIds.push(memberId)
+        groups.set(key, group)
+      }
+      const result: LocalOp[] = []
+      for (const group of groups.values()) {
+        const knownParents = [...doc.nodes.values(), ...Object.values(copies)]
+        const parentNode = group.parentId == null ? null : knownParents.find((node) =>
+          (node.type === 'group' || node.type === 'section') && containerKeys(node).includes(group.parentId!))
+        const parents: Record<string, number | null> = {}
+        for (const memberId of group.memberIds) {
+          parents[memberId] = doc.nodes.get(memberId)?.parentId ?? (op.payload.parentId as number | null | undefined) ?? null
+        }
+        const prior: Record<string, unknown> = { parents }
+        result.push(reparentOp(parentNode?.localId ?? null, group.memberIds, group.parentId, prior))
+      }
+      return result
     }
     if (kind === 'group') {
       const groupLocal = String(op.prior?.group ?? op.localId)
@@ -3709,6 +3896,26 @@ export const useBoardStore = defineStore('board', () => {
         for (const memberId of op.payload.memberIds as string[] ?? []) {
           const member = doc.nodes.get(memberId)
           if (member) member.parentId = null
+        }
+        continue
+      }
+      if (op.type === 'restore') {
+        // Undo of a remove: the objects come back as new rows, with their parent chain inside
+        // the step (a section and its descendants). Entries are parents-first.
+        for (const entry of (op.payload.entries as { node: Record<string, unknown>; localId?: string; parentLocalId?: string | null }[] | undefined) ?? []) {
+          const localId = entry.localId ?? String(entry.node.localId ?? '')
+          if (!localId) continue
+          const node = cloneNodePayload(entry.node, localId)
+          node.serverId = null
+          node.tempId = typeof entry.node.id === 'number' ? entry.node.id : null
+          if (entry.parentLocalId) {
+            const parent = doc.nodes.get(entry.parentLocalId)
+            node.parentId = parent ? parentLinkOf(parent) : node.parentId
+          } else {
+            node.parentId = entry.node.parentId == null ? null : Number(entry.node.parentId)
+          }
+          doc.nodes.set(localId, node)
+          doc.restoreCopies.set(localId, cloneNode(node, localId))
         }
         continue
       }
@@ -4129,6 +4336,9 @@ export const useBoardStore = defineStore('board', () => {
     bringToFront,
     stopBoard,
     removeNodes,
+    removeSection,
+    addSection,
+    reparentMembers,
     groupNodes,
     ungroupNodes,
     parentOf,

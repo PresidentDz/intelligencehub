@@ -26,7 +26,7 @@ import {
   type ConnectorRouteOptions,
 } from './boardRouting'
 
-export type BoardNodeType = 'shape' | 'text' | 'sticky' | 'connector' | 'group' | 'table'
+export type BoardNodeType = 'shape' | 'text' | 'sticky' | 'connector' | 'group' | 'table' | 'section'
 
 export type BoardTextAlign = 'left' | 'center' | 'right'
 
@@ -147,7 +147,7 @@ export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
 export type ConnectorTool = 'connector' | 'connectorPolyline' | 'connectorCurve'
 export type PlaceholderTool = 'table' | 'brush'
 export type PanTool = 'hand'
-export type BoardTool = 'select' | 'text' | 'sticky' | 'hand' | 'table' | 'brush' | 'connector' | ConnectorTool | BoardShapeKind
+export type BoardTool = 'select' | 'text' | 'sticky' | 'hand' | 'table' | 'brush' | 'connector' | 'section' | ConnectorTool | BoardShapeKind
 
 /** Whether a tool draws a connection line (the legacy `connector` is the straight one). */
 export function isConnectorTool(tool: BoardTool | string): tool is ConnectorTool {
@@ -614,7 +614,7 @@ export function connectorPortDirectionOf(node: { data?: Record<string, unknown> 
 export function connectorObstacles(nodes: readonly BoardNode[]): ConnectorObstacle[] {
   const obstacles: ConnectorObstacle[] = []
   for (const node of nodes) {
-    if (!node || node.type === 'connector' || node.type === 'group') continue
+    if (!node || node.type === 'connector' || node.type === 'group' || node.type === 'section') continue
     if (node.type === 'shape' && (node.subtype === 'line' || node.subtype === 'freehand')) continue
     const box = nodeBounds(node)
     const aliases: (string | number)[] = []

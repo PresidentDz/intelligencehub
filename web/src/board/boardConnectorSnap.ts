@@ -23,7 +23,7 @@ import {
  * groups have none.
  */
 export function isConnectableTarget(node: { type: string; subtype?: string }): boolean {
-  if (node.type === 'connector' || node.type === 'group') return false
+  if (node.type === 'connector' || node.type === 'group' || node.type === 'section') return false
   if (node.type === 'shape' && node.subtype === 'line') return false
   if (node.type === 'shape' && node.subtype === 'freehand') return false
   return true

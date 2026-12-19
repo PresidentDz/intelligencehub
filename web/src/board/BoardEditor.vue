@@ -16,6 +16,8 @@ import BoardComment from './BoardComment.vue'
 import BoardShapePanel from './BoardShapePanel.vue'
 import BoardStickyFlyout from './BoardStickyFlyout.vue'
 import BoardConnectorFlyout from './BoardConnectorFlyout.vue'
+import BoardSectionFlyout from './BoardSectionFlyout.vue'
+import BoardSectionToolbar from './BoardSectionToolbar.vue'
 import BoardConnectorToolbar from './BoardConnectorToolbar.vue'
 import BoardObjectToolbar from './BoardObjectToolbar.vue'
 import BoardMultiToolbar from './BoardMultiToolbar.vue'
@@ -50,6 +52,18 @@ import { QUICK_CREATE_TOOLBAR_GAP, canQuickCreate, planQuickCreate, type QuickCr
 import { transformOp, updateDataOp, updateStyleOp, updateSubtypeOp, updateTextOp, type LocalOp } from './boardOps'
 import { mapEntries, selectionAfterStep } from './boardInteraction'
 import { isShapeId, isShapeTool, shapeCreateBox, shapeSvgPath, type ShapeId } from './shapes'
+import {
+  clampSectionSize,
+  clampSectionTitle,
+  createSectionNode,
+  dropSectionTarget,
+  entityCenter,
+  nestsAnotherSection,
+  owningSectionOf,
+  sectionPresetById,
+  sectionsToAbsorb,
+  type SectionPreset,
+} from './boardSection'
 import {
   TABLE_MAX_CELL_LENGTH,
   TABLE_LIMIT_MESSAGE,
@@ -199,6 +213,15 @@ const stickyButtonRef = ref<HTMLElement | null>(null)
 const stickyFlyoutStyle = ref<Record<string, string>>({})
 let stickyFlyoutCloseTimer: ReturnType<typeof setTimeout> | null = null
 const pendingStickyColor = ref(STICKY_COLORS[0])
+/** Section insert flyout & preset (PRD board-section-and-exit-view F-2). */
+const sectionFlyoutOpen = ref(false)
+const sectionButtonRef = ref<HTMLElement | null>(null)
+const sectionFlyoutStyle = ref<Record<string, string>>({})
+let sectionFlyoutCloseTimer: ReturnType<typeof setTimeout> | null = null
+const sectionPreset = ref<string>('16:9')
+const sectionToolbarOpen = ref(true)
+const editingSectionTitleId = ref<string | null>(null)
+let sectionStyleGesture = false
 /** Right-click menu and style clipboard (PRD F-18 / F-20). */
 const contextMenu = ref<{ x: number; y: number; world: Point; localId: string | null; kind?: ContextMenuKind } | null>(null)
 const styleClipboard = ref<StyleClipboard | null>(null)
@@ -256,10 +279,45 @@ function previewDrag(items: { localId: string; patch: { x?: number; y?: number }
  * The end of a drag: the frame of the drag is one move, whatever the events of the object
  * on the way (they may stop short of the release).
  */
+/** Applies section ownership after a drag: centre rules, topmost section, no nesting (F-9). */
+function applySectionMembership() {
+  if (!canEditMode.value) return
+  const current = bs.nodesOf(props.boardId)
+  for (const localId of [...bs.selection]) {
+    const entity = bs.nodeById(props.boardId, localId)
+    if (!entity || entity.type === 'section') continue
+    const center = entityCenter(entity, current)
+    const result = dropSectionTarget(current, entity, center)
+    if (!result) continue
+    const targetId = result.target?.localId ?? null
+    const currentSection = owningSectionOf(current, entity.localId)
+    if ((currentSection?.localId ?? null) !== targetId) bs.reparentMembers(props.boardId, [entity.localId], targetId)
+  }
+}
 async function endDrag() {
   const at = stageView.value?.lastDragEnd?.() ?? null
   const origins = stageView.value?.lastDragStart?.() ?? null
-  if (at && origins) bs.finishMove(props.boardId, at, origins)
+  let blocked = false
+  if (at && origins) {
+    const dx = at.x - origins.start.x
+    const dy = at.y - origins.start.y
+    const current = bs.nodesOf(props.boardId)
+    const movedSections = bs.selection
+      .map((localId) => bs.nodeById(props.boardId, localId))
+      .filter((node): node is BoardNode => !!node && node.type === 'section')
+    for (const section of movedSections) {
+      const center = { x: section.x + section.width / 2 + dx, y: section.y + section.height / 2 + dy }
+      if (nestsAnotherSection(current, section, center)) {
+        blocked = true
+        toast('分区不能嵌套')
+        break
+      }
+    }
+    if (!blocked) {
+      bs.finishMove(props.boardId, at, origins)
+      applySectionMembership()
+    }
+  }
   dragPreview.value = null
   bs.clearDragPreview(props.boardId)
   try {
@@ -404,6 +462,7 @@ function onDocumentPointerDown(event: PointerEvent) {
   if (shapePanelOpen.value && !(target?.closest('.board-shape-panel') || target?.closest('.board-shape-entry'))) closeShapePanel()
   if (connectorFlyoutOpen.value && !(target?.closest('.board-connector-flyout') || target?.closest('.board-connector-entry'))) closeConnectorFlyout()
   if (stickyFlyoutOpen.value && !(target?.closest('.board-sticky-flyout') || target?.closest('.board-sticky-entry'))) closeStickyFlyout()
+  if (sectionFlyoutOpen.value && !(target?.closest('.board-section-flyout') || target?.closest('.board-section-entry'))) closeSectionFlyout()
   if (editMenuOpen.value && !target?.closest('.board-mode-wrap')) editMenuOpen.value = false
   if (settingsOpen.value && !target?.closest('.board-more-wrap')) { settingsOpen.value = false; exportSubOpen.value = false }
   if (exportDialogOpen.value && !target?.closest('.board-export-dialog') && !target?.closest('.board-more-wrap')) closeExportDialog()
@@ -466,6 +525,8 @@ function selectViewMode(mode: 'edit' | 'read'): void {
   closeShapePanel()
   closeConnectorFlyout()
   closeStickyFlyout()
+  closeSectionFlyout()
+  closeSectionTitleEdit()
   closeInsertShape()
   contextMenu.value = null
   connectorToolbarOpen.value = false
@@ -477,6 +538,8 @@ function selectViewMode(mode: 'edit' | 'read'): void {
   searchIndex.value = 0
   if (mode === 'read') {
     zoomMenuOpen.value = false
+    // Reading mode: a section cannot stay selected (PRD F-14).
+    bs.selection = bs.selection.filter((localId) => bs.nodeById(props.boardId, localId)?.type !== 'section')
   }
   focusCanvas()
 }
@@ -522,12 +585,46 @@ function onStickyButtonClick(): void {
   openStickyFlyout()
 }
 
+function positionSectionFlyout() {
+  const rect = sectionButtonRef.value?.getBoundingClientRect()
+  if (!rect) return
+  const left = Math.min(rect.right + 6, Math.max(8, window.innerWidth - 214))
+  const top = Math.max(8, Math.min(rect.top - 6, window.innerHeight - 240))
+  sectionFlyoutStyle.value = { position: 'fixed', left: `${left}px`, top: `${top}px`, zIndex: '950' }
+}
+function openSectionFlyout(): void {
+  if (!canEditMode.value) return
+  if (sectionFlyoutCloseTimer) { clearTimeout(sectionFlyoutCloseTimer); sectionFlyoutCloseTimer = null }
+  sectionFlyoutOpen.value = true
+  void nextTick(positionSectionFlyout)
+}
+function closeSectionFlyout(): void {
+  if (sectionFlyoutCloseTimer) { clearTimeout(sectionFlyoutCloseTimer); sectionFlyoutCloseTimer = null }
+  sectionFlyoutOpen.value = false
+}
+function scheduleSectionFlyoutClose(): void {
+  if (sectionFlyoutCloseTimer) clearTimeout(sectionFlyoutCloseTimer)
+  sectionFlyoutCloseTimer = setTimeout(() => { sectionFlyoutOpen.value = false; sectionFlyoutCloseTimer = null }, 180)
+}
+function chooseSectionPreset(preset: SectionPreset): void {
+  if (!canEditMode.value) return
+  sectionPreset.value = preset.id
+  setTool('section')
+  closeSectionFlyout()
+  focusCanvas()
+}
+function onSectionButtonClick(): void {
+  if (!canEditMode.value) return
+  sectionFlyoutOpen.value = !sectionFlyoutOpen.value
+  if (sectionFlyoutOpen.value) void nextTick(positionSectionFlyout)
+}
+
 /** Number of overlays above the canvas; Esc closes the top one first (F-46). */
 function overlayCount(): number {
   return [
     shortcutsOpen.value, !!contextMenu.value, exportDialogOpen.value, settingsOpen.value, editMenuOpen.value,
     zoomMenuOpen.value, helpMenuOpen.value, !!shapeInsert.value, shapePanelOpen.value,
-    stickyFlyoutOpen.value, connectorFlyoutOpen.value, searchOpen.value, batchFormat.value,
+    stickyFlyoutOpen.value, connectorFlyoutOpen.value, sectionFlyoutOpen.value, searchOpen.value, batchFormat.value,
   ].filter(Boolean).length
 }
 
@@ -555,6 +652,7 @@ function closeTopOverlay(): void {
     closeConnectorFlyout()
     if (hadConnectorTool) setTool('select')
   }
+  if (sectionFlyoutOpen.value) { closeSectionFlyout(); return }
   if (searchOpen.value) { closeSearch(); return }
   if (batchFormat.value) { batchFormat.value = false; return }
 }
@@ -654,6 +752,7 @@ const contextMenuModel = computed<ContextMenuModel>(() => {
     commentsOpen: commentsOpen.value,
     quickCreateVisible: quickCreateVisible.value,
     gridVisible: gridVisible.value,
+    section: target?.type === 'section',
   })
 })
 
@@ -708,7 +807,7 @@ function flipSelection(axis: 'h' | 'v'): void {
   const targets: BoardNode[] = []
   const seen = new Set<string>()
   const add = (node: BoardNode) => {
-    if (seen.has(node.localId) || node.type === 'connector' || node.data?.locked) return
+    if (seen.has(node.localId) || node.type === 'connector' || node.type === 'section' || node.data?.locked) return
     seen.add(node.localId)
     targets.push(node)
   }
@@ -897,6 +996,14 @@ function onContextMenuSelect(id: string): void {
     case 'rotate-180': rotateSelection(180); break
     case 'lock': toggleLock(); break
     case 'delete': removeSelection(); break
+    case 'remove-section': {
+      const node = selectedObjects.value.find((item) => item.type === 'section')
+      if (node) {
+        bs.removeSection(props.boardId, node.localId, 'remove')
+        bs.selection = bs.selection.filter((localId) => localId !== node.localId)
+      }
+      break
+    }
     case 'toggle-comments': toggleComments(); break
     case 'toggle-quick-create': toggleBoardPref('quickCreate'); break
     case 'toggle-grid': toggleBoardPref('gridBackground'); break
@@ -917,6 +1024,27 @@ function onCreate(payload: { kind: BoardTool; x: number; y: number; box?: { x: n
   // of its own.
   bs.endGesture(props.boardId)
   const zIndex = nextZIndex()
+  if (payload.kind === 'section') {
+    const preset = sectionPresetById(sectionPreset.value)
+    let width = preset.width
+    let height = preset.height
+    let x = Math.round(payload.x - width / 2)
+    let y = Math.round(payload.y - height / 2)
+    if (payload.box) {
+      const size = clampSectionSize(Math.abs(payload.box.width), Math.abs(payload.box.height))
+      width = Math.round(size.width)
+      height = Math.round(size.height)
+      x = Math.round(Math.min(payload.box.x, payload.box.x + payload.box.width))
+      y = Math.round(Math.min(payload.box.y, payload.box.y + payload.box.height))
+    }
+    const node = createSectionNode(x, y, zIndex, { width, height })
+    const absorb = sectionsToAbsorb(nodes.value, node)
+    bs.addSection(props.boardId, node, absorb)
+    bs.selection = [node.localId]
+    tool.value = 'select'
+    closeSectionFlyout()
+    return
+  }
   if (payload.kind === 'table') {
     // PRD F-52: the dragged box is the table's bounding box, at least 240×120; a click
     // creates nothing (the interaction only reports a drag).
@@ -1608,8 +1736,12 @@ function removeSelection() {
     toast('分组内有锁定对象，请先解锁再删除')
     return
   }
-  // Deleting a group deletes its members with it (the server walks the tree bottom-up).
-  bs.removeNodes(props.boardId, removable)
+  // Delete on a section removes the section and its whole subtree (PRD F-10); other objects
+  // keep the existing path. Both are one undo step.
+  const sections = removable.filter((localId) => bs.nodeById(props.boardId, localId)?.type === 'section')
+  const others = removable.filter((localId) => !sections.includes(localId))
+  for (const localId of sections) bs.removeSection(props.boardId, localId, 'delete')
+  if (others.length) bs.removeNodes(props.boardId, others)
   bs.selection = [...store.selection].filter((localId) => !removable.includes(localId))
   // If the group a locked object sits in was dissolved from another view, the locked object
   // is back at the top level: it is never selected (PRD F-25, AC-32).
@@ -1713,6 +1845,61 @@ const objectToolbarNode = computed<BoardNode | null>(() => {
   return node.type === 'shape' || node.type === 'text' || node.type === 'sticky' ? node : null
 })
 
+/** The single selected section that shows the section toolbar (PRD F-5/F-6/F-10). */
+const sectionToolbarNode = computed<BoardNode | null>(() => {
+  if (selection.value.length !== 1) return null
+  const node = bs.nodeById(props.boardId, selection.value[0]) ?? null
+  return node && node.type === 'section' ? node : null
+})
+const sectionToolbarAnchor = computed<ToolbarAnchor | null>(() => {
+  const node = sectionToolbarNode.value
+  if (!node) return null
+  return anchorOfBox(nodeBounds(node))
+})
+function onEditSectionTitle(localId: string) {
+  if (!canEditMode.value) return
+  const node = bs.nodeById(props.boardId, localId)
+  if (!node || node.type !== 'section') return
+  editingSectionTitleId.value = localId
+  bs.selection = [localId]
+}
+function onSectionRename() {
+  const node = sectionToolbarNode.value
+  if (!node || !canEditMode.value) return
+  editingSectionTitleId.value = node.localId
+  bs.selection = [node.localId]
+}
+function onSectionUpdateData(patch: Record<string, unknown>, delayed = false) {
+  const node = sectionToolbarNode.value
+  if (!node || !canEditMode.value || node.data?.locked) return
+  bs.setNodeData(props.boardId, node.localId, patch, delayed)
+}
+function onSectionBeginEdit() {
+  if (!canEditMode.value) return
+  sectionStyleGesture = true
+  bs.beginGesture(props.boardId)
+}
+function onSectionEndEdit() {
+  if (!sectionStyleGesture) return
+  sectionStyleGesture = false
+  bs.endGesture(props.boardId)
+}
+function closeSectionTitleEdit() {
+  const id = editingSectionTitleId.value
+  editingSectionTitleId.value = null
+  if (!id) return
+  focusCanvas()
+}
+function onSectionTitleCommit(payload: { localId: string; text: string }) {
+  if (!canEditMode.value) return
+  const node = bs.nodeById(props.boardId, payload.localId)
+  if (!node || node.type !== 'section') return
+  const next = clampSectionTitle(payload.text)
+  const current = typeof node.data?.title === 'string' ? node.data.title : ''
+  if (next === current) return
+  bs.setNodeData(props.boardId, payload.localId, { title: next })
+}
+
 /** The objects of a multi-selection that shows the multi floating toolbar (PRD F-28). */
 const multiToolbarNodes = computed<BoardNode[]>(() => (selection.value.length >= 2 ? selectedObjects.value : []))
 
@@ -1723,6 +1910,7 @@ watch(() => selection.value.join(','), () => {
   multiToolbarOpen.value = true
   tableToolbarOpen.value = true
   tableSelectionToolbarOpen.value = true
+  sectionToolbarOpen.value = true
 })
 
 /** The screen box of the selection, for the floating toolbar anchored above it. */
@@ -1909,6 +2097,8 @@ function openSearch(): void {
   closeShapePanel()
   closeConnectorFlyout()
   closeStickyFlyout()
+  closeSectionFlyout()
+  closeSectionTitleEdit()
   closeInsertShape()
   searchOpen.value = true
   void nextTick(() => {
@@ -2078,7 +2268,10 @@ function pasteClipboard(duplicate = false) {
   if (!ops.length) return
   bs.endGesture(props.boardId)
   bs.enqueueOps(props.boardId, ops)
-  bs.selection = [...plan.ids.values()].map((entry) => entry.localId)
+  const hasSection = plan.nodes.some((node) => node.type === 'section')
+  bs.selection = hasSection
+    ? plan.nodes.filter((node) => node.parentId == null || node.type === 'section').map((node) => node.localId)
+    : [...plan.ids.values()].map((entry) => entry.localId)
   if (!duplicate && clipboard.value) clipboard.value = { ...clipboard.value, copies: clipboard.value.copies + 1 }
   toast(duplicate ? '已创建副本' : '已粘贴')
   // The paste only says it has a copy once the server has the rows; a rejected batch is
@@ -2278,6 +2471,10 @@ function groupSelection() {
   if (!canEditMode.value) return
   closeText()
   const selected = [...selection.value]
+  if (selected.some((localId) => bs.nodeById(props.boardId, localId)?.type === 'section')) {
+    toast('分区不能嵌套')
+    return
+  }
   // The group row and its members go out in one batch (see `groupNodes`); the selection
   // changes right away, as the canvas already shows the group.
   const groupId = bs.groupNodes(props.boardId, selected)
@@ -2602,7 +2799,7 @@ function selectAllObjects() {
   // A locked object is content: Ctrl+A takes the objects that may change (PRD F-25, AC-32).
   // (`selection` is a store ref of the pinia setup store, so its array is `| undefined` to
   // the type checker; it is always a list, see the store.)
-  const picked: string[] = nodes.value.filter((node) => node.parentId == null && !node.data?.locked).map((node) => node.localId)
+  const picked: string[] = nodes.value.filter((node) => node.parentId == null && node.type !== 'section' && !node.data?.locked).map((node) => node.localId)
   bs.selection = Array.from(picked)
 }
 
@@ -2630,6 +2827,13 @@ function dispatchShortcut(action: BoardShortcutAction, keepFocus = false): void 
     case 'tool-line': setTool('line'); break
     case 'tool-connector-polyline': setTool('connectorPolyline'); break
     case 'tool-brush': setTool('brush'); break
+    case 'tool-section': {
+      if (!canEditMode.value) break
+      sectionPreset.value = '16:9'
+      setTool('section')
+      closeSectionFlyout()
+      break
+    }
     case 'toggle-shape-panel': toggleShapePanel(); break
     case 'toggle-comments': toggleComments(); break
     case 'toggle-quick-create': toggleBoardPref('quickCreate'); break
@@ -2825,6 +3029,7 @@ onBeforeUnmount(() => {
   if (shapePanelCloseTimer) { clearTimeout(shapePanelCloseTimer); shapePanelCloseTimer = null }
   if (connectorFlyoutCloseTimer) { clearTimeout(connectorFlyoutCloseTimer); connectorFlyoutCloseTimer = null }
   if (stickyFlyoutCloseTimer) { clearTimeout(stickyFlyoutCloseTimer); stickyFlyoutCloseTimer = null }
+  if (sectionFlyoutCloseTimer) { clearTimeout(sectionFlyoutCloseTimer); sectionFlyoutCloseTimer = null }
   bs.closeBoard(props.boardId)
   // The pending operations have to reach the server even though opening the same board
   // again must not load the objects a second time: the flush only sends.
@@ -2870,7 +3075,8 @@ function captureStageDataURL(pixelRatio = 2): string | null {
         <BoardStage ref="stageView" :key="`canvas-${canvasKey}`" :revision="bs.revision" :nodes="nodes" :selected="selection"
                     :editable="props.editable" :read-only="stageReadOnly" :tool="tool"
                     :precise-selection="preciseSelection" :show-size="showSize"
-                    :editing-text-id="editingTextId" :editing-label-id="editingLabelId" :scale="scale" :pan="pan"
+                     :editing-text-id="editingTextId" :editing-label-id="editingLabelId"
+                    :editing-section-title-id="editingSectionTitleId" :scale="scale" :pan="pan"
                     :grid-visible="gridVisible" :quick-create-visible="quickCreateVisible"
                     :search-highlights="searchHighlights"
                     :table-selection="activeTableSelection" :table-edit="tableEdit"
@@ -2899,6 +3105,9 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                     @close-text="onCloseText"
                     @edit-label="openLabelEdit"
                     @close-label="closeLabelEdit"
+                    @edit-section-title="onEditSectionTitle"
+                    @section-title-commit="onSectionTitleCommit"
+                    @close-section-title="closeSectionTitleEdit"
                     @label-change="onLabelChange"
                     @text-change="onTextChange"
                     @resize-text="onResizeText"
@@ -3216,6 +3425,26 @@ function captureStageDataURL(pixelRatio = 2): string | null {
               </div>
             </Teleport>
           </div>
+          <div class="board-shelf-wrap board-section-entry" data-section-entry
+               @mouseenter="openSectionFlyout" @mouseleave="scheduleSectionFlyoutClose">
+            <button ref="sectionButtonRef" type="button" class="board-shelf-button board-section-button"
+                    :class="{ 'is-active': tool === 'section' }"
+                    title="分区 (Shift+S)" aria-label="分区 (Shift+S)" aria-keyshortcuts="Shift+S"
+                    :aria-pressed="tool === 'section' ? 'true' : 'false'" data-tool="section" data-shelf-tool="section"
+                    @click="onSectionButtonClick">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="6" width="16" height="13" rx="2" />
+                <path d="M4 10h16M7 13h5M7 15.5h8" />
+              </svg>
+            </button>
+            <span class="board-tooltip">分区 <kbd>Shift+S</kbd></span>
+            <Teleport to="body">
+              <div v-if="sectionFlyoutOpen" class="board-section-flyout-host" :style="sectionFlyoutStyle"
+                   @mouseenter="openSectionFlyout" @mouseleave="scheduleSectionFlyoutClose">
+                <BoardSectionFlyout :current="sectionPreset" @select="chooseSectionPreset" />
+              </div>
+            </Teleport>
+          </div>
           <div class="board-shelf-wrap">
             <button type="button" class="board-shelf-button" :class="{ 'is-active': tool === 'table' }"
                     title="表格" aria-label="表格" :aria-pressed="tool === 'table' ? 'true' : 'false'"
@@ -3331,6 +3560,13 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                           :open="objectToolbarOpen && tool === 'select' && !editingLabelId" :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
                           @close="objectToolbarOpen = false" @update-style="applyStylePatch"
                           @change-shape="changeShapeSubtype" @more="onObjectToolbarMore" />
+      <BoardSectionToolbar v-if="canEditMode && sectionToolbarNode" :node="sectionToolbarNode"
+                           :anchor="sectionToolbarAnchor"
+                           :open="sectionToolbarOpen && tool === 'select' && !editingLabelId && !editingSectionTitleId"
+                           :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"
+                           @close="sectionToolbarOpen = false" @rename="onSectionRename"
+                           @update-data="onSectionUpdateData" @begin-edit="onSectionBeginEdit" @end-edit="onSectionEndEdit"
+                           @more="(rect) => openToolbarMore(rect, sectionToolbarNode?.localId ?? null)" />
       <BoardMultiToolbar v-if="canEditMode && multiToolbarNodes.length >= 2" :nodes="multiToolbarNodes"
                          :anchor="multiToolbarAnchor" :open="multiToolbarOpen && !batchFormat && tool === 'select' && !editingLabelId" :editable="canEditMode"
                          :dismiss-on-escape="floatingToolbarDismissEscape"
