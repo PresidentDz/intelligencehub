@@ -13,6 +13,14 @@ import { BOARD_FONT_FAMILY, CONNECTOR_LABEL_LINE_HEIGHT, colorWithAlpha, connect
 import { shapeGeometry } from './shapes'
 import { tableRenderModel } from './boardTable'
 import {
+  SECTION_CAPSULE_FONT_SIZE,
+  SECTION_CAPSULE_PADDING_X,
+  SECTION_CAPSULE_RADIUS,
+  containerKeys,
+  sectionVisual,
+  sectionVisualBox,
+} from './boardSection'
+import {
   freehandEffectiveWidth,
   freehandLocalPoints,
   freehandOpacity,
@@ -80,14 +88,47 @@ interface StageLike {
   toDataURL(config?: Record<string, unknown>): string
 }
 
-/** The box an object occupies for an export, rotation included. */
+/** The box an object occupies for an export, rotation included (PRD F-15: a section adds its title capsule). */
 export function exportBoxOf(node: BoardNode, obstacles?: readonly ConnectorObstacle[] | null): ExportBox {
+  if (node.type === 'section') return sectionVisualBox(node)
   if (node.type === 'connector') {
     const box = connectorVisualBounds(node, obstacles)
     // A straight line has no area: the content box keeps a few pixels around it.
     return { x: box.x - 1, y: box.y - 1, width: box.width + 2, height: box.height + 2 }
   }
   return nodeBounds(node)
+}
+
+/**
+ * The order the objects are drawn in (PRD F-4/F-13, F-15). Without a section it is the zIndex
+ * order the export always used. With sections it follows the canvas (`BoardStage`): a section
+ * frame is drawn at its own place among the top-level objects and every descendant right after
+ * it, so a child is always above its section background.
+ */
+export function exportDrawOrder(nodes: readonly BoardNode[]): BoardNode[] {
+  if (!nodes.some((node) => node.type === 'section')) {
+    return [...nodes].sort((a, b) => a.zIndex - b.zIndex)
+  }
+  const ordered = [...nodes].sort((a, b) => a.zIndex - b.zIndex || a.localId.localeCompare(b.localId))
+  const byId = new Map(ordered.map((node) => [node.localId, node]))
+  const childrenOf = (parent: BoardNode) => {
+    const keys = containerKeys(parent)
+    return ordered.filter((node) => node.parentId != null && keys.includes(node.parentId) && node.localId !== parent.localId)
+  }
+  const used = new Set<string>()
+  const out: BoardNode[] = []
+  const visit = (node: BoardNode) => {
+    if (used.has(node.localId)) return
+    const current = byId.get(node.localId) ?? node
+    used.add(current.localId)
+    out.push(current)
+    if (current.type === 'section' || current.type === 'group') {
+      for (const child of childrenOf(current)) visit(child)
+    }
+  }
+  for (const node of ordered) if (node.parentId == null) visit(node)
+  for (const node of ordered) if (!used.has(node.localId)) visit(node)
+  return out
 }
 
 /** The content bounding box of every object, with padding; `null` for an empty board. */
@@ -176,6 +217,51 @@ function drawNode(
   // The same stack as the canvas (boardModel.ts BOARD_FONT_FAMILY), so the Latin glyphs of
   // the export measure and wrap exactly like the text drawn on the canvas (D-E5-2).
   const fontFamily = BOARD_FONT_FAMILY
+  if (node.type === 'section') {
+    // A section frame (PRD F-4 / §5.1, F-15): the background and border (together with the
+    // fill opacity), then the opaque title capsule outside the top-left corner (4px above).
+    const visual = sectionVisual(node)
+    layer.add(new konva.Rect({
+      x: node.x,
+      y: node.y,
+      width: Math.max(1, node.width),
+      height: Math.max(1, node.height),
+      cornerRadius: visual.cornerRadius,
+      fill: visual.fill ?? 'rgba(0, 0, 0, 0)',
+      stroke: visual.borderColor,
+      strokeWidth: visual.borderWidth,
+      dash: visual.borderDash,
+      opacity: visual.opacity,
+      listening: false,
+    }))
+    if (visual.titleVisible) {
+      layer.add(new konva.Rect({
+        x: visual.capsule.x,
+        y: visual.capsule.y,
+        width: visual.capsule.width,
+        height: visual.capsule.height,
+        cornerRadius: SECTION_CAPSULE_RADIUS,
+        fill: visual.capsuleBg,
+        listening: false,
+      }))
+      layer.add(new konva.Text({
+        x: visual.capsule.x + SECTION_CAPSULE_PADDING_X,
+        y: visual.capsule.y,
+        width: visual.capsuleTextWidth,
+        height: visual.capsule.height,
+        text: visual.title,
+        fontSize: SECTION_CAPSULE_FONT_SIZE,
+        fontFamily,
+        fill: '#ffffff',
+        align: 'left',
+        verticalAlign: 'middle',
+        wrap: 'none',
+        ellipsis: true,
+        listening: false,
+      }))
+    }
+    return
+  }
   if (node.type === 'group') {
     // The group's visible bottom (see `GROUP_FRAME`): members' box, as drawn on the canvas.
     const box = groupContentBounds(node, all)
@@ -473,7 +559,7 @@ export async function renderBoardPng(
         x: box.x, y: box.y, width, height, fill, listening: false,
       }))
     }
-    const ordered = [...nodes].sort((a, b) => a.zIndex - b.zIndex)
+    const ordered = exportDrawOrder(nodes)
     const obstacles = connectorObstacles(nodes)
     for (const node of ordered) drawNode(konva, layer, node, nodes, obstacles)
     for (const node of ordered) {

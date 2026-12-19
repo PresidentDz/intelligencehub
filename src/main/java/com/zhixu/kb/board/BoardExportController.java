@@ -30,9 +30,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -54,6 +56,37 @@ public class BoardExportController {
     /** The group frame, the same as `GROUP_FRAME` of the canvas (boardModel.ts). */
     private static final Color GROUP_FILL = new Color(51, 112, 255, 20);
     private static final Color GROUP_STROKE = new Color(0x5B8DEF);
+    /**
+     * The section visual constants (PRD board-section-and-exit-view §5.1, F-15). They mirror
+     * `web/src/board/boardSection.ts` one for one, so the front-end PNG/PDF and this export draw
+     * the same frame; a unit check compares the two sets of constants.
+     */
+    static final int SECTION_CORNER_RADIUS = 4;
+    static final int SECTION_BORDER_WIDTH = 1;
+    static final int SECTION_CAPSULE_HEIGHT = 24;
+    static final int SECTION_CAPSULE_FONT_SIZE = 12;
+    static final int SECTION_CAPSULE_PADDING_X = 8;
+    static final int SECTION_CAPSULE_RADIUS = 4;
+    static final int SECTION_CAPSULE_GAP = 4;
+    static final int SECTION_CAPSULE_MAX_WIDTH = 320;
+    static final String SECTION_DEFAULT_FILL = "#f3f5fc";
+    static final String SECTION_DEFAULT_ACCENT = "#3370ff";
+    static final String SECTION_NO_FILL_BORDER = "#8f959e";
+    static final String SECTION_NO_FILL_CAPSULE = "#646a73";
+    /** The eight fill / accent pairs of PRD §5.1, in panel order. */
+    static final String[][] SECTION_COLORS = {
+            {"#ffffff", "#8f959e"},
+            {"#f5f6f7", "#8f959e"},
+            {"#f5f1fd", "#7b61ff"},
+            {"#f3f5fc", "#3370ff"},
+            {"#f1f9f2", "#2ea121"},
+            {"#fffcf2", "#de7802"},
+            {"#fff6ee", "#f54a00"},
+            {"#fff3f0", "#f54a45"},
+    };
+    private static final int SECTION_CAPSULE_MIN_WIDTH = 24;
+    private static final int SECTION_DASH = 4;
+    private static final int SECTION_DASH_GAP = 3;
     /**
      * The canvas stack (boardModel.ts BOARD_FONT_FAMILY) is a CSS fallback list, which AWT
      * cannot express: the browser draws Latin with the system UI font (SF on macOS) and CJK
@@ -137,9 +170,22 @@ public class BoardExportController {
             g.fillRect(0, 0, image.getWidth(), image.getHeight());
             g.scale(scale, scale);
             g.translate(PAD - minX, PAD - minY);
-            // A group's frame is its bottom, under every object (PRD F-10).
-            for (Map<String, Object> group : groups) drawGroupFrame(g, group, byId);
-            for (Map<String, Object> node : visible) draw(g, node, byId);
+            if (visible.stream().anyMatch(node -> "section".equals(node.get("type")))) {
+                // With sections the order follows the canvas (F-4/F-13/F-15): a section frame is
+                // drawn among the top-level objects and its descendants right after it, so a
+                // child is always above its section background while a higher top-level object
+                // can still sit above the section.
+                for (Map<String, Object> node : exportOrder(nodes)) {
+                    String type = String.valueOf(node.get("type"));
+                    if ("group".equals(type)) drawGroupFrame(g, node, byId);
+                    else if ("section".equals(type)) drawSection(g, node);
+                    else draw(g, node, byId);
+                }
+            } else {
+                // A group's frame is its bottom, under every object (PRD F-10).
+                for (Map<String, Object> group : groups) drawGroupFrame(g, group, byId);
+                for (Map<String, Object> node : visible) draw(g, node, byId);
+            }
             // The dots on connector ends without a cap sit in the top layer, like the canvas.
             for (Map<String, Object> node : visible) {
                 if ("connector".equals(node.get("type"))) drawConnectorEndDots(g, node, byId);
@@ -150,6 +196,183 @@ public class BoardExportController {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ImageIO.write(image, "png", out);
         return out.toByteArray();
+    }
+
+    /**
+     * The draw order with sections, mirroring `BoardStage` / `exportDrawOrder` of BoardExport.ts:
+     * objects by zIndex (ties by row id), then each container's children right after it.
+     */
+    private static List<Map<String, Object>> exportOrder(List<Map<String, Object>> nodes) {
+        List<Map<String, Object>> ordered = new ArrayList<>(nodes);
+        ordered.sort(Comparator
+                .comparingDouble((Map<String, Object> node) -> num(node.get("zIndex")))
+                .thenComparingInt(node -> (int) num(node.get("id"))));
+        Set<Integer> used = new HashSet<>();
+        List<Map<String, Object>> out = new ArrayList<>(ordered.size());
+        for (Map<String, Object> node : ordered) {
+            if (node.get("parentId") == null) visitOrder(node, ordered, used, out);
+        }
+        for (Map<String, Object> node : ordered) {
+            if (!used.contains((int) num(node.get("id")))) visitOrder(node, ordered, used, out);
+        }
+        return out;
+    }
+
+    private static void visitOrder(Map<String, Object> node, List<Map<String, Object>> ordered,
+                                   Set<Integer> used, List<Map<String, Object>> out) {
+        int id = (int) num(node.get("id"));
+        if (!used.add(id)) return;
+        out.add(node);
+        String type = String.valueOf(node.get("type"));
+        if (!"section".equals(type) && !"group".equals(type)) return;
+        for (Map<String, Object> child : ordered) {
+            if (child == node || !(child.get("parentId") instanceof Number link)) continue;
+            int parentId = link.intValue();
+            if (parentId == id || parentId == -id) visitOrder(child, ordered, used, out);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Sections (PRD board-section-and-exit-view F-4/F-15, §5.1): the same frame as the canvas
+    // and `BoardExport.ts`
+    // -----------------------------------------------------------------------------------
+
+    /** Draws a section frame: background + border (with the fill opacity), then the opaque capsule. */
+    private static void drawSection(Graphics2D g, Map<String, Object> node) {
+        Map<?, ?> data = node.get("data") instanceof Map<?, ?> dm ? dm : Map.of();
+        double x = num(node.get("x")), y = num(node.get("y"));
+        double w = Math.max(1, num(node.get("width"))), h = Math.max(1, num(node.get("height")));
+        String title = sectionTitle(data);
+        String fill = sectionFillColor(data);
+        double opacity = sectionFillOpacity(data);
+        boolean noFill = fill == null;
+        String accent = noFill ? SECTION_NO_FILL_CAPSULE : sectionAccent(fill);
+        String borderColor = noFill ? SECTION_NO_FILL_BORDER : accent;
+        String capsuleBg = noFill ? SECTION_NO_FILL_CAPSULE : accent;
+        Shape rect = new RoundRectangle2D.Double(x, y, w, h,
+                2 * SECTION_CORNER_RADIUS, 2 * SECTION_CORNER_RADIUS);
+        if (!noFill) {
+            Color fillColor = color(fill, null);
+            if (fillColor != null) {
+                g.setColor(alpha(fillColor, opacity));
+                g.fill(rect);
+            }
+        }
+        Color border = color(borderColor, null);
+        if (border != null) {
+            g.setColor(alpha(border, opacity));
+            if (noFill) {
+                g.setStroke(new BasicStroke(SECTION_BORDER_WIDTH, BasicStroke.CAP_BUTT,
+                        BasicStroke.JOIN_MITER, 10f, new float[]{SECTION_DASH, SECTION_DASH_GAP}, 0f));
+            } else {
+                g.setStroke(new BasicStroke(SECTION_BORDER_WIDTH, BasicStroke.CAP_BUTT,
+                        BasicStroke.JOIN_MITER));
+            }
+            g.draw(rect);
+        }
+        if (title.isEmpty()) return;
+        double capsuleWidth = sectionCapsuleWidth(title);
+        double capsuleX = x;
+        double capsuleY = y - SECTION_CAPSULE_GAP - SECTION_CAPSULE_HEIGHT;
+        Shape capsule = new RoundRectangle2D.Double(capsuleX, capsuleY, capsuleWidth,
+                SECTION_CAPSULE_HEIGHT, 2 * SECTION_CAPSULE_RADIUS, 2 * SECTION_CAPSULE_RADIUS);
+        g.setColor(color(capsuleBg, new Color(0x646A73)));
+        g.fill(capsule);
+        Font font = new Font(TEXT_FONT, Font.PLAIN, SECTION_CAPSULE_FONT_SIZE);
+        g.setFont(font);
+        FontMetrics metrics = g.getFontMetrics();
+        double maxTextWidth = Math.max(1, capsuleWidth - SECTION_CAPSULE_PADDING_X * 2);
+        String shown = ellipsizeText(title, metrics, maxTextWidth);
+        if (shown.isEmpty()) return;
+        g.setColor(Color.WHITE);
+        // Vertically centred in the 24px capsule, like Konva's verticalAlign: 'middle'.
+        double baseline = capsuleY + (SECTION_CAPSULE_HEIGHT - metrics.getAscent() - metrics.getDescent()) / 2.0
+                + metrics.getAscent();
+        g.drawString(shown, (float) (capsuleX + SECTION_CAPSULE_PADDING_X), (float) baseline);
+    }
+
+    private static String sectionTitle(Map<?, ?> data) {
+        Object raw = data.get("title");
+        return raw instanceof String text ? text : "";
+    }
+
+    /** The fill colour of a section; `null` means 无填充 (same rules as `sectionFillColor`). */
+    private static String sectionFillColor(Map<?, ?> data) {
+        if (!data.containsKey("fillColor")) return SECTION_DEFAULT_FILL;
+        Object raw = data.get("fillColor");
+        if (raw == null) return null;
+        if (raw instanceof String text) return text.isBlank() ? null : text;
+        return SECTION_DEFAULT_FILL;
+    }
+
+    /** The opacity (0..1) of the background and border; the capsule stays opaque. */
+    private static double sectionFillOpacity(Map<?, ?> data) {
+        if (!data.containsKey("fillOpacity")) return 1;
+        Object raw = data.get("fillOpacity");
+        if (raw == null) return 1;
+        double value;
+        if (raw instanceof Number n) value = n.doubleValue();
+        else if (raw instanceof Boolean b) value = b ? 1 : 0;
+        else if (raw instanceof String text) {
+            try {
+                value = Double.parseDouble(text.trim());
+            } catch (NumberFormatException e) {
+                return 1;
+            }
+        } else {
+            value = 1;
+        }
+        if (!Double.isFinite(value)) return 1;
+        return Math.max(0, Math.min(1, value));
+    }
+
+    private static String sectionAccent(String fill) {
+        if (fill == null) return SECTION_DEFAULT_ACCENT;
+        String lower = fill.toLowerCase(Locale.ROOT);
+        for (String[] pair : SECTION_COLORS) {
+            if (pair[0].equals(lower)) return pair[1];
+        }
+        return SECTION_DEFAULT_ACCENT;
+    }
+
+    /** The rough single-line width of a section title (12 px), mirroring `estimateSectionTitleWidth`. */
+    private static double estimateSectionTitleWidth(String title) {
+        if (title == null || title.isEmpty()) return 0;
+        double width = 0;
+        for (int index = 0; index < title.length(); ) {
+            int code = title.codePointAt(index);
+            width += code > 0x2e80 ? SECTION_CAPSULE_FONT_SIZE : SECTION_CAPSULE_FONT_SIZE * 0.56;
+            index += Character.charCount(code);
+        }
+        return Math.ceil(width);
+    }
+
+    private static double sectionCapsuleWidth(String title) {
+        double textWidth = Math.min(SECTION_CAPSULE_MAX_WIDTH - SECTION_CAPSULE_PADDING_X * 2,
+                Math.max(0, estimateSectionTitleWidth(title)));
+        boolean visible = title != null && !title.isEmpty();
+        return Math.min(SECTION_CAPSULE_MAX_WIDTH,
+                Math.max(SECTION_CAPSULE_PADDING_X * 2 + textWidth, visible ? SECTION_CAPSULE_MIN_WIDTH : 0));
+    }
+
+    /** Cuts a title to the capsule width and ends it with "…", like Konva's `ellipsis: true`. */
+    private static String ellipsizeText(String text, FontMetrics metrics, double maxWidth) {
+        if (metrics.stringWidth(text) <= maxWidth) return text;
+        String ellipsis = "…";
+        double ellipsisWidth = metrics.stringWidth(ellipsis);
+        if (ellipsisWidth > maxWidth) return "";
+        StringBuilder out = new StringBuilder();
+        double width = 0;
+        for (int index = 0; index < text.length(); ) {
+            int code = text.codePointAt(index);
+            String glyph = new String(Character.toChars(code));
+            double glyphWidth = metrics.stringWidth(glyph);
+            if (width + glyphWidth + ellipsisWidth > maxWidth) break;
+            out.append(glyph);
+            width += glyphWidth;
+            index += Character.charCount(code);
+        }
+        return out.append(ellipsis).toString();
     }
 
     /**
@@ -1000,7 +1223,19 @@ public class BoardExportController {
             bx = x + w / 2 - bw / 2;
             by = y + h / 2 - bh / 2;
         }
-        return new double[]{Math.min(bx, bx + bw), Math.min(by, by + bh), Math.max(bx, bx + bw), Math.max(by, by + bh)};
+        double[] box = {Math.min(bx, bx + bw), Math.min(by, by + bh), Math.max(bx, bx + bw), Math.max(by, by + bh)};
+        if ("section".equals(node.get("type"))) {
+            // PRD F-15 / §5.2: a non-empty title capsule belongs to the export bounding box, so
+            // the picture never cuts it off (mirrors `sectionVisualBox`).
+            Map<?, ?> data = node.get("data") instanceof Map<?, ?> dm ? dm : Map.of();
+            String title = sectionTitle(data);
+            if (!title.isEmpty()) {
+                double capsuleWidth = sectionCapsuleWidth(title);
+                double capsuleY = y - SECTION_CAPSULE_GAP - SECTION_CAPSULE_HEIGHT;
+                box = union(box, new double[]{x, capsuleY, x + capsuleWidth, capsuleY + SECTION_CAPSULE_HEIGHT});
+            }
+        }
+        return box;
     }
 
     private static double[] union(double[] a, double[] b) {
