@@ -842,10 +842,13 @@
 /* The board block in the document. The document itself only stores the placeholder; the
    canvas is drawn by the board module (PRD F-1). */
 .doc-body .board-block {
+  position: relative;
   margin: 14px 0;
   border: 1px solid var(--line);
   border-radius: 10px;
-  overflow: hidden;
+  /* The preview toolbar floats above the card (PRD F-19), so the block itself does not
+     clip; the canvas below clips the zoomed preview content. */
+  overflow: visible;
   background: var(--bg);
   user-select: none;
 }
@@ -868,15 +871,23 @@
 .doc-body .board-block-hint { margin-left: auto; font-size: 12px; color: var(--text-3); }
 .doc-body .board-block-canvas {
   position: relative;
-  height: 320px;
+  height: 120px;
+  overflow: hidden;
+  border-radius: 0 0 9px 9px;
   background: #fbfbfc;
 }
 /* The embedded preview takes focus for its own board undo / redo (T7); no focus ring. */
 .doc-body .board-block-canvas:focus { outline: none; }
+/* Loading / error / empty board state (PRD F-18: empty board is 120 px, centred text). */
 .doc-body .board-block-loading,
+.doc-body .board-block-empty,
 .doc-body .board-block-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
   margin: 0;
-  padding: 28px 12px;
+  padding: 0 12px;
   text-align: center;
   font-size: 13px;
   color: var(--text-3);

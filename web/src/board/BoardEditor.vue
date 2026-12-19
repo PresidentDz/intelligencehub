@@ -102,6 +102,7 @@ import {
 } from './boardShortcuts'
 import { ApiError, errorMessage, uploadImage } from '../api'
 import { toast } from '../utils'
+import { recallBoardViewport, rememberBoardViewport } from './boardEvents'
 import {
   SHAPE_DEFAULTS,
   STICKY_COLORS,
@@ -133,8 +134,14 @@ const tool = ref<BoardTool>('select')
 /** The brush sub-tool and its pen / highlighter settings (PRD F-58/F-59). */
 const brushSettings = ref<BrushSettings>(readBrushSettingsPref())
 const brushMode = computed<BrushMode>(() => brushSettings.value.mode)
-const scale = ref(1)
-const pan = ref<Point>({ x: 0, y: 0 })
+// Viewport memory (PRD F-20): a board opened again in the same page session restores the
+// scale/pan the editor left; a first open fits the content (or centres the origin at 100%).
+const restoredView = recallBoardViewport(props.boardId)
+const scale = ref(restoredView ? restoredView.scale : 1)
+const pan = ref<Point>(restoredView ? { ...restoredView.pan } : { x: 0, y: 0 })
+let viewInitialized = restoredView != null
+let initialViewScheduled = false
+let unmounted = false
 /** Preferences (PRD F-13): quick create / grid / precise selection / show size / show toolbar. */
 const gridVisible = ref(readGridPref())
 const preciseSelection = ref(readPreciseSelectionPref())
@@ -525,10 +532,12 @@ function overlayCount(): number {
 }
 
 /**
- * The connector floating toolbar closes on Esc only when it is the topmost overlay; menus,
- * the insert-shape panel and drawers close first (Esc layering, PRD F-46).
+ * While a selection exists the floating toolbars leave Esc to the editor, so the first
+ * Esc clears the selection and the second leaves the board (PRD F-17 / AC-16). Closing a
+ * toolbar instead would make the first Esc leave the selection behind. Menus, the
+ * insert-shape panel and drawers are overlays and close first (Esc layering, PRD F-46).
  */
-const floatingToolbarDismissEscape = computed(() => tool.value === 'select' && !editingTextId.value && !editingLabelId.value && !tableEdit.value && overlayCount() === 0)
+const floatingToolbarDismissEscape = computed(() => tool.value === 'select' && selection.value.length === 0 && !editingTextId.value && !editingLabelId.value && !tableEdit.value && overlayCount() === 0)
 
 function closeTopOverlay(): void {
   if (shortcutsOpen.value) { closeShortcuts(); return }
@@ -563,27 +572,58 @@ function applyViewTransform(next: { scale: number; pan: Point }): void {
   pan.value = { x: next.pan.x, y: next.pan.y }
 }
 
+/** A view change the user made: the first-open fit must not overwrite it. */
+function applyUserViewTransform(next: { scale: number; pan: Point }): void {
+  viewInitialized = true
+  applyViewTransform(next)
+}
+
+/**
+ * A first open fits the loaded content (empty boards: 100% centred on the origin, as
+ * `fitAllView` does). Waits for the board read to finish, and never overwrites a view that
+ * was restored from memory or that the user already changed.
+ */
+function scheduleInitialView(): void {
+  if (unmounted || viewInitialized || initialViewScheduled) return
+  const current = doc.value
+  if (current && !current.loaded && !current.error) return
+  initialViewScheduled = true
+  void nextTick().then(() => {
+    initialViewScheduled = false
+    if (unmounted || viewInitialized) return
+    viewInitialized = true
+    applyViewTransform(fitAllView(nodes.value, viewportSize()))
+  })
+}
+
+watch(() => [doc.value?.loaded, doc.value?.error], () => scheduleInitialView())
+
+function saveViewport(): void {
+  if (!viewInitialized) return
+  rememberBoardViewport(props.boardId, { scale: scale.value, pan: { ...pan.value } })
+}
+
 function zoomToPercent(): void {
-  applyViewTransform(zoomTo100({ scale: scale.value, pan: pan.value }, viewportSize()))
+  applyUserViewTransform(zoomTo100({ scale: scale.value, pan: pan.value }, viewportSize()))
   zoomMenuOpen.value = false
 }
 function fitAll(): void {
-  applyViewTransform(fitAllView(nodes.value, viewportSize()))
+  applyUserViewTransform(fitAllView(nodes.value, viewportSize()))
   zoomMenuOpen.value = false
 }
 function fitSelection(): void {
   if (!selection.value.length) return
   const next = fitSelectionView(nodes.value, selection.value, viewportSize())
-  if (next) applyViewTransform(next)
+  if (next) applyUserViewTransform(next)
   zoomMenuOpen.value = false
 }
 function zoomIn(): void {
   zoomMenuOpen.value = false
-  applyViewTransform(zoomAtCenter({ scale: scale.value, pan: pan.value }, viewportSize(), scale.value * 1.1))
+  applyUserViewTransform(zoomAtCenter({ scale: scale.value, pan: pan.value }, viewportSize(), scale.value * 1.1))
 }
 function zoomOut(): void {
   zoomMenuOpen.value = false
-  applyViewTransform(zoomAtCenter({ scale: scale.value, pan: pan.value }, viewportSize(), scale.value / 1.1))
+  applyUserViewTransform(zoomAtCenter({ scale: scale.value, pan: pan.value }, viewportSize(), scale.value / 1.1))
 }
 function toggleHandTool(): void {
   setTool(tool.value === 'hand' ? 'select' : 'hand')
@@ -1923,6 +1963,7 @@ function selectSearchMatch(index: number): void {
   if (!node) return
   const box = objectVisualBox(node, nodes.value)
   const viewport = viewportSize()
+  viewInitialized = true
   pan.value = {
     x: viewport.width / 2 - (box.x + box.width / 2) * scale.value,
     y: viewport.height / 2 - (box.y + box.height / 2) * scale.value,
@@ -2409,6 +2450,7 @@ function onEraseFreehand(localIds: string[]): void {
 }
 
 function onViewChange(payload: { scale: number; pan: Point }) {
+  viewInitialized = true
   scale.value = payload.scale
   pan.value = payload.pan
 }
@@ -2695,6 +2737,7 @@ function onKeyDown(event: KeyboardEvent) {
 }
 
 function close() {
+  saveViewport()
   emit('exit')
 }
 
@@ -2709,7 +2752,10 @@ onMounted(() => {
   if (openCommentsOnEnter) commentsOpen.value = true
   bs.openBoard(props.boardId)
   syncHistoryButtons()
-  void bs.loadBoard(props.boardId).then(syncHistoryButtons)
+  void bs.loadBoard(props.boardId).then(() => {
+    syncHistoryButtons()
+    scheduleInitialView()
+  })
   window.addEventListener('keydown', onKeyDown)
   // A press outside the shape panel closes it (PRD F-31: clicking the empty canvas closes it).
   document.addEventListener('pointerdown', onDocumentPointerDown, true)
@@ -2771,6 +2817,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  saveViewport()
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('keydown', stopBehind, false)
   document.removeEventListener('pointerdown', onDocumentPointerDown, true)

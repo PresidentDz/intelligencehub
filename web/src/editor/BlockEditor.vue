@@ -911,6 +911,37 @@ const bodyEditable = computed(() => props.editable)
  */
 let lastTextSelection: { from: number; to: number } | null = null
 
+/**
+ * Whether the keyboard focus was in the body text just before a board preview took it.
+ * Double clicking a board block focuses its preview canvas; focus moving into a
+ * `.board-block` keeps this state, focus moving anywhere else clears it. A board opened
+ * while the body had no caret (for example straight from the preview) must not force the
+ * caret back into the body on exit (PRD F-21 / AC-20).
+ */
+let bodyFocusReady = false
+/** Whether exitBoard restores the remembered body caret. */
+let restoreBodyCaretOnExit = false
+/** The document scroll offset when the board opened; exiting keeps it (PRD F-17). */
+let boardEntryScrollTop: number | null = null
+
+function onDocumentFocusIn(event: FocusEvent): void {
+  const target = event.target
+  const element = target instanceof Element ? target : null
+  if (!element) return
+  // Focus moving into the board block preview keeps the state the body had before it.
+  if (element.closest('.board-block')) return
+  const current = editor.value
+  if (current && (current.view.dom === element || current.view.dom.contains(element))) {
+    bodyFocusReady = true
+    return
+  }
+  bodyFocusReady = false
+}
+
+function pageScroller(): HTMLElement | null {
+  return editorRoot.value?.closest<HTMLElement>('.page-scroll') ?? null
+}
+
 function rememberTextSelection(current: { state: { selection: Selection } }): void {
   const selection = current.state.selection
   // Only a place inside a text block is worth remembering. A double click on the board
@@ -931,7 +962,11 @@ function rememberTextSelection(current: { state: { selection: Selection } }): vo
 function enterBoard(boardId: number): void {
   const current = editor.value
   if (!current || !props.editable) return
-  rememberTextSelection(current)
+  const hadBodyFocus = bodyFocusReady || current.view.hasFocus()
+  if (hadBodyFocus) rememberTextSelection(current)
+  restoreBodyCaretOnExit = hadBodyFocus && lastTextSelection != null
+  bodyFocusReady = false
+  boardEntryScrollTop = pageScroller()?.scrollTop ?? null
   emit('cursor', null)
   setBodyEditable(false)
   openBoardId.value = boardId
@@ -939,25 +974,44 @@ function enterBoard(boardId: number): void {
 
 /**
  * Closes the full screen editor and puts the caret back into the paragraph it was in
- * before the board was opened (PRD AC-3).
+ * before the board was opened (PRD AC-3 / F-21). The document is editable again and its
+ * scroll position is kept. When the body had no caret before the board opened (the preview
+ * was double clicked directly) the caret is not forced into the body.
  */
 function exitBoard(): void {
   openBoardId.value = null
   const current = editor.value
-  if (!current) return
-  setBodyEditable(props.editable)
-  const saved = lastTextSelection
-  if (saved) {
-    try {
-      const size = current.state.doc.content.size
-      const from = Math.min(saved.from, size)
-      const to = Math.min(Math.max(saved.to, from), size)
-      current.view.dispatch(current.state.tr.setSelection(TextSelection.create(current.state.doc, from, to)))
-    } catch {
-      // The paragraph may have been removed while the board was open.
+  const restoreCaret = restoreBodyCaretOnExit && props.editable
+  restoreBodyCaretOnExit = false
+  if (current) {
+    setBodyEditable(props.editable)
+    const saved = lastTextSelection
+    if (restoreCaret && saved) {
+      try {
+        const size = current.state.doc.content.size
+        const from = Math.min(saved.from, size)
+        const to = Math.min(Math.max(saved.to, from), size)
+        current.view.dispatch(current.state.tr.setSelection(TextSelection.create(current.state.doc, from, to)))
+      } catch {
+        // The paragraph may have been removed while the board was open.
+      }
+      // view.focus() keeps the page scroll (preventScroll); Tiptap's focus command would
+      // scroll the caret into view and move the document (PRD F-17).
+      if (current.isEditable) current.view.focus()
     }
   }
-  current.commands.focus()
+  if (boardEntryScrollTop != null) {
+    const scroller = pageScroller()
+    const top = boardEntryScrollTop
+    boardEntryScrollTop = null
+    if (scroller) {
+      if (Math.abs(scroller.scrollTop - top) > 0.01) scroller.scrollTop = top
+      // The board block's preview may settle its height on the next tick; keep the scroll.
+      void nextTick(() => {
+        if (scroller.isConnected && Math.abs(scroller.scrollTop - top) > 0.01) scroller.scrollTop = top
+      })
+    }
+  }
 }
 
 /**
@@ -5488,6 +5542,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', onViewportChange, true)
   window.removeEventListener('resize', onViewportChange)
   window.removeEventListener('mousedown', onCellRangeOutsideMouseDown, true)
+  document.removeEventListener('focusin', onDocumentFocusIn, true)
   tableControlScope?.removeEventListener('pointermove', onTableControlScopePointerMove)
   tableControlScope?.removeEventListener('pointerleave', onTableControlScopePointerLeave)
   cancelPendingSelectionComment()
@@ -5518,6 +5573,7 @@ onMounted(() => {
   window.addEventListener('scroll', onViewportChange, true)
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('mousedown', onCellRangeOutsideMouseDown, true)
+  document.addEventListener('focusin', onDocumentFocusIn, true)
   scheduleTableStickyOffsets()
   scheduleRefreshTableCellInsertTarget()
   scheduleRefreshTableBlockMenuAnchor()
