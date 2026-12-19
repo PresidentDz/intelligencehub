@@ -19,9 +19,10 @@ import { isAtomicBlockElement } from '../editor/cursorPosition'
 import BoardEditor from '../board/BoardEditor.vue'
 import { emitBoardExit, openBoardId, titleBlurClearsCursor } from '../board/boardEvents'
 import {
-  createTrailingRecompute, naturalCellLeft, NO_STICKY_DISPLACEMENT,
+  boundsToContent, boundsToRect, clipCaretRect, clipRectExcluding, createTrailingRecompute,
+  naturalCellLeft, NO_STICKY_DISPLACEMENT, overlayClipPath, rectsOverlap,
   removeStickyDisplacement, stickyDisplacement, viewportPointToContent,
-  type StickyDisplacement,
+  type Bounds, type BoxRect, type StickyDisplacement,
 } from '../board/remoteCursorAnchor'
 import {
   clearInlineEdit, cursorColor, effectiveEditingBoardId, inlineEditState, mergedEditingBoardId,
@@ -739,7 +740,16 @@ interface CursorMark {
   color: string
   top: number
   left: number
+  width: number
   height: number
+  /** Whether the caret itself is inside its visible clip region. */
+  visible: boolean
+  /** `clip-path: inset(...)` that keeps the caret name tag inside the clip bounds. */
+  clipPath: string
+  /** True when the name tag would leave the clip bounds or overlap a sticky cell. */
+  nameHidden: boolean
+  /** Place the name tag below the caret when there is no room above (top row of a table). */
+  nameBelow: boolean
   /** One rectangle per visual line of the remote reader's selection. */
   selections: SelectionRect[]
 }
@@ -748,10 +758,12 @@ interface CommentMark {
   id: number
   name: string
   color: string
-  /** Quoted range, one rectangle per visual line. */
+  /** Quoted range, one rectangle per visual line (already clipped and de-occluded). */
   selections: SelectionRect[]
   labelTop: number
   labelLeft: number
+  /** Visible clip region for the comment flag, in the article's content coordinates. */
+  clip: BoxRect
 }
 
 /** Other editors' carets, positioned in the article's scrolling coordinate space. */
@@ -1110,14 +1122,51 @@ function caretRectInfoAt(root: Element, offset: number): { rect: DOMRect; node: 
       }
     }
   }
-  const origin = blockContentOrigin(root)
-  return { rect: caretBox(origin.left, origin.top, lineHeight, lineHeight), node: null }
+  const origin = caretFallbackOrigin(root, point?.node ?? null)
+  return { rect: caretBox(origin.left, origin.top, lineHeight, lineHeight), node: point?.node ?? null }
+}
+
+const CARET_BLOCK_SELECTOR = 'td, th, p, h1, h2, h3, h4, h5, h6, li, pre, blockquote'
+
+/**
+ * Fallback origin for a caret whose DOM point has no direct text/child rectangle. Inside a
+ * table it must stay inside the resolved cell (or row), never jump to the whole table
+ * wrapper's top-left corner.
+ */
+function caretFallbackOrigin(root: Element, pointNode: Node | null): { left: number; top: number } {
+  let element: Element | null = pointNode
+    ? (pointNode.nodeType === Node.ELEMENT_NODE ? pointNode as Element : pointNode.parentElement)
+    : null
+  let target: Element | null = null
+  let row: Element | null = null
+  while (element) {
+    if (!row && element.tagName === 'TR') row = element
+    if (element.matches(CARET_BLOCK_SELECTOR)) {
+      const rect = element.getBoundingClientRect()
+      if (rect.width > 0 || rect.height > 0) {
+        target = element
+        break
+      }
+    }
+    if (element === root) break
+    element = element.parentElement
+  }
+  if (!target && row) {
+    const cellRect = row.querySelector('th, td')
+    if (cellRect) target = cellRect
+  }
+  if (!target && root.matches('table, .tableWrapper')) {
+    const cell = root.querySelector('th, td')
+    if (cell) target = cell
+  }
+  return blockContentOrigin(target ?? root)
 }
 
 /** A sticky table row/column cell's rendered box plus how far it is displaced from flow. */
 interface StickyAnchorInfo {
   shift: StickyDisplacement
   rect: DOMRect | null
+  element: Element | null
 }
 
 /** Cells the editor CSS may stick; matches `editor.css` sticky row/column rules. */
@@ -1134,14 +1183,14 @@ const STICKY_CELL_SELECTOR = [
 
 function stickyInfoForElement(element: Element): StickyAnchorInfo {
   if (element.tagName !== 'TD' && element.tagName !== 'TH') {
-    return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+    return { shift: NO_STICKY_DISPLACEMENT, rect: null, element: null }
   }
   const row = element.closest('tr')
-  if (!row) return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+  if (!row) return { shift: NO_STICKY_DISPLACEMENT, rect: null, element }
   const rect = element.getBoundingClientRect()
   const rowRect = row.getBoundingClientRect()
   if ((!rect.width && !rect.height) || (!rowRect.width && !rowRect.height)) {
-    return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+    return { shift: NO_STICKY_DISPLACEMENT, rect: null, element }
   }
   // `row.getBoundingClientRect()` reports the row's natural flow position; the sticky cell
   // itself is offset on top. Its horizontal natural position is the row's left edge plus
@@ -1159,8 +1208,8 @@ function stickyInfoForElement(element: Element): StickyAnchorInfo {
     { top: rect.top, left: rect.left },
     { top: rowRect.top, left: naturalLeft },
   )
-  if (!shift.dx && !shift.dy) return { shift, rect: null }
-  return { shift, rect }
+  if (!shift.dx && !shift.dy) return { shift, rect: null, element }
+  return { shift, rect, element }
 }
 
 /**
@@ -1180,7 +1229,7 @@ function stickyInfoForNode(node: Node, root: Element): StickyAnchorInfo {
     if (element === root) break
     element = element.parentElement
   }
-  return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+  return { shift: NO_STICKY_DISPLACEMENT, rect: null, element: null }
 }
 
 /** Currently stuck table cells under a root, with their displacement from flow. */
@@ -1195,20 +1244,54 @@ function collectStickyAnchors(root: Element): StickyAnchorInfo[] {
   return anchors
 }
 
-/** Geometric fallback when a caret node resolves to a structural element (table/row). */
-function stickyShiftForPoint(
+function stickyAnchorsForBlock(block: Element, cache: Map<Element, StickyAnchorInfo[]>): StickyAnchorInfo[] {
+  let anchors = cache.get(block)
+  if (!anchors) {
+    anchors = collectStickyAnchors(block)
+    cache.set(block, anchors)
+  }
+  return anchors
+}
+
+/** Nearest table cell containing a DOM node, bounded by the block root. */
+function owningCellForNode(node: Node | null, root: Element): Element | null {
+  if (!node) return null
+  let element: Element | null = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement
+  while (element) {
+    if (element.tagName === 'TD' || element.tagName === 'TH') return element
+    if (element === root) break
+    element = element.parentElement
+  }
+  return null
+}
+
+/**
+ * Geometric fallback when a caret node resolves to a structural element (table/row). A node
+ * already inside a concrete table cell only inherits that cell's own sticky shift — a body
+ * cell caret scrolled behind a stuck header must not be mistaken for a caret in the header.
+ */
+function stickyAnchorForPoint(
   point: { top: number; left: number; height?: number },
   anchors: StickyAnchorInfo[],
-): StickyDisplacement {
+  node: Node | null,
+  root: Element,
+): StickyAnchorInfo | null {
+  const ownerCell = owningCellForNode(node, root)
+  if (ownerCell) {
+    for (const anchor of anchors) {
+      if (anchor.element === ownerCell && anchor.rect) return anchor
+    }
+    return null
+  }
   for (const anchor of anchors) {
     const rect = anchor.rect
     if (!rect) continue
     if (point.left >= rect.left && point.left <= rect.right &&
         point.top + (point.height ?? 0) >= rect.top && point.top <= rect.bottom) {
-      return anchor.shift
+      return anchor
     }
   }
-  return NO_STICKY_DISPLACEMENT
+  return null
 }
 
 interface LineRect {
@@ -1229,14 +1312,20 @@ function lineContainedInRect(a: LineRect, b: { top: number; left: number; width:
     a.top >= b.top - 1 && a.top + a.height <= b.top + b.height + 1
 }
 
+interface AdjustedLine {
+  line: LineRect
+  /** Element of the stuck cell the line belongs to, or null when it is in normal flow. */
+  ownElement: Element | null
+}
+
 /**
  * Removes sticky-cell displacement from every line box of a range. A range across cells
  * reports whole cell boxes, so each box is matched against the stuck cells under the range
  * only when it lies inside that cell's rendered box; a taller body cell that happens to
  * extend behind a sticky header is not contained and stays in its natural position.
  */
-function adjustStickyLineRects(lines: LineRect[], anchors: StickyAnchorInfo[]): LineRect[] {
-  if (!lines.length || !anchors.length) return lines
+function adjustStickyLineRectsOwned(lines: LineRect[], anchors: StickyAnchorInfo[]): AdjustedLine[] {
+  if (!lines.length || !anchors.length) return lines.map(line => ({ line, ownElement: null }))
   return lines.map((line) => {
     let match: StickyAnchorInfo | null = null
     let bestArea = 0
@@ -1248,29 +1337,136 @@ function adjustStickyLineRects(lines: LineRect[], anchors: StickyAnchorInfo[]): 
         bestArea = area
       }
     }
-    return match ? removeStickyDisplacement(line, match.shift) : line
+    return match
+      ? { line: removeStickyDisplacement(line, match.shift), ownElement: match.element }
+      : { line, ownElement: null }
   })
 }
 
-function adjustRangeSticky(
-  range: Range | null,
-  startBlock: Element,
-  endBlock: Element,
-): LineRect[] {
-  if (!range) return []
-  const lines = Array.from(range.getClientRects())
-  if (!lines.length) return []
-  const root = startBlock === endBlock
-    ? startBlock
-    : startBlock.closest('.doc-body') ?? startBlock
-  const anchors = collectStickyAnchors(root)
-  if (startBlock !== endBlock) {
-    const extra = collectStickyAnchors(endBlock)
-    for (const anchor of extra) {
-      if (anchor.rect && !anchors.some((item) => item.rect === anchor.rect)) anchors.push(anchor)
-    }
+/** The scroll container's visible client box in viewport coordinates. */
+function pageViewportBounds(scroll: HTMLElement): Bounds {
+  const rect = scroll.getBoundingClientRect()
+  return {
+    top: rect.top,
+    left: rect.left,
+    right: rect.left + scroll.clientWidth,
+    bottom: rect.top + scroll.clientHeight,
   }
-  return adjustStickyLineRects(lines, anchors)
+}
+
+/**
+ * Visible clip box for an overlay anchored to `node` (falling back to `block`): the scroll
+ * viewport intersected with every clipping ancestor up to the scroll container. This keeps a
+ * remote caret/selection inside a scrollable table wrapper (and any other overflow container
+ * such as a code block) instead of letting it paint over the content above the table.
+ */
+function viewportClipBoundsForNode(node: Node | null, block: Element, scroll: HTMLElement): Bounds {
+  let bounds = pageViewportBounds(scroll)
+  let element: Element | null = node
+    ? (node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement)
+    : block
+  if (!element || !scroll.contains(element)) element = block
+  if (!scroll.contains(element)) return bounds
+  let current: Element | null = element
+  while (current && current !== scroll) {
+    if (!scroll.contains(current)) break
+    const style = getComputedStyle(current)
+    const clipsX = style.overflowX !== 'visible'
+    const clipsY = style.overflowY !== 'visible'
+    if (clipsX || clipsY) {
+      const rect = current.getBoundingClientRect()
+      const html = current as HTMLElement
+      const clientLeft = rect.left + (Number(html.clientLeft) || 0)
+      const clientTop = rect.top + (Number(html.clientTop) || 0)
+      const clientWidth = typeof html.clientWidth === 'number' && html.clientWidth > 0
+        ? html.clientWidth
+        : rect.width
+      const clientHeight = typeof html.clientHeight === 'number' && html.clientHeight > 0
+        ? html.clientHeight
+        : rect.height
+      if (clipsX) {
+        bounds = {
+          ...bounds,
+          left: Math.max(bounds.left, clientLeft),
+          right: Math.min(bounds.right, clientLeft + clientWidth),
+        }
+      }
+      if (clipsY) {
+        bounds = {
+          ...bounds,
+          top: Math.max(bounds.top, clientTop),
+          bottom: Math.min(bounds.bottom, clientTop + clientHeight),
+        }
+      }
+      if (!(bounds.right > bounds.left && bounds.bottom > bounds.top)) break
+    }
+    current = current.parentElement
+  }
+  return bounds
+}
+
+/** Visible clip bounds converted to the overlay coordinate space (article content coordinates). */
+function contentClipForNode(node: Node | null, block: Element, box: DOMRect, scroll: HTMLElement): BoxRect {
+  const viewportBounds = viewportClipBoundsForNode(node, block, scroll)
+  return boundsToRect(boundsToContent(
+    viewportBounds,
+    { top: box.top, left: box.left },
+    { top: scroll.scrollTop, left: scroll.scrollLeft },
+  ))
+}
+
+function contentClipForPage(box: DOMRect, scroll: HTMLElement): BoxRect {
+  return boundsToRect(boundsToContent(
+    pageViewportBounds(scroll),
+    { top: box.top, left: box.left },
+    { top: scroll.scrollTop, left: scroll.scrollLeft },
+  ))
+}
+
+/** Rendered boxes of stuck cells that cover normal-flow table content (viewport coords). */
+function stickyOccluders(anchors: StickyAnchorInfo[], excludeElement: Element | null): BoxRect[] {
+  const holes: BoxRect[] = []
+  for (const anchor of anchors) {
+    if (!anchor.rect) continue
+    if (excludeElement && anchor.element === excludeElement) continue
+    holes.push({
+      top: anchor.rect.top,
+      left: anchor.rect.left,
+      width: anchor.rect.width,
+      height: anchor.rect.height,
+    })
+  }
+  return holes
+}
+
+function boundsContainsRect(bounds: Bounds, rect: BoxRect): boolean {
+  return rect.left >= bounds.left - 0.5 &&
+    rect.top >= bounds.top - 0.5 &&
+    rect.left + rect.width <= bounds.right + 0.5 &&
+    rect.top + rect.height <= bounds.bottom + 0.5
+}
+
+/**
+ * Places the cursor name tag either above or below the visible caret, only when the
+ * (conservatively widened) tag fits inside the clip bounds without overlapping a sticky cell.
+ */
+function cursorNamePlacement(
+  caretLeft: number,
+  visibleTop: number,
+  visibleHeight: number,
+  clipViewport: Bounds,
+  holes: BoxRect[],
+): { nameHidden: boolean; nameBelow: boolean } {
+  const left = caretLeft - 2
+  const above: BoxRect = { top: visibleTop - 16, left, width: 152, height: 16 }
+  if (boundsContainsRect(clipViewport, above) && !holes.some(hole => rectsOverlap(above, hole))) {
+    return { nameHidden: false, nameBelow: false }
+  }
+  const below: BoxRect = { top: visibleTop + visibleHeight, left, width: 152, height: 16 }
+  if (boundsContainsRect(clipViewport, below) && !holes.some(hole => rectsOverlap(below, hole))) {
+    return { nameHidden: false, nameBelow: true }
+  }
+  return { nameHidden: true, nameBelow: false }
 }
 
 /**
@@ -1687,7 +1883,11 @@ function disconnectCursorObservers(): void {
   cursorScrollActivityTimer = undefined
 }
 
-/** Line boxes for a block/offset range, sorting the two endpoints like a cursor selection. */
+/**
+ * Line boxes for a block/offset range, sorted like a cursor selection and clipped per
+ * top-level block. Splitting per block lets every line use its own scroll/clip container
+ * (for example a scrolling table wrapper) and lets stuck sticky cells cover their lines.
+ */
 function rangeSelections(
   doc: Element,
   headBlockIndex: number,
@@ -1696,6 +1896,8 @@ function rangeSelections(
   anchorOffset: number | null,
   box: DOMRect,
   scroll: HTMLElement,
+  anchorCache: Map<Element, StickyAnchorInfo[]>,
+  meta?: { sawLines: boolean },
 ): SelectionRect[] {
   if (anchorBlockIndex == null || anchorOffset == null) return []
   const headBlock = doc.children[headBlockIndex]
@@ -1703,30 +1905,60 @@ function rangeSelections(
   if (!headBlock || !anchorBlock) return []
   const headFirst = headBlockIndex < anchorBlockIndex ||
     (headBlockIndex === anchorBlockIndex && headOffset <= anchorOffset)
-  const range = selectionRangeAt(
-    headFirst ? headBlock : anchorBlock,
-    headFirst ? headOffset : anchorOffset,
-    headFirst ? anchorBlock : headBlock,
-    headFirst ? anchorOffset : headOffset,
-  )
-  const rects = adjustRangeSticky(
-    range,
-    headFirst ? headBlock : anchorBlock,
-    headFirst ? anchorBlock : headBlock,
-  )
-  return toSelectionRects(rects, box, scroll)
+  const startIndex = headFirst ? headBlockIndex : anchorBlockIndex
+  const endIndex = headFirst ? anchorBlockIndex : headBlockIndex
+  const startOffset = headFirst ? headOffset : anchorOffset
+  const endOffset = headFirst ? anchorOffset : headOffset
+  const lines: LineRect[] = []
+  for (let index = startIndex; index <= endIndex; index++) {
+    const block = doc.children[index]
+    if (!block) continue
+    const blockStart = index === startIndex ? startOffset : 0
+    const blockEnd = index === endIndex ? endOffset : cursorFlatSize(block)
+    const range = selectionRangeAt(block, blockStart, block, blockEnd)
+    if (!range) continue
+    const raw: LineRect[] = []
+    for (const rect of Array.from(range.getClientRects())) {
+      if (rect.width < 1 || rect.height < 1) continue
+      raw.push({ top: rect.top, left: rect.left, width: rect.width, height: rect.height })
+    }
+    if (!raw.length) continue
+    if (meta) meta.sawLines = true
+    const anchors = stickyAnchorsForBlock(block, anchorCache)
+    const adjusted = adjustStickyLineRectsOwned(raw, anchors)
+    const clipViewport = viewportClipBoundsForNode(range.startContainer ?? block, block, scroll)
+    for (const { line, ownElement } of adjusted) {
+      const holes = stickyOccluders(anchors, ownElement)
+      const visible = clipRectExcluding(line, clipViewport, holes)
+      for (const piece of visible) lines.push(piece)
+    }
+  }
+  return toSelectionRects(lines, box, scroll)
 }
 
 /** A commenter's quoted range plus the position of their "正在评论" flag. */
-function commentMark(reader: PageReader, color: string, selections: SelectionRect[], scroll: HTMLElement): CommentMark {
+function commentMark(
+  reader: PageReader,
+  color: string,
+  selections: SelectionRect[],
+  clip: BoxRect,
+): CommentMark {
   const last = selections[selections.length - 1]
+  const above = last.top - 24
+  const below = last.top + last.height + 2
+  const labelTop = above >= clip.top
+    ? above
+    : Math.min(below, Math.max(clip.top, clip.top + clip.height - 20))
+  const maxLeft = Math.max(clip.left + 4, clip.left + clip.width - 148)
+  const labelLeft = Math.max(clip.left + 4, Math.min(last.left + last.width + 2, maxLeft))
   return {
     id: reader.id,
     name: reader.name,
     color,
     selections,
-    labelTop: last.top >= 24 ? last.top - 24 : last.top + last.height + 2,
-    labelLeft: Math.max(4, Math.min(last.left + last.width + 2, Math.max(4, scroll.clientWidth - 148))),
+    labelTop,
+    labelLeft,
+    clip,
   }
 }
 
@@ -1739,6 +1971,8 @@ function updateCursorMarks() {
     return
   }
   const box = scroll.getBoundingClientRect()
+  const pageClip = contentClipForPage(box, scroll)
+  const anchorCache = new Map<Element, StickyAnchorInfo[]>()
   const marks: CursorMark[] = []
   const comments: CommentMark[] = []
   for (const reader of readers.value) {
@@ -1750,20 +1984,33 @@ function updateCursorMarks() {
         const geometry = measureTitle(reader.commentOffset, reader.commentEndOffset)
         const selections = geometry ? toSelectionRects(geometry.lines, box, scroll) : []
         if (selections.length) {
-          comments.push(commentMark(reader, color, selections, scroll))
+          comments.push(commentMark(reader, color, selections, pageClip))
           continue
         }
       } else {
+        const meta = { sawLines: false }
         let selections = rangeSelections(doc, reader.commentBlock, reader.commentOffset,
-          reader.commentEndBlock ?? null, reader.commentEndOffset ?? null, box, scroll)
-        if (!selections.length) {
+          reader.commentEndBlock ?? null, reader.commentEndOffset ?? null, box, scroll, anchorCache, meta)
+        if (!selections.length && !meta.sawLines) {
           // An image/embed comment has no text boxes; anchor the flag to its block instead.
+          // A text range whose boxes were all clipped out must not fall back to the block.
           const block = doc.children[reader.commentBlock]
           const rect = block?.getBoundingClientRect()
-          if (block && rect && (rect.width || rect.height)) selections = toSelectionRects([rect], box, scroll)
+          if (block && rect && (rect.width || rect.height)) {
+            const anchors = stickyAnchorsForBlock(block, anchorCache)
+            const clipViewport = viewportClipBoundsForNode(block, block, scroll)
+            const visible = clipRectExcluding(
+              { top: rect.top, left: rect.left, width: rect.width, height: rect.height },
+              clipViewport,
+              stickyOccluders(anchors, owningCellForNode(block, block)),
+            )
+            selections = toSelectionRects(visible, box, scroll)
+          }
         }
         if (selections.length) {
-          comments.push(commentMark(reader, color, selections, scroll))
+          const block = doc.children[reader.commentBlock]
+          const clip = block ? contentClipForNode(block, block, box, scroll) : pageClip
+          comments.push(commentMark(reader, color, selections, clip))
           continue
         }
       }
@@ -1773,19 +2020,43 @@ function updateCursorMarks() {
       const anchor = reader.cursorEndBlock === TITLE_CURSOR_BLOCK ? reader.cursorEndOffset ?? null : null
       const geometry = measureTitle(reader.cursorOffset, anchor)
       if (!geometry) continue
+      const caretHeight = Math.max(geometry.caret.height, 16)
+      const clipViewport = pageViewportBounds(scroll)
+      const clipped = clipCaretRect(
+        { top: geometry.caret.top, left: geometry.caret.left, width: 2, height: caretHeight },
+        clipViewport,
+      )
+      const selections = toSelectionRects(geometry.lines, box, scroll)
+      if (!clipped && !selections.length) continue
       const caretPoint = viewportPointToContent(
-        { top: geometry.caret.top, left: geometry.caret.left },
+        { top: clipped?.top ?? geometry.caret.top, left: clipped?.left ?? geometry.caret.left },
         { top: box.top, left: box.left },
         { top: scroll.scrollTop, left: scroll.scrollLeft },
       )
+      const width = clipped?.width ?? 2
+      const height = clipped?.height ?? caretHeight
+      const namePlacement = clipped
+        ? cursorNamePlacement(
+          clipped.left,
+          clipped.top,
+          clipped.height,
+          clipViewport,
+          [],
+        )
+        : { nameHidden: true, nameBelow: false }
       marks.push({
         id: reader.id,
         name: reader.name,
         color,
         top: caretPoint.top,
         left: caretPoint.left,
-        height: Math.max(geometry.caret.height, 16),
-        selections: toSelectionRects(geometry.lines, box, scroll),
+        width,
+        height,
+        visible: !!clipped,
+        clipPath: overlayClipPath({ top: caretPoint.top, left: caretPoint.left, width, height }, pageClip),
+        nameHidden: namePlacement.nameHidden,
+        nameBelow: namePlacement.nameBelow,
+        selections,
       })
       continue
     }
@@ -1795,15 +2066,21 @@ function updateCursorMarks() {
       ? null
       : caretRectInfoAt(block, reader.cursorOffset)
     let caret = caretInfo?.rect ?? null
+    const anchors = stickyAnchorsForBlock(block, anchorCache)
+    let ownElement: Element | null = null
     if (caret && caretInfo) {
       const nodeShift = caretInfo.node ? stickyInfoForNode(caretInfo.node, block) : null
       if (nodeShift && nodeShift.rect) {
         caret = removeStickyDisplacement(caret, nodeShift.shift)
+        ownElement = nodeShift.element
       } else {
         // The caret can resolve to a structural element (table/row) at a cell boundary;
         // match it geometrically against the stuck cells of the block.
-        const shift = stickyShiftForPoint(caret, collectStickyAnchors(block))
-        if (shift.dx || shift.dy) caret = removeStickyDisplacement(caret, shift)
+        const anchor = stickyAnchorForPoint(caret, anchors, caretInfo.node, block)
+        if (anchor && anchor.rect && (anchor.shift.dx || anchor.shift.dy)) {
+          caret = removeStickyDisplacement(caret, anchor.shift)
+          ownElement = anchor.element
+        }
       }
     }
     const blockRect = block.getBoundingClientRect()
@@ -1815,35 +2092,68 @@ function updateCursorMarks() {
       const anchorBlock = doc.children[reader.cursorEndBlock]
       const anchorRect = anchorBlock?.getBoundingClientRect()
       if (anchorBlock && anchorRect && (anchorRect.width || anchorRect.height)) {
-        // The announced position is the moving caret (selection head); the extra endpoint is
-        // the fixed anchor. Dragging backwards makes the head the left edge, so sort the two
-        // endpoints before building the highlighted range.
-        const headBlockIndex = reader.cursorBlock
-        const headOffset = reader.cursorOffset
-        const anchorBlockIndex = reader.cursorEndBlock
-        const anchorOffset = reader.cursorEndOffset
-        const headFirst = headBlockIndex < anchorBlockIndex ||
-          (headBlockIndex === anchorBlockIndex && headOffset <= anchorOffset)
-        const startBlock = headFirst ? block : anchorBlock
-        const startOffset = headFirst ? headOffset : anchorOffset
-        const endBlock = headFirst ? anchorBlock : block
-        const endOffset = headFirst ? anchorOffset : headOffset
-        const range = selectionRangeAt(startBlock, startOffset, endBlock, endOffset)
-        selections = toSelectionRects(adjustRangeSticky(range, startBlock, endBlock), box, scroll)
+        selections = rangeSelections(doc, reader.cursorBlock, reader.cursorOffset,
+          reader.cursorEndBlock, reader.cursorEndOffset, box, scroll, anchorCache)
       }
     }
-    const position = viewportPointToContent(
-      { top: rect.top, left: rect.left },
+    const clipNode = caretInfo?.node ?? block
+    const clipViewport = viewportClipBoundsForNode(clipNode, block, scroll)
+    const clip = boundsToRect(boundsToContent(
+      clipViewport,
       { top: box.top, left: box.left },
       { top: scroll.scrollTop, left: scroll.scrollLeft },
+    ))
+    const caretHeight = Math.max(caret ? caret.height : 0, 16)
+    const holes = stickyOccluders(anchors, ownElement)
+    const clipped = clipCaretRect(
+      { top: rect.top, left: rect.left, width: 2, height: caretHeight },
+      clipViewport,
+      holes,
     )
+    if (!clipped && !selections.length) continue
+    let markTop: number
+    let markLeft: number
+    let width = 2
+    let height = caretHeight
+    let clipPath: string
+    let nameHidden = false
+    let nameBelow = false
+    if (clipped) {
+      const position = viewportPointToContent(
+        { top: clipped.top, left: clipped.left },
+        { top: box.top, left: box.left },
+        { top: scroll.scrollTop, left: scroll.scrollLeft },
+      )
+      markTop = position.top
+      markLeft = position.left
+      width = clipped.width
+      height = clipped.height
+      clipPath = overlayClipPath({ top: markTop, left: markLeft, width, height }, clip)
+      const placement = cursorNamePlacement(rect.left, clipped.top, clipped.height, clipViewport, holes)
+      nameHidden = placement.nameHidden
+      nameBelow = placement.nameBelow
+    } else {
+      const position = viewportPointToContent(
+        { top: rect.top, left: rect.left },
+        { top: box.top, left: box.left },
+        { top: scroll.scrollTop, left: scroll.scrollLeft },
+      )
+      markTop = position.top
+      markLeft = position.left
+      clipPath = overlayClipPath({ top: markTop, left: markLeft, width, height }, clip)
+    }
     marks.push({
       id: reader.id,
       name: reader.name,
       color,
-      top: position.top,
-      left: position.left,
-      height: Math.max(caret?.height ?? 0, 16),
+      top: markTop,
+      left: markLeft,
+      width,
+      height,
+      visible: !!clipped,
+      clipPath,
+      nameHidden,
+      nameBelow,
       selections,
     })
   }
@@ -4190,17 +4500,20 @@ onBeforeRouteLeave(async () => {
           <div v-for="(area, index) in mark.selections" :key="`comment-area-${index}`" class="remote-comment-selection"
                aria-hidden="true"
                :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', backgroundColor: mark.color + '1f', borderBottomColor: mark.color }" />
-          <div class="remote-comment-flag" aria-hidden="true"
-               :style="{ top: mark.labelTop + 'px', left: mark.labelLeft + 'px', background: mark.color }">
-            <span class="remote-comment-pulse" />{{ mark.name }} 正在评论…
+          <div class="remote-overlay-clip" aria-hidden="true"
+               :style="{ top: mark.clip.top + 'px', left: mark.clip.left + 'px', width: mark.clip.width + 'px', height: mark.clip.height + 'px' }">
+            <div class="remote-comment-flag"
+                 :style="{ top: mark.labelTop - mark.clip.top + 'px', left: mark.labelLeft - mark.clip.left + 'px', background: mark.color }">
+              <span class="remote-comment-pulse" />{{ mark.name }} 正在评论…
+            </div>
           </div>
         </template>
         <template v-for="mark in cursorMarks" :key="mark.id">
           <div v-for="(area, index) in mark.selections" :key="`selection-${index}`" class="remote-selection" aria-hidden="true"
                :style="{ top: area.top + 'px', left: area.left + 'px', width: area.width + 'px', height: area.height + 'px', background: mark.color }" />
-          <div class="remote-cursor" aria-hidden="true"
-               :style="{ top: mark.top + 'px', left: mark.left + 'px', height: mark.height + 'px', background: mark.color }">
-            <span class="remote-cursor-name" :style="{ background: mark.color }">{{ mark.name }}</span>
+          <div v-if="mark.visible" class="remote-cursor" aria-hidden="true"
+               :style="{ top: mark.top + 'px', left: mark.left + 'px', width: mark.width + 'px', height: mark.height + 'px', background: mark.color, clipPath: mark.clipPath }">
+            <span v-if="!mark.nameHidden" class="remote-cursor-name" :style="{ background: mark.color, ...(mark.nameBelow ? { top: '100%', bottom: 'auto', borderRadius: '0 4px 4px 4px' } : {}) }">{{ mark.name }}</span>
           </div>
         </template>
         <div v-if="mentionCard" class="mention-card" role="dialog" aria-label="成员信息"

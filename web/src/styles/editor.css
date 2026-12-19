@@ -52,9 +52,13 @@
 /* Another person's caret while they edit; positioned in the scrolling article's coordinates.
    `will-change` is intentionally omitted: top/left are not compositor properties, and a
    promoted overlay can drift from the scrolled content. While the article scrolls the slide
-   transition is disabled so the caret follows the text on every frame instead of lagging. */
+   transition is disabled so the caret follows the text on every frame instead of lagging.
+   The clip-path is set inline per caret from its clip container (table wrapper, page scroll). */
 .remote-cursor { position: absolute; z-index: 3; width: 2px; border-radius: 1px; pointer-events: none; transition: top .12s linear, left .12s linear; }
 .page-scroll.is-scrolling .remote-cursor { transition: none; }
+/* Clips a floating label (the comment flag) to its anchor's scroll/visible region, so a
+   cursor or flag in a scrolling table cannot paint over the text above the table. */
+.remote-overlay-clip { position: absolute; overflow: hidden; pointer-events: none; }
 /* The text range another person has selected; one box per visual line, below their caret. */
 .remote-selection { position: absolute; z-index: 2; border-radius: 2px; opacity: 0.22; pointer-events: none; }
 /* The quoted range of someone's open comment composer. */
