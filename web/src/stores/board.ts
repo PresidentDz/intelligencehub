@@ -976,12 +976,38 @@ export const useBoardStore = defineStore('board', () => {
     return null
   }
 
+  /**
+   * The id a link (a connection-line end, a quick-create original, a group member) names
+   * an object by: its stored server row once the insert was answered, otherwise the
+   * negative client id of the pending insert (`node.tempId`). The server resolves a
+   * negative id only inside the batch that inserts it; an op naming it in another batch
+   * waits for the answer (`waitsForRow`) or has its id resolved to the row (`toWireOps`).
+   * A positive temporary id would be read as a row of the table.
+   */
   function rowOf(doc: BoardDoc, localId: string): number | null {
     const node = doc.nodes.get(localId)
     // A remembered row wins over the temp id: an object removed right after its insert was
     // answered still names its real row in the undo.
-    if (node) return node.serverId ?? doc.serverIds.get(localId) ?? (node.tempId != null ? -node.tempId : null) ?? null
-    return doc.serverIds.get(localId) ?? null
+    if (node) {
+      const row = node.serverId ?? doc.serverIds.get(localId) ?? null
+      if (row != null && row > 0) return row
+      const temp = Number(node.tempId)
+      if (node.tempId != null && Number.isFinite(temp) && temp !== 0) return temp
+      return null
+    }
+    const row = doc.serverIds.get(localId) ?? null
+    return row != null && row > 0 ? row : null
+  }
+
+  /**
+   * The object id a connector end names, from the connector's data: a stored row (>0) or
+   * the client id (<0) of an object whose insert is still waiting.
+   */
+  function connectorEndLinkId(node: BoardNode, end: 'from' | 'to'): number | null {
+    const value = node.data?.[`${end}NodeId`]
+    if (value == null) return null
+    const id = Number(value)
+    return Number.isFinite(id) && id !== 0 ? id : null
   }
 
   function rowsOf(doc: BoardDoc, localId: string): number[] {
@@ -1345,7 +1371,7 @@ export const useBoardStore = defineStore('board', () => {
     if (op.type !== 'transform') return
     const node = doc.nodes.get(op.localId)
     if (!node || node.type === 'connector' || node.type === 'group') return
-    const row = serverIdOf(doc, op.localId) ?? rowOf(doc, op.localId)
+    const row = rowOf(doc, op.localId)
     if (row == null) return
     const prior = (op.prior ?? {}) as Record<string, unknown>
     const before = { ...node } as BoardNode
@@ -1355,7 +1381,7 @@ export const useBoardStore = defineStore('board', () => {
     for (const connector of doc.nodes.values()) {
       if (connector.type !== 'connector') continue
       for (const end of ['from', 'to'] as const) {
-        if (connectorEndNodeId(connector, end) !== row) continue
+        if (connectorEndLinkId(connector, end) !== row) continue
         if (connectorAnchorOf(connector, end)) continue
         const point = connectorEnds(connector)[end]
         connector.data = { ...(connector.data ?? {}), [`${end}Anchor`]: connectorAnchorFor(before, point) }
@@ -1710,7 +1736,19 @@ export const useBoardStore = defineStore('board', () => {
     // resolve it (400) and the rows of the batch would be written for nothing. The op keeps
     // its client id until its insert is in the same batch (`op.prior.clientRow`).
     const strayOf = (op: WireOp) => {
-      if (op.type === 'insert') return false
+      // A client id of an insert in this batch is what the server resolves; any other
+      // negative id (a row that is not there) would be refused for the whole batch. Only the
+      // connection-line end keys name rows: other negative numbers are data (a flip's
+      // scaleX = -1, coordinates) and must not be read as ids.
+      const stray = (id: unknown) => typeof id === 'number' && id < 0 && !batchClientIds.has(id)
+      if (op.type === 'insert') {
+        // An insert's own connector ends may still name an object whose insert is not in
+        // this batch: `toWireOps` resolves answered client ids to rows; an unresolved one
+        // holds the batch instead of being sent as a negative row.
+        const data = (op.payload.node as { data?: Record<string, unknown> } | undefined)?.data
+        if (!data || typeof data !== 'object') return false
+        return Object.entries(data).some(([key, value]) => CONNECTOR_END_DATA_KEYS.has(key) && stray(Number(value)))
+      }
       const payload = op.payload as { parentId?: unknown; memberIds?: unknown[]; data?: Record<string, unknown> }
       if (op.type === 'group') {
         // `toWireOps` named the members by their rows: a member of this batch names the
@@ -1720,11 +1758,6 @@ export const useBoardStore = defineStore('board', () => {
         // client id: the group waits (nothing half-applied reaches the server).
         return memberIds.some((localId) => serverIdOf(doc, localId) == null && !plannedInserts.some((item) => item.localId === localId) && plannedTempOf(doc, localId) == null)
       }
-      // A client id of an insert in this batch is what the server resolves; any other
-      // negative id (a row that is not there) would be refused for the whole batch. Only the
-      // connection-line end keys name rows: other negative numbers are data (a flip's
-      // scaleX = -1, coordinates) and must not be read as ids.
-      const stray = (id: unknown) => typeof id === 'number' && id < 0 && !batchClientIds.has(id)
       if (stray(op.nodeId)) return true
       return Object.entries(payload.data ?? {}).some(([key, value]) => CONNECTOR_END_DATA_KEYS.has(key) && stray(Number(value)))
     }
@@ -2278,9 +2311,11 @@ export const useBoardStore = defineStore('board', () => {
     ends: { from?: string | null; to?: string | null; fromPort?: ConnectorPort | null; toPort?: ConnectorPort | null },
   ): string {
     const doc = ensureDoc(boardId)
-    // A line the editor drew before its objects answered names them by their client id in
-    // its own insert (AC-29): the server resolves the client ids of the same batch, so the
-    // row has both ends as soon as it is written. The two links of the step then name rows.
+    // A line the editor drew before its objects answered names an unsaved end by the
+    // negative client id of its pending insert (`rowOf`). When the target answers in an
+    // earlier batch the wire resolves that id to its row (`toWireOps`), and the link of this
+    // same step waits for the row or names the client id of this batch; an end of a stored
+    // object keeps its row.
     if (ends.from || ends.to) {
       const line = JSON.parse(JSON.stringify(node)) as BoardNode
       const data: Record<string, unknown> = { ...(line.data ?? {}) }
@@ -2470,7 +2505,7 @@ export const useBoardStore = defineStore('board', () => {
     // The row of a redo is on the object the redo drew (`tryRestore`), even before the document
     // remembers the key; the remove names it in the same write (AC-23).
     op.prior = {
-      rows: [...present, ...held].map((localId) => doc.nodes.get(localId)?.serverId ?? rowOf(doc, localId)).filter((id): id is number => id != null),
+      rows: [...present, ...held].map((localId) => doc.nodes.get(localId)?.serverId ?? rowOf(doc, localId)).filter((id): id is number => id != null && id > 0),
       copies: [...present],
     }
     const step = newStep(doc)
@@ -2754,8 +2789,10 @@ export const useBoardStore = defineStore('board', () => {
     const updates: [string, LineUpdate][] = []
     for (const connector of doc.nodes.values()) {
       if (connector.type !== 'connector') continue
-      const fromId = connectorEndNodeId(connector, 'from')
-      const toId = connectorEndNodeId(connector, 'to')
+      // An end names a stored row or the client id of a pending insert: both match the
+      // moved object's `rowOf` (an unsaved object follows/leads its line before its row).
+      const fromId = connectorEndLinkId(connector, 'from')
+      const toId = connectorEndLinkId(connector, 'to')
       const linked = fromId != null && movedRows.has(fromId)
       const linkedTo = toId != null && movedRows.has(toId)
       if (!linked && !linkedTo) continue
@@ -3124,15 +3161,21 @@ export const useBoardStore = defineStore('board', () => {
    */
   function redoStepOfUndo(doc: BoardDoc, step: HistoryStep): HistoryStep | null {
     // A step is one user action: only a step that created objects can be brought back this
-    // way (the undo of it is the `undoRemove` whose answer the step kept).
-    if (!step.forward.length || !step.forward.every((op) => op.type === 'insert')) return null
+    // way (the undo of it is the `undoRemove` whose answer the step kept). A quick create
+    // whose original was still unsaved also carries the `updateData` that names it: that op
+    // is part of the created line, not an object of its own, so the redo restores the rows
+    // the step created (the row-based link is already in the copies kept by the undo).
+    const inserts = step.forward.filter((op) => op.type === 'insert')
+    if (!inserts.length) return null
+    if (!step.forward.every((op) => op.type === 'insert'
+      || (op.type === 'updateData' && inserts.some((insert) => insert.localId === op.localId)))) return null
     const answer = step.undoAnswer
     const answers = step.undoAnswers
     if (!answer && !answers) return null
-    const single = step.forward.length === 1
+    const single = inserts.length === 1
     const redo = newStep(doc)
     const copies: Record<string, BoardNode> = {}
-    for (const op of step.forward) {
+    for (const op of inserts) {
       const localId = op.localId
       // The page's copy of the step names the object by the key its document had; the row it
       // was stored under (`prior.rows`, the copy's `serverId`) names the same object here.
