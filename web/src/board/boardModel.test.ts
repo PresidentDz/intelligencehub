@@ -2512,6 +2512,133 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     JSON.stringify(connectorPath(labelled)) === JSON.stringify(connectorPath(labelled, [])))
 }
 
+
+// E12 D1b / D1c: rotated own shape near-port obstacles, and minimum clearance of rounded routes.
+{
+  const mkShape = (
+    localId: string, serverId: number, x: number, y: number, width: number, height: number,
+    extra: Partial<BoardNode> = {},
+  ): BoardNode => ({
+    localId, serverId, tempId: null, type: 'shape', subtype: 'rect', x, y, width, height,
+    rotation: 0, zIndex: 1, text: '', style: {}, data: {}, parentId: null, ...extra,
+  })
+  const mkConn = (
+    route: 'rightAngle' | 'polyline' | 'curve', from: { x: number; y: number }, to: { x: number; y: number }, data: Record<string, unknown>,
+  ): BoardNode => {
+    const node = createConnectorNode(from, to, 5, { lineShape: route })
+    node.localId = 'c'
+    node.serverId = 100
+    node.tempId = null
+    node.data = { ...node.data, from, to, ...data }
+    return node
+  }
+  const segHitsOpenRect = (
+    a: { x: number; y: number }, b: { x: number; y: number },
+    box: { x: number; y: number; width: number; height: number }, inflate = 0,
+  ): boolean => {
+    const eps = 1e-6
+    const left = box.x - inflate + eps
+    const right = box.x + box.width + inflate - eps
+    const top = box.y - inflate + eps
+    const bottom = box.y + box.height + inflate - eps
+    if (right <= left || bottom <= top) return false
+    const dx = b.x - a.x, dy = b.y - a.y
+    let t0 = 0, t1 = 1
+    const clip = (p: number, q: number): boolean => {
+      if (Math.abs(p) < 1e-12) return q >= 0
+      const r = q / p
+      if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r } else { if (r < t0) return false; if (r < t1) t1 = r }
+      return true
+    }
+    if (!clip(-dx, a.x - left) || !clip(dx, right - a.x) || !clip(-dy, a.y - top) || !clip(dy, bottom - a.y)) return false
+    return t1 - t0 > 1e-9
+  }
+  const hits = (path: { x: number; y: number }[], boxes: readonly { x: number; y: number; width: number; height: number }[], inflate = 0): number => {
+    let count = 0
+    for (let index = 0; index + 1 < path.length; index += 1) {
+      for (const box of boxes) if (segHitsOpenRect(path[index], path[index + 1], box, inflate)) count += 1
+    }
+    return count
+  }
+  const ptEq = (a: { x: number; y: number }, b: { x: number; y: number }, tol = 1e-5) =>
+    Math.hypot(a.x - b.x, a.y - b.y) <= tol
+
+  // D1b — source rotated 30°/45°, obstacle ahead of the rotated right port along the outward ray.
+  for (const rot of [30, 45]) {
+    for (const gap of [0, 5, 10, 15, 20, 30, 40, 45]) {
+      for (const route of ['rightAngle', 'polyline', 'curve'] as const) {
+        const src = mkShape('rs', 31, 100, 100, 120, 80, { rotation: rot })
+        const tgt = mkShape('rt', 32, 560, 330, 120, 80)
+        const port = portPointOn(src, 'right')
+        const dir = connectorPortDirection('right', rot)
+        const C = mkShape('rc', 33, port.x + dir.x * gap, port.y + dir.y * gap, 100, 90)
+        const to = portPointOn(tgt, 'left')
+        const conn = mkConn(route, port, to, {
+          fromPort: 'right', toPort: 'left', fromPortDir: dir, toPortDir: { x: -1, y: 0 },
+          fromNodeId: 31, toNodeId: 32,
+        })
+        const obstacleBox = { x: C.x, y: C.y, width: C.width, height: C.height }
+        const path = connectorPath(conn, connectorObstacles([src, C, tgt]))
+        check(`D1b rotated source ${rot}° gap ${gap} [${route}]: avoids obstacle ahead of rotated port`,
+          path.length > 2 && hits(path, [obstacleBox]) === 0
+          && ptEq(path[0], port) && ptEq(path[path.length - 1], to),
+          { len: path.length, hits: hits(path, [obstacleBox]), first: path.slice(0, 3) })
+      }
+    }
+  }
+  // D1b — target rotated 45°, obstacle ahead of the rotated left port along the outward ray.
+  for (const gap of [0, 5, 10, 15, 20, 30, 40, 45]) {
+    for (const route of ['rightAngle', 'polyline', 'curve'] as const) {
+      const src = mkShape('rs', 31, 80, 0, 120, 80)
+      const tgt = mkShape('rt', 32, 500, 260, 120, 80, { rotation: 45 })
+      const port = portPointOn(tgt, 'left')
+      const dir = connectorPortDirection('left', 45)
+      const C = mkShape('rc', 33, port.x + dir.x * gap - 100, port.y + dir.y * gap - 90, 100, 90)
+      const from = portPointOn(src, 'right')
+      const conn = mkConn(route, from, port, {
+        fromPort: 'right', toPort: 'left', fromPortDir: { x: 1, y: 0 }, toPortDir: dir,
+        fromNodeId: 31, toNodeId: 32,
+      })
+      const obstacleBox = { x: C.x, y: C.y, width: C.width, height: C.height }
+      const path = connectorPath(conn, connectorObstacles([src, C, tgt]))
+      check(`D1b rotated target 45° gap ${gap} [${route}]: avoids obstacle ahead of rotated port`,
+        path.length > 2 && hits(path, [obstacleBox]) === 0
+        && ptEq(path[0], from) && ptEq(path[path.length - 1], port),
+        { len: path.length, hits: hits(path, [obstacleBox]), last: path.slice(-3) })
+    }
+  }
+  // D1c — axis-aligned near-port gaps: rounded routes keep clearance >= min(8, gap) (degrades only below 8).
+  const minClearance = (path: { x: number; y: number }[], box: { x: number; y: number; width: number; height: number }): number => {
+    if (hits(path, [box]) > 0) return 0
+    const dist = (p: { x: number; y: number }) => Math.hypot(
+      Math.max(box.x - p.x, 0, p.x - (box.x + box.width)),
+      Math.max(box.y - p.y, 0, p.y - (box.y + box.height)),
+    )
+    let best = Infinity
+    for (let index = 0; index + 1 < path.length; index += 1) {
+      const a = path[index], b = path[index + 1]
+      for (let s = 0; s <= 200; s += 1) {
+        const t = s / 200
+        best = Math.min(best, dist({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }))
+      }
+    }
+    return best
+  }
+  for (const gap of [5, 8, 9, 10, 11, 12, 15, 30]) {
+    const required = gap >= 8 ? 8 : gap >= 4 ? 4 : 0
+    for (const route of ['rightAngle', 'polyline', 'curve'] as const) {
+      const A = { x: 0, y: 0, width: 120, height: 80 }
+      const C = { x: 120 + gap, y: 20, width: 100, height: 80 }
+      const B = { x: 400, y: 0, width: 120, height: 80 }
+      const p = routeConnectorAvoiding(route, { x: 120, y: 40 }, { x: 400, y: 40 },
+        { x: 1, y: 0 }, { x: -1, y: 0 }, connectorAutoBend({ x: 120, y: 40 }, { x: 400, y: 40 }), [A, C, B])
+      const clr = minClearance(p, C)
+      check(`D1c gap ${gap} [${route}]: clearance ${clr.toFixed(2)} >= ${required}`, clr >= required - 0.05,
+        { clearance: clr, required, len: p.length })
+    }
+  }
+}
+
 if (failures.length) {
   // A connection line between A (100..280) and B (600..760), mid heights 250. Each end
 // snaps to the border of its own object on the axis towards the other object's centre;
