@@ -2422,18 +2422,67 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     multiPath.length >= 4 && pathHitsAny(multiPath, [A, M1, M2, M3, B]) === null,
     { path: multiPath, hit: pathHitsAny(multiPath, [A, M1, M2, M3, B]) })
 
-  // No way out: an obstacle right in front of the port makes the search fail -> old path fallback.
+  // No way out: a wall covering the port itself makes the search fail -> old path fallback.
   const trappedA = mkShape('ta', 51, 0, 0, 100, 60)
   const trappedB = mkShape('tb', 52, 300, 0, 100, 60)
-  const wall = mkShape('wall', 53, 105, -20, 60, 100)
+  const wall = mkShape('wall', 53, 95, -20, 70, 100)
   const trappedConn = routedConnector('rightAngle', { x: 100, y: 30 }, { x: 300, y: 30 }, {
     fromNodeId: 51, toNodeId: 52,
   })
   const trappedOld = connectorPath(trappedConn)
   const trappedPath = connectorPath(trappedConn, connectorObstacles([trappedA, wall, trappedB]))
-  check('when no route around exists the old route is returned as a safe fallback',
+  check('when no route around exists (wall covers the port) the old route is returned as a safe fallback',
     JSON.stringify(trappedPath) === JSON.stringify(trappedOld)
     && pathHitsAny(trappedOld, [wall]) !== null, { trappedPath, trappedOld })
+
+  // D1: near-port obstacle (gap 0..60px) in front of the source or target port must not make
+  // the router fall back to the old route through the third-party obstacle; any feasible
+  // detour is found (adaptive stub / turn at the port / reduced margin).
+  const nearA = { x: 0, y: 0, width: 120, height: 80 }
+  const nearB = { x: 460, y: 0, width: 120, height: 80 }
+  const nearFrom = { x: 120, y: 40 }
+  const nearTo = { x: 460, y: 40 }
+  for (const side of ['source', 'target'] as const) {
+    for (const gap of [0, 5, 10, 15, 30, 43, 44, 60]) {
+      const near = side === 'source'
+        ? { x: 120 + gap, y: 20, width: 100, height: 80 }
+        : { x: 460 - gap - 100, y: 20, width: 100, height: 80 }
+      for (const route of ['polyline', 'rightAngle', 'curve'] as const) {
+        const p = routeConnectorAvoiding(route, nearFrom, nearTo, { x: 1, y: 0 }, { x: -1, y: 0 },
+          connectorAutoBend(nearFrom, nearTo), [nearA, near, nearB])
+        check(`D1 near-port ${side} gap ${gap} [${route}]: detours without crossing the obstacle`,
+          p.length > 2 && pathHitsAny(p, [near]) === null
+          && Math.hypot(p[0].x - nearFrom.x, p[0].y - nearFrom.y) < 1e-6
+          && Math.hypot(p[p.length - 1].x - nearTo.x, p[p.length - 1].y - nearTo.y) < 1e-6
+          && (route === 'rightAngle' ? p.slice(1).every((pt, i) => Math.abs(pt.x - p[i].x) < 1e-6 || Math.abs(pt.y - p[i].y) < 1e-6) : true),
+          { len: p.length, hit: pathHitsAny(p, [near]), path: p.slice(0, 6) })
+      }
+    }
+  }
+  // A blocker 5px ahead of the port still has a side way around (D1); only a covered port falls back.
+  const frontWall = mkShape('frontWall', 54, 105, -20, 60, 100)
+  const frontPath = routeConnectorAvoiding('rightAngle', { x: 100, y: 30 }, { x: 300, y: 30 }, { x: 1, y: 0 }, { x: -1, y: 0 },
+    connectorAutoBend({ x: 100, y: 30 }, { x: 300, y: 30 }), [trappedA, frontWall, trappedB])
+  check('D1 obstacle 5px in front of the port routes around the wall instead of falling back through it',
+    frontPath.length > 2 && pathHitsAny(frontPath, [frontWall]) === null,
+    { host: frontPath, hit: pathHitsAny(frontPath, [frontWall]) })
+  check('D1 obstacle 5px in front keeps the port departure direction when a short stub is possible',
+    frontPath[1].x > frontPath[0].x - 1e-9, frontPath.slice(0, 3))
+  // Surrounded target with 20px gaps: a feasible detour exists for curve as well (no old-route fallback).
+  const ringTarget = mkShape('ringT', 62, 280, 140, 120, 80)
+  const ringObstacles = connectorObstacles([
+    mkShape('ringA', 61, 0, 80, 120, 80), ringTarget,
+    mkShape('rt', 63, 200, 100, 280, 20), mkShape('rb', 64, 200, 240, 280, 20),
+    mkShape('rl', 65, 160, 120, 20, 120), mkShape('rr', 66, 500, 120, 20, 120),
+  ])
+  const ringCurve = connectorPath(routedConnector('curve', { x: 120, y: 120 }, { x: 280, y: 180 }, {
+    fromPort: 'right', toPort: 'left', fromPortDir: { x: 1, y: 0 }, toPortDir: { x: -1, y: 0 },
+    fromNodeId: 61, toNodeId: 62,
+  }), ringObstacles)
+  check('D1 ring with 20px gaps: curve detours around the ring obstacles without crossing them',
+    ringCurve.length > 2
+    && pathHitsAny(ringCurve, ringObstacles.filter((item) => Number(item.id) !== 61 && Number(item.id) !== 62)) === null,
+    { len: ringCurve.length, hit: pathHitsAny(ringCurve, ringObstacles.filter((item) => Number(item.id) !== 61 && Number(item.id) !== 62)) })
 
   // Geometry, label midpoint, visual bounds and navigation bounds use the routed path.
   const labelled = routedConnector('rightAngle', from, to, { label: '绕行说明' })

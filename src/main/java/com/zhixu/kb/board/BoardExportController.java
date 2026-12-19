@@ -902,27 +902,51 @@ public class BoardExportController {
         return lines;
     }
 
-    /** The box of a group's members (its stored box is only a snapshot), or its own box. */
+    /** The rotation-aware box of one member (mirrors `nodeBounds` of boardModel.ts). */
+    private static double[] memberBounds(Map<String, Object> node) {
+        double x = num(node.get("x")), y = num(node.get("y"));
+        double w = num(node.get("width")), h = num(node.get("height"));
+        double rotation = num(node.get("rotation"));
+        if (rotation != 0) {
+            double rad = rotation * Math.PI / 180.0;
+            double cos = Math.abs(Math.cos(rad)), sin = Math.abs(Math.sin(rad));
+            double bw = w * cos + h * sin;
+            double bh = w * sin + h * cos;
+            double bx = x + w / 2 - bw / 2;
+            double by = y + h / 2 - bh / 2;
+            return new double[]{bx, by, bx + bw, by + bh};
+        }
+        return new double[]{x, y, x + w, y + h};
+    }
+
+    /**
+     * The box of a group's members (its stored box is only a snapshot), or its own box.
+     * A connector member counts by its routed path box, using the same obstacles as the
+     * canvas / front-end `groupContentBounds` (E12 D2) so group frames agree on all ends.
+     */
     private static void drawGroupFrame(Graphics2D g, Map<String, Object> group, Map<Integer, Map<String, Object>> byId) {
-        int id = (int) num(group.get("id"));
         double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
         double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
         int members = 0;
         for (Map<String, Object> member : byId.values()) {
             if (!group.get("id").equals(member.get("parentId"))) continue;
-            double x = num(member.get("x")), y = num(member.get("y"));
-            double w = num(member.get("width")), h = num(member.get("height"));
-            minX = Math.min(minX, Math.min(x, x + w));
-            minY = Math.min(minY, Math.min(y, y + h));
-            maxX = Math.max(maxX, Math.max(x, x + w));
-            maxY = Math.max(maxY, Math.max(y, y + h));
+            if (group.get("id").equals(member.get("id"))) continue;
+            double[] box;
+            if ("connector".equals(member.get("type"))) {
+                double[][] path = connectorPathPoints(member, byId);
+                box = path.length > 0 ? pathBox(path) : memberBounds(member);
+            } else {
+                box = memberBounds(member);
+            }
+            minX = Math.min(minX, box[0]);
+            minY = Math.min(minY, box[1]);
+            maxX = Math.max(maxX, box[2]);
+            maxY = Math.max(maxY, box[3]);
             members++;
         }
         if (members == 0) {
-            minX = num(group.get("x"));
-            minY = num(group.get("y"));
-            maxX = minX + num(group.get("width"));
-            maxY = minY + num(group.get("height"));
+            double[] box = memberBounds(group);
+            minX = box[0]; minY = box[1]; maxX = box[2]; maxY = box[3];
         }
         Shape frame = new RoundRectangle2D.Double(minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY), 8, 8);
         g.setColor(GROUP_FILL);
