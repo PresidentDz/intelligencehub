@@ -600,8 +600,8 @@ function shapeRow(id: number, subtype: string, x: number, y: number, width: numb
     const newShape = rows.find((row) => row.type === 'shape' && row.id !== 1)!
     const newLine = rows.find((row) => row.type === 'connector')!
     assert.ok(newShape && newLine, 'both rows are stored')
-    assert.deepEqual([newShape.x, newShape.y, newShape.width, newShape.height], [280, 100, 120, 80],
-      'the new object is 60 world units to the right, same size')
+    assert.deepEqual([newShape.x, newShape.y, newShape.width, newShape.height], [340, 100, 120, 80],
+      'the new object is 120 world units to the right, same size')
     assert.deepEqual(newShape.style, { fill: '#ffeeaa', stroke: '#123456', strokeWidth: 3 }, 'same style')
     assert.equal(newLine.style.lineShape, 'polyline', 'the connector is a polyline')
     assert.equal(newLine.style.endCap, 'filledArrow', 'filled end arrow')
@@ -610,7 +610,7 @@ function shapeRow(id: number, subtype: string, x: number, y: number, width: numb
     assert.equal(newLine.data.toNodeId, newShape.id, 'connector ends at the new object (resolved in the batch)')
     assert.deepEqual([newLine.data.fromPort, newLine.data.toPort], ['right', 'left'], 'both ends attached at facing ports')
     assert.deepEqual(newLine.data.from, { x: 220, y: 140 }, 'starts at the original right port')
-    assert.deepEqual(newLine.data.to, { x: 280, y: 140 }, 'ends at the new object left port')
+    assert.deepEqual(newLine.data.to, { x: 340, y: 140 }, 'ends at the new object left port')
     const localConnector = [...doc.nodes.values()].find((node) => node.type === 'connector')!
     assert.equal(localConnector.data.toNodeId, newShape.id, 'the local connector names the stored row')
     // One undo removes the new object and its connector together.
@@ -675,7 +675,7 @@ function shapeRow(id: number, subtype: string, x: number, y: number, width: numb
     assert.equal(redoneLine.data.fromPort, 'right', 'the connector start port is intact')
     assert.equal(redoneLine.style.lineShape, 'polyline', 'the connector route is intact')
     assert.equal(redoneLine.style.endCap, 'filledArrow', 'the connector end cap is intact')
-    assert.deepEqual([redoneShape.x, redoneShape.y, redoneShape.width, redoneShape.height], [280, 100, 120, 80],
+    assert.deepEqual([redoneShape.x, redoneShape.y, redoneShape.width, redoneShape.height], [340, 100, 120, 80],
       'the new shape geometry is intact')
     assert.equal(redoneShape.data?.fromNodeId, undefined, 'the shape row is not polluted with connector data')
     const redoOps = posted.flatMap((body) => body.ops) as any[]
@@ -1092,9 +1092,9 @@ async function strictStore(initialRows: Record<string, unknown>[] = []) {
     assert.equal(rows.filter((row) => row.type === 'shape').length, 2, 'the original and the new shape are stored')
     assert.equal(rows.filter((row) => row.type === 'connector').length, 1, 'the connector is stored')
     const originalStored = rows.find((row) => row.type === 'shape' && row.x === 100)!
-    const newStored = rows.find((row) => row.type === 'shape' && row.x === 280)!
-    assert.ok(originalStored && newStored, 'the new shape sits 60 units to the right of the original')
-    assert.deepEqual([newStored.x, newStored.y, newStored.width, newStored.height], [280, 100, 120, 80])
+    const newStored = rows.find((row) => row.type === 'shape' && row.x === 340)!
+    assert.ok(originalStored && newStored, 'the new shape sits 120 units to the right of the original')
+    assert.deepEqual([newStored.x, newStored.y, newStored.width, newStored.height], [340, 100, 120, 80])
     assert.deepEqual(newStored.style, original.style, 'the new shape keeps the style')
     const connectorStored = rows.find((row) => row.type === 'connector')!
     assert.equal(connectorStored.data.fromNodeId, originalStored.id, 'the stored line starts at the original row')
@@ -1106,7 +1106,7 @@ async function strictStore(initialRows: Record<string, unknown>[] = []) {
     assert.deepEqual(connectorStored.data.fromAnchor, { u: 1, v: 0.5 })
     assert.deepEqual(connectorStored.data.toAnchor, { u: 0, v: 0.5 })
     assert.deepEqual(connectorStored.data.from, { x: 220, y: 140 })
-    assert.deepEqual(connectorStored.data.to, { x: 280, y: 140 })
+    assert.deepEqual(connectorStored.data.to, { x: 340, y: 140 })
     // The local connector is resolved to the stored rows too (not left on the client id).
     const localConnector = [...doc.nodes.values()].find((node) => node.type === 'connector')!
     assert.equal(localConnector.data.fromNodeId, originalStored.id, 'the local connector names the original row after the answer')
@@ -1120,7 +1120,7 @@ async function strictStore(initialRows: Record<string, unknown>[] = []) {
 }
 
 // E9 ②: chain of quick creates before the server answered any of them: every object is
-// placed 60 units further and every connector ends on the right pair of rows.
+// placed 120 units further and every connector ends on the right pair of rows.
 {
   const env = await strictStore([])
   const { store, rows, posted, restore } = env
@@ -1143,8 +1143,8 @@ async function strictStore(initialRows: Record<string, unknown>[] = []) {
     assert.deepEqual(posted.map((p) => p.status), posted.map(() => 200), 'no batch is refused in the chain')
     assert.equal(store.saveError, null)
     const shapeRows = rows.filter((row) => row.type === 'shape').sort((a, b) => a.x - b.x)
-    assert.deepEqual(shapeRows.map((row) => [row.x, row.y]), [[100, 100], [280, 100], [460, 100]],
-      'the chain places three shapes 60 units apart, none overlapping')
+    assert.deepEqual(shapeRows.map((row) => [row.x, row.y]), [[100, 100], [340, 100], [580, 100]],
+      'the chain places three shapes 120 units apart, none overlapping')
     const lineRows = rows.filter((row) => row.type === 'connector').sort((a, b) => a.data.fromNodeId - b.data.fromNodeId)
     assert.equal(lineRows.length, 2)
     assert.deepEqual(lineRows.map((row) => [row.data.fromNodeId, row.data.toNodeId]),
@@ -1173,10 +1173,10 @@ async function strictStore(initialRows: Record<string, unknown>[] = []) {
     assert.equal(store.rowOf(doc, original.localId), 1, 'a saved object is named by its stored row')
     const directions = ['top', 'right', 'bottom', 'left'] as const
     const expected: Record<string, { x: number; y: number; from: { x: number; y: number }; to: { x: number; y: number }; toPort: string }> = {
-      top: { x: 100, y: -40, from: { x: 160, y: 100 }, to: { x: 160, y: 40 }, toPort: 'bottom' },
-      right: { x: 280, y: 100, from: { x: 220, y: 140 }, to: { x: 280, y: 140 }, toPort: 'left' },
-      bottom: { x: 100, y: 240, from: { x: 160, y: 180 }, to: { x: 160, y: 240 }, toPort: 'top' },
-      left: { x: -80, y: 100, from: { x: 100, y: 140 }, to: { x: 40, y: 140 }, toPort: 'right' },
+      top: { x: 100, y: -100, from: { x: 160, y: 100 }, to: { x: 160, y: -20 }, toPort: 'bottom' },
+      right: { x: 340, y: 100, from: { x: 220, y: 140 }, to: { x: 340, y: 140 }, toPort: 'left' },
+      bottom: { x: 100, y: 300, from: { x: 160, y: 180 }, to: { x: 160, y: 300 }, toPort: 'top' },
+      left: { x: -140, y: 100, from: { x: 100, y: 140 }, to: { x: -20, y: 140 }, toPort: 'right' },
     }
     for (let i = 0; i < directions.length; i += 1) {
       const direction = directions[i]
@@ -1325,10 +1325,10 @@ async function strictStore(initialRows: Record<string, unknown>[] = []) {
     const textRows = rows.filter((row) => row.type === 'text').sort((a, b) => a.y - b.y)
     assert.equal(textRows.length, 2)
     assert.equal(textRows[1].x, textRows[0].x, 'the quick-created text keeps x below the original')
-    assert.equal(textRows[1].y, textRows[0].y + textRows[0].height + 60, 'the text sits 60 units below the original')
+    assert.equal(textRows[1].y, textRows[0].y + textRows[0].height + 120, 'the text sits 120 units below the original')
     const stickyRows = rows.filter((row) => row.type === 'sticky').sort((a, b) => a.x - b.x)
     assert.equal(stickyRows.length, 2)
-    assert.equal(stickyRows[0].x + stickyRows[0].width + 60, stickyRows[1].x, 'the note sits 60 units left of the original')
+    assert.equal(stickyRows[0].x + stickyRows[0].width + 120, stickyRows[1].x, 'the note sits 120 units left of the original')
     assert.equal(stickyRows[0].y, stickyRows[1].y)
     const lines = rows.filter((row) => row.type === 'connector')
     assert.equal(lines.length, 2)
@@ -1363,7 +1363,7 @@ console.log('E9 quick create / unsaved link tests: passed')
     store.enqueueOps(1, plan.ops)
     await store.flushNow(1, true)
     const originalRow = rows.find((row) => row.type === 'shape' && row.x === 100)!
-    const newRow = rows.find((row) => row.type === 'shape' && row.x === 280)!
+    const newRow = rows.find((row) => row.type === 'shape' && row.x === 340)!
     const lineRow = rows.find((row) => row.type === 'connector')!
     assert.ok(originalRow && newRow && lineRow, 'the original, new shape and connector are stored')
     await store.undo(1)
@@ -1406,14 +1406,14 @@ console.log('E9 undo/redo of an unsaved-original quick create: passed')
     store.patchNode(1, plan.node.localId, { x: plan.node.x, y: plan.node.y + 80 })
     await store.flushNow(1, true)
     assert.deepEqual(posted.map((p) => p.status), posted.map(() => 200), 'all batches are accepted')
-    const moved = rows.find((row) => row.type === 'shape' && row.x === 280)!
+    const moved = rows.find((row) => row.type === 'shape' && row.x === 340)!
     const line = rows.find((row) => row.type === 'connector')!
     assert.ok(moved && line, 'the moved shape and connector are stored')
     assert.equal(moved.y, 180, 'the move of the unsaved shape is stored')
     assert.equal(line.data.toNodeId, moved.id, 'the connector still ends at the new shape row')
     assert.equal(line.data.fromNodeId, 1, 'the connector still starts at the original row')
     assert.equal(line.data.toPort, 'left')
-    assert.deepEqual(line.data.to, { x: 280, y: 220 }, 'the connector end followed to the moved shape left port')
+    assert.deepEqual(line.data.to, { x: 340, y: 220 }, 'the connector end followed to the moved shape left port')
     assert.deepEqual(line.data.from, { x: 220, y: 140 }, 'the start stays on the original right port')
     store.stopBoard(1)
   } finally {
@@ -1421,3 +1421,99 @@ console.log('E9 undo/redo of an unsaved-original quick create: passed')
   }
 }
 console.log('E9 unsaved quick-created shape move follows: passed')
+
+// E10 (Feishu parity): the store's quick create receives the current board objects: repeated
+// right clicks stack at ±(height + 40) with 40-unit gaps and every line fans out from the
+// original's right port to the new shapes' left ports; a chain keeps extending by 120.
+{
+  const env = await strictStore([shapeRow(1, 'roundRect', 100, 100, 120, 80, 1)])
+  const { store, rows, posted, restore } = env
+  try {
+    const doc = store.docs.get(1)!
+    const original = doc.nodes.get('srv1')!
+    for (let index = 0; index < 3; index += 1) {
+      const plan = planQuickCreate({
+        original,
+        direction: 'right',
+        zIndex: 2 + index * 2,
+        originalRow: store.rowOf(doc, original.localId),
+        nodes: [...doc.nodes.values()],
+      })!
+      store.enqueueOps(1, plan.ops)
+      await store.flushNow(1, true)
+    }
+    assert.deepEqual(posted.map((p) => p.status), posted.map(() => 200), 'all stacked batches are accepted')
+    const shapesStored = rows.filter((row) => row.type === 'shape').sort((a, b) => a.y - b.y)
+    assert.deepEqual(shapesStored.map((row) => [row.x, row.y]), [[340, -20], [100, 100], [340, 100], [340, 220]],
+      'main at the same y, then 40-unit stacked copies above and below')
+    const lines = rows.filter((row) => row.type === 'connector')
+    assert.equal(lines.length, 3, 'one connector per quick create')
+    const targets = new Set(shapesStored.filter((row) => row.id !== 1).map((row) => row.id))
+    assert.ok(lines.every((line) => line.data.fromNodeId === 1 && targets.has(line.data.toNodeId)),
+      'every fan-out line starts at the original and ends at one of the stacked shapes')
+    assert.ok(lines.every((line) => line.data.fromPort === 'right' && line.data.toPort === 'left'
+      && line.data.fromAnchor?.u === 1 && line.data.toAnchor?.u === 0),
+      'every stacked line still uses the right port -> left port')
+    const main = shapesStored.find((row) => row.x === 340 && row.y === 100)!
+    const above = shapesStored.find((row) => row.x === 340 && row.y === -20)!
+    const below = shapesStored.find((row) => row.x === 340 && row.y === 220)!
+    assert.equal(main.y - (above.y + above.height), 40, 'the shape above has a 40-unit gap')
+    assert.equal(below.y - (main.y + main.height), 40, 'the shape below has a 40-unit gap')
+    // Chain: from the middle of the stack to the right goes straight out 120 units.
+    const chainNode = doc.nodes.get(main && [...doc.nodes.values()].find((n) => n.serverId === main.id)!.localId)!
+    const chainPlan = planQuickCreate({
+      original: chainNode,
+      direction: 'right',
+      zIndex: 20,
+      originalRow: store.rowOf(doc, chainNode.localId),
+      nodes: [...doc.nodes.values()],
+    })!
+    store.enqueueOps(1, chainPlan.ops)
+    await store.flushNow(1, true)
+    const chained = rows.find((row) => row.type === 'shape' && row.x === 580)!
+    assert.ok(chained && chained.y === 100, 'the chain extends 120 units right of the new shape')
+    const chainLine = rows.find((row) => row.type === 'connector' && row.data.fromNodeId === main.id && row.data.toNodeId === chained.id)
+    assert.ok(chainLine, 'the chain connector joins the first new shape to the next one')
+    store.stopBoard(1)
+  } finally {
+    restore()
+  }
+}
+console.log('E10 quick create stacking through the store: passed')
+
+// E10 ②: the same stacking works when the original is still unsaved (negative client id);
+// the stacked candidates avoid the first unsaved new shape through the local node list.
+{
+  const env = await strictStore([])
+  const { store, rows, posted, restore } = env
+  try {
+    const doc = store.docs.get(1)!
+    const original = createShapeNode('roundRect', 100, 100, 1)
+    store.addNode(1, original)
+    for (let index = 0; index < 2; index += 1) {
+      const node = doc.nodes.get(original.localId)!
+      const plan = planQuickCreate({
+        original: node,
+        direction: 'right',
+        zIndex: 2 + index * 2,
+        originalRow: store.rowOf(doc, node.localId),
+        nodes: [...doc.nodes.values()],
+      })!
+      store.enqueueOps(1, plan.ops)
+      await store.flushNow(1, true)
+    }
+    assert.deepEqual(posted.map((p) => p.status), posted.map(() => 200), 'the unsaved-original stack is accepted')
+    const shapesStored = rows.filter((row) => row.type === 'shape').sort((a, b) => a.x - b.x || a.y - b.y)
+    assert.deepEqual(shapesStored.map((row) => [row.x, row.y]), [[100, 100], [340, -20], [340, 100]],
+      'with an unsaved original the second right click stacks 40 units above the first')
+    const lines = rows.filter((row) => row.type === 'connector')
+    assert.equal(lines.length, 2)
+    assert.ok(lines.every((line) => line.data.fromNodeId === shapesStored[0].id
+      && line.data.fromPort === 'right' && line.data.toPort === 'left'),
+      'both fan-out lines start at the original row and use the right->left ports')
+    store.stopBoard(1)
+  } finally {
+    restore()
+  }
+}
+console.log('E10 quick create stacking on an unsaved original: passed')
