@@ -32,7 +32,7 @@ import { historyAvailability } from './articleHistory'
 import { cursorSelectionPoints, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
-import { documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
+import { bodyCursorRefreshable, documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
 import type { CommentAnchor, TextAnchor } from '../types'
 import {
   cellInlineStyle,
@@ -3695,6 +3695,24 @@ function emitCursor() {
 }
 
 /**
+ * Re-announces the caret of the focused body editor after the tab becomes visible again.
+ * Returning from a background tab does not fire another focus/selection event, so without
+ * this the caret stays cleared until the user interacts again. It never focuses the editor
+ * or changes the selection, and stays silent when the body is not the active editable editor.
+ */
+function refreshCursor(): void {
+  const current = editor.value
+  const refreshable = bodyCursorRefreshable({
+    editable: props.editable && (current?.isEditable ?? false),
+    hasFocus: current?.view.hasFocus() ?? false,
+    visibilityState: document.visibilityState,
+    suppressed: suppressCursor,
+  })
+  if (!refreshable) return
+  emitCursor()
+}
+
+/**
  * Converts a saved comment anchor to the same block/offset coordinate other readers use for
  * carets, so a composer can announce "commenting here" even after the editor loses focus.
  */
@@ -5746,6 +5764,7 @@ function revealMention(userId: number, occurrence: number): boolean {
 defineExpose({
   focusEnd,
   focusStart,
+  refreshCursor,
   undo: undoBody,
   redo: redoBody,
   focusAnchor,

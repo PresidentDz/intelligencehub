@@ -589,15 +589,27 @@ function onDocumentSelectionChange() {
   if (document.activeElement === titleRef.value) onTitleSelectionChange()
 }
 
+/**
+ * Re-announces the caret still owned by the title or body editor after the tab returns
+ * from the background. The hidden tab cleared its cursor and browsers do not re-fire
+ * focus/selection events on return; only the editor that actually has focus reports.
+ */
+function refreshActiveCursor() {
+  if (document.visibilityState !== 'visible') return
+  if (document.activeElement === titleRef.value) emitTitleCursor()
+  editorRef.value?.refreshCursor()
+}
+
 function onVisibilityChange() {
   if (document.visibilityState === 'visible') {
     tabHidden.value = false
+    // Report the caret before the heartbeat so the immediate beat carries it too.
+    refreshActiveCursor()
     void heartbeat()
     // Background tabs may not have received every SSE event; catch up once on return even
     // while the live channel reports itself open.
     void syncFromServer(true)
     // The cursor was cleared when the tab went to the background; announce it again.
-    if (document.activeElement === titleRef.value) emitTitleCursor()
     if (composingAnchor.value) void nextTick().then(updateCommentPresence)
     return
   }
@@ -3581,6 +3593,7 @@ function onPageHide() {
 
 /** Coming back from the back-forward cache: timers were frozen, announce presence again. */
 function onPageShow() {
+  refreshActiveCursor()
   void heartbeat()
   void syncFromServer(true)
 }
