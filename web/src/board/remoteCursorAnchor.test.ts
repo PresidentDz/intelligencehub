@@ -4,11 +4,21 @@
  */
 import assert from 'node:assert/strict'
 import {
+  boundsOfRect,
+  boundsToContent,
+  boundsToRect,
+  clipCaretRect,
+  clipRectExcluding,
+  clipRectToBounds,
   createTrailingRecompute,
+  intersectBounds,
   naturalCellLeft,
   NO_STICKY_DISPLACEMENT,
+  overlayClipPath,
+  rectsOverlap,
   removeStickyDisplacement,
   stickyDisplacement,
+  subtractRect,
   viewportPointToContent,
   type RecomputeTimers,
 } from './remoteCursorAnchor'
@@ -214,4 +224,115 @@ function fakeTimers() {
   assert.equal(runs, 2, 'the scheduler remains usable after firing')
 }
 
-console.log('remote cursor anchor: content coordinates, sticky cells, trailing recompute ok')
+// --- overlay clipping (scroll containers, sticky cells) ------------------------------
+
+const viewport = { top: 56, left: 0, right: 1400, bottom: 900 }
+const scrollBox = { top: 56, left: 252 }
+const wrapperViewport = { top: 124.6, left: 445.8, right: 1206.2, bottom: 754.6 }
+const wrapperClip = intersectBounds(viewport, wrapperViewport)
+assert.ok(wrapperClip)
+assert.equal(wrapperClip.top, 124.6)
+assert.equal(wrapperClip.bottom, 754.6)
+assert.equal(intersectBounds(viewport, { top: 1000, left: 0, right: 10, bottom: 1100 }), null)
+assert.deepEqual(boundsOfRect({ top: 10, left: 20, width: 30, height: 40 }), { top: 10, left: 20, right: 50, bottom: 50 })
+assert.deepEqual(boundsToRect({ top: 10, left: 20, right: 50, bottom: 50 }), { top: 10, left: 20, width: 30, height: 40 })
+
+// Viewport bounds -> article content bounds for overlay positioning. The table wrapper's
+// visible box converted to content coordinates stays anchored while the page scrolls.
+const wrapperContent = boundsToContent(wrapperViewport, scrollBox, { top: 250, left: 0 })
+assert.ok(Math.abs(wrapperContent.top - (124.6 - 56 + 250)) < 1e-6)
+assert.ok(Math.abs(wrapperContent.left - (445.8 - 252)) < 1e-6)
+assert.ok(Math.abs((wrapperContent.right - wrapperContent.left) - (wrapperViewport.right - wrapperViewport.left)) < 1e-6)
+
+// A line box scrolled above the table wrapper's visible top is clipped away instead of
+// painting over the code block above the table.
+const aboveWrapper = { top: 100, left: 500, width: 120, height: 24 }
+assert.deepEqual(clipRectExcluding(aboveWrapper, wrapperViewport), [])
+const straddling = { top: 114.6, left: 500, width: 120, height: 24 }
+const trimmedLine = clipRectExcluding(straddling, wrapperViewport)
+assert.equal(trimmedLine.length, 1)
+assert.equal(trimmedLine[0].top, 124.6)
+assert.equal(trimmedLine[0].height, 14)
+
+const unchangedLine = { top: 200, left: 500, width: 120, height: 24 }
+assert.equal(clipRectToBounds(unchangedLine, viewport), unchangedLine, 'unchanged rect returns the input')
+
+// A body-cell selection line scrolling behind a sticky header keeps only the part below
+// the header (its top is also clipped by the wrapper's visible top).
+const bodyLine = { top: 120, left: 460, width: 100, height: 60 }
+const headerHole = { top: 124.6, left: 445.8, width: 120, height: 48 }
+const pieces = clipRectExcluding(bodyLine, wrapperViewport, [headerHole])
+assert.equal(pieces.length, 1)
+assert.ok(Math.abs(pieces[0].top - 172.6) < 1e-6)
+assert.ok(Math.abs(pieces[0].height - 7.4) < 1e-6)
+let covered = 0
+for (const piece of pieces) covered += piece.width * piece.height
+const clippedArea = 100 * (180 - 124.6)
+const overlap = 100 * (172.6 - 124.6)
+assert.ok(Math.abs(covered - (clippedArea - overlap)) < 1e-6)
+
+// A sticky cell in the middle of a visible line splits it into two fragments.
+const splitLine = { top: 130, left: 460, width: 100, height: 80 }
+const midHole = { top: 150, left: 445.8, width: 120, height: 20 }
+const splitPieces = clipRectExcluding(splitLine, wrapperViewport, [midHole])
+assert.equal(splitPieces.length, 2)
+assert.ok(Math.abs(splitPieces[0].top - 130) < 1e-6 && Math.abs(splitPieces[0].height - 20) < 1e-6)
+assert.ok(Math.abs(splitPieces[1].top - 170) < 1e-6 && Math.abs(splitPieces[1].height - 40) < 1e-6)
+
+// subtractRect returns a disjoint partition around a hole.
+const split = subtractRect({ top: 0, left: 0, width: 10, height: 10 }, { top: 2, left: 3, width: 4, height: 5 })
+assert.equal(split.length, 4)
+let splitArea = 0
+for (const piece of split) splitArea += piece.width * piece.height
+assert.equal(splitArea, 100 - 20)
+assert.deepEqual(subtractRect({ top: 0, left: 0, width: 10, height: 10 }, { top: 20, left: 20, width: 5, height: 5 }), [
+  { top: 0, left: 0, width: 10, height: 10 },
+])
+
+// A body caret scrolled behind a page-sticky header is occluded: the visible part below
+// the header survives, a fully covered caret disappears, and a caret in its own sticky cell
+// (hole excluded by the caller) is untouched.
+const stickyHeaderHole = { top: 56, left: 445.8, width: 120, height: 48 }
+const bodyCaret = { top: 90, left: 500, width: 2, height: 29 }
+const clippedCaret = clipCaretRect(bodyCaret, viewport, [stickyHeaderHole])
+assert.ok(clippedCaret)
+assert.equal(clippedCaret.occluded, true)
+assert.equal(clippedCaret.clipped, true)
+assert.ok(Math.abs(clippedCaret.top - 104) < 1e-6)
+assert.ok(Math.abs(clippedCaret.height - 15) < 1e-6)
+assert.equal(clippedCaret.left, 500)
+assert.equal(clippedCaret.width, 2)
+
+assert.equal(clipCaretRect({ top: 60, left: 500, width: 2, height: 29 }, viewport, [stickyHeaderHole]), null)
+const ownStickyCaret = { top: 130, left: 500, width: 2, height: 29 }
+const ownSticky = clipCaretRect(ownStickyCaret, wrapperViewport, [])
+assert.ok(ownSticky)
+assert.equal(ownSticky.clipped, false)
+assert.equal(ownSticky.occluded, false)
+assert.equal(ownSticky.top, 130)
+
+// Horizontal/wrapper clipping trims the caret and flags it as clipped (hide name tag).
+const trimmedCaret = clipCaretRect({ top: 114.6, left: 500, width: 2, height: 29 }, wrapperViewport)
+assert.ok(trimmedCaret)
+assert.ok(Math.abs(trimmedCaret.top - 124.6) < 1e-6)
+assert.ok(Math.abs(trimmedCaret.height - 19) < 1e-6)
+assert.equal(trimmedCaret.clipped, true)
+assert.equal(clipCaretRect({ top: 100, left: 500, width: 2, height: 20 }, wrapperViewport), null)
+
+assert.equal(rectsOverlap({ top: 0, left: 0, width: 10, height: 10 }, { top: 5, left: 5, width: 10, height: 10 }), true)
+assert.equal(rectsOverlap({ top: 0, left: 0, width: 10, height: 10 }, { top: 10, left: 0, width: 10, height: 10 }), false)
+
+// The inline clip-path expands the caret's border box to its clip region so the name tag
+// (which sits above/right of the 2px caret) is clipped to the same bounds.
+const path = overlayClipPath(
+  { top: 130, left: 500, width: 2, height: 29 },
+  { top: 124.6, left: 445.8, width: 760.4, height: 630 },
+)
+assert.ok(path.startsWith('inset('))
+const nums = path.slice('inset('.length, -1).split('px').map(Number)
+assert.ok(Math.abs(nums[0] - (-5.4)) < 1e-6)
+assert.ok(Math.abs(nums[1] - (-704.2)) < 1e-6)
+assert.ok(Math.abs(nums[2] - (-595.6)) < 1e-6)
+assert.ok(Math.abs(nums[3] - (-54.2)) < 1e-6)
+
+console.log('remote cursor anchor: content coordinates, sticky cells, clipping, trailing recompute ok')
