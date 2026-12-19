@@ -29,7 +29,7 @@ import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import { historyAvailability } from './articleHistory'
-import { flatOffsetWithin, flatSize, type DomPoint } from './cursorPosition'
+import type { DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
 import { documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
@@ -3292,11 +3292,67 @@ function settleTableCompositionSelection(view: Editor['view'], event: Event): bo
  */
 let suppressCursor = false
 
+const CURSOR_STRUCTURE_TAGS = new Set([
+  'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+  'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'HR',
+  'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH',
+  'FIGURE', 'FIGCAPTION',
+])
+
+/** Hard breaks occupy one cursor stop; ProseMirror's trailing break is not content. */
+function isCursorHardBreak(node: Node): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE || (node as Element).tagName !== 'BR') return false
+  const element = node as Element
+  return !element.classList.contains('ProseMirror-trailingBreak') &&
+    !element.classList.contains('ProseMirror-separator')
+}
+
+function cursorFlatSize(node: Node): number {
+  if (node.nodeType === Node.TEXT_NODE) return (node as Text).data.length
+  if (node.nodeType !== Node.ELEMENT_NODE) return 0
+  if (isCursorHardBreak(node)) return 1
+  const element = node as Element
+  let size = CURSOR_STRUCTURE_TAGS.has(element.tagName) ? 1 : 0
+  for (let child = element.firstChild; child; child = child.nextSibling) size += cursorFlatSize(child)
+  return size
+}
+
+function precedingCursorSize(element: Element, count: number): number {
+  let size = 0
+  let child = element.firstChild
+  for (let index = 0; index < count && child; index++, child = child.nextSibling) {
+    size += cursorFlatSize(child)
+  }
+  return size
+}
+
+function offsetInCursorNode(node: Node, point: DomPoint): number | null {
+  if (point.node === node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return Math.min(Math.max(point.offset, 0), (node as Text).data.length)
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return null
+    if (isCursorHardBreak(node)) return point.offset > 0 ? 1 : 0
+    const element = node as Element
+    return (CURSOR_STRUCTURE_TAGS.has(element.tagName) ? 1 : 0) + precedingCursorSize(element, point.offset)
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE || isCursorHardBreak(node)) return null
+  const element = node as Element
+  let size = CURSOR_STRUCTURE_TAGS.has(element.tagName) ? 1 : 0
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    const inner = offsetInCursorNode(child, point)
+    if (inner != null) return size + inner
+    size += cursorFlatSize(child)
+  }
+  return null
+}
+
 /**
  * Converts a ProseMirror selection position to a top-level block index and an offset inside it.
  * The offset is measured on this editor's rendered DOM (not on the ProseMirror text), so empty
  * table cells and empty paragraphs get their own positions instead of sharing the previous
- * cell's end offset; see cursorPosition.ts.
+ * cell's end offset. Real hard breaks also count as one stop so positions on opposite sides of
+ * a shift-enter remain distinct without changing the presence wire format.
  */
 function cursorPositionAt(pos: number): { blockIndex: number; offset: number } | null {
   const current = editor.value
@@ -3315,7 +3371,7 @@ function cursorPositionAt(pos: number): { blockIndex: number; offset: number } |
     if (index >= root.childNodes.length) {
       const last = root.lastElementChild
       if (!last) return null
-      return { blockIndex: root.childNodes.length - 1, offset: flatSize(last) }
+      return { blockIndex: root.childNodes.length - 1, offset: cursorFlatSize(last) }
     }
     const target = root.childNodes[index]
     if (target.nodeType !== Node.ELEMENT_NODE) return null
@@ -3325,7 +3381,7 @@ function cursorPositionAt(pos: number): { blockIndex: number; offset: number } |
   if (block.parentNode !== root || block.nodeType !== Node.ELEMENT_NODE) return null
   const blockIndex = Array.prototype.indexOf.call(root.childNodes, block)
   if (blockIndex < 0) return null
-  const offset = flatOffsetWithin(block as Element, point)
+  const offset = offsetInCursorNode(block as Element, point)
   if (offset == null) return null
   return { blockIndex, offset }
 }

@@ -17,7 +17,6 @@ import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
 import BoardEditor from '../board/BoardEditor.vue'
 import { emitBoardExit, openBoardId } from '../board/boardEvents'
-import { flatPointAt } from '../editor/cursorPosition'
 import { mergeArticle, mergeTitle } from '../editor/mergeContent'
 import CommentPanel from '../components/CommentPanel.vue'
 import AppIcon from '../components/AppIcon.vue'
@@ -699,69 +698,332 @@ function toSelectionRects(lines: DOMRect[], box: DOMRect, scroll: HTMLElement): 
   return rects
 }
 
-function firstTextIn(node: Node): Text | null {
-  if (node.nodeType === Node.TEXT_NODE) return node as Text
-  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
-  return walker.nextNode() as Text | null
+const CURSOR_STRUCTURE_TAGS = new Set([
+  'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+  'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'HR',
+  'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH',
+  'FIGURE', 'FIGCAPTION',
+])
+
+interface CaretPoint {
+  node: Node
+  offset: number
 }
 
-function lastTextIn(node: Node): Text | null {
-  if (node.nodeType === Node.TEXT_NODE) return node as Text
-  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT)
-  let last: Text | null = null
-  for (let current = walker.nextNode(); current; current = walker.nextNode()) last = current as Text
-  return last
+interface CaretToken {
+  kind: 'text' | 'break'
+  node: Text | Element
 }
 
 /**
- * Flattened offsets can point at an element boundary (empty table cells, empty paragraphs).
- * A collapsed DOM range there has no box in Chrome, so walk to the nearest text position and
- * fall back to the surrounding line box; otherwise the caret would land on the top-left corner
- * of the whole table.
+ * Hard breaks are real cursor stops, while ProseMirror's trailing break is only a
+ * contenteditable rendering aid. Counting real breaks keeps "end of this line" and "start of
+ * the next line" distinct in the block/offset presence format.
  */
-function caretPointAt(root: Element, offset: number): { node: Node; offset: number } | null {
-  const point = flatPointAt(root, offset)
-  if (!point) return null
-  let node = point.node
-  let position = point.offset
-  while (node.nodeType === Node.ELEMENT_NODE) {
-    const element = node as Element
-    const next = element.childNodes[position]
-    const previous = position > 0 ? element.childNodes[position - 1] : null
-    const nextText = next ? firstTextIn(next) : null
-    if (nextText) return { node: nextText, offset: 0 }
-    const previousText = previous ? lastTextIn(previous) : null
-    if (previousText) return { node: previousText, offset: previousText.data.length }
-    if (next && next.nodeType === Node.ELEMENT_NODE) {
-      node = next
-      position = 0
-      continue
-    }
-    if (previous && previous.nodeType === Node.ELEMENT_NODE) {
-      node = previous
-      position = previous.childNodes.length
-      continue
-    }
-    break
+function isCursorHardBreak(node: Node): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE || (node as Element).tagName !== 'BR') return false
+  const element = node as Element
+  return !element.classList.contains('ProseMirror-trailingBreak') &&
+    !element.classList.contains('ProseMirror-separator')
+}
+
+function cursorFlatSize(node: Node): number {
+  if (node.nodeType === Node.TEXT_NODE) return (node as Text).data.length
+  if (node.nodeType !== Node.ELEMENT_NODE) return 0
+  if (isCursorHardBreak(node)) return 1
+  const element = node as Element
+  let size = CURSOR_STRUCTURE_TAGS.has(element.tagName) ? 1 : 0
+  for (let child = element.firstChild; child; child = child.nextSibling) size += cursorFlatSize(child)
+  return size
+}
+
+function resolveCursorPoint(node: Node, base: number, target: number): CaretPoint | null {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const length = (node as Text).data.length
+    return target >= base && target <= base + length ? { node, offset: target - base } : null
   }
-  return { node, offset: position }
+  if (node.nodeType !== Node.ELEMENT_NODE) return null
+  const element = node as Element
+  let cursor = base
+  if (CURSOR_STRUCTURE_TAGS.has(element.tagName)) {
+    cursor += 1
+    if (target === cursor) return { node: element, offset: 0 }
+    if (target < cursor) return null
+  }
+  for (let index = 0; index < element.childNodes.length; index++) {
+    if (target === cursor) return { node: element, offset: index }
+    const child = element.childNodes[index]
+    if (isCursorHardBreak(child)) {
+      if (target === cursor + 1) return { node: element, offset: index + 1 }
+      cursor += 1
+      continue
+    }
+    const size = cursorFlatSize(child)
+    if (size > 0 && target <= cursor + size) {
+      const inner = resolveCursorPoint(child, cursor, target)
+      if (inner) return inner
+    }
+    cursor += size
+  }
+  if (target === cursor) return { node: element, offset: element.childNodes.length }
+  return null
+}
+
+function cursorPointAt(root: Element, offset: number): CaretPoint | null {
+  const target = Math.min(Math.max(0, offset), cursorFlatSize(root))
+  if (target === 0) return { node: root, offset: 0 }
+  return resolveCursorPoint(root, 0, target)
+}
+
+function blockContentOrigin(block: Element): { left: number; top: number } {
+  const rect = block.getBoundingClientRect()
+  const style = getComputedStyle(block)
+  return {
+    left: rect.left + (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.paddingLeft) || 0),
+    top: rect.top + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.paddingTop) || 0),
+  }
+}
+
+function caretLayoutBlock(node: Node, root: Element): Element {
+  let element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement
+  while (element && element !== root) {
+    if (!getComputedStyle(element).display.startsWith('inline')) return element
+    element = element.parentElement
+  }
+  return root
+}
+
+function caretLineHeight(block: Element): number {
+  const style = getComputedStyle(block)
+  const lineHeight = parseFloat(style.lineHeight)
+  if (Number.isFinite(lineHeight) && lineHeight > 0) return Math.max(lineHeight, 16)
+  const fontSize = parseFloat(style.fontSize)
+  return Math.max(Number.isFinite(fontSize) ? fontSize * 1.4 : 16, 16)
+}
+
+function caretBox(left: number, top: number, height: number, lineHeight: number): DOMRect {
+  const heightAtLeast16 = Math.max(lineHeight, 16)
+  return new DOMRect(left, top + (height - heightAtLeast16) / 2, 0, heightAtLeast16)
+}
+
+function validCaretRect(rect: DOMRect, lineHeight: number): boolean {
+  return rect.height > 0 && rect.height <= lineHeight * 1.5 && rect.width <= 2
+}
+
+/**
+ * A collapsed range is reliable for a normal text offset, but some engines return the text
+ * node's whole multi-line box at boundaries or after line breaks. Reject those oversized boxes
+ * and use a one-character probe to recover the active line.
+ */
+function textCaretRect(text: Text, offset: number, block: Element, lineHeight: number): DOMRect | null {
+  const value = text.data
+  const at = Math.min(Math.max(offset, 0), value.length)
+  const before = at > 0 ? value[at - 1] : ''
+  const after = at < value.length ? value[at] : ''
+  const atLineBreak = before === '\n' || before === '\r' || after === '\n' || after === '\r'
+  if (!atLineBreak) {
+    const range = document.createRange()
+    range.setStart(text, at)
+    range.collapse(true)
+    const rect = range.getBoundingClientRect()
+    if (validCaretRect(rect, lineHeight)) return caretBox(rect.left, rect.top, rect.height, lineHeight)
+  }
+
+  const probe = (start: number, end: number, useEnd: boolean): DOMRect | null => {
+    const range = document.createRange()
+    range.setStart(text, start)
+    range.setEnd(text, end)
+    const rects = Array.from(range.getClientRects()).filter(rect =>
+      rect.height > 0 && rect.height <= lineHeight * 1.5)
+    if (!rects.length) return null
+    const rect = useEnd ? rects[rects.length - 1] : rects[0]
+    return caretBox(useEnd ? rect.right : rect.left, rect.top, rect.height, lineHeight)
+  }
+
+  if (at < value.length && after !== '\n' && after !== '\r') {
+    const step = value.codePointAt(at)! > 0xffff ? 2 : 1
+    const rect = probe(at, Math.min(value.length, at + step), false)
+    if (rect) return rect
+  }
+  if (at > 0 && before !== '\n' && before !== '\r') {
+    const step = value.charCodeAt(at - 1) >= 0xdc00 && value.charCodeAt(at - 1) <= 0xdfff ? 2 : 1
+    const rect = probe(Math.max(0, at - step), at, true)
+    if (rect) return rect
+  }
+  if (before === '\n' || before === '\r') {
+    let previous = at - 1
+    let newlines = 0
+    while (previous >= 0 && (value[previous] === '\n' || value[previous] === '\r')) {
+      newlines++
+      previous--
+    }
+    const previousStep = previous >= 0 && value.charCodeAt(previous) >= 0xdc00 &&
+      value.charCodeAt(previous) <= 0xdfff ? 2 : 1
+    const rect = previous >= 0 ? probe(Math.max(0, previous + 1 - previousStep), previous + 1, true) : null
+    const origin = blockContentOrigin(caretLayoutBlock(text, block))
+    if (rect) return caretBox(origin.left, rect.top + newlines * lineHeight, rect.height, lineHeight)
+    return caretBox(origin.left, origin.top + newlines * lineHeight, lineHeight, lineHeight)
+  }
+  return null
+}
+
+function collectCaretTokens(node: Node, tokens: CaretToken[]): void {
+  if (node.nodeType === Node.TEXT_NODE) {
+    if ((node as Text).data.length) tokens.push({ kind: 'text', node: node as Text })
+    return
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return
+  const element = node as Element
+  if (isCursorHardBreak(element)) {
+    tokens.push({ kind: 'break', node: element })
+    return
+  }
+  if (element.tagName === 'BR') return
+  for (let child = element.firstChild; child; child = child.nextSibling) collectCaretTokens(child, tokens)
+}
+
+function caretRectForBreak(br: Element, after: boolean, block: Element, lineHeight: number): DOMRect | null {
+  const layoutBlock = caretLayoutBlock(br, block)
+  const origin = blockContentOrigin(layoutBlock)
+  const breakRect = br.getBoundingClientRect()
+  if (validCaretRect(breakRect, lineHeight)) {
+    return caretBox(
+      after ? origin.left : breakRect.left,
+      breakRect.top + (after ? lineHeight : 0),
+      breakRect.height,
+      lineHeight,
+    )
+  }
+
+  const tokens: CaretToken[] = []
+  collectCaretTokens(layoutBlock, tokens)
+  const index = tokens.findIndex(token => token.node === br)
+  if (index >= 0) {
+    if (!after && index > 0 && tokens[index - 1].kind === 'text') {
+      const previous = tokens[index - 1].node as Text
+      const rect = textCaretRect(previous, previous.data.length, block, lineHeight)
+      if (rect) return rect
+    }
+    if (after && index + 1 < tokens.length && tokens[index + 1].kind === 'text') {
+      const next = tokens[index + 1].node as Text
+      const rect = textCaretRect(next, 0, block, lineHeight)
+      if (rect) return rect
+    }
+
+    let previousTextIndex = index - 1
+    while (previousTextIndex >= 0 && tokens[previousTextIndex].kind !== 'text') previousTextIndex--
+    if (previousTextIndex >= 0) {
+      const previous = tokens[previousTextIndex].node as Text
+      const rect = textCaretRect(previous, previous.data.length, block, lineHeight)
+      if (rect) {
+        let breaks = 0
+        for (let token = previousTextIndex + 1; token <= index; token++) {
+          if (tokens[token].kind === 'break') breaks++
+        }
+        const top = rect.top + (breaks - (after ? 0 : 1)) * lineHeight
+        return caretBox(!after && breaks === 1 ? rect.left : origin.left, top, lineHeight, lineHeight)
+      }
+    }
+
+    let nextTextIndex = index + 1
+    while (nextTextIndex < tokens.length && tokens[nextTextIndex].kind !== 'text') nextTextIndex++
+    if (nextTextIndex < tokens.length) {
+      const next = tokens[nextTextIndex].node as Text
+      const rect = textCaretRect(next, 0, block, lineHeight)
+      if (rect) {
+        let breaksAfter = 0
+        for (let token = index + 1; token < nextTextIndex; token++) {
+          if (tokens[token].kind === 'break') breaksAfter++
+        }
+        const top = rect.top - (breaksAfter + (after ? 0 : 1)) * lineHeight
+        return caretBox(origin.left, top, lineHeight, lineHeight)
+      }
+    }
+
+    const top = origin.top + (index + (after ? 1 : 0)) * lineHeight
+    return caretBox(origin.left, top, lineHeight, lineHeight)
+  }
+  return null
+}
+
+function firstCaretRectIn(node: Node, block: Element, lineHeight: number): DOMRect | null {
+  if (node.nodeType === Node.TEXT_NODE) return textCaretRect(node as Text, 0, block, lineHeight)
+  if (node.nodeType !== Node.ELEMENT_NODE) return null
+  const element = node as Element
+  if (isCursorHardBreak(element)) return caretRectForBreak(element, false, block, lineHeight)
+  if (element.tagName === 'BR') {
+    const rect = element.getBoundingClientRect()
+    return validCaretRect(rect, lineHeight)
+      ? caretBox(rect.left, rect.top, rect.height, lineHeight)
+      : null
+  }
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    const rect = firstCaretRectIn(child, block, lineHeight)
+    if (rect) return rect
+  }
+  const rect = element.getBoundingClientRect()
+  return rect.height > 0 && rect.height <= lineHeight * 1.5
+    ? caretBox(rect.left, rect.top, rect.height, lineHeight)
+    : null
+}
+
+function lastCaretRectIn(node: Node, block: Element, lineHeight: number): DOMRect | null {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const text = node as Text
+    return textCaretRect(text, text.data.length, block, lineHeight)
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return null
+  const element = node as Element
+  if (isCursorHardBreak(element)) return caretRectForBreak(element, true, block, lineHeight)
+  if (element.tagName === 'BR') {
+    const rect = element.getBoundingClientRect()
+    if (validCaretRect(rect, lineHeight)) {
+      return caretBox(rect.left, rect.top, rect.height, lineHeight)
+    }
+    let previous = element.previousSibling
+    while (previous && previous.nodeType !== Node.ELEMENT_NODE) previous = previous.previousSibling
+    return previous && isCursorHardBreak(previous)
+      ? caretRectForBreak(previous as Element, true, block, lineHeight)
+      : null
+  }
+  for (let child = element.lastChild; child; child = child.previousSibling) {
+    const rect = lastCaretRectIn(child, block, lineHeight)
+    if (rect) return rect
+  }
+  const rect = element.getBoundingClientRect()
+  return rect.height > 0 && rect.height <= lineHeight * 1.5
+    ? caretBox(rect.left, rect.top, rect.height, lineHeight)
+    : null
 }
 
 function caretRectAt(root: Element, offset: number): DOMRect | null {
-  const point = caretPointAt(root, offset)
-  if (!point) return null
-  const range = document.createRange()
-  range.setStart(point.node, point.offset)
-  range.collapse(true)
-  const rect = range.getBoundingClientRect()
-  if (rect.width > 0 || rect.height > 0) return rect
-  let element = point.node.nodeType === Node.ELEMENT_NODE ? point.node as Element : point.node.parentElement
-  while (element) {
-    const box = element.getBoundingClientRect()
-    if (box.width > 0 || box.height > 0) return box
-    element = element.parentElement
+  const lineHeight = caretLineHeight(root)
+  const point = cursorPointAt(root, offset)
+  if (point) {
+    if (point.node.nodeType === Node.TEXT_NODE) {
+      const rect = textCaretRect(point.node as Text, point.offset, root, lineHeight)
+      if (rect) return rect
+    } else {
+      const element = point.node as Element
+      if (isCursorHardBreak(element)) {
+        const rect = caretRectForBreak(element, false, root, lineHeight)
+        if (rect) return rect
+      } else {
+        const next = element.childNodes[point.offset]
+        if (next) {
+          const rect = firstCaretRectIn(next, root, lineHeight)
+          if (rect) return rect
+        }
+        const previous = point.offset > 0 ? element.childNodes[point.offset - 1] : null
+        if (previous) {
+          const rect = lastCaretRectIn(previous, root, lineHeight)
+          if (rect) return rect
+        }
+      }
+    }
   }
-  return rect
+  const origin = blockContentOrigin(root)
+  return caretBox(origin.left, origin.top, lineHeight, lineHeight)
 }
 
 /**
@@ -1045,8 +1307,8 @@ function focusTitleAnchor(anchor: TextAnchor) {
 
 /** The selected range across one or more blocks, including empty table cells. */
 function selectionRangeAt(startBlock: Element, startOffset: number, endBlock: Element, endOffset: number): Range | null {
-  const start = flatPointAt(startBlock, startOffset)
-  const end = flatPointAt(endBlock, endOffset)
+  const start = cursorPointAt(startBlock, startOffset)
+  const end = cursorPointAt(endBlock, endOffset)
   const range = document.createRange()
   try {
     if (start) range.setStart(start.node, start.offset)
