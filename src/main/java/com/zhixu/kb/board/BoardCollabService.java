@@ -296,6 +296,9 @@ public class BoardCollabService {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("node", node);
                 if (payload.containsKey("index")) out.put("index", payload.get("index"));
+                // A restored object names the canvas key of the row it brings back (undo of a
+                // remove): the client pairs the answer with that object and its parent chain.
+                if (payload.containsKey("restoreLocalId")) out.put("restoreLocalId", payload.get("restoreLocalId"));
                 if (clientNodeId != null) {
                     out.put("clientNodeId", clientNodeId);
                     // Registered before the ops that follow this one read it (the batch loop does
@@ -427,11 +430,11 @@ public class BoardCollabService {
                         known = false;
                     }
                 } else if ("group".equals(type) && parentId != null
-                        && (!boards.exists(boardId, parentId) || !isGroup(boardId, parentId))) {
-                    // A positive parent that this board does not hold (or that is not a group)
-                    // cannot receive members: answer 400 now instead of letting the batch fail
-                    // later with a server error.
-                    throw ApiException.badRequest("分组对象不存在");
+                        && (!boards.exists(boardId, parentId) || !isContainer(boardId, parentId))) {
+                    // A positive parent that this board does not hold (or that is not a group or
+                    // section) cannot receive members: answer 400 now instead of letting the
+                    // batch fail later with a server error.
+                    throw ApiException.badRequest("父对象必须是分区或分组");
                 }
                 // A `group` whose parent is a row of this board is validated by `reparent`.
                 if (!members.isEmpty() && (!"ungroup".equals(type) || known)) {
@@ -456,6 +459,28 @@ public class BoardCollabService {
                 out.put("parentId", parentId);
                 out.put("memberIds", members);
                 if ("ungroup".equals(type)) out.put("removed", removed);
+                applied.put("payload", out);
+            }
+            case "reparent" -> {
+                Integer parentId = integer(payload.get("parentId"));
+                if (parentId != null && parentId < 0) {
+                    Integer resolved = rowOf(clientRows, rowOfClient, rows, parentId);
+                    if (resolved == null) throw ApiException.badRequest("分区对象不存在");
+                    parentId = resolved;
+                }
+                List<Integer> members = new ArrayList<>();
+                for (Integer id : integers(payload.get("memberIds"))) {
+                    Integer row = id < 0 ? rowOf(clientRows, rowOfClient, rows, id) : id;
+                    if (row == null) throw ApiException.badRequest("分区成员对象不存在");
+                    members.add(row);
+                }
+                if (parentId != null && (!boards.exists(boardId, parentId) || !isContainer(boardId, parentId))) {
+                    throw ApiException.badRequest("父对象必须是分区或分组");
+                }
+                boards.reparent(boardId, parentId, members);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("parentId", parentId);
+                out.put("memberIds", members);
                 applied.put("payload", out);
             }
             default -> throw ApiException.badRequest("不支持的画板操作：" + type);
@@ -496,6 +521,13 @@ public class BoardCollabService {
     private boolean isGroup(int boardId, int nodeId) {
         Integer count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND id=? AND type='group'",
+                Integer.class, boardId, nodeId);
+        return count != null && count > 0;
+    }
+
+    private boolean isContainer(int boardId, int nodeId) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM board_nodes WHERE board_id=? AND id=? AND type IN ('group','section')",
                 Integer.class, boardId, nodeId);
         return count != null && count > 0;
     }

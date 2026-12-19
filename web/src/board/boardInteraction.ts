@@ -62,6 +62,13 @@ import {
   type Point,
   type ResizeHandle,
 } from './boardModel'
+import {
+  clampSectionResize,
+  descendantIds,
+  owningSectionOf,
+  sectionTitle,
+  sectionVisual,
+} from './boardSection'
 
 export type GeometryPatch = Partial<Pick<BoardNode, 'x' | 'y' | 'width' | 'height' | 'rotation'>> & {
   /**
@@ -161,6 +168,14 @@ export function hitBoxOf(node: Pick<BoardNode, 'type' | 'x' | 'y' | 'width' | 'h
  */
 export function insideObjectBox(node: BoardNode, world: Point): boolean {
   if (node.type === 'group' || node.type === 'connector') return false
+  if (node.type === 'section') {
+    const box = hitBoxOf(node)
+    if (world.x >= box.x && world.x <= box.x + box.width && world.y >= box.y && world.y <= box.y + box.height) return true
+    if (!sectionTitle(node)) return false
+    const capsule = sectionVisual(node).capsule
+    return world.x >= capsule.x && world.x <= capsule.x + capsule.width
+      && world.y >= capsule.y && world.y <= capsule.y + capsule.height
+  }
   if (isFreehandShape(node)) return isFreehandHit(node, world)
   const box = hitBoxOf(node)
   return world.x >= box.x && world.x <= box.x + box.width && world.y >= box.y && world.y <= box.y + box.height
@@ -333,17 +348,31 @@ export function nearestHandleAt(
  */
 export function pressTargetAt(nodes: readonly BoardNode[], world: Point): BoardNode | null {
   const list = [...nodes]
-  let target: BoardNode | null = null
-  let targetIndex = -1
-  let top = -Infinity
-  list.forEach((node, index) => {
+  const hits: BoardNode[] = []
+  list.forEach((node) => {
     if (node.type === 'connector') return
+    if (node.type === 'section') {
+      if (!insideObjectBox(node, world)) return
+      hits.push(node)
+      return
+    }
     if (isFreehandShape(node)) {
       if (!isFreehandHit(node, world)) return
     } else {
       const box = selectionBoxOf(node, list)
       if (!boxContainsPoint(box, world)) return
     }
+    hits.push(node)
+  })
+  // A child of a section (even through a group) is drawn above the section background and
+  // takes the press before its section (PRD F-7 / F-9).
+  const usable = hits.filter((node) => node.type !== 'section'
+    || !hits.some((other) => other.localId !== node.localId && owningSectionOf(list, other.localId)?.localId === node.localId))
+  let target: BoardNode | null = null
+  let targetIndex = -1
+  let top = -Infinity
+  usable.forEach((node) => {
+    const index = list.indexOf(node)
     if (!target || node.zIndex > top || (node.zIndex === top && index > targetIndex)) {
       target = node
       targetIndex = index
@@ -612,7 +641,7 @@ type Interaction =
     }
   | {
       kind: 'draw-shape'
-      tool: BoardShapeKind | 'table'
+      tool: BoardShapeKind | 'table' | 'section'
       startWorld: Point
       current: Point
       moved: boolean
@@ -955,8 +984,15 @@ export function createBoardInteraction(host: BoardInteractionHost) {
   /** The box of the shape being dragged out with a shape tool (PRD F-32 preview). */
   const pendingShape: ComputedRef<{ kind: BoardShapeKind; box: BoardRect } | null> = computed(() => {
     const state = interaction.value
-    if (state.kind !== 'draw-shape' || !state.moved || state.tool === 'table') return null
+    if (state.kind !== 'draw-shape' || !state.moved || state.tool === 'table' || state.tool === 'section') return null
     return { kind: state.tool, box: shapeDragRect(state.startWorld, state.current) }
+  })
+
+  /** The box of the section being dragged out with the section tool (PRD F-2). */
+  const pendingSection: ComputedRef<BoardRect | null> = computed(() => {
+    const state = interaction.value
+    if (state.kind !== 'draw-shape' || state.tool !== 'section' || !state.moved) return null
+    return shapeDragRect(state.startWorld, state.current)
   })
 
   /** The box of the table being dragged out with the table tool (PRD F-52 preview). */
@@ -1063,7 +1099,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
    */
   function nodesInRect(box: BoardRect, containOnly = false): string[] {
     return host.nodes()
-      .filter((node) => node.parentId == null)
+      .filter((node) => node.parentId == null && node.type !== 'section')
       // A locked object can be picked on its own (to unlock it) but a rectangle does not
       // take it along with its neighbours (PRD F-25, AC-32).
       .filter((node) => !node.data?.locked)
@@ -1124,12 +1160,21 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     }
     const hasLockedMember = (group: BoardNode): boolean =>
       membersForDrag(group).some((member) => member.data?.locked || (member.type === 'group' && hasLockedMember(member)))
+    const all = host.nodes()
     for (const localId of selection) {
       const node = findNode(localId)
       if (!node) continue
       if (node.type === 'group' && hasLockedMember(node)) continue
       add(node)
       if (node.type === 'group') for (const member of membersForDrag(node)) add(member)
+      if (node.type === 'section') {
+        // Every descendant (members of nested groups, tables, shapes, notes) moves with the
+        // section; attached connector ends follow their own objects in the store.
+        for (const id of descendantIds(all, node.localId)) {
+          const child = findNode(id)
+          if (child) add(child)
+        }
+      }
     }
     return origins
   }
@@ -1325,6 +1370,11 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     if (event) event.cancelBubble = true
     if (!host.editable()) return
     const readOnly = !!host.readOnly?.()
+    // Reading mode: a section cannot be selected or edited (PRD F-14).
+    if (readOnly && node.type === 'section') {
+      interaction.value = { kind: 'none' }
+      return
+    }
     // The object is read again here: a press may come from a canvas that was built before
     // the latest change. A member picks its group, which may itself be a member (nested
     // groups) and is the object the history recorded as `g1-…`.
@@ -1370,6 +1420,10 @@ export function createBoardInteraction(host: BoardInteractionHost) {
         }
         if (activeTool === 'table') {
           startShapeDraw('table', world)
+          return
+        }
+        if (activeTool === 'section') {
+          startShapeDraw('section', world)
           return
         }
         if (activeTool === 'brush') {
@@ -1556,6 +1610,10 @@ export function createBoardInteraction(host: BoardInteractionHost) {
         startShapeDraw(activeTool, world)
         return
       }
+      if (activeTool === 'section') {
+        startShapeDraw('section', world)
+        return
+      }
       if (activeTool === 'brush') return
       host.emitCreate(activeTool, world)
       return
@@ -1607,6 +1665,10 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       }
       if (activeTool === 'table') {
         startShapeDraw('table', world)
+        return
+      }
+      if (activeTool === 'section') {
+        startShapeDraw('section', world)
         return
       }
       if (activeTool === 'brush') return
@@ -1754,7 +1816,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
   }
 
   /** A shape tool press begins a drag-out creation (PRD F-32); release decides drag or click. */
-  function startShapeDraw(tool: BoardShapeKind | 'table', world: Point) {
+  function startShapeDraw(tool: BoardShapeKind | 'table' | 'section', world: Point) {
     gestureRef = null
     lastMove = { x: world.x, y: world.y }
     interaction.value = {
@@ -1787,6 +1849,15 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     takePress()
     if (host.tool() !== 'table') return
     startShapeDraw('table', world)
+  }
+
+  /** A press of the canvas with the section tool armed: drags out a section box (PRD F-2). */
+  function onSectionMouseDown(world: Point) {
+    if (!host.editable()) return
+    claim()
+    takePress()
+    if (host.tool() !== 'section') return
+    startShapeDraw('section', world)
   }
 
   /** The eraser radius in world units at the current zoom. */
@@ -2165,6 +2236,9 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       if (state.tool === 'table') {
         // PRD F-52: a click without a drag creates no table; the tool stays armed.
         if (moved) host.emitCreate('table', state.startWorld, shapeDragRect(state.startWorld, end))
+      } else if (state.tool === 'section') {
+        if (moved) host.emitCreate('section', state.startWorld, shapeDragRect(state.startWorld, end))
+        else host.emitCreate('section', state.startWorld)
       } else if (moved) host.emitCreate(state.tool, state.startWorld, shapeDragRect(state.startWorld, end))
       else host.emitCreate(state.tool, state.startWorld)
     }
@@ -2281,7 +2355,9 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       if (handle === 'e' || handle === 'w') local.y = origin.height
       if (handle === 'n' || handle === 's') local.x = origin.width
     }
-    return resizeBox(origin, state.handle, local, keepRatio)
+    const box = resizeBox(origin, state.handle, local, keepRatio)
+    const target = state.localId ? findNode(state.localId) : null
+    return target?.type === 'section' ? clampSectionResize(box, state.handle, origin) : box
   }
 
   /**
@@ -2585,6 +2661,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     pendingSnap,
     pendingShape,
     pendingTable,
+    pendingSection,
     pendingStroke,
     erasedIds,
     eraserPointer: computed<Point | null>(() => {
@@ -2613,6 +2690,7 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     onEmptyMouseDown,
     onShapeMouseDown,
     onTableMouseDown,
+    onSectionMouseDown,
     onConnectorToolMouseDown,
     onStageMouseMove,
     beginRightPan,

@@ -18,6 +18,7 @@ import {
   type BoardRect,
   type Point,
 } from './boardModel'
+import { sectionVisualBox } from './boardSection'
 
 export const ZOOM_MIN = 0.1
 export const ZOOM_MAX = 4
@@ -51,6 +52,7 @@ export function objectVisualBox(node: BoardNode, all: readonly BoardNode[] = [no
     return connectorPathBox(path)
   }
   if (node.type === 'group') return selectionBoxOf(node, all)
+  if (node.type === 'section') return sectionVisualBox(node)
   return nodeBounds(node)
 }
 

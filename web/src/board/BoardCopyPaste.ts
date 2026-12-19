@@ -24,7 +24,7 @@ import {
   type BoardNode,
   type ConnectorAnchor,
 } from './boardModel'
-import { insertOp, newClientNodeId, updateDataOp, type LocalOp } from './boardOps'
+import { insertOp, newClientNodeId, reparentOp, updateDataOp, type LocalOp } from './boardOps'
 
 export interface ClipboardNode {
   sourceId: string
@@ -114,17 +114,18 @@ export function collectCopyNodes(nodes: readonly BoardNode[], selection: readonl
   const byId = new Map(nodes.map((node) => [node.localId, node]))
   const picked = new Set(selection.filter((localId) => byId.has(localId)))
   const membersOf = (group: BoardNode): BoardNode[] => nodes.filter((child) => isMemberOf(child, group))
-  // Down: a picked group brings everything below it (members, nested groups, their members).
-  const expand = (group: BoardNode) => {
-    for (const child of membersOf(group)) {
+  // Down: a picked group or section brings everything below it (members, nested groups,
+  // their members; PRD board-section-and-exit-view F-12).
+  const expand = (container: BoardNode) => {
+    for (const child of membersOf(container)) {
       if (picked.has(child.localId)) continue
       picked.add(child.localId)
-      if (child.type === 'group') expand(child)
+      if (child.type === 'group' || child.type === 'section') expand(child)
     }
   }
   for (const localId of [...picked]) {
     const node = byId.get(localId)
-    if (node?.type === 'group') expand(node)
+    if (node?.type === 'group' || node?.type === 'section') expand(node)
   }
   // Up: a picked member (or a member brought in by a group) keeps its groups.
   const seenGroups = new Set<string>()
@@ -206,10 +207,11 @@ export function makeClipboard(boardId: number, nodes: readonly BoardNode[], sele
     items: picked.map((node) => ({
       sourceId: node.localId,
       node: cloneNode(node),
-      // A nested member points at its nearest group (the one with the largest row id).
-      groupSource: picked.filter((other) => other.type === 'group' && other.localId !== node.localId
-        && isMemberOf(node, other))
-        .sort((a, b) => Number(parentRowOf(b) ?? 0) - Number(parentRowOf(a) ?? 0))[0]?.localId ?? null,
+      // A nested member points at its nearest container (group or section); the one with the
+      // largest row id / temp id is its immediate parent.
+      groupSource: picked.filter((other) => (other.type === 'group' || other.type === 'section')
+        && other.localId !== node.localId && isMemberOf(node, other))
+        .sort((a, b) => Number(parentRowOf(b) ?? Math.abs(Number(b.tempId ?? 0))) - Number(parentRowOf(a) ?? Math.abs(Number(a.tempId ?? 0))))[0]?.localId ?? null,
     })),
   }
 }
@@ -220,6 +222,8 @@ export interface PastePlan {
   ids: Map<string, { localId: string; row: number | null }>
   /** The client id (negative) each copied group's new row is inserted with. */
   groupClientIds: Map<string, number>
+  /** The client id (negative) of every copied container (group or section). */
+  containerClientIds: Map<string, number>
   /** The client id (negative) each copied object is inserted with, its connection ends. */
   links: Map<string, number>
   /** The local id each copied object has on the canvas, by its id in the copy. */
@@ -249,19 +253,23 @@ export function planPaste(clipboard: BoardClipboard, offset = COPY_OFFSET, clien
   // a second copy of those objects (duplicate members and lines under the group).
   const items = uniqueCopyItems(clipboard.items)
   const ids = new Map<string, string>()
-  for (const item of items) ids.set(item.sourceId, newLocalId(item.node.type === 'group' ? 'g' : 'n'))
+  for (const item of items) ids.set(item.sourceId, newLocalId(item.node.type === 'group' ? 'g' : item.node.type === 'section' ? 'sec' : 'n'))
   // Every copied object gets the client id its insert carries, so a copied line names the
   // copy of its ends: the server resolves the id inside the same batch (no 0 / NaN).
   const groupClientIds = new Map<string, number>()
+  const containerClientIds = new Map<string, number>()
   const links = new Map<string, number>()
   const nextClientId = clientId ?? newClientNodeId
-  // The group row comes first, so the client id its members name is known from the start:
-  // a group is inserted in front of its members, and the line ends are resolved below.
-  const ordered = [...items].sort((a, b) => (a.node.type === 'group' ? 0 : 1) - (b.node.type === 'group' ? 0 : 1))
+  // The container (group / section) row comes first, so the client id its members name is
+  // known from the start: it is inserted in front of its children, and line ends are
+  // resolved below.
+  const containerFirst = (type: string) => (type === 'section' ? 0 : type === 'group' ? 1 : 2)
+  const ordered = [...items].sort((a, b) => containerFirst(a.node.type) - containerFirst(b.node.type))
   for (const item of ordered) {
     const id = nextClientId()
     links.set(item.sourceId, id)
     if (item.node.type === 'group') groupClientIds.set(item.sourceId, id)
+    if (item.node.type === 'group' || item.node.type === 'section') containerClientIds.set(item.sourceId, id)
   }
   // The copy is pasted above every original (`pasteOps` gives it the top of the board's
   // order): a copy drawn in the order of its source went under the originals when the
@@ -284,7 +292,7 @@ export function planPaste(clipboard: BoardClipboard, offset = COPY_OFFSET, clien
     // `makeClipboard` sets `groupSource` for every member of a copied group, however the
     // source names the group: the copy's member links the copy of the group, or the server
     // would store members without their group and drop the line that ends on the group.
-    const groupClientId = groupClientIdOf(links, item.groupSource ?? '')
+    const groupClientId = groupClientIdOf(containerClientIds, item.groupSource ?? '')
     node.parentId = groupClientId != null ? -groupClientId : null
     nodes.push(node)
   })
@@ -466,7 +474,7 @@ export function planPaste(clipboard: BoardClipboard, offset = COPY_OFFSET, clien
   }
   const localIds = new Map<string, string>()
   for (const [sourceId, entry] of idsOf) localIds.set(sourceId, entry.localId)
-  return { nodes, ids: idsOf, groupClientIds, links, localIds, attachments }
+  return { nodes, ids: idsOf, groupClientIds, containerClientIds, links, localIds, attachments }
 }
 
 /** The client id of a copied object, or of the group row it names. */
@@ -501,7 +509,8 @@ export function pasteOps(plan: PastePlan, zIndexOf?: (node: BoardNode) => number
   // for their rows: the objects are inserted first, then the group links and the line ends
   // (a group's own insert is in front too, so the server names its row by the client id).
   // The group row comes first, then its members, then the lines (a copy's order otherwise).
-  const groupFirst = [...plan.nodes].sort((a, b) => (a.type === 'group' ? 0 : 1) - (b.type === 'group' ? 0 : 1))
+  const containerRank = (type: string) => (type === 'section' ? 0 : type === 'group' ? 1 : 2)
+  const groupFirst = [...plan.nodes].sort((a, b) => containerRank(a.type) - containerRank(b.type))
   const ops: LocalOp[] = []
   const localOfSource = new Map<string, string>()
   for (const [sourceId, entry] of plan.ids) localOfSource.set(entry.localId, sourceId)
@@ -557,6 +566,15 @@ export function pasteOps(plan: PastePlan, zIndexOf?: (node: BoardNode) => number
       // A redo sends the group with its insert again, so the wire op keeps the client id.
       prior: { members, group: node.localId, tempId: clientId, clientRow: true },
     })
+  }
+  for (const node of plan.nodes) {
+    if (node.type !== 'section') continue
+    const sourceId = localOfSource.get(node.localId)
+    const clientId = sourceId ? plan.containerClientIds.get(sourceId) : null
+    if (clientId == null) continue
+    const members = plan.nodes.filter((member) => member.parentId === -clientId).map((member) => member.localId)
+    if (!members.length) continue
+    ops.push(reparentOp(node.localId, members))
   }
   for (const attachment of plan.attachments) {
     if (!attachment.targetSourceId) continue

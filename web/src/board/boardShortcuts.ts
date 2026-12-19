@@ -20,6 +20,7 @@ export type BoardShortcutAction =
   | 'tool-line'
   | 'tool-connector-polyline'
   | 'tool-brush'
+  | 'tool-section'
   | 'toggle-shape-panel'
   | 'toggle-comments'
   | 'toggle-quick-create'
@@ -264,6 +265,7 @@ export function routeBoardShortcut(event: BoardKeyEvent, context: ShortcutContex
   if (mod || alt) return { action: null, preventDefault: false }
 
   if (shift) {
+    if (key === 's') return route('tool-section')
     if (key === 'q') return route('toggle-quick-create')
     if (key === 'g') return route('toggle-grid')
     if (key === 'c') return route('toggle-comments')
@@ -320,6 +322,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { label: '直线', keys: 'L' },
       { label: '便签', keys: 'N' },
       { label: '画笔', keys: 'P' },
+      { label: '分区', keys: 'Shift + S' },
     ],
   },
   {
