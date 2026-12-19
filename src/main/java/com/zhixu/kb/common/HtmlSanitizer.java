@@ -1,7 +1,10 @@
 package com.zhixu.kb.common;
 
+import java.util.Locale;
+import java.util.Set;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
 import org.jsoup.safety.Safelist;
 
 /** Whitelist for the HTML produced by the Tiptap block editor. */
@@ -23,17 +26,80 @@ public final class HtmlSanitizer {
             .addAttributes("span", "data-mention-id", "data-mention-name")
             .addAttributes("table", "data-sticky-header", "data-serial")
             .addAttributes("tr", "height", "data-sticky-row")
-            .addAttributes("th", "colspan", "rowspan", "colwidth", "data-sticky-column")
-            .addAttributes("td", "colspan", "rowspan", "colwidth", "data-sticky-column")
+            .addAttributes("th", "colspan", "rowspan", "colwidth", "data-sticky-column",
+                    "data-bg-color", "data-text-align", "data-valign")
+            .addAttributes("td", "colspan", "rowspan", "colwidth", "data-sticky-column",
+                    "data-bg-color", "data-text-align", "data-valign")
             .addProtocols("a", "href", "http", "https", "mailto")
             .addProtocols("img", "src", "http", "https")
             .preserveRelativeLinks(true);
     private static final Document.OutputSettings OUTPUT = new Document.OutputSettings().prettyPrint(false);
 
+    /** Allowed cell background palette: legacy 3 colours + Feishu 16 colours (PRD F-01/F-02). */
+    private static final Set<String> ALLOWED_BG_COLORS = Set.of(
+            "#fff2cc", "#d9ead3", "#cfe2f3",
+            "#ffffff", "rgba(239,240,241,.6)", "#fde2e2", "#feead2", "#ffffcc", "#d9f5d6", "#e1eaff", "#ece2fe",
+            "rgba(222,224,227,.7)", "rgba(187,191,196,.5)", "#fbbfbc", "#fed4a4", "#fffca3", "#b7edb1", "#bacefd",
+            "#cdb2fa");
+    private static final Set<String> ALLOWED_TEXT_ALIGNS = Set.of("left", "center", "right");
+    private static final Set<String> ALLOWED_VALIGNS = Set.of("top", "middle", "bottom");
+
     private HtmlSanitizer() {}
 
     public static String clean(String html) {
-        return Jsoup.clean(html == null ? "" : html, BASE, SAFELIST, OUTPUT);
+        String cleaned = Jsoup.clean(html == null ? "" : html, BASE, SAFELIST, OUTPUT);
+        Document document = Jsoup.parseBodyFragment(cleaned);
+        document.outputSettings(OUTPUT);
+        sanitizeCellAttributes(document);
+        return document.body().html();
+    }
+
+    /**
+     * Jsoup's Safelist can allow attributes but not restrict their values, so table cell
+     * style attributes are validated after cleaning. Invalid values (arbitrary CSS, URLs,
+     * script, unknown colour names/values) are removed together with the attribute while
+     * the cell and its content stay intact.
+     */
+    private static void sanitizeCellAttributes(Document document) {
+        for (Element cell : document.select("th, td")) {
+            normalizeAttribute(cell, "data-bg-color", HtmlSanitizer::normalizeBgColor);
+            normalizeAttribute(cell, "data-text-align", HtmlSanitizer::normalizeTextAlign);
+            normalizeAttribute(cell, "data-valign", HtmlSanitizer::normalizeValign);
+        }
+    }
+
+    private interface Normalizer {
+        String normalize(String value);
+    }
+
+    private static void normalizeAttribute(Element element, String name, Normalizer normalizer) {
+        if (!element.hasAttr(name)) return;
+        String value = normalizer.normalize(element.attr(name));
+        if (value == null) element.removeAttr(name);
+        else element.attr(name, value);
+    }
+
+    /** Canonical lowercase form of an allowed cell background colour, or null. */
+    static String normalizeBgColor(String value) {
+        if (value == null) return null;
+        String candidate = value.trim().toLowerCase(Locale.ROOT);
+        if (candidate.isEmpty()) return null;
+        if (candidate.startsWith("rgba")) {
+            candidate = candidate.replaceAll("\\s+", "").replace(",0.", ",.");
+        }
+        return ALLOWED_BG_COLORS.contains(candidate) ? candidate : null;
+    }
+
+    static String normalizeTextAlign(String value) {
+        if (value == null) return null;
+        String candidate = value.trim().toLowerCase(Locale.ROOT);
+        return ALLOWED_TEXT_ALIGNS.contains(candidate) ? candidate : null;
+    }
+
+    static String normalizeValign(String value) {
+        if (value == null) return null;
+        String candidate = value.trim().toLowerCase(Locale.ROOT);
+        return ALLOWED_VALIGNS.contains(candidate) ? candidate : null;
     }
 
     public static String plainText(String html) {

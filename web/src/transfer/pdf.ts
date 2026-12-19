@@ -1,4 +1,13 @@
 import { inlineImages } from './binary'
+import {
+  normalizeBgColor,
+  normalizeTextAlign,
+  normalizeValign,
+  resolveColumnWidthsPx,
+  scaleColumnWidths,
+  tableSerialPlan,
+  type TableRowShape,
+} from '../editor/tableModel'
 
 /**
  * Renders an article as one continuous PDF page in the browser. The whole document is
@@ -85,6 +94,117 @@ function newPage(): HTMLElement {
   return page
 }
 
+/** Marks a cell whose visible serial number was injected for export only. */
+const SERIAL_EXPORT_CLASS = 'table-serial-export'
+
+function isTableCellElement(node: Element): node is HTMLTableCellElement {
+  return node.tagName === 'TD' || node.tagName === 'TH'
+}
+
+function tableRowsFromDom(table: HTMLTableElement): TableRowShape[] {
+  return Array.from(table.rows).map((row) => ({
+    cells: Array.from(row.children)
+      .filter(isTableCellElement)
+      .map((cell) => ({
+        type: cell.tagName.toLowerCase(),
+        colspan: cell.getAttribute('colspan'),
+        rowspan: cell.getAttribute('rowspan'),
+        colwidth: cell.getAttribute('colwidth'),
+      })),
+  }))
+}
+
+function applyColumnWidths(table: HTMLTableElement, widths: number[]): void {
+  const total = widths.reduce((sum, width) => sum + width, 0)
+  if (total <= 0) return
+  table.style.setProperty('width', `${total}px`, 'important')
+  table.style.setProperty('max-width', '100%', 'important')
+  table.style.setProperty('table-layout', 'fixed', 'important')
+  let colgroup = Array.from(table.children).find((child) => child.tagName === 'COLGROUP') as HTMLTableColElement | undefined
+  if (!colgroup) {
+    colgroup = document.createElement('colgroup')
+    table.insertBefore(colgroup, table.firstChild)
+  }
+  colgroup.textContent = ''
+  for (const width of widths) {
+    const col = document.createElement('col')
+    col.style.width = `${width}px`
+    colgroup.appendChild(col)
+  }
+}
+
+/**
+ * Prepares stored article tables for the offscreen PDF host (PRD F-04):
+ * - `.tableWrapper` must not clip long tables (its 640px scroll box is removed);
+ * - `colwidth` proportions are kept and scaled down when wider than the page;
+ * - serial column numbers / 「序号」 are painted as real text on this copy only;
+ * - `tr[height]` becomes a real row height; sticky offsets are flattened by the export CSS.
+ */
+export function preparePdfTables(root: HTMLElement): void {
+  root.querySelectorAll<HTMLElement>('.tableWrapper').forEach((wrapper) => {
+    wrapper.style.setProperty('max-height', 'none', 'important')
+    wrapper.style.setProperty('overflow', 'visible', 'important')
+  })
+  root.querySelectorAll<HTMLTableElement>('table').forEach((table) => {
+    table.removeAttribute('style')
+    const rows = tableRowsFromDom(table)
+    const serial = table.getAttribute('data-serial') === 'true'
+    if (serial) {
+      const plan = tableSerialPlan(true, rows)
+      const rowElements = Array.from(table.rows)
+      plan?.forEach((rowPlan, rowIndex) => {
+        if (rowPlan.label == null || rowPlan.columnZeroCellIndex < 0) return
+        const rowElement = rowElements[rowIndex]
+        if (!rowElement) return
+        const cells = Array.from(rowElement.children).filter(isTableCellElement)
+        const cell = cells[rowPlan.columnZeroCellIndex]
+        if (!cell) return
+        cell.classList.add(SERIAL_EXPORT_CLASS)
+        cell.textContent = ''
+        const paragraph = document.createElement('p')
+        paragraph.textContent = rowPlan.label
+        cell.appendChild(paragraph)
+      })
+    }
+    table.querySelectorAll<HTMLTableRowElement>('tr[height]').forEach((row) => {
+      const height = Number.parseFloat(row.getAttribute('height') || '')
+      if (Number.isFinite(height) && height > 0) row.style.height = `${height}px`
+    })
+    // Sticky headers are flattened in the exported file (PRD §4.3: 吸顶不导出).
+    table.querySelectorAll<HTMLElement>('tr[data-sticky-row]').forEach((row) => {
+      row.style.setProperty('position', 'static', 'important')
+    })
+    table.querySelectorAll<HTMLElement>('th, td').forEach((cell) => {
+      // Export from the canonical attributes only: raw stored style attributes and values
+      // outside the palette / alignment sets are ignored (PRD AC-08).
+      cell.removeAttribute('style')
+      for (const [name, normalize] of [
+        ['data-bg-color', normalizeBgColor],
+        ['data-text-align', normalizeTextAlign],
+        ['data-valign', normalizeValign],
+      ] as const) {
+        if (!cell.hasAttribute(name)) continue
+        const value = normalize(cell.getAttribute(name))
+        if (value == null) cell.removeAttribute(name)
+        else cell.setAttribute(name, value)
+      }
+      cell.style.setProperty('position', 'static', 'important')
+      cell.style.setProperty('top', 'auto', 'important')
+      cell.style.setProperty('left', 'auto', 'important')
+      cell.style.setProperty('z-index', 'auto', 'important')
+    })
+    const resolved = resolveColumnWidthsPx(rows, { serial })
+    if (resolved) {
+      applyColumnWidths(table, scaleColumnWidths(resolved.widths, RENDER_CONTENT_WIDTH))
+    } else {
+      // No colwidth anywhere: keep the previous full-width equal distribution.
+      table.style.setProperty('width', '100%', 'important')
+      table.style.setProperty('max-width', '100%', 'important')
+      table.style.setProperty('table-layout', 'fixed', 'important')
+    }
+  })
+}
+
 export type PdfProgress = (detail: string, progress?: number) => void
 
 export interface PdfRenderOptions {
@@ -114,11 +234,17 @@ export async function pdfFromHtml(title: string, contentHtml: string, options: P
   style.textContent = `
     .pdf-export-body .pdf-page > :first-child { margin-top: 0 !important; }
     .pdf-export-body .pdf-page > * + * { margin-top: 0.5em; }
-    .pdf-export-body table { width: 100% !important; max-width: 100% !important; table-layout: fixed; }
-    .pdf-export-body col { width: auto !important; }
+    .pdf-export-body table { max-width: 100% !important; table-layout: fixed; }
+    .pdf-export-body .tableWrapper { max-height: none !important; overflow: visible !important; }
     .pdf-export-body th, .pdf-export-body td {
       position: static !important; top: auto !important; left: auto !important;
       z-index: auto !important; min-width: 0 !important;
+    }
+    .pdf-export-body tr[data-sticky-row] { position: static !important; }
+    /* Serial column values injected into the export copy (storage HTML stays empty). */
+    .pdf-export-body .table-serial-export { width: 48px; min-width: 48px; padding: 0; text-align: center; vertical-align: middle; }
+    .pdf-export-body .table-serial-export p {
+      margin: 0; padding: 6px 4px; text-align: center; font-size: 13px; line-height: 20px; color: #646a73;
     }
   `
   host.appendChild(style)
@@ -129,6 +255,7 @@ export async function pdfFromHtml(title: string, contentHtml: string, options: P
   article.appendChild(heading)
   article.insertAdjacentHTML('beforeend', contentHtml || '')
   restoreTaskCheckboxes(article)
+  preparePdfTables(article)
   host.appendChild(article)
   document.body.appendChild(host)
 

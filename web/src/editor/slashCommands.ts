@@ -1,7 +1,8 @@
 import { Extension, VueRenderer, type Editor } from '@tiptap/vue-3'
 import Suggestion from '@tiptap/suggestion'
 import { PluginKey } from '@tiptap/pm/state'
-import { blockCommands, filterCommands, type BlockCommand } from './commands'
+import { blockCommands, commandsForTableCellContext, filterCommands, type BlockCommand } from './commands'
+import { tableCellContextForSelection } from './tableCommands'
 import SlashMenu from './SlashMenu.vue'
 
 interface SlashOptions {
@@ -28,7 +29,11 @@ export const SlashCommands = Extension.create<SlashOptions>({
         allowSpaces: false,
         // Do not trigger inside code blocks, where "/" is ordinary text.
         allow: ({ editor }) => !editor.isActive('codeBlock'),
-        items: ({ query }) => filterCommands(commands, query),
+        items: ({ query, editor }) =>
+          filterCommands(
+            commandsForTableCellContext(commands, tableCellContextForSelection(editor.state) !== null),
+            query,
+          ),
         command: ({ editor, range, props }) => props.run(editor as Editor, range, props.tableSize),
         render: () => {
           let component: VueRenderer | null = null

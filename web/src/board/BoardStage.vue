@@ -137,6 +137,13 @@ const props = withDefaults(defineProps<{
   tableEdit?: TableCellTarget | null
   /** The brush sub-tool and its pen / highlighter colour and thickness (PRD F-58/F-59). */
   brushSettings?: BrushSettings
+  /**
+   * Embedded preview (the board block in the document): the canvas selects and drags
+   * objects but does not own the keyboard, wheel, context menu, resize / rotate handles,
+   * quick create dots, inline text / table / label editors or connector-end editing. The
+   * full screen editor leaves this off.
+   */
+  embedded?: boolean
 }>(), {
   selected: () => [],
   editable: true,
@@ -154,6 +161,7 @@ const props = withDefaults(defineProps<{
   searchHighlights: () => [],
   tableSelection: null,
   tableEdit: null,
+  embedded: false,
 })
 
 type LayerDirection = 'up' | 'down' | 'top' | 'bottom'
@@ -272,7 +280,7 @@ const width = ref(0)
 const height = ref(0)
 
 /** True when the canvas may change objects (edit mode of an editable board). */
-const interactiveEdit = computed(() => props.editable && !props.readOnly)
+const interactiveEdit = computed(() => props.editable && !props.readOnly && !props.embedded)
 /** One press that returns a drawing tool to select reads the new tool synchronously. */
 let toolOverride: BoardTool | null = null
 
@@ -468,7 +476,7 @@ function pagePointOf(event: MouseEvent): Point {
   return { x: rect.left + event.offsetX * (rect.width / width), y: rect.top + event.offsetY * (rect.height / height) }
 }
 
-function worldFromNative(event: MouseEvent): Point | null {
+function worldFromNative(event: MouseEvent, allowOutside = false): Point | null {
   const stage = stageNode()
   const content = stage?.content as HTMLElement | null | undefined
   if (!stage || !content) return null
@@ -479,7 +487,10 @@ function worldFromNative(event: MouseEvent): Point | null {
   const rect = content.getBoundingClientRect()
   const overThis = page.x >= rect.left && page.x <= rect.right && page.y >= rect.top && page.y <= rect.bottom
   setPointerClient({ x: event.clientX, y: event.clientY })
-  if (!overThis) return null
+  // An embedded preview keeps following a drag that leaves its small box (the pointer is
+  // captured by the page, not by the stage: the world point is still this stage's inverse
+  // transform of the page point). The full screen editor and idle hover keep the check.
+  if (!overThis && !allowOutside) return null
   const width = content.clientWidth || rect.width || 1
   const height = content.clientHeight || rect.height || 1
   const pointer = { x: (page.x - rect.left) / (rect.width / width), y: (page.y - rect.top) / (rect.height / height) }
@@ -1378,7 +1389,7 @@ function onStageMouseMoveNative(event: MouseEvent) {
     // the `mousemove` of a step is not a step of its own.
     if (event.type === 'mousemove' && lastPointerStep === `${event.clientX},${event.clientY}`) return
     if (event.type === 'pointermove') lastPointerStep = `${event.clientX},${event.clientY}`
-    const screen = worldFromNative(event)
+    const screen = worldFromNative(event, props.embedded)
     if (!screen) return
     // The world is read from the event's page point (above), not from the shared screen that
     // the preview and Konva's copies keep rewriting. The stage's own pointer screen is left
@@ -1400,6 +1411,8 @@ function onStageMouseMoveNative(event: MouseEvent) {
  */
 function onNativePress(event: PointerEvent) {
   if (event.button === 2) {
+    // An embedded preview leaves the context menu to the browser (no board menu overlay).
+    if (props.embedded) return
     const el = event.target as HTMLElement | null
     if (props.editingTextId || props.editingLabelId || el?.closest('textarea,input,[contenteditable="true"]')) return
     if (!(props.editable || props.readOnly)) return
@@ -1772,6 +1785,7 @@ function emitContextMenu(client: Point, world: Point) {
 
 /** The browser's contextmenu: text editing keeps the native menu; otherwise our own menu. */
 function onRootContextMenu(event: MouseEvent) {
+  if (props.embedded) return
   const target = event.target as HTMLElement | null
   if (props.editingTextId || props.editingLabelId) return
   if (target?.closest('textarea,input,[contenteditable="true"]')) return
@@ -1820,7 +1834,7 @@ function onPointerUp(ev?: Event) {
   // the release of the click is delivered there, and a move that still leaves is the move
   // of the page under a pointer the drag already reported.
   if (lastMoveScreen) lastMoveScreen = { x: Number.NaN, y: Number.NaN }
-  const release = worldFromNative(ev as PointerEvent)
+  const release = worldFromNative(ev as PointerEvent, props.embedded && interaction.interaction.value.kind !== 'none')
   // The release lands the drag on the pointer's exact point: the last move the browser
   // delivered can be rounded (a `mousemove` at 110% is 534.5454 a step short), and the
   // objects must end where the user let go (AC-13, PRD §11.14.4). A click that never moved
@@ -1869,6 +1883,8 @@ function finishPress(release?: Point | null, movedTo?: Point | null) {
 }
 
 function onWheel(event: WheelEvent) {
+  // An embedded preview does not zoom the board or swallow the page scroll.
+  if (props.embedded) return
   setPointerScreen(stageFromNative(event))
   interaction.onWheel(event)
 }
@@ -2253,7 +2269,7 @@ function connectorLabelConfig(n: BoardNode) {
       onMousedown: (event: any) => onNodePress(findNode(n.localId) ?? n, event),
       onDblclick: (event: any) => {
         if (event?.cancelBubble) event.cancelBubble = true
-        emit('edit-label', n.localId)
+        if (interactiveEdit.value) emit('edit-label', n.localId)
       },
     },
     rect: {
@@ -2640,7 +2656,7 @@ function onNodeDoubleClick(node: BoardNode, event: any) {
 }
 
 function onDocumentKeyDown(event: KeyboardEvent) {
-  if (event.key !== 'Shift') return
+  if (event.key !== 'Shift' || props.embedded) return
   interaction.setShift(true)
 }
 
@@ -2651,6 +2667,9 @@ function isTypingTarget(target: EventTarget | null): boolean {
 }
 
 function onKeyDown(event: KeyboardEvent) {
+  // An embedded preview owns no keyboard shortcuts: the document keeps the space bar and
+  // every other key, including undo / redo (the board block handles those itself).
+  if (props.embedded) return
   if (event.key === 'Shift') interaction.setShift(true)
   // The preview in the document is not editable: the space bar has to stay a space bar.
   if (!props.editable) return
@@ -2664,6 +2683,7 @@ function onKeyDown(event: KeyboardEvent) {
 }
 
 function onKeyUp(event: KeyboardEvent) {
+  if (props.embedded) return
   if (event.key === 'Shift') interaction.setShift(false)
   if (!props.editable) return
   if (event.code === 'Space') interaction.setSpace(false)
