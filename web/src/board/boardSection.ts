@@ -80,6 +80,73 @@ export function sectionPresetById(id: string | null | undefined): SectionPreset 
   return SECTION_PRESETS.find((preset) => preset.id === id) ?? SECTION_DEFAULT_PRESET
 }
 
+/**
+ * Interaction state of the section entry (left-toolbar button + preset flyout) and whether
+ * the insert tool is armed. Pure transitions so the click / hover / Esc rules can be tested
+ * without the DOM.
+ */
+export interface SectionInsertState {
+  /** The highlighted preset id (default 16:9), also used for the next placement. */
+  preset: string
+  /** True while a canvas click places a section (tool === 'section'). */
+  armed: boolean
+  /** True while the preset flyout is open. */
+  flyoutOpen: boolean
+}
+
+export function initialSectionInsertState(): SectionInsertState {
+  return { preset: SECTION_DEFAULT_PRESET.id, armed: false, flyoutOpen: false }
+}
+
+/** Hovering the entry only previews the presets; it never arms the insert tool. */
+export function sectionHoverState(state: SectionInsertState, editable: boolean): SectionInsertState {
+  if (!editable || state.flyoutOpen) return state
+  return { ...state, flyoutOpen: true }
+}
+
+/**
+ * Clicking the entry keeps the flyout open, keeps the current preset selected (16:9 by
+ * default) and arms the insert tool, so the next canvas click places a section directly.
+ * A repeated click is idempotent: it never toggles the flyout shut.
+ */
+export function sectionButtonClickState(state: SectionInsertState, editable: boolean): SectionInsertState {
+  if (!editable) return state
+  return { ...state, preset: sectionPresetById(state.preset).id, flyoutOpen: true, armed: true }
+}
+
+/** Choosing a preset in the flyout selects it, arms the tool and closes the flyout. */
+export function sectionPresetSelectState(
+  state: SectionInsertState,
+  presetId: string | null | undefined,
+  editable: boolean,
+): SectionInsertState {
+  if (!editable) return state
+  return { preset: sectionPresetById(presetId).id, armed: true, flyoutOpen: false }
+}
+
+/** Shift+S arms the default 16:9 preset directly and closes the flyout. */
+export function sectionShortcutState(state: SectionInsertState, editable: boolean): SectionInsertState {
+  if (!editable) return state
+  return { preset: SECTION_DEFAULT_PRESET.id, armed: true, flyoutOpen: false }
+}
+
+/**
+ * A press outside the flyout closes it but keeps an armed tool: the same press on the
+ * canvas must still place a section.
+ */
+export function sectionOutsidePressState(state: SectionInsertState): SectionInsertState {
+  return state.flyoutOpen ? { ...state, flyoutOpen: false } : state
+}
+
+/**
+ * Esc closes an open flyout and cancels an armed insert tool (PRD F-2「Esc 取消插入工具」).
+ * Hover alone never armed the tool, so closing that flyout leaves the tool untouched.
+ */
+export function sectionEscapeState(state: SectionInsertState): SectionInsertState {
+  if (!state.flyoutOpen && !state.armed) return state
+  return { ...state, flyoutOpen: false, armed: false }
+}
+
 /** Limits a section title to the PRD maximum (1024 characters). */
 export function clampSectionTitle(raw: unknown): string {
   const text = raw == null ? '' : String(raw)
