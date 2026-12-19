@@ -172,10 +172,17 @@ function onKey(e: KeyboardEvent) {
 }
 
 async function logout() {
+  if (auth.loggingOut) return
   await auth.logout()
   notifications.reset()
   shortcuts.reset()
-  router.replace({ name: 'login' })
+  try {
+    await router.replace({ name: 'login' })
+  } catch {
+    // A cancelled navigation must not leave the logout flag stuck.
+  } finally {
+    auth.finishLogout()
+  }
 }
 
 async function onSpaceCreated(space: typeof spaces.list[number]) {

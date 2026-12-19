@@ -6,7 +6,7 @@ import { anchorScope, commentThreadCount, sameTextAnchor } from '../commentAncho
 import { pageLocation, pageSlug, slugify } from '../pageLinks'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
-import { useAuth } from '../stores/auth'
+import { hasActiveSession, shouldSaveBeforeLeave, useAuth } from '../stores/auth'
 import { useNotifications } from '../stores/notifications'
 import { useShortcuts } from '../stores/shortcuts'
 import { useBoardStore } from '../stores/board'
@@ -354,7 +354,7 @@ function presenceKey(): string {
  * on every beat also picks up people who just opened or closed the page.
  */
 async function heartbeat() {
-  if (document.visibilityState !== 'visible') return
+  if (!hasActiveSession(auth) || document.visibilityState !== 'visible') return
   const key = pageKey.value
   if (!key) return
   try {
@@ -388,6 +388,7 @@ function onCursor(cursor: CursorPosition | null) {
 }
 
 async function sendPresence() {
+  if (!hasActiveSession(auth)) return
   const key = presenceKey()
   if (key === lastPresenceKey) return
   const page = pageKey.value
@@ -550,7 +551,7 @@ function onVisibilityChange() {
     if (composingAnchor.value) void nextTick().then(updateCommentPresence)
     return
   }
-  if (status.value === 'dirty' || status.value === 'error') void save()
+  if (hasActiveSession(auth) && (status.value === 'dirty' || status.value === 'error')) void save()
   // Leaving the tab means the caret and any open composer are no longer live.
   currentCursor = null
   currentCommentCursor = null
@@ -561,7 +562,8 @@ function stopPresence() {
   clearInterval(presenceTimer)
   presenceTimer = undefined
   const key = pageKey.value
-  if (key) void api.del<{ ok: boolean }>(`/pages/${encodeURIComponent(key)}/presence`).catch(() => {})
+  // After logout the cookie is gone; skipping this DELETE avoids a stray 401 on the login page.
+  if (key && hasActiveSession(auth)) void api.del<{ ok: boolean }>(`/pages/${encodeURIComponent(key)}/presence`).catch(() => {})
 }
 
 interface PageState {
@@ -1916,7 +1918,7 @@ function queueMetaSave() {
 }
 
 async function saveMetaNow(): Promise<void> {
-  if (!page.value || !canEdit.value) return
+  if (!page.value || !canEdit.value || !hasActiveSession(auth)) return
   const value = title.value.trim()
   try {
     const saved = await api.post<{ revision: number; updatedAt?: string }>(
@@ -2690,6 +2692,7 @@ function schedule() {
 
 /** Saves the latest local state. Calls made while a save is running chain after it. */
 async function save(): Promise<void> {
+  if (!hasActiveSession(auth)) return
   if (collabMode.value) {
     // Collaborative persistence: send remaining steps, wait for confirmation, snapshot.
     clearTimeout(metaTimer)
@@ -3509,6 +3512,7 @@ function beforeUnload(e: BeforeUnloadEvent) {
 
 /** Leaves the reader list as soon as the tab closes instead of waiting for the TTL. */
 function onPageHide() {
+  if (!hasActiveSession(auth)) return
   if (collabMode.value) void editorRef.value?.flushCollab()
   else if (status.value === 'dirty' || status.value === 'error') void save()
   const key = pageKey.value
@@ -3558,6 +3562,8 @@ onBeforeUnmount(() => {
   disconnectLive = undefined
   clearInterval(syncTimer)
   clearTimeout(timer)
+  clearTimeout(metaTimer)
+  metaTimer = undefined
   clearTimeout(exportStateTimer)
   clearTimeout(draftTimer)
   clearTimeout(liveEditorTimer)
@@ -3586,6 +3592,9 @@ onBeforeUnmount(() => {
   document.title = '知序 · 团队知识库'
 })
 onBeforeRouteLeave(async () => {
+  // Logging out (or an expired session) has no cookie left: trying to save would answer
+  // 401 and the global handler would start another navigation while this one is pending.
+  if (!shouldSaveBeforeLeave(auth)) return true
   await save()
   return true
 })
