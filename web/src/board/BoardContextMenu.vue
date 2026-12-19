@@ -73,7 +73,7 @@ function choose(item: ContextMenuItem) {
 <style scoped>
 .board-context-menu {
   position: fixed;
-  z-index: 990;
+  z-index: 1400;
   padding: 8px 0;
   box-sizing: border-box;
   border: 1px solid #dee0e3;
@@ -110,7 +110,7 @@ function choose(item: ContextMenuItem) {
   position: absolute;
   top: -8px;
   left: 100%;
-  z-index: 991;
+  z-index: 1401;
   min-width: 192px;
   padding: 8px 0;
   border: 1px solid #dee0e3;

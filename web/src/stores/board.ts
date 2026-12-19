@@ -2763,6 +2763,41 @@ export const useBoardStore = defineStore('board', () => {
   }
 
   /**
+   * Cancels the open gesture without recording a history step: every local change of the
+   * step is put back to its prior value and its queued ops are withdrawn. Used when a move
+   * is refused (a section dropped into another section, PRD F-9 / AC-9 ⑥): the object must
+   * stay where it was and no undo step is left behind. Returns false when an op of the
+   * gesture already went out (the caller then reverts through normal ops).
+   */
+  function cancelOpenGesture(boardId: number): boolean {
+    const doc = docs.get(boardId)
+    if (!doc) return false
+    const raw = rawDoc(doc)
+    const open = openSteps.get(raw)
+    if (!open || !open.forward.length) return false
+    const pendingIds = new Set(raw.pending.map((op) => op.opId))
+    if (open.forward.some((op) => !pendingIds.has(op.opId))) return false
+    const forwardIds = new Set(open.forward.map((op) => op.opId))
+    raw.pending = raw.pending.filter((op) => !forwardIds.has(op.opId))
+    for (const op of [...open.forward].reverse()) {
+      const node = raw.nodes.get(op.localId)
+      if (!node) continue
+      if (op.type === 'transform') {
+        const prior = (op.prior ?? {}) as Record<string, unknown>
+        for (const key of ['x', 'y', 'width', 'height', 'rotation'] as const) {
+          if (typeof op.payload[key] === 'number' && typeof prior[key] === 'number') node[key] = prior[key] as number
+        }
+      } else if (op.type === 'updateData' && op.prior && typeof op.prior.data === 'object') {
+        node.data = JSON.parse(JSON.stringify(op.prior.data)) as Record<string, unknown>
+      }
+    }
+    openSteps.delete(raw)
+    cancelFlush(doc)
+    doc.revision += 1
+    return true
+  }
+
+  /**
    * Ctrl/⌘+G: one group row for the selected objects, members attached in the same batch.
    *
    * A top-level line whose both ends are on the selected objects joins the group as well
@@ -3732,15 +3767,20 @@ export const useBoardStore = defineStore('board', () => {
         // key back is the point: a redo then gives the object its own row from the answer,
         // while an earlier, forgotten copy of another row cannot steal the object.
         const localId = op.localId
-        // A redo is the insert that was undone: the row it asks for is a new one.
-        let reserved = back ? Number((op.payload as { node?: { id?: unknown } } | undefined)?.node?.id) : NaN
+        // A redo (or the inverse replay of an insert) puts the object back on the canvas
+        // with the client id its insert carries: its children / lines name the parent by
+        // that negative id until the answer gives the row. The id the answer gave this
+        // object is not an id a new row may take, so a fresh one is reserved when needed.
+        let reserved = Number((op.payload as { node?: { id?: unknown } } | undefined)?.node?.id)
         if (back && payloadNode) {
-          // The row id the answer gave this object is not an id a new row may take: the
-          // insert asks for a new one, and is marked so a flush does not skip it.
           reserved = newClientNodeId()
           payloadNode.id = reserved
           ;(copy as unknown as { id: number }).id = 0
           op.prior = { ...(op.prior ?? {}), replay: true }
+        } else if (payloadNode && !(Number.isFinite(reserved) && reserved < 0)) {
+          reserved = newClientNodeId()
+          payloadNode.id = reserved
+          ;(copy as unknown as { id: number }).id = 0
         }
         const clientId = Number.isFinite(reserved) && reserved < 0 ? reserved : null
         // The canvas may still hold the object under the key of its old row (a key of the
@@ -4337,6 +4377,7 @@ export const useBoardStore = defineStore('board', () => {
     stopBoard,
     removeNodes,
     removeSection,
+    cancelOpenGesture,
     addSection,
     reparentMembers,
     groupNodes,

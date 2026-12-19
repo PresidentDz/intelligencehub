@@ -298,23 +298,42 @@ async function endDrag() {
   const at = stageView.value?.lastDragEnd?.() ?? null
   const origins = stageView.value?.lastDragStart?.() ?? null
   let blocked = false
-  if (at && origins) {
-    const dx = at.x - origins.start.x
-    const dy = at.y - origins.start.y
+  if (origins) {
+    const validAt = !!at && Number.isFinite(at.x) && Number.isFinite(at.y)
+    const dx = validAt ? at.x - origins.start.x : 0
+    const dy = validAt ? at.y - origins.start.y : 0
     const current = bs.nodesOf(props.boardId)
     const movedSections = bs.selection
       .map((localId) => bs.nodeById(props.boardId, localId))
       .filter((node): node is BoardNode => !!node && node.type === 'section')
     for (const section of movedSections) {
-      const center = { x: section.x + section.width / 2 + dx, y: section.y + section.height / 2 + dy }
-      if (nestsAnotherSection(current, section, center)) {
+      // The node on the canvas already followed the pointer (preview transforms), so the
+      // start position comes from the drag's origins, not from the moved node. The release
+      // point is not always available (a pointer released between moves reads NaN), in which
+      // case the node's current position is the drop point.
+      const origin = origins.items.find((item) => item.localId === section.localId)
+      const startX = origin ? origin.patch.x : section.x - dx
+      const startY = origin ? origin.patch.y : section.y - dy
+      const dropX = validAt ? startX + dx : section.x
+      const dropY = validAt ? startY + dy : section.y
+      const startCenter = { x: startX + section.width / 2, y: startY + section.height / 2 }
+      const center = { x: dropX + section.width / 2, y: dropY + section.height / 2 }
+      if (nestsAnotherSection(current, section, center, startCenter)) {
         blocked = true
         toast('分区不能嵌套')
         break
       }
     }
-    if (!blocked) {
-      bs.finishMove(props.boardId, at, origins)
+    if (blocked) {
+      // The drag was refused: put the canvas back where it was without an undo step. If an
+      // intermediate move already went to the server, revert with normal ops in the step.
+      if (!bs.cancelOpenGesture(props.boardId)) {
+        bs.patchNodes(props.boardId, origins.items.map((item) => ({
+          localId: item.localId, patch: { x: item.patch.x, y: item.patch.y },
+        })), true)
+      }
+    } else {
+      if (validAt) bs.finishMove(props.boardId, at, origins)
       applySectionMembership()
     }
   }
@@ -615,8 +634,9 @@ function chooseSectionPreset(preset: SectionPreset): void {
 }
 function onSectionButtonClick(): void {
   if (!canEditMode.value) return
-  sectionFlyoutOpen.value = !sectionFlyoutOpen.value
-  if (sectionFlyoutOpen.value) void nextTick(positionSectionFlyout)
+  // Hover already opens the flyout; a real click must keep it open instead of toggling it
+  // shut (AC-2). It closes on an outside press, Esc, or after choosing a preset.
+  openSectionFlyout()
 }
 
 /** Number of overlays above the canvas; Esc closes the top one first (F-46). */

@@ -2878,7 +2878,7 @@ onMounted(() => {
     width.value = root.value?.clientWidth ?? 0
     height.value = root.value?.clientHeight ?? 0
   })
-  ;(window as any).__hb = (n: string) => {
+  if (!props.embedded) { (window as any).__hb = (n: string) => {
     const node: BoardNode | undefined = props.nodes.find((x) => x.localId === n)
     return {
       down: pointerDown(),
@@ -2893,7 +2893,7 @@ onMounted(() => {
       st: { x: stageNode()?.x?.(), y: stageNode()?.y?.(), sx: stageNode()?.scaleX?.() },
       r: (() => { const b = root.value?.getBoundingClientRect(); return b ? { x: b.x, y: b.y } : null })(),
     }
-  }
+  } }
   if (root.value) resizeObserver.observe(root.value)
   width.value = root.value?.clientWidth ?? 0
   height.value = root.value?.clientHeight ?? 0
@@ -2938,10 +2938,15 @@ onMounted(() => {
     // The browser check maps board coordinates to the real canvas with these numbers.
     // A group lists its members with the row a child's `parentId` uses for it (PRD AC-16:
     // a click inside a group picks the group, and the members are what it stands for).
-    ;(window as any).__boardStage = () => ({ stage: stageNode(), root: root.value, width: width.value, height: height.value, selection: [...liveSelection.value], id: stageRefName, delaysSteps: () => true, groupMembers: groupMembersOf })
+    // The global probes belong to the full screen editor: the embedded preview behind it
+    // mounts the same component and must not replace them (its selection is its own, and
+    // unmounting the preview when the board turns empty cleared the editor's probe).
+    if (!props.embedded) {
+      ;(window as any).__boardStage = () => ({ stage: stageNode(), root: root.value, width: width.value, height: height.value, selection: [...liveSelection.value], id: stageRefName, delaysSteps: () => true, groupMembers: groupMembersOf })
+    }
     // The measurements of the browser check (handles, the world point of a page point); the
     // editor never reads this.
-    ;(window as any).__boardDebug = {
+    if (!props.embedded) { (window as any).__boardDebug = {
       handles: () => resizeHandles.value.map((p) => ({ handle: p.handle, x: p.x, y: p.y })),
       handlesAt: (clientX: number, clientY: number) => {
         const world = worldFromNative({ clientX, clientY } as MouseEvent)
@@ -2972,7 +2977,7 @@ onMounted(() => {
       snap: () => (snapRingConfig.value ? { ...snapRingConfig.value } : null),
       searchHighlights: () => (props.searchHighlights ?? []).map((item) => ({ ...item })),
       reset: () => { lastDragStart = null; lastGestureKind = null },
-    }
+    } }
   }
 })
 
