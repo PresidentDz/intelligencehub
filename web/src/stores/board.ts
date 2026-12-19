@@ -253,6 +253,20 @@ const MAX_SAVE_ATTEMPTS = 4
 const flushQueued = new WeakSet<BoardDoc>()
 /** When the current quote (`opSeq`) was taken from the server, by document. */
 const serverQuotes = new WeakMap<BoardDoc, number>()
+/** The reload loop of each document, by its raw object: duplicate SSE events coalesce. */
+interface ReloadState {
+  running: Promise<void> | null
+  queued: boolean
+  targetSeq: number
+  appliedSeq: number
+}
+const reloadStates = new WeakMap<BoardDoc, ReloadState>()
+/** A `board-ops` hint: the batch sequence and the client that committed it. */
+export interface BoardOpsHint {
+  seq?: number
+  clientId?: string
+  clientIds?: string[]
+}
 
 /**
  * Quotes from the server outlive a suspicious timer field (a `Map` read over a reactive
@@ -886,14 +900,98 @@ export const useBoardStore = defineStore('board', () => {
   }
 
   async function reload(doc: BoardDoc): Promise<void> {
-    try {
-      const detail = await api.get<BoardDetailResponse>(`/boards/${doc.id}`)
-      doc.title = detail.title ?? ''
-      doc.opSeq = Number(detail.opSeq ?? 0)
-      serverQuotes.set(((doc as unknown as { $raw?: BoardDoc }).$raw ?? doc), Date.now())
-      // A copy of the queue: the replay below writes objects and rows it covers.
+    await reloadBoard(doc.id, {})
+  }
+
+  function reloadStateOf(doc: BoardDoc): ReloadState {
+    const key = rawDocOf(doc)
+    let state = reloadStates.get(key)
+    if (!state) {
+      state = { running: null, queued: false, targetSeq: 0, appliedSeq: 0 }
+      reloadStates.set(key, state)
+    }
+    return state
+  }
+
+  /** True when every operation in the batch came from this document's own client. */
+  function isOwnBatch(doc: BoardDoc, hint: BoardOpsHint): boolean {
+    const ids = hint.clientIds && hint.clientIds.length
+      ? hint.clientIds
+      : hint.clientId ? [hint.clientId] : []
+    return ids.length > 0 && ids.every((id) => id === doc.clientId)
+  }
+
+  async function runReload(doc: BoardDoc, state: ReloadState): Promise<void> {
+    let rounds = 0
+    while (rounds < 6) {
+      state.queued = false
+      const target = state.targetSeq
+      // Never read while a local batch is on the wire or the board is still loading: those
+      // ops are neither in `pending` nor committed yet, so replacing the objects here
+      // would lose them, and an older load response must not race this refresh.
+      for (let i = 0; i < 400 && (doc.sending || doc.loading); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      if (doc.sending || doc.loading) {
+        state.queued = true
+        rounds += 1
+        continue
+      }
+      let detail: BoardDetailResponse
+      try {
+        detail = await api.get<BoardDetailResponse>(`/boards/${doc.id}`)
+      } catch (e) {
+        saveError.value = errorMessage(e)
+        return
+      }
+      // A local save that began during the read may have advanced the board after this
+      // snapshot was taken; read again instead of letting the older response win.
+      if (doc.sending || doc.loading) {
+        state.queued = true
+        rounds += 1
+        continue
+      }
+      const detailSeq = Number(detail.opSeq ?? 0)
+      if (detailSeq < doc.opSeq) {
+        state.queued = true
+        rounds += 1
+        continue
+      }
+      // Empty draft text boxes exist only on this canvas and are not in `pending`; keep
+      // them (and the selection/editing ids that name them) across a remote refresh.
+      const draftIds = new Set(rawDocOf(doc).draftIds)
+      const drafts = [...draftIds]
+        .map((localId) => [localId, doc.nodes.get(localId)] as const)
+        .filter((entry): entry is readonly [string, BoardNode] => !!entry[1])
+      // A locally created object keeps its own key after the row is stored; remember that
+      // alias by row so the reloaded row keeps it too (selection, editing and pending ops
+      // name the object by that key).
+      const aliases = new Map<number, string>()
+      for (const node of doc.nodes.values()) {
+        if (node.serverId != null) aliases.set(node.serverId, node.localId)
+      }
+      // The queue is copied after the read: edits made while the read was in flight are
+      // replayed on top of the fresh rows and stay pending.
       const pending = [...doc.pending]
+      doc.title = detail.title ?? ''
+      doc.opSeq = detailSeq
+      serverQuotes.set(rawDocOf(doc), Date.now())
       replaceNodes(doc, (detail.nodes ?? []).map((raw) => nodeFromServer(raw)))
+      for (const [localId, node] of drafts) {
+        if (doc.nodes.has(localId)) continue
+        doc.nodes.set(localId, node)
+        rawDocOf(doc).draftIds.add(localId)
+      }
+      for (const node of [...doc.nodes.values()]) {
+        const row = node.serverId
+        if (row == null) continue
+        const alias = aliases.get(row)
+        if (!alias || alias === node.localId || doc.nodes.has(alias)) continue
+        doc.nodes.delete(node.localId)
+        node.localId = alias
+        doc.nodes.set(alias, node)
+        rememberRow(doc, alias, row)
+      }
       adoptHistoryKeys(doc, historyOf(doc))
       doc.pending = []
       for (const op of pending) {
@@ -902,9 +1000,12 @@ export const useBoardStore = defineStore('board', () => {
       }
       doc.loaded = true
       doc.revision += 1
+      syncHistoryCounts(doc)
+      state.appliedSeq = Math.max(state.appliedSeq, detailSeq)
+      if (target > detailSeq) state.queued = true
       if (doc.pending.length) requestFlush(doc)
-    } catch (e) {
-      saveError.value = errorMessage(e)
+      if (!state.queued) return
+      rounds += 1
     }
   }
 
@@ -1830,6 +1931,7 @@ export const useBoardStore = defineStore('board', () => {
     saveError.value = null
     doc.saveFailure = null
     const batchesBefore = doc.batches
+    let conflict: { status: number; message: string } | null = null
     try {
       const result = await api.post<OpsResponse>(`/boards/${doc.id}/ops`, {
         baseSeq: doc.opSeq,
@@ -1918,11 +2020,7 @@ export const useBoardStore = defineStore('board', () => {
       }
       if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
         doc.failures = 0
-        await reload(doc)
-        saveError.value = e.status === 404
-          ? '画板对象已不存在，本次修改未生效'
-          : `画板保存冲突：${errorMessage(e)}`
-        doc.saveFailure = saveError.value
+        conflict = { status: e.status, message: errorMessage(e) }
       } else {
         // A refused redo of a new object (AC-23): the row the undo kept is gone (another change
         // replaced it), so the object stays undone, no new row is written, and the failure stays
@@ -1953,6 +2051,15 @@ export const useBoardStore = defineStore('board', () => {
     } finally {
       doc.sending = false
       if (doc.refused) doc.flushTimer = null
+      if (conflict) {
+        // Let the reload loop see `sending` cleared; the rejected batch is already back at
+        // the head of `pending` and is replayed on top of the fresh rows.
+        await reload(doc)
+        saveError.value = conflict.status === 404
+          ? '画板对象已不存在，本次修改未生效'
+          : `画板保存冲突：${conflict.message}`
+        doc.saveFailure = saveError.value
+      }
       const queued = flushQueued.has(queuedKey)
       flushQueued.delete(queuedKey)
       if (doc.pending.length && queued && !doc.refused) {
@@ -2968,6 +3075,9 @@ export const useBoardStore = defineStore('board', () => {
     doc.loading = true
     try {
       const detail = await api.get<BoardDetailResponse>(`/boards/${boardId}`)
+      // A remote refresh completed while this initial read was on the wire: keep its rows
+      // (and the pending ops it replayed) instead of overwriting them with this older copy.
+      if (!reopen && doc.loaded) return
       doc.title = detail.title ?? ''
       doc.opSeq = Number(detail.opSeq ?? 0)
       serverQuotes.set(((doc as unknown as { $raw?: BoardDoc }).$raw ?? doc), Date.now())
@@ -2991,10 +3101,26 @@ export const useBoardStore = defineStore('board', () => {
     }
   }
 
-  async function reloadBoard(boardId: number): Promise<void> {
+  async function reloadBoard(boardId: number, hint: BoardOpsHint = {}): Promise<void> {
     const doc = docs.get(boardId)
     if (!doc) return
-    await reload(doc)
+    // Our own committed batch is already on the canvas (and older batches are covered by
+    // the sequence the server accepted it on): its SSE echo must not touch selection,
+    // editing or the pending queue.
+    if (isOwnBatch(doc, hint)) return
+    const state = reloadStateOf(doc)
+    if (hint.seq != null) {
+      if (hint.seq <= state.appliedSeq) return state.running ?? undefined
+      state.targetSeq = Math.max(state.targetSeq, hint.seq)
+    }
+    if (state.running) {
+      state.queued = true
+      return state.running
+    }
+    state.running = runReload(doc, state).finally(() => {
+      state.running = null
+    })
+    return state.running
   }
 
   /**

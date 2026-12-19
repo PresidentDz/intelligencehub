@@ -29,7 +29,7 @@ import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import { historyAvailability } from './articleHistory'
-import type { DomPoint } from './cursorPosition'
+import { cursorSelectionPoints, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
 import { documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
@@ -878,6 +878,7 @@ function enterBoard(boardId: number): void {
   const current = editor.value
   if (!current || !props.editable) return
   rememberTextSelection(current)
+  emit('cursor', null)
   setBodyEditable(false)
   openBoardId.value = boardId
 }
@@ -3386,21 +3387,6 @@ function cursorPositionAt(pos: number): { blockIndex: number; offset: number } |
   return { blockIndex, offset }
 }
 
-/**
- * The moving side of a selection, which is where the caret is drawn. For cell selections the
- * base anchor/head points at the first selected cell, so use the head cell instead.
- */
-function selectionHead(selection: Selection): number {
-  if (selection instanceof CellSelection) return selection.$headCell.pos
-  return selection.head
-}
-
-/** The fixed side of a selection; together with the head it describes the highlighted range. */
-function selectionAnchor(selection: Selection): number {
-  if (selection instanceof CellSelection) return selection.$anchorCell.pos
-  return selection.anchor
-}
-
 function emitCursor() {
   if (suppressCursor) return
   const current = editor.value
@@ -3411,7 +3397,8 @@ function emitCursor() {
   const { selection } = current.state
   // The editor's visible caret sits at the head, not at the lower bound `from`: dragging a
   // selection left-to-right must put the remote caret on the right, like the local one.
-  const head = cursorPositionAt(selectionHead(selection))
+  const points = cursorSelectionPoints(selection)
+  const head = cursorPositionAt(points.head)
   if (!head) {
     emit('cursor', null)
     return
@@ -3420,8 +3407,8 @@ function emitCursor() {
     blockIndex: head.blockIndex,
     offset: head.offset,
   }
-  if (!selection.empty) {
-    const anchor = cursorPositionAt(selectionAnchor(selection))
+  if (points.anchor != null) {
+    const anchor = cursorPositionAt(points.anchor)
     if (anchor && (anchor.blockIndex !== head.blockIndex || anchor.offset !== head.offset)) {
       cursor.endBlockIndex = anchor.blockIndex
       cursor.endOffset = anchor.offset

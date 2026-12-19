@@ -2,7 +2,10 @@ package com.zhixu.kb.board;
 
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
+import com.zhixu.kb.page.PageLiveService;
 import com.zhixu.kb.space.SpaceAccess.Role;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -28,12 +31,13 @@ import java.util.concurrent.ConcurrentHashMap;
  * (PRD §6.4). The operation log itself stays in memory: a client that fell too far behind is
  * told to reload the whole board instead.
  *
- * <p>This round implements the simplified semantics of iteration 1: operations are applied in
- * arrival order and the last write wins. Broadcasting over SSE and attribute-level merging are
- * iteration 3 and do not change this API.
+ * <p>Operations are applied in arrival order and the last write wins; a committed batch is
+ * broadcast over the page SSE stream as {@code board-ops}. Attribute-level merging is still
+ * last-write-wins and does not change this API.
  */
 @Service
 public class BoardCollabService {
+    private static final Logger log = LoggerFactory.getLogger(BoardCollabService.class);
     /** How many operations one client may send at once. */
     public static final int MAX_BATCH_OPS = 500;
     /** The data keys of a connection line that name the object at an end (PRD F-11). */
@@ -50,12 +54,15 @@ public class BoardCollabService {
 
     private final JdbcTemplate jdbc;
     private final BoardService boards;
+    private final PageLiveService live;
     private final TransactionTemplate tx;
     private final Map<Integer, Doc> docs = new ConcurrentHashMap<>();
 
-    public BoardCollabService(JdbcTemplate jdbc, BoardService boards, PlatformTransactionManager transactions) {
+    public BoardCollabService(JdbcTemplate jdbc, BoardService boards, PageLiveService live,
+                              PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.boards = boards;
+        this.live = live;
         this.tx = new TransactionTemplate(transactions);
     }
 
@@ -65,7 +72,7 @@ public class BoardCollabService {
  * current sequence and {@code reset: true} so it can reload the board (PRD §6.2).
  */
     public Map<String, Object> apply(int boardId, long baseSeq, String clientId, List<?> rawOps, User user) {
-        boards.require(boardId, user, Role.editor);
+        BoardService.BoardRef board = boards.require(boardId, user, Role.editor);
         if (rawOps == null || rawOps.isEmpty()) throw ApiException.badRequest("画板操作不能为空");
         if (rawOps.size() > MAX_BATCH_OPS) {
             throw ApiException.badRequest("一次最多提交 " + MAX_BATCH_OPS + " 个画板操作");
@@ -149,6 +156,13 @@ public class BoardCollabService {
             result.put("seq", version);
             result.put("ops", applied);
             result.put("clientIds", clientIds);
+            // The transaction has committed before execute() returns: only accepted batches
+            // reach other tabs. Broadcast failures must not turn a saved batch into an error.
+            try {
+                live.publishBoardOps(board.pageId(), boardId, version, applied, clientIds, client, user.name());
+            } catch (RuntimeException e) {
+                log.warn("Failed to broadcast board {} ops at seq {}", boardId, version, e);
+            }
             return result;
         }
     }
