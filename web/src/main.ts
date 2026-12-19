@@ -14,9 +14,12 @@ app.use(router)
 
 setUnauthorizedHandler(() => {
   const auth = useAuth()
+  // A logout in progress has already cleared the cookie; its own navigation owns the route.
+  if (auth.loggingOut || !auth.user) return
   auth.user = null
   const current = router.currentRoute.value
-  if (current.name !== 'login') router.replace({ name: 'login', query: { redirect: current.fullPath } })
+  if (current.name === 'login') return
+  void router.replace({ name: 'login', query: { redirect: current.fullPath } }).catch(() => {})
 })
 
 app.mount('#app')

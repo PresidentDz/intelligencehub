@@ -17,8 +17,22 @@ export class ApiError extends Error {
 }
 
 let onUnauthorized: () => void = () => {}
+/**
+ * The page usually has several requests in flight. When a logout or expired session makes
+ * all of them return 401, notifying for each one would start another navigation from inside
+ * the route-leave guard that issued them. The handler runs once per unauthenticated burst;
+ * a successful auth request (login, me, logout) re-arms it for the next session.
+ */
+let unauthorizedHandled = false
+
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn
+  unauthorizedHandled = false
+}
+
+/** Re-arm the 401 handler after a new session starts (also used by tests). */
+export function resetUnauthorizedHandler() {
+  unauthorizedHandled = false
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -36,11 +50,15 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     throw new ApiError(0, '无法连接服务器')
   }
   const data = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    if (res.status === 401 && !path.startsWith('/auth/')) onUnauthorized()
-    throw new ApiError(res.status, (data as { error?: string }).error || `请求失败（${res.status}）`, data)
+  if (res.ok) {
+    if (path.startsWith('/auth/')) unauthorizedHandled = false
+    return data as T
   }
-  return data as T
+  if (res.status === 401 && !path.startsWith('/auth/') && !unauthorizedHandled) {
+    unauthorizedHandled = true
+    onUnauthorized()
+  }
+  throw new ApiError(res.status, (data as { error?: string }).error || `请求失败（${res.status}）`, data)
 }
 
 export const api = {
