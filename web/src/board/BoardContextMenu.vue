@@ -49,7 +49,7 @@ function choose(item: ContextMenuItem) {
                 @click="choose(entry)">
           <span class="board-context-label">{{ entry.label }}</span>
           <span v-if="entry.shortcut" class="board-context-shortcut">{{ entry.shortcut }}</span>
-          <span v-if="entry.submenu" class="board-context-arrow" aria-hidden="true">›</span>
+          <svg v-if="entry.submenu" class="board-context-arrow" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
         </button>
         <div v-if="entry.submenu && openSubmenu === entry.id" class="board-context-submenu" role="menu"
              :data-submenu="entry.id">
@@ -104,7 +104,7 @@ function choose(item: ContextMenuItem) {
 .board-context-row.is-disabled, .board-context-row:disabled { color: #bbb fc4; color: #bbbfc4; cursor: default; }
 .board-context-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .board-context-shortcut { flex: none; color: #8f959e; font-size: 12px; }
-.board-context-arrow { flex: none; color: #646a73; font-size: 16px; line-height: 1; }
+.board-context-arrow { flex: none; display: block; color: #646a73; }
 .board-context-divider { height: 1px; margin: 4px 0; background: #dee0e3; }
 .board-context-submenu {
   position: absolute;

@@ -45,10 +45,10 @@ function setAlign(align: BoardTextAlign) {
               :title="`${item.label} ${item.shortcut}`" :aria-label="item.label"
               :aria-pressed="state.align === item.value"
               @click="setAlign(item.value)">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <path v-if="item.value === 'left'" d="M3 5h14M3 9h9M3 13h14M3 17h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          <path v-else-if="item.value === 'center'" d="M3 5h14M5.5 9h9M3 13h14M5.5 17h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          <path v-else d="M3 5h14M8 9h9M3 13h14M8 17h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path v-if="item.value === 'left'" d="M4 6h16M4 12h10M4 18h14" />
+          <path v-else-if="item.value === 'center'" d="M4 6h16M7 12h10M5 18h14" />
+          <path v-else d="M4 6h16M10 12h10M6 18h14" />
         </svg>
       </button>
     </div>

@@ -176,7 +176,7 @@ function openMore(event: MouseEvent) {
         <button type="button" class="otb-btn" :class="{ 'is-active': popover === 'fontSetting' }"
                 data-action="font-setting" title="字体设置" aria-label="字体设置"
                 :aria-expanded="popover === 'fontSetting'" @click="toggle('fontSetting')">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M12 7v11M8 18h8M5 12h6" /></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 6.5h11M14 6.5l-3 11M7.5 17.5h7" /></svg>
           <span class="otb-caret" aria-hidden="true">▾</span>
         </button>
         <div v-if="popover === 'fontSetting'" class="otb-popover is-plain" data-font-setting-popover-host>
@@ -188,16 +188,18 @@ function openMore(event: MouseEvent) {
               class="otb-btn otb-align" :class="{ 'is-active': resolved.textAlign === item.value }"
               :data-action="`align-${item.value}`" :title="item.label" :aria-label="item.label"
               :aria-pressed="resolved.textAlign === item.value" @click="setAlign(item.value)">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <path v-if="item.value === 'left'" d="M3 5h14M3 9h9M3 13h14M3 17h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          <path v-else-if="item.value === 'center'" d="M3 5h14M5.5 9h9M3 13h14M5.5 17h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          <path v-else d="M3 5h14M8 9h9M3 13h14M8 17h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path v-if="item.value === 'left'" d="M4 6h16M4 12h10M4 18h14" />
+          <path v-else-if="item.value === 'center'" d="M4 6h16M7 12h10M5 18h14" />
+          <path v-else d="M4 6h16M10 12h10M6 18h14" />
         </svg>
       </button>
       <span class="otb-divider" role="separator" />
       <div class="otb-slot">
         <button type="button" class="otb-btn otb-more" data-action="object-more" title="更多" aria-label="更多"
-                @click="openMore">···</button>
+                @click="openMore">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+        </button>
       </div>
     </div>
   </BoardFloatingToolbar>
@@ -225,7 +227,7 @@ function openMore(event: MouseEvent) {
 .otb-btn:hover:not(:disabled), .otb-btn.is-active { background: #eff0f1; }
 .otb-btn:disabled, .otb-btn.is-disabled { color: #bbbfc4; cursor: default; }
 .otb-text { padding: 0 8px; white-space: nowrap; }
-.otb-btn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.otb-btn svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .otb-caret { font-size: 9px; color: #646a73; line-height: 1; }
 .otb-divider { width: 1px; height: 24px; margin: 0 3px; background: #dee0e3; flex: none; }
 .otb-dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px #bbb; display: block; }

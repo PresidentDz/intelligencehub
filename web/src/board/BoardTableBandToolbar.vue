@@ -108,42 +108,39 @@ function openMore(event: MouseEvent) {
       <button type="button" class="otb-btn otb-icon" :data-action="axis === 'row' ? 'delete-row' : 'delete-col'"
               :title="axis === 'row' ? '删除行' : '删除列'" :aria-label="axis === 'row' ? '删除行' : '删除列'"
               :disabled="!canDelete" :class="{ 'is-disabled': !canDelete }" @click="run(axis === 'row' ? 'delete-row' : 'delete-col')">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <path d="M4 6h12M8 6V4.5h4V6M6 6l.6 9.5h6.8L14 6M8.5 8.5v4.5M11.5 8.5v4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5.2A1.2 1.2 0 0110.2 4h3.6A1.2 1.2 0 0115 5.2V7M6.5 7l.8 11.4A1.6 1.6 0 008.9 20h6.2a1.6 1.6 0 001.6-1.6L17.5 7M10 11v5M14 11v5" />
         </svg>
       </button>
       <span class="otb-divider" role="separator" />
       <button type="button" class="otb-btn otb-icon" data-action="insert-row-above" title="在上方插入行" aria-label="在上方插入行"
               @click="run('insert-row-above')">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <rect x="3.5" y="10.5" width="13" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <path d="M10 3v5M7.5 5.5L10 3l2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="13" width="16" height="6" rx="1.5" />
+          <path d="M12 10V4M9 6.5L12 4l3 2.5" />
         </svg>
       </button>
       <button type="button" class="otb-btn otb-icon" data-action="insert-row-below" title="在下方插入行" aria-label="在下方插入行"
               @click="run('insert-row-below')">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <rect x="3.5" y="4.5" width="13" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <path d="M10 17v-5M7.5 14.5L10 17l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="6" rx="1.5" />
+          <path d="M12 14v6M9 17.5L12 20l3-2.5" />
         </svg>
       </button>
       <button type="button" class="otb-btn otb-icon" data-action="insert-col-left" title="在左侧插入列" aria-label="在左侧插入列"
               @click="run('insert-col-left')">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <rect x="10.5" y="3.5" width="5" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <path d="M3 10h5M5.5 7.5L3 10l2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="13" y="4" width="6" height="16" rx="1.5" />
+          <path d="M10 12H4M6.5 9L4 12l2.5 3" />
         </svg>
       </button>
       <button type="button" class="otb-btn otb-icon" data-action="insert-col-right" title="在右侧插入列" aria-label="在右侧插入列"
               @click="run('insert-col-right')">
-        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-          <rect x="4.5" y="3.5" width="5" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <path d="M17 10h-5M14.5 7.5L17 10l-2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="6" height="16" rx="1.5" />
+          <path d="M14 12h6M17.5 9L20 12l-2.5 3" />
         </svg>
       </button>
       <span class="otb-divider" role="separator" />
       <button type="button" class="otb-btn otb-more" data-action="object-more" title="更多" aria-label="更多"
-              @click="openMore">···</button>
+              @click="openMore">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+      </button>
     </div>
   </BoardFloatingToolbar>
 </template>
@@ -169,7 +166,7 @@ function openMore(event: MouseEvent) {
 }
 .otb-btn:hover:not(:disabled), .otb-btn.is-active { background: #eff0f1; }
 .otb-btn:disabled, .otb-btn.is-disabled { color: #bbbfc4; cursor: default; }
-.otb-btn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.otb-btn svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .otb-text { padding: 0 8px; white-space: nowrap; }
 .otb-icon { padding: 0 4px; min-width: 30px; }
 .otb-caret { font-size: 9px; color: #646a73; line-height: 1; }

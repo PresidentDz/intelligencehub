@@ -170,7 +170,7 @@ function runAction(action: string) {
         <button type="button" class="ctb-btn" :class="{ 'is-active': popover === 'start' }"
                 data-action="connector-start-cap" title="起点样式" aria-label="起点样式"
                 :aria-expanded="popover === 'start'" @click="toggle('start')">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h11M12 8l4 4-4 4M18 5v14" /></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H9M13 8l-4 4 4 4M5 5v14" /></svg>
         </button>
         <div v-if="popover === 'start'" class="ctb-popover cap-popover" data-cap-popover="start" role="menu" aria-label="起点样式">
           <button v-for="cap in CONNECTOR_CAPS" :key="cap.id" type="button" class="cap-item"
@@ -178,7 +178,9 @@ function runAction(action: string) {
                   :data-cap="cap.id" :title="cap.label" :aria-label="cap.label"
                   :aria-checked="caps.start === cap.id" :aria-pressed="caps.start === cap.id"
                   @click="setCap('start', cap.id)">
-            <span class="cap-check" aria-hidden="true">{{ caps.start === cap.id ? '✓' : '' }}</span>
+            <span class="cap-check" aria-hidden="true">
+              <svg v-if="caps.start === cap.id" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+            </span>
             <span class="cap-label">{{ cap.label }}</span>
           </button>
         </div>
@@ -186,14 +188,14 @@ function runAction(action: string) {
 
       <button type="button" class="ctb-btn" data-action="connector-swap-direction"
               title="切换方向" aria-label="切换方向" @click="emit('swap'); closePopover()">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h14M14 4l4 4-4 4M20 16H6M10 12l-4 4 4 4" /></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h16M16 4l4 4-4 4M20 16H4M8 12l-4 4 4 4" /></svg>
       </button>
 
       <div class="ctb-slot">
         <button type="button" class="ctb-btn" :class="{ 'is-active': popover === 'end' }"
                 data-action="connector-end-cap" title="终点样式" aria-label="终点样式"
                 :aria-expanded="popover === 'end'" @click="toggle('end')">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H9M12 8l-4 4 4 4M6 5v14" /></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h11M11 8l4 4-4 4M19 5v14" /></svg>
         </button>
         <div v-if="popover === 'end'" class="ctb-popover cap-popover" data-cap-popover="end" role="menu" aria-label="终点样式">
           <button v-for="cap in CONNECTOR_CAPS" :key="cap.id" type="button" class="cap-item"
@@ -201,7 +203,9 @@ function runAction(action: string) {
                   :data-cap="cap.id" :title="cap.label" :aria-label="cap.label"
                   :aria-checked="caps.end === cap.id" :aria-pressed="caps.end === cap.id"
                   @click="setCap('end', cap.id)">
-            <span class="cap-check" aria-hidden="true">{{ caps.end === cap.id ? '✓' : '' }}</span>
+            <span class="cap-check" aria-hidden="true">
+              <svg v-if="caps.end === cap.id" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+            </span>
             <span class="cap-label">{{ cap.label }}</span>
           </button>
         </div>
@@ -238,7 +242,7 @@ function runAction(action: string) {
         <button type="button" class="ctb-btn" :class="{ 'is-active': popover === 'style' }"
                 data-action="connector-style" title="连线样式" aria-label="连线样式"
                 :aria-expanded="popover === 'style'" @click="toggle('style')">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18h6L14 7h6" /></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h16M4 15.5h4M10 15.5h4M16 15.5h4" /></svg>
         </button>
         <div v-if="popover === 'style'" class="ctb-popover style-popover" data-connector-style-popover role="dialog" aria-label="连线样式">
           <div class="style-title">连线样式</div>
@@ -267,12 +271,16 @@ function runAction(action: string) {
       </div>
 
       <button type="button" class="ctb-btn add-label-btn" data-action="connector-add-label"
-              title="添加连线说明" aria-label="添加连线说明" @click="closePopover(); emit('edit-label')">+T</button>
+              title="添加连线说明" aria-label="添加连线说明" @click="closePopover(); emit('edit-label')">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M8.5 7v10M6 17h5M18 6v6M15 9h6" /></svg>
+      </button>
 
       <div v-if="labelText.trim()" class="ctb-slot">
         <button type="button" class="ctb-btn" :class="{ 'is-active': popover === 'labelStyle' }"
                 data-action="connector-label-style" title="标签样式" aria-label="标签样式"
-                :aria-expanded="popover === 'labelStyle'" @click="toggle('labelStyle')">A</button>
+                :aria-expanded="popover === 'labelStyle'" @click="toggle('labelStyle')">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 6.5h11M14 6.5l-3 11M7.5 17.5h7" /></svg>
+        </button>
         <div v-if="popover === 'labelStyle'" class="ctb-popover label-style-popover" data-label-style-popover role="dialog" aria-label="标签样式">
           <div class="style-title">标签样式</div>
           <div class="style-row">
@@ -304,7 +312,9 @@ function runAction(action: string) {
       <div class="ctb-slot">
         <button type="button" class="ctb-btn" :class="{ 'is-active': popover === 'more' }"
                 data-action="connector-more" title="更多" aria-label="更多"
-                :aria-expanded="popover === 'more'" @click="toggle('more')">···</button>
+                :aria-expanded="popover === 'more'" @click="toggle('more')">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+        </button>
         <div v-if="popover === 'more'" class="ctb-popover more-popover" data-connector-more-menu role="menu" aria-label="更多">
           <template v-for="action in moreItems" :key="action.id">
             <div v-if="action.dividerBefore" class="more-divider" role="separator" />
@@ -331,7 +341,7 @@ function runAction(action: string) {
   display: flex; align-items: center; justify-content: center; cursor: pointer;
 }
 .ctb-btn:hover, .ctb-btn.is-active { background: #eff0f1; }
-.ctb-btn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.ctb-btn svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .add-label-btn { width: 34px; font-size: 13px; }
 .color-dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px #bbb; display: block; }
 .ctb-popover {
@@ -343,7 +353,7 @@ function runAction(action: string) {
 .cap-item { display: flex; align-items: center; gap: 4px; height: 30px; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; font-size: 12px; color: #1f2329; text-align: left; cursor: pointer; white-space: nowrap; }
 .cap-item:hover { background: #eff0f1; }
 .cap-item.is-active { color: #1456f0; background: rgba(20, 86, 240, 0.08); }
-.cap-check { width: 12px; color: #1456f0; font-size: 12px; }
+.cap-check { display: inline-flex; align-items: center; justify-content: center; width: 12px; color: #1456f0; font-size: 12px; }
 .color-popover { left: 50%; transform: translateX(-50%); width: 264px; }
 .color-grid { display: grid; grid-template-columns: repeat(9, 22px); gap: 6px; justify-content: center; }
 .color-cell { width: 22px; height: 22px; padding: 0; border: 1px solid #dee0e3; border-radius: 50%; cursor: pointer; }

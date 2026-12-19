@@ -37,14 +37,14 @@ watch(() => props.open, (open) => { if (!open) popover.value = null })
 const filterItems = computed<SelectionFilterEntry[]>(() => selectionFilterEntries(props.nodes))
 
 const ALIGN_ITEMS: { action: string; label: string; shortcut: string; icon: string }[] = [
-  { action: 'align-left', label: '向左对齐', shortcut: '⌥A', icon: 'M3 3v14M6 6h10v3H6zM6 11h6v3H6z' },
-  { action: 'align-center', label: '居中对齐', shortcut: '⌥H', icon: 'M10 3v14M5 6h10v3H5zM7 11h6v3H7z' },
-  { action: 'align-right', label: '向右对齐', shortcut: '⌥D', icon: 'M17 3v14M4 6h10v3H4zM8 11h6v3H8z' },
-  { action: 'align-top', label: '顶部对齐', shortcut: '⌥W', icon: 'M3 3h14M6 6h3v10H6zM11 6h3v6h-3z' },
-  { action: 'align-middle', label: '垂直居中', shortcut: '⌥V', icon: 'M3 10h14M6 5h3v10H6zM11 7h3v6h-3z' },
-  { action: 'align-bottom', label: '底部对齐', shortcut: '⌥S', icon: 'M3 17h14M6 4h3v10H6zM11 8h3v6h-3z' },
-  { action: 'distribute-h', label: '水平均匀分布', shortcut: '⌃⌥H', icon: 'M3 3v14M17 3v14M9 6h2v8H9z' },
-  { action: 'distribute-v', label: '垂直均匀分布', shortcut: '⌃⌥V', icon: 'M3 3h14M3 17h14M6 9h8v2H6z' },
+  { action: 'align-left', label: '向左对齐', shortcut: '⌥A', icon: 'M4 4v16M8 7h11v3H8zM8 14h7v3H8z' },
+  { action: 'align-center', label: '居中对齐', shortcut: '⌥H', icon: 'M12 4v16M6 7h12v3H6zM8.5 14h7v3h-7z' },
+  { action: 'align-right', label: '向右对齐', shortcut: '⌥D', icon: 'M20 4v16M5 7h11v3H5zM9 14h7v3H9z' },
+  { action: 'align-top', label: '顶部对齐', shortcut: '⌥W', icon: 'M4 4h16M7 8h3v11H7zM14 8h3v7h-3z' },
+  { action: 'align-middle', label: '垂直居中', shortcut: '⌥V', icon: 'M4 12h16M7 6h3v12H7zM14 8.5h3v7h-3z' },
+  { action: 'align-bottom', label: '底部对齐', shortcut: '⌥S', icon: 'M4 20h16M7 5h3v11H7zM14 9h3v7h-3z' },
+  { action: 'distribute-h', label: '水平均匀分布', shortcut: '⌃⌥H', icon: 'M4 4v16M20 4v16M10.5 7h3v10h-3z' },
+  { action: 'distribute-v', label: '垂直均匀分布', shortcut: '⌃⌥V', icon: 'M4 4h16M4 20h16M7 10.5h10v3H7z' },
 ]
 
 const canDistribute = computed(() => props.nodes.length >= 3)
@@ -92,7 +92,7 @@ function openMore(event: MouseEvent) {
         <button type="button" class="mtb-btn" :class="{ 'is-active': popover === 'filter' }"
                 data-action="multi-filter" title="筛选" aria-label="筛选"
                 :aria-expanded="popover === 'filter'" @click="toggle('filter')">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6 7v5l-4 2v-7z" /></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16l-6 7v5l-3.6 1.8V12z" /></svg>
           <span class="mtb-caret" aria-hidden="true">▾</span>
         </button>
         <div v-if="popover === 'filter'" class="mtb-popover filter-popover" data-filter-popover role="menu" aria-label="筛选">
@@ -107,7 +107,7 @@ function openMore(event: MouseEvent) {
         <button type="button" class="mtb-btn" :class="{ 'is-active': popover === 'align' }"
                 data-action="multi-align" title="对齐" aria-label="对齐"
                 :aria-expanded="popover === 'align'" @click="toggle('align')">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16M5 7h12M5 12h8M5 17h10" /></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16M8 6.5h11v3.2H8zM8 13.5h7v3.2H8z" /></svg>
           <span class="mtb-caret" aria-hidden="true">▾</span>
         </button>
         <div v-if="popover === 'align'" class="mtb-popover align-popover" data-align-popover role="menu" aria-label="对齐">
@@ -116,8 +116,8 @@ function openMore(event: MouseEvent) {
                   :disabled="item.action.startsWith('distribute') && !canDistribute"
                   :class="{ 'is-disabled': item.action.startsWith('distribute') && !canDistribute }"
                   @click="runAlign(item)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-              <path :d="item.icon" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path :d="item.icon" />
             </svg>
             <span class="mtb-row-label">{{ item.label }}</span>
             <span class="mtb-row-shortcut">{{ item.shortcut }}</span>
@@ -126,15 +126,17 @@ function openMore(event: MouseEvent) {
       </div>
       <button type="button" class="mtb-btn" data-action="multi-group" title="组合 ⌘G" aria-label="组合"
               :disabled="!canGroup" @click="emit('group'); closePopover()">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="10" height="10" rx="1.5" /><rect x="10" y="10" width="10" height="10" rx="1.5" /></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="11" height="11" rx="2" /><rect x="9" y="9" width="11" height="11" rx="2" /></svg>
       </button>
       <button type="button" class="mtb-btn" data-action="multi-batch-format" title="批量格式" aria-label="批量格式"
               @click="emit('batch-format'); closePopover()">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13M18 11l2 2-2 2" /></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h7M15 6h5M4 12h11M19 12h1M4 18h3M11 18h9" /><circle cx="13" cy="6" r="2" /><circle cx="17" cy="12" r="2" /><circle cx="9" cy="18" r="2" /></svg>
       </button>
       <span class="mtb-divider" role="separator" />
       <button type="button" class="mtb-btn mtb-more" data-action="multi-more" title="更多" aria-label="更多"
-              @click="openMore">···</button>
+              @click="openMore">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+      </button>
     </div>
   </BoardFloatingToolbar>
 </template>
@@ -160,7 +162,7 @@ function openMore(event: MouseEvent) {
 }
 .mtb-btn:hover, .mtb-btn.is-active { background: #eff0f1; }
 .mtb-btn:disabled { color: #bbbfc4; cursor: default; background: transparent; }
-.mtb-btn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.mtb-btn svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .mtb-caret { font-size: 9px; color: #646a73; line-height: 1; }
 .mtb-divider { width: 1px; height: 24px; margin: 0 3px; background: #dee0e3; }
 .mtb-more { font-size: 16px; font-weight: 600; width: 30px; min-width: 30px; padding: 0; }

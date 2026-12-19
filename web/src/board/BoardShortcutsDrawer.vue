@@ -24,7 +24,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true))
     <header class="board-shortcuts-head">
       <span class="board-shortcuts-title">快捷键</span>
       <button type="button" class="board-shortcuts-close" title="关闭" aria-label="关闭快捷键"
-              data-action="close-shortcuts" @click="emit('close')">×</button>
+              data-action="close-shortcuts" @click="emit('close')">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
     </header>
     <div class="board-shortcuts-body">
       <section v-for="group in SHORTCUT_GROUPS" :key="group.title" class="board-shortcut-group"
@@ -67,6 +69,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true))
 }
 .board-shortcuts-title { font-size: 14px; font-weight: 600; }
 .board-shortcuts-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 28px;
   height: 28px;
   padding: 0;

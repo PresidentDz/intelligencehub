@@ -195,7 +195,9 @@ function openMore(event: MouseEvent) {
         <span class="otb-divider" role="separator" />
         <div class="otb-slot">
           <button type="button" class="otb-btn otb-more" data-action="object-more" title="更多" aria-label="更多"
-                  @click="openMore">···</button>
+                  @click="openMore">
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+          </button>
         </div>
       </template>
       <template v-else>
@@ -204,7 +206,7 @@ function openMore(event: MouseEvent) {
           <button type="button" class="otb-btn otb-change-shape" :class="{ 'is-active': popover === 'changeShape' }"
                   data-action="change-shape" title="更改图形" aria-label="更改图形"
                   :aria-expanded="popover === 'changeShape'" @click="toggle('changeShape')">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10v8H4zM14 10l5 5-3 1-1 3z" /></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="11" height="11" rx="2" /><circle cx="15.5" cy="15.5" r="4.5" /></svg>
             <span class="otb-caret" aria-hidden="true">▾</span>
           </button>
           <div v-if="popover === 'changeShape'" class="otb-popover is-plain" data-change-shape-popover>
@@ -298,7 +300,7 @@ function openMore(event: MouseEvent) {
         <button type="button" class="otb-btn" :class="{ 'is-active': popover === 'fontSetting' }"
                 data-action="font-setting" title="字体设置" aria-label="字体设置"
                 :aria-expanded="popover === 'fontSetting'" @click="toggle('fontSetting')">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M12 7v11M8 18h8M5 12h6" /></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 6.5h11M14 6.5l-3 11M7.5 17.5h7" /></svg>
           <span class="otb-caret" aria-hidden="true">▾</span>
         </button>
         <div v-if="popover === 'fontSetting'" class="otb-popover is-plain" data-font-setting-popover-host>
@@ -310,7 +312,9 @@ function openMore(event: MouseEvent) {
 
       <div class="otb-slot">
         <button type="button" class="otb-btn otb-more" data-action="object-more" title="更多" aria-label="更多"
-                @click="openMore">···</button>
+                @click="openMore">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="0.9" /><circle cx="12" cy="12" r="0.9" /><circle cx="19" cy="12" r="0.9" /></svg>
+        </button>
       </div>
       </template>
     </div>
@@ -337,7 +341,7 @@ function openMore(event: MouseEvent) {
   cursor: pointer;
 }
 .otb-btn:hover, .otb-btn.is-active { background: #eff0f1; }
-.otb-btn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.otb-btn svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .otb-change-shape { padding: 0 4px; }
 .otb-caret { font-size: 9px; color: #646a73; line-height: 1; }
 .otb-divider { width: 1px; height: 24px; margin: 0 3px; background: #dee0e3; flex: none; }
