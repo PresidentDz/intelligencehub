@@ -17,11 +17,15 @@ const emit = defineEmits<{ (e: 'select', preset: SectionPreset): void }>()
     </div>
     <button v-for="preset in SECTION_PRESETS" :key="preset.id" type="button"
             class="board-section-flyout-item" :class="{ 'is-active': current === preset.id }"
-            role="menuitem" :data-section-preset="preset.id" :title="`${preset.label} ${preset.width}×${preset.height}`"
+            role="menuitemradio" :aria-checked="current === preset.id ? 'true' : 'false'"
+            :data-section-preset="preset.id" :title="`${preset.label} ${preset.width}×${preset.height}`"
             @click="emit('select', preset)">
       <span class="board-section-flyout-preview" :data-preset="preset.id" aria-hidden="true" />
       <span class="board-section-flyout-label">{{ preset.label }}</span>
       <span class="board-section-flyout-size">{{ preset.width }}×{{ preset.height }}</span>
+      <svg v-if="current === preset.id" class="board-section-flyout-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3.5 8.5l3 3 6-7" />
+      </svg>
     </button>
   </div>
 </template>
@@ -66,7 +70,10 @@ const emit = defineEmits<{ (e: 'select', preset: SectionPreset): void }>()
   font-size: 13px;
   cursor: pointer;
 }
-.board-section-flyout-item:hover, .board-section-flyout-item.is-active { background: #eff0f1; }
+.board-section-flyout-item:hover { background: #eff0f1; }
+.board-section-flyout-item.is-active { background: rgba(20, 86, 240, 0.1); color: #1456f0; }
+.board-section-flyout-item.is-active .board-section-flyout-preview { border-color: #1456f0; }
+.board-section-flyout-item.is-active .board-section-flyout-size { color: #1456f0; }
 .board-section-flyout-preview {
   display: block;
   width: 18px;
@@ -82,4 +89,5 @@ const emit = defineEmits<{ (e: 'select', preset: SectionPreset): void }>()
 .board-section-flyout-preview[data-preset="A4"] { width: 11px; height: 16px; }
 .board-section-flyout-label { flex: 1 1 auto; text-align: left; }
 .board-section-flyout-size { color: #8f959e; font-size: 11px; font-variant-numeric: tabular-nums; }
+.board-section-flyout-check { flex: none; color: #1456f0; }
 </style>

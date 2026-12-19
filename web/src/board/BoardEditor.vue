@@ -60,8 +60,15 @@ import {
   entityCenter,
   nestsAnotherSection,
   owningSectionOf,
+  sectionButtonClickState,
+  sectionEscapeState,
+  sectionHoverState,
+  sectionOutsidePressState,
   sectionPresetById,
+  sectionPresetSelectState,
+  sectionShortcutState,
   sectionsToAbsorb,
+  type SectionInsertState,
   type SectionPreset,
 } from './boardSection'
 import {
@@ -604,6 +611,17 @@ function onStickyButtonClick(): void {
   openStickyFlyout()
 }
 
+function sectionInsertState(): SectionInsertState {
+  return { preset: sectionPreset.value, armed: tool.value === 'section', flyoutOpen: sectionFlyoutOpen.value }
+}
+/** Applies a pure section-entry transition and keeps the canvas tool in step with `armed`. */
+function applySectionInsert(next: SectionInsertState): void {
+  if (!next.flyoutOpen && sectionFlyoutCloseTimer) { clearTimeout(sectionFlyoutCloseTimer); sectionFlyoutCloseTimer = null }
+  sectionPreset.value = sectionPresetById(next.preset).id
+  sectionFlyoutOpen.value = next.flyoutOpen
+  if (next.armed && tool.value !== 'section') setTool('section')
+  else if (!next.armed && tool.value === 'section') setTool('select')
+}
 function positionSectionFlyout() {
   const rect = sectionButtonRef.value?.getBoundingClientRect()
   if (!rect) return
@@ -611,32 +629,39 @@ function positionSectionFlyout() {
   const top = Math.max(8, Math.min(rect.top - 6, window.innerHeight - 240))
   sectionFlyoutStyle.value = { position: 'fixed', left: `${left}px`, top: `${top}px`, zIndex: '950' }
 }
+/** Hovering the entry previews the presets; it never arms the insert tool. */
 function openSectionFlyout(): void {
   if (!canEditMode.value) return
   if (sectionFlyoutCloseTimer) { clearTimeout(sectionFlyoutCloseTimer); sectionFlyoutCloseTimer = null }
-  sectionFlyoutOpen.value = true
+  applySectionInsert(sectionHoverState(sectionInsertState(), true))
   void nextTick(positionSectionFlyout)
 }
+/** Closes the flyout without disarming an armed tool (the canvas click still places). */
 function closeSectionFlyout(): void {
   if (sectionFlyoutCloseTimer) { clearTimeout(sectionFlyoutCloseTimer); sectionFlyoutCloseTimer = null }
-  sectionFlyoutOpen.value = false
+  applySectionInsert(sectionOutsidePressState(sectionInsertState()))
 }
 function scheduleSectionFlyoutClose(): void {
   if (sectionFlyoutCloseTimer) clearTimeout(sectionFlyoutCloseTimer)
-  sectionFlyoutCloseTimer = setTimeout(() => { sectionFlyoutOpen.value = false; sectionFlyoutCloseTimer = null }, 180)
+  sectionFlyoutCloseTimer = setTimeout(() => {
+    sectionFlyoutCloseTimer = null
+    applySectionInsert(sectionOutsidePressState(sectionInsertState()))
+  }, 180)
 }
 function chooseSectionPreset(preset: SectionPreset): void {
   if (!canEditMode.value) return
-  sectionPreset.value = preset.id
-  setTool('section')
-  closeSectionFlyout()
+  applySectionInsert(sectionPresetSelectState(sectionInsertState(), preset.id, true))
   focusCanvas()
 }
 function onSectionButtonClick(): void {
   if (!canEditMode.value) return
-  // Hover already opens the flyout; a real click must keep it open instead of toggling it
-  // shut (AC-2). It closes on an outside press, Esc, or after choosing a preset.
-  openSectionFlyout()
+  // The hover already opened the flyout; a real click keeps it open (never toggles it shut,
+  // AC-2), selects the current preset (16:9 by default) and arms the insert tool so the
+  // next canvas click places a section directly. Choosing another preset in the flyout
+  // switches the armed preset; Esc or an outside press closes the flyout.
+  if (sectionFlyoutCloseTimer) { clearTimeout(sectionFlyoutCloseTimer); sectionFlyoutCloseTimer = null }
+  applySectionInsert(sectionButtonClickState(sectionInsertState(), true))
+  void nextTick(positionSectionFlyout)
 }
 
 /** Number of overlays above the canvas; Esc closes the top one first (F-46). */
@@ -672,7 +697,7 @@ function closeTopOverlay(): void {
     closeConnectorFlyout()
     if (hadConnectorTool) setTool('select')
   }
-  if (sectionFlyoutOpen.value) { closeSectionFlyout(); return }
+  if (sectionFlyoutOpen.value) { applySectionInsert(sectionEscapeState(sectionInsertState())); return }
   if (searchOpen.value) { closeSearch(); return }
   if (batchFormat.value) { batchFormat.value = false; return }
 }
@@ -2849,9 +2874,7 @@ function dispatchShortcut(action: BoardShortcutAction, keepFocus = false): void 
     case 'tool-brush': setTool('brush'); break
     case 'tool-section': {
       if (!canEditMode.value) break
-      sectionPreset.value = '16:9'
-      setTool('section')
-      closeSectionFlyout()
+      applySectionInsert(sectionShortcutState(sectionInsertState(), true))
       break
     }
     case 'toggle-shape-panel': toggleShapePanel(); break

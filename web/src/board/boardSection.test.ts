@@ -25,13 +25,20 @@ import {
   directChildIds,
   dropSectionTarget,
   entityCenter,
+  initialSectionInsertState,
   nestsAnotherSection,
   owningSectionOf,
   sectionAtPoint,
+  sectionButtonClickState,
+  sectionEscapeState,
   sectionFillColor,
   sectionFillOpacity,
+  sectionHoverState,
   sectionOpacityPercent,
+  sectionOutsidePressState,
   sectionPresetById,
+  sectionPresetSelectState,
+  sectionShortcutState,
   sectionTitle,
   sectionVisual,
   sectionVisualBox,
@@ -232,4 +239,59 @@ assert.ok(!multiIds.some((id) => id.includes('section')), 'the multi menu still 
 const readSection = buildContextMenu({ kind: 'object', section: true, readOnly: true })
 assert.deepEqual(flattenMenuEntries(readSection.items).map((item) => item.id), ['copy', 'copy-image'])
 
-console.log('boardSection tests: constants, geometry, ownership, subtree, copy/paste, preview, shortcut/menu ok')
+// Section entry interaction (F-2, T26): hover previews only; click selects the current
+// preset (16:9 by default) and arms the insert tool while keeping the flyout open; picking
+// another preset switches it; outside press keeps the armed tool; Esc cancels it.
+{
+  const base = initialSectionInsertState()
+  assert.deepEqual(base, { preset: '16:9', armed: false, flyoutOpen: false })
+
+  // Hover opens the flyout without arming the tool, and is idempotent.
+  const hovered = sectionHoverState(base, true)
+  assert.deepEqual(hovered, { preset: '16:9', armed: false, flyoutOpen: true })
+  assert.equal(sectionHoverState(hovered, true), hovered)
+  assert.equal(sectionHoverState(base, false), base, 'read-only / read mode hover does nothing')
+
+  // Clicking the section button keeps the flyout open and arms the default 16:9 preset.
+  const clicked = sectionButtonClickState(hovered, true)
+  assert.deepEqual(clicked, { preset: '16:9', armed: true, flyoutOpen: true })
+  // A repeated click never toggles the flyout shut or changes the selection.
+  assert.deepEqual(sectionButtonClickState(clicked, true), clicked)
+  // Read-only / read mode click does nothing.
+  assert.equal(sectionButtonClickState(base, false), base)
+  assert.equal(sectionButtonClickState(hovered, false), hovered)
+
+  // Clicking the button after another preset was chosen re-selects that current preset.
+  const a4 = sectionPresetSelectState(clicked, 'A4', true)
+  assert.deepEqual(a4, { preset: 'A4', armed: true, flyoutOpen: false })
+  const reclick = sectionButtonClickState(a4, true)
+  assert.deepEqual(reclick, { preset: 'A4', armed: true, flyoutOpen: true })
+
+  // Choosing another preset in the flyout arms it and closes the flyout; unknown ids fall back.
+  for (const [id, size] of [['custom', [640, 400]], ['4:3', [800, 600]], ['1:1', [640, 640]], ['A4', [595, 842]]] as const) {
+    const picked = sectionPresetSelectState(hovered, id, true)
+    assert.deepEqual(picked, { preset: id, armed: true, flyoutOpen: false })
+    const preset = sectionPresetById(picked.preset)
+    assert.deepEqual([preset.width, preset.height], size)
+  }
+  assert.equal(sectionPresetSelectState(hovered, 'nope', true).preset, '16:9')
+  assert.equal(sectionPresetSelectState(hovered, '4:3', false), hovered, 'read-only preset click ignored')
+
+  // An outside press closes the flyout but keeps the armed tool: the same click places.
+  const armedNoFlyout = sectionOutsidePressState(clicked)
+  assert.deepEqual(armedNoFlyout, { preset: '16:9', armed: true, flyoutOpen: false })
+  assert.equal(sectionOutsidePressState(armedNoFlyout), armedNoFlyout)
+
+  // Esc closes the flyout and cancels an armed insert tool; hover-only Esc only closes.
+  assert.deepEqual(sectionEscapeState(clicked), { preset: '16:9', armed: false, flyoutOpen: false })
+  assert.deepEqual(sectionEscapeState(hovered), { preset: '16:9', armed: false, flyoutOpen: false })
+  assert.deepEqual(sectionEscapeState(armedNoFlyout), { preset: '16:9', armed: false, flyoutOpen: false })
+  assert.equal(sectionEscapeState(base), base)
+
+  // Shift+S always arms 16:9 and closes the flyout; read-only is ignored.
+  assert.deepEqual(sectionShortcutState(a4, true), { preset: '16:9', armed: true, flyoutOpen: false })
+  assert.deepEqual(sectionShortcutState(hovered, true), { preset: '16:9', armed: true, flyoutOpen: false })
+  assert.equal(sectionShortcutState(hovered, false), hovered)
+}
+
+console.log('boardSection tests: constants, geometry, ownership, subtree, copy/paste, preview, shortcut/menu, entry interaction ok')
