@@ -390,8 +390,28 @@ export function toWireOps(
       }
       const parentStored = awaitStoredParent(node, plannedInserts, serverIdOf)
       if (parentStored) continue
-      const tempId = Number(node?.id)
-      const payload: Record<string, unknown> = { node: op.payload.node }
+      // A line inserted in a later batch than the object its end was drawn from names that
+      // object by the client id of the earlier insert: the row its answer stored resolves
+      // the id here (`rowOfClientId`). An end naming an insert of this same batch keeps its
+      // negative client id (the server resolves it inside the batch).
+      let wireNode = node
+      const rawData = node?.data as Record<string, unknown> | undefined
+      if (rawData && typeof rawData === 'object') {
+        let changed = false
+        const data: Record<string, unknown> = { ...rawData }
+        for (const key of ['fromNodeId', 'toNodeId'] as const) {
+          const value = data[key]
+          if (typeof value !== 'number' || value >= 0) continue
+          const resolved = dataValue(value)
+          if (resolved !== value) {
+            data[key] = resolved
+            changed = true
+          }
+        }
+        if (changed) wireNode = { ...(node as Record<string, unknown>), data }
+      }
+      const tempId = Number(wireNode?.id)
+      const payload: Record<string, unknown> = { node: wireNode }
       // The answer pairs the new row with the negative id the client sent, so it is repeated
       // here even if the object was already changed after the insert was queued.
       if (Number.isFinite(tempId) && tempId < 0) payload.clientNodeId = tempId
