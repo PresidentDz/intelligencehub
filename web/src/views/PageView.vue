@@ -19,6 +19,11 @@ import { isAtomicBlockElement } from '../editor/cursorPosition'
 import BoardEditor from '../board/BoardEditor.vue'
 import { emitBoardExit, openBoardId, titleBlurClearsCursor } from '../board/boardEvents'
 import {
+  createTrailingRecompute, naturalCellLeft, NO_STICKY_DISPLACEMENT,
+  removeStickyDisplacement, stickyDisplacement, viewportPointToContent,
+  type StickyDisplacement,
+} from '../board/remoteCursorAnchor'
+import {
   clearInlineEdit, cursorColor, effectiveEditingBoardId, inlineEditState, mergedEditingBoardId,
   presencePayload, presenceReaders, presenceStateKey, selfUserId,
 } from '../board/boardPresence'
@@ -86,6 +91,22 @@ let scrollbarFrame = 0
 let pageScrollAnimationFrame = 0
 let scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined
 let scrollbarObserver: ResizeObserver | undefined
+// Remote-overlay anchoring (T29): track layout changes and nested scroll containers, not
+// only the main article scroll, so coordinates never go stale.
+let cursorObserver: ResizeObserver | undefined
+let cursorMutationObserver: MutationObserver | undefined
+let cursorObservedScroll: HTMLElement | null = null
+let cursorObservedCanvas: Element | null = null
+let cursorObservedDoc: Element | null = null
+let cursorObservedBody: Element | null = null
+let cursorObservedTitle: Element | null = null
+let cursorMutationRoot: Element | null = null
+let cursorScrollActivityTimer: ReturnType<typeof setTimeout> | undefined
+const CURSOR_SCROLL_SETTLE_MS = 140
+const cursorLayoutRecompute = createTrailingRecompute(() => scheduleCursorMarks(), {
+  delayMs: 80,
+  maxDelayMs: 250,
+})
 type ScrollbarDrag =
   | { mode: 'page'; startY: number; startScroll: number }
   | { mode: 'comments'; startY: number; startPosition: number }
@@ -740,13 +761,18 @@ const commentMarks = ref<CommentMark[]>([])
 let cursorFrame = 0
 
 /** Converts selected line boxes to the scrolling article's coordinates, dropping duplicates. */
-function toSelectionRects(lines: DOMRect[], box: DOMRect, scroll: HTMLElement): SelectionRect[] {
+function toSelectionRects(lines: LineRect[], box: DOMRect, scroll: HTMLElement): SelectionRect[] {
   const rects: SelectionRect[] = []
   for (const line of lines) {
     if (line.width < 1 || line.height < 1) continue
+    const point = viewportPointToContent(
+      { top: line.top, left: line.left },
+      { top: box.top, left: box.left },
+      { top: scroll.scrollTop, left: scroll.scrollLeft },
+    )
     const candidate = {
-      top: line.top - box.top + scroll.scrollTop,
-      left: line.left - box.left + scroll.scrollLeft,
+      top: point.top,
+      left: point.left,
       width: line.width,
       height: line.height,
     }
@@ -1058,34 +1084,193 @@ function lastCaretRectIn(node: Node, block: Element, lineHeight: number): DOMRec
     : null
 }
 
-function caretRectAt(root: Element, offset: number): DOMRect | null {
+function caretRectInfoAt(root: Element, offset: number): { rect: DOMRect; node: Node | null } {
   const lineHeight = caretLineHeight(root)
   const point = cursorPointAt(root, offset)
   if (point) {
     if (point.node.nodeType === Node.TEXT_NODE) {
       const rect = textCaretRect(point.node as Text, point.offset, root, lineHeight)
-      if (rect) return rect
+      if (rect) return { rect, node: point.node }
     } else {
       const element = point.node as Element
       if (isCursorHardBreak(element)) {
         const rect = caretRectForBreak(element, false, root, lineHeight)
-        if (rect) return rect
+        if (rect) return { rect, node: element }
       } else {
         const next = element.childNodes[point.offset]
         if (next) {
           const rect = firstCaretRectIn(next, root, lineHeight)
-          if (rect) return rect
+          if (rect) return { rect, node: next }
         }
         const previous = point.offset > 0 ? element.childNodes[point.offset - 1] : null
         if (previous) {
           const rect = lastCaretRectIn(previous, root, lineHeight)
-          if (rect) return rect
+          if (rect) return { rect, node: previous }
         }
       }
     }
   }
   const origin = blockContentOrigin(root)
-  return caretBox(origin.left, origin.top, lineHeight, lineHeight)
+  return { rect: caretBox(origin.left, origin.top, lineHeight, lineHeight), node: null }
+}
+
+/** A sticky table row/column cell's rendered box plus how far it is displaced from flow. */
+interface StickyAnchorInfo {
+  shift: StickyDisplacement
+  rect: DOMRect | null
+}
+
+/** Cells the editor CSS may stick; matches `editor.css` sticky row/column rules. */
+const STICKY_CELL_SELECTOR = [
+  'tr[data-sticky-row="true"] > th',
+  'tr[data-sticky-row="true"] > td',
+  'th[data-sticky-column="true"]',
+  'td[data-sticky-column="true"]',
+  'table[data-sticky-header="row"] > tbody > tr:first-child > th',
+  'table[data-sticky-header="column"] > tbody > tr > th:first-child',
+  'table[data-sticky-header="both"] > tbody > tr:first-child > th',
+  'table[data-sticky-header="both"] > tbody > tr > th:first-child',
+].join(', ')
+
+function stickyInfoForElement(element: Element): StickyAnchorInfo {
+  if (element.tagName !== 'TD' && element.tagName !== 'TH') {
+    return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+  }
+  const row = element.closest('tr')
+  if (!row) return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+  const rect = element.getBoundingClientRect()
+  const rowRect = row.getBoundingClientRect()
+  if ((!rect.width && !rect.height) || (!rowRect.width && !rowRect.height)) {
+    return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+  }
+  // `row.getBoundingClientRect()` reports the row's natural flow position; the sticky cell
+  // itself is offset on top. Its horizontal natural position is the row's left edge plus
+  // the preceding cells' widths when the column is sticky too.
+  const leftStyle = getComputedStyle(element).left
+  let naturalLeft = rect.left
+  if (leftStyle && leftStyle !== 'auto') {
+    const widths: number[] = []
+    for (let previous = element.previousElementSibling; previous; previous = previous.previousElementSibling) {
+      widths.unshift(previous.getBoundingClientRect().width)
+    }
+    naturalLeft = naturalCellLeft(rowRect.left, widths)
+  }
+  const shift = stickyDisplacement(
+    { top: rect.top, left: rect.left },
+    { top: rowRect.top, left: naturalLeft },
+  )
+  if (!shift.dx && !shift.dy) return { shift, rect: null }
+  return { shift, rect }
+}
+
+/**
+ * Finds the nearest `position: sticky` ancestor of a caret/range node and measures how far
+ * that cell is displaced from its natural table-flow position. A sticky header cell's rect
+ * stays pinned to the reading viewport while the article scrolls; subtracting this shift
+ * restores the content coordinate so the caret scrolls away with the article instead of
+ * being fixed on screen.
+ */
+function stickyInfoForNode(node: Node, root: Element): StickyAnchorInfo {
+  let element: Element | null = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement
+  while (element) {
+    if (getComputedStyle(element).position === 'sticky') {
+      const info = stickyInfoForElement(element)
+      if (info.rect) return info
+    }
+    if (element === root) break
+    element = element.parentElement
+  }
+  return { shift: NO_STICKY_DISPLACEMENT, rect: null }
+}
+
+/** Currently stuck table cells under a root, with their displacement from flow. */
+function collectStickyAnchors(root: Element): StickyAnchorInfo[] {
+  const anchors: StickyAnchorInfo[] = []
+  const cells = root.querySelectorAll(STICKY_CELL_SELECTOR)
+  for (const cell of Array.from(cells)) {
+    if (getComputedStyle(cell).position !== 'sticky') continue
+    const info = stickyInfoForElement(cell)
+    if (info.rect) anchors.push(info)
+  }
+  return anchors
+}
+
+/** Geometric fallback when a caret node resolves to a structural element (table/row). */
+function stickyShiftForPoint(
+  point: { top: number; left: number; height?: number },
+  anchors: StickyAnchorInfo[],
+): StickyDisplacement {
+  for (const anchor of anchors) {
+    const rect = anchor.rect
+    if (!rect) continue
+    if (point.left >= rect.left && point.left <= rect.right &&
+        point.top + (point.height ?? 0) >= rect.top && point.top <= rect.bottom) {
+      return anchor.shift
+    }
+  }
+  return NO_STICKY_DISPLACEMENT
+}
+
+interface LineRect {
+  top: number
+  left: number
+  width: number
+  height: number
+}
+
+function overlapArea(a: LineRect, b: { top: number; left: number; width: number; height: number }): number {
+  const width = Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left)
+  const height = Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top)
+  return width > 0 && height > 0 ? width * height : 0
+}
+
+function lineContainedInRect(a: LineRect, b: { top: number; left: number; width: number; height: number }): boolean {
+  return a.left >= b.left - 1 && a.left + a.width <= b.left + b.width + 1 &&
+    a.top >= b.top - 1 && a.top + a.height <= b.top + b.height + 1
+}
+
+/**
+ * Removes sticky-cell displacement from every line box of a range. A range across cells
+ * reports whole cell boxes, so each box is matched against the stuck cells under the range
+ * only when it lies inside that cell's rendered box; a taller body cell that happens to
+ * extend behind a sticky header is not contained and stays in its natural position.
+ */
+function adjustStickyLineRects(lines: LineRect[], anchors: StickyAnchorInfo[]): LineRect[] {
+  if (!lines.length || !anchors.length) return lines
+  return lines.map((line) => {
+    let match: StickyAnchorInfo | null = null
+    let bestArea = 0
+    for (const anchor of anchors) {
+      if (!anchor.rect || !lineContainedInRect(line, anchor.rect)) continue
+      const area = overlapArea(line, anchor.rect)
+      if (area > bestArea) {
+        match = anchor
+        bestArea = area
+      }
+    }
+    return match ? removeStickyDisplacement(line, match.shift) : line
+  })
+}
+
+function adjustRangeSticky(
+  range: Range | null,
+  startBlock: Element,
+  endBlock: Element,
+): LineRect[] {
+  if (!range) return []
+  const lines = Array.from(range.getClientRects())
+  if (!lines.length) return []
+  const root = startBlock === endBlock
+    ? startBlock
+    : startBlock.closest('.doc-body') ?? startBlock
+  const anchors = collectStickyAnchors(root)
+  if (startBlock !== endBlock) {
+    const extra = collectStickyAnchors(endBlock)
+    for (const anchor of extra) {
+      if (anchor.rect && !anchors.some((item) => item.rect === anchor.rect)) anchors.push(anchor)
+    }
+  }
+  return adjustStickyLineRects(lines, anchors)
 }
 
 /**
@@ -1391,6 +1576,117 @@ function scheduleCursorMarks() {
   })
 }
 
+/** Disables the caret slide while the article is scrolling so it tracks the text exactly. */
+function markCursorScrolling() {
+  const scroll = scrollRef.value
+  if (!scroll) return
+  scroll.classList.add('is-scrolling')
+  clearTimeout(cursorScrollActivityTimer)
+  cursorScrollActivityTimer = setTimeout(() => {
+    cursorScrollActivityTimer = undefined
+    scrollRef.value?.classList.remove('is-scrolling')
+  }, CURSOR_SCROLL_SETTLE_MS)
+}
+
+/** Scroll events do not bubble; capture catches scrolling in nested table wrappers too. */
+function onDocumentScrollCapture() {
+  markCursorScrolling()
+  scheduleCursorMarks()
+}
+
+/** True when a style mutation only rewrote the table sticky offset updated on every scroll. */
+function isStickyOffsetOnlyMutation(record: MutationRecord): boolean {
+  if (record.type !== 'attributes' || record.attributeName !== 'style') return false
+  const target = record.target as HTMLElement
+  const withoutStickyTop = (value: string | null) =>
+    (value ?? '').replace(/--table-sticky-top\s*:[^;]*;?/g, '')
+  return withoutStickyTop(record.oldValue) === withoutStickyTop(target.getAttribute('style'))
+}
+
+/**
+ * Keeps remote overlays aligned with the article: observes the scroll container and the
+ * document boxes (board preview expansion, image/font reflow, panel width, window resize)
+ * and coalesces DOM layout mutations. Re-checks the observed nodes when the editor mounts
+ * or is replaced (read mode, page load, collaboration reset).
+ */
+function ensureCursorObservers(): void {
+  const scroll = scrollRef.value
+  if (!scroll) return
+  if (cursorObservedScroll !== scroll) {
+    cursorObservedScroll?.removeEventListener('scroll', onDocumentScrollCapture, true)
+    cursorObservedScroll?.classList.remove('is-scrolling')
+    cursorObservedScroll = scroll
+    scroll.addEventListener('scroll', onDocumentScrollCapture, true)
+  }
+  const canvas = scroll.querySelector('.page-canvas')
+  const doc = scroll.querySelector('.doc')
+  const body = scroll.querySelector('.doc-body')
+  const titleWrap = scroll.querySelector('.doc-title-wrap')
+  if (!cursorObserver) {
+    cursorObserver = new ResizeObserver(() => {
+      scheduleCursorMarks()
+      scheduleTitleVisuals()
+      scheduleCommentMarginMarkers()
+    })
+  }
+  if (
+    cursorObservedCanvas !== canvas ||
+    cursorObservedDoc !== doc ||
+    cursorObservedBody !== body ||
+    cursorObservedTitle !== titleWrap
+  ) {
+    cursorObserver.disconnect()
+    cursorObservedCanvas = canvas
+    cursorObservedDoc = doc
+    cursorObservedBody = body
+    cursorObservedTitle = titleWrap
+    cursorObserver.observe(scroll)
+    if (canvas) cursorObserver.observe(canvas)
+    if (doc) cursorObserver.observe(doc)
+    if (body) cursorObserver.observe(body)
+    if (titleWrap) cursorObserver.observe(titleWrap)
+    scheduleCursorMarks()
+  }
+  const mutationRoot = body ?? doc
+  if (!cursorMutationObserver) {
+    cursorMutationObserver = new MutationObserver((records) => {
+      if (!records.some((record) => !isStickyOffsetOnlyMutation(record))) return
+      cursorLayoutRecompute.trigger()
+    })
+  }
+  if (cursorMutationRoot !== mutationRoot) {
+    cursorMutationObserver.disconnect()
+    cursorMutationRoot = mutationRoot
+    if (mutationRoot) {
+      cursorMutationObserver.observe(mutationRoot, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden', 'src', 'data-sticky-row', 'data-sticky-column', 'data-sticky-header'],
+        attributeOldValue: true,
+      })
+    }
+  }
+}
+
+function disconnectCursorObservers(): void {
+  cursorObserver?.disconnect()
+  cursorObserver = undefined
+  cursorMutationObserver?.disconnect()
+  cursorMutationObserver = undefined
+  cursorObservedScroll?.removeEventListener('scroll', onDocumentScrollCapture, true)
+  cursorObservedScroll?.classList.remove('is-scrolling')
+  cursorObservedScroll = null
+  cursorObservedCanvas = null
+  cursorObservedDoc = null
+  cursorObservedBody = null
+  cursorObservedTitle = null
+  cursorMutationRoot = null
+  cursorLayoutRecompute.cancel()
+  clearTimeout(cursorScrollActivityTimer)
+  cursorScrollActivityTimer = undefined
+}
+
 /** Line boxes for a block/offset range, sorting the two endpoints like a cursor selection. */
 function rangeSelections(
   doc: Element,
@@ -1413,7 +1709,12 @@ function rangeSelections(
     headFirst ? anchorBlock : headBlock,
     headFirst ? anchorOffset : headOffset,
   )
-  return toSelectionRects(range ? Array.from(range.getClientRects()) : [], box, scroll)
+  const rects = adjustRangeSticky(
+    range,
+    headFirst ? headBlock : anchorBlock,
+    headFirst ? anchorBlock : headBlock,
+  )
+  return toSelectionRects(rects, box, scroll)
 }
 
 /** A commenter's quoted range plus the position of their "正在评论" flag. */
@@ -1472,12 +1773,17 @@ function updateCursorMarks() {
       const anchor = reader.cursorEndBlock === TITLE_CURSOR_BLOCK ? reader.cursorEndOffset ?? null : null
       const geometry = measureTitle(reader.cursorOffset, anchor)
       if (!geometry) continue
+      const caretPoint = viewportPointToContent(
+        { top: geometry.caret.top, left: geometry.caret.left },
+        { top: box.top, left: box.left },
+        { top: scroll.scrollTop, left: scroll.scrollLeft },
+      )
       marks.push({
         id: reader.id,
         name: reader.name,
         color,
-        top: geometry.caret.top - box.top + scroll.scrollTop,
-        left: geometry.caret.left - box.left + scroll.scrollLeft,
+        top: caretPoint.top,
+        left: caretPoint.left,
         height: Math.max(geometry.caret.height, 16),
         selections: toSelectionRects(geometry.lines, box, scroll),
       })
@@ -1485,9 +1791,21 @@ function updateCursorMarks() {
     }
     const block = doc.children[reader.cursorBlock]
     if (!block) continue
-    const caret = isAtomicBlockElement(block) && reader.cursorOffset === 0
+    const caretInfo = isAtomicBlockElement(block) && reader.cursorOffset === 0
       ? null
-      : caretRectAt(block, reader.cursorOffset)
+      : caretRectInfoAt(block, reader.cursorOffset)
+    let caret = caretInfo?.rect ?? null
+    if (caret && caretInfo) {
+      const nodeShift = caretInfo.node ? stickyInfoForNode(caretInfo.node, block) : null
+      if (nodeShift && nodeShift.rect) {
+        caret = removeStickyDisplacement(caret, nodeShift.shift)
+      } else {
+        // The caret can resolve to a structural element (table/row) at a cell boundary;
+        // match it geometrically against the stuck cells of the block.
+        const shift = stickyShiftForPoint(caret, collectStickyAnchors(block))
+        if (shift.dx || shift.dy) caret = removeStickyDisplacement(caret, shift)
+      }
+    }
     const blockRect = block.getBoundingClientRect()
     // A folded heading hides its section; do not draw that caret at the top-left corner.
     if (!blockRect.width && !blockRect.height) continue
@@ -1511,15 +1829,20 @@ function updateCursorMarks() {
         const endBlock = headFirst ? anchorBlock : block
         const endOffset = headFirst ? anchorOffset : headOffset
         const range = selectionRangeAt(startBlock, startOffset, endBlock, endOffset)
-        selections = toSelectionRects(range ? Array.from(range.getClientRects()) : [], box, scroll)
+        selections = toSelectionRects(adjustRangeSticky(range, startBlock, endBlock), box, scroll)
       }
     }
+    const position = viewportPointToContent(
+      { top: rect.top, left: rect.left },
+      { top: box.top, left: box.left },
+      { top: scroll.scrollTop, left: scroll.scrollLeft },
+    )
     marks.push({
       id: reader.id,
       name: reader.name,
       color,
-      top: rect.top - box.top + scroll.scrollTop,
-      left: rect.left - box.left + scroll.scrollLeft,
+      top: position.top,
+      left: position.left,
       height: Math.max(caret?.height ?? 0, 16),
       selections,
     })
@@ -1554,6 +1877,7 @@ watch(scrollRef, (scroll) => {
   scrollbarObserver.observe(scroll)
   const body = scroll.querySelector('.doc-body')
   if (body) scrollbarObserver.observe(body)
+  ensureCursorObservers()
   schedulePageScrollbarUpdate()
   scheduleCommentMarginMarkers()
 }, { flush: 'post' })
@@ -2490,6 +2814,8 @@ function redoArticle(): void {
 watch(editorKey, () => {
   historyCanUndo.value = false
   historyCanRedo.value = false
+  // The editor (and its `.doc-body`) is remounted; re-attach the layout observers.
+  nextTick().then(ensureCursorObservers)
 })
 
 /**
@@ -2619,6 +2945,7 @@ async function load() {
     await nextTick()
     updateScrollState()
     updatePageScrollbar()
+    ensureCursorObservers()
     scheduleCursorMarks()
     revealHeadingFromRoute()
     void revealMentionFromRoute()
@@ -2889,6 +3216,7 @@ function chooseIcon(value: string) {
 function onContent(html: string) {
   content.value = html
   refreshHeadings()
+  ensureCursorObservers()
   schedulePageScrollbarUpdate()
   scheduleCommentMarginMarkers()
   // Remote caret positions are expressed as block index + character offset, so they can
@@ -3246,6 +3574,7 @@ function onPageWheel(event: WheelEvent) {
 
 function onPageScroll() {
   showPageScrollbar()
+  markCursorScrolling()
   closeMentionCard()
   updateSelectionTop()
   scheduleCursorMarks()
@@ -3598,6 +3927,13 @@ function onPageShow() {
   void syncFromServer(true)
 }
 
+const onFontsLoadingDone = () => {
+  scheduleCursorMarks()
+  scheduleTitleVisuals()
+  scheduleCommentMarginMarkers()
+}
+let visualViewportRef: VisualViewport | null = null
+
 onMounted(() => {
   presenceStopped = false
   load()
@@ -3608,6 +3944,9 @@ onMounted(() => {
   window.addEventListener('resize', scheduleTitleVisuals)
   window.addEventListener('resize', schedulePageScrollbarUpdate)
   window.addEventListener('resize', scheduleCommentMarginMarkers)
+  document.fonts?.addEventListener('loadingdone', onFontsLoadingDone)
+  visualViewportRef = window.visualViewport
+  visualViewportRef?.addEventListener('resize', scheduleCursorMarks)
   document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   document.addEventListener('selectionchange', onDocumentSelectionChange)
@@ -3623,6 +3962,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', scheduleTitleVisuals)
   window.removeEventListener('resize', schedulePageScrollbarUpdate)
   window.removeEventListener('resize', scheduleCommentMarginMarkers)
+  document.fonts?.removeEventListener('loadingdone', onFontsLoadingDone)
+  visualViewportRef?.removeEventListener('resize', scheduleCursorMarks)
+  visualViewportRef = null
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('selectionchange', onDocumentSelectionChange)
@@ -3644,6 +3986,7 @@ onBeforeUnmount(() => {
   articleLikeBurstTimers.forEach((burstTimer) => clearTimeout(burstTimer))
   articleLikeBurstTimers.clear()
   scrollbarObserver?.disconnect()
+  disconnectCursorObservers()
   commentMarginObserver?.disconnect()
   commentMarginObserver = undefined
   commentMarginBody = null
