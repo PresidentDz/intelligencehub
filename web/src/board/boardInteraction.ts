@@ -375,13 +375,16 @@ export function drawOrder(nodes: readonly BoardNode[]): BoardNode[] {
 
 /**
  * The placement of a resize handle of `size` centred on the point `resizeHandles` reports.
- * A Konva rect sits with its top-left at `x + width / 2 - offsetX`: the offset is 0, so the
- * centre of the drawn rect is the point itself. A positive half-size offset drew it half a
- * size up and left of the corner, so a press on the drawn centre missed the handle (D1).
+ * Konva draws a rect from its local origin to (width, height) and maps local points to
+ * `(x, y) + R * (local - offset)`: with `x/y` on the handle point and a half-size offset the
+ * square is centred on the point (it spans `point ± size/2`) and a rotated object turns it
+ * around that point instead of its top-left corner (E11). A zero offset drew the square half
+ * a size down and right of the point, reaching `size` px outside the frame and overlapping
+ * the outward quick create dots; a press on the drawn spot also missed the handle.
  * The tests pin it here; `BoardStage.handleConfigAt` spreads it into its rect config.
  */
 export function handleRectAt(point: Point, size: number): { x: number; y: number; width: number; height: number; offsetX: number; offsetY: number } {
-  return { x: point.x, y: point.y, width: size, height: size, offsetX: 0, offsetY: 0 }
+  return { x: point.x, y: point.y, width: size, height: size, offsetX: size / 2, offsetY: size / 2 }
 }
 
 /**

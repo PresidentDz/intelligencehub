@@ -495,16 +495,15 @@ function startHandleResize(h: ReturnType<typeof harness>, a: BoardNode, handle: 
   assert.deepEqual(resizeHandlePoints([locked], box, bounds, centre), [], 'a locked object has no handle points')
 }
 
-// The drawn handle is centred on the point `resizeHandles` reports (the object's corner).
-// Konva `getAbsolutePosition` already carries the offset (it translates by -offset), so the
-// drawn centre is `getAbsolutePosition + width / 2`; `handleRectAt` puts x/y on the point,
-// so with a zero offset that centre is the point itself. A +size/2 offset drew it half a
-// size up and left (D1).
+// The drawn handle is a 9px square centred on the point `resizeHandles` reports (the
+// object's corner): Konva maps a local point p to x + R * (p - offset), so x/y on the point
+// with a half-size offset puts the square's centre on the point itself and turns it around
+// that point for a rotated object (E11). A zero offset drew it half a size down and right.
 {
   const rect = handleRectAt({ x: 385, y: 348 }, 9)
-  assert.deepEqual(rect, { x: 385, y: 348, width: 9, height: 9, offsetX: 0, offsetY: 0 }, 'handleRectAt: x/y on the point, offset 0')
-  assert.deepEqual([rect.x + rect.width / 2, rect.y + rect.height / 2], [389.5, 352.5], 'the drawn rect centre is x + size/2')
-  assert.deepEqual([rect.offsetX, rect.offsetY], [0, 0], 'the handle keeps a zero offset (a half-size offset shifts the drawn centre)')
+  assert.deepEqual(rect, { x: 385, y: 348, width: 9, height: 9, offsetX: 4.5, offsetY: 4.5 }, 'handleRectAt: x/y on the point, half-size offset')
+  assert.deepEqual([rect.x - rect.offsetX + rect.width / 2, rect.y - rect.offsetY + rect.height / 2], [385, 348], 'the drawn rect centre is the handle point')
+  assert.deepEqual([rect.x - rect.offsetX, rect.y - rect.offsetY], [380.5, 343.5], 'the drawn square spans point ± size/2')
 }
 
 // A press on the centre of a small selected object is a press on the object, not a resize

@@ -8,9 +8,11 @@
  */
 import {
   CONNECTOR_PORTS,
+  isConnectorTool,
   portPointOn,
   rotatePoint,
   type BoardNode,
+  type BoardTool,
   type ConnectorPort,
   type Point,
 } from './boardModel'
@@ -25,6 +27,18 @@ export function isConnectableTarget(node: { type: string; subtype?: string }): b
   if (node.type === 'shape' && node.subtype === 'line') return false
   if (node.type === 'shape' && node.subtype === 'freehand') return false
   return true
+}
+
+/**
+ * Whether the four connection points are shown for the current tool and gesture (E11).
+ *
+ * They belong to the connection-line context only: while a connection-line tool is armed,
+ * or while a connection line is being drawn / one of its ends is being dragged. Selecting or
+ * hovering an object with the select tool shows the resize handles / quick create dots
+ * instead, so the ports never sit on top of the mid-edge resize handles (PRD F-38).
+ */
+export function connectorPortsVisible(tool: BoardTool | string, interactionKind: string): boolean {
+  return isConnectorTool(tool) || interactionKind === 'draw-connector' || interactionKind === 'connect'
 }
 
 /** How close (screen pixels) the pointer must be to an object to snap to its nearest port. */

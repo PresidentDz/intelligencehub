@@ -111,7 +111,8 @@ import {
   shapeOutlineInBox,
   shapeSvgPath,
 } from './shapes'
-import { hoverConnectableAt, isConnectableTarget, snapPortAt } from './boardConnectorSnap'
+import { connectorPortsVisible, hoverConnectableAt, isConnectableTarget, snapPortAt } from './boardConnectorSnap'
+import { resizeHandlePoints } from './boardInteraction'
 import {
   QUICK_CREATE_ARROW_COLOR,
   QUICK_CREATE_ARROW_LENGTH,
@@ -873,8 +874,8 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     canQuickCreate(shape) && canQuickCreate(text) && canQuickCreate(sticky)
     && !canQuickCreate(line) && !canQuickCreate({ ...shape, type: 'connector' }) && !canQuickCreate(locked)
     && !canQuickCreate({ ...shape, parentId: 3 }))
-  check('quick create dot style constants match the PRD (10px diameter, 14.5px offset, 120 gap, 40 stack gap)',
-    QUICK_CREATE_DOT_RADIUS === 5 && QUICK_CREATE_DOT_OFFSET === 14.5
+  check('quick create dot style constants match the PRD (10px diameter, 20px offset, 120 gap, 40 stack gap)',
+    QUICK_CREATE_DOT_RADIUS === 5 && QUICK_CREATE_DOT_OFFSET === 20
     && QUICK_CREATE_GAP === 120 && QUICK_CREATE_STACK_GAP === 40 && QUICK_CREATE_MAX_STACK === 50)
   const dots = quickCreateDotsFor(shape, 1)
   check('four quick create dots sit outside the four side midpoints', dots.length === 4)
@@ -882,15 +883,15 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
   const left = dots.find((dot) => dot.direction === 'left')!
   const top = dots.find((dot) => dot.direction === 'top')!
   const bottom = dots.find((dot) => dot.direction === 'bottom')!
-  pointNear(right, { x: 220 + 14.5, y: 140 }, 'right dot is 14.5px outside the right side midpoint')
-  pointNear(left, { x: 100 - 14.5, y: 140 }, 'left dot is 14.5px outside the left side midpoint')
-  pointNear(top, { x: 160, y: 100 - 14.5 }, 'top dot is 14.5px outside the top side midpoint')
-  pointNear(bottom, { x: 160, y: 180 + 14.5 }, 'bottom dot is 14.5px outside the bottom side midpoint')
+  pointNear(right, { x: 220 + 20, y: 140 }, 'right dot is 20px outside the right side midpoint')
+  pointNear(left, { x: 100 - 20, y: 140 }, 'left dot is 20px outside the left side midpoint')
+  pointNear(top, { x: 160, y: 100 - 20 }, 'top dot is 20px outside the top side midpoint')
+  pointNear(bottom, { x: 160, y: 180 + 20 }, 'bottom dot is 20px outside the bottom side midpoint')
   // Screen-fixed: at 2x zoom the dot is half as far in world units.
-  pointNear(quickCreateDotPoint(shape, 'right', 2), { x: 220 + 7.25, y: 140 }, 'quick create dots are fixed in screen pixels')
+  pointNear(quickCreateDotPoint(shape, 'right', 2), { x: 220 + 10, y: 140 }, 'quick create dots are fixed in screen pixels')
   check('quick create dot hit picks the direction under the pointer',
-    quickCreateDotAt(shape, { x: 232, y: 141 }, 1) === 'right'
-    && quickCreateDotAt(shape, { x: 160, y: 87 }, 1) === 'top'
+    quickCreateDotAt(shape, { x: 238, y: 141 }, 1) === 'right'
+    && quickCreateDotAt(shape, { x: 160, y: 83 }, 1) === 'top'
     && quickCreateDotAt(shape, { x: 160, y: 140 }, 1) === null)
   const rightNode = quickCreateNodeOf(shape, 'right', 10)
   check('quick create makes the same shape, size and style 120 units to the right',
@@ -1156,7 +1157,7 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     && quickCreateClickDotAt(shape, { x: 160, y: 140 }, 1, 'right') === null)
   check('object toolbar gap clears the hovered quick create button above and below the frame',
     QUICK_CREATE_TOOLBAR_GAP >= QUICK_CREATE_DOT_OFFSET + QUICK_CREATE_HOVER_RADIUS
-    && QUICK_CREATE_TOOLBAR_GAP === 28)
+    && QUICK_CREATE_TOOLBAR_GAP === 34)
   // Wiring regression: the press path uses the hover-aware click hit after the handles
   // (A-12), and the object toolbar is given the wider gap that clears the dots.
   const stageSource = readFileSync(new URL('./BoardStage.vue', import.meta.url), 'utf8')
@@ -1176,6 +1177,107 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     && objectToolbarSource.includes(':anchor="anchor" :gap="gap"')
     && floatingSource.includes('anchor.top - props.gap - height.value')
     && floatingSource.includes('anchor.bottom + props.gap'))
+}
+
+// E11: connection points are shown in a connection-line context only, so they never overlap
+// the mid-edge resize handles of a selected / hovered object in select mode.
+{
+  check('connection points are hidden in select mode (selected, hovered or idle)',
+    !connectorPortsVisible('select', 'none')
+    && !connectorPortsVisible('select', 'move')
+    && !connectorPortsVisible('select', 'resize')
+    && !connectorPortsVisible('select', 'rotate')
+    && !connectorPortsVisible('select', 'marquee')
+    && !connectorPortsVisible('text', 'none')
+    && !connectorPortsVisible('hand', 'none')
+    && !connectorPortsVisible('rect', 'none'))
+  check('connection points show for every connection-line tool',
+    connectorPortsVisible('connector', 'none')
+    && connectorPortsVisible('connectorPolyline', 'none')
+    && connectorPortsVisible('connectorCurve', 'none'))
+  check('connection points show while drawing a line or dragging a connector end',
+    connectorPortsVisible('select', 'draw-connector')
+    && connectorPortsVisible('select', 'connect')
+    && connectorPortsVisible('connectorPolyline', 'draw-connector')
+    && connectorPortsVisible('connectorCurve', 'connect'))
+  const stageSource = readFileSync(new URL('./BoardStage.vue', import.meta.url), 'utf8')
+  const portsStart = stageSource.indexOf('const connectorPortDots = computed(')
+  const portsEnd = stageSource.indexOf('\nfunction connectorPortDotConfig', portsStart)
+  const portsBody = stageSource.slice(portsStart, portsEnd > 0 ? portsEnd : undefined)
+  check('BoardStage hides connector port dots behind connectorPortsVisible (E11)',
+    portsStart > 0
+    && portsBody.includes('connectorPortsVisible(props.tool, interaction.interaction.value.kind)'))
+  check('BoardStage still draws the port dots only when none are returned',
+    stageSource.includes('v-for="dot in connectorPortDots"'))
+}
+
+// E11: the quick create dots (resting radius 5, hovered radius 12) never intersect the eight
+// 9 CSS px resize handles or the bottom-left rotation handle, at any shape size or rotation.
+{
+  const HANDLE_HALF = 9 / 2 + 1.5 / 2 // 9px square + 1.5px stroke: 5.25 CSS px reach
+  const ROTATE_HANDLE_OFFSET = 26
+  const ROTATE_RADIUS = 5.5 + 1.5 / 2 // 5.5px radius + 1.5px stroke
+  const turn = (point: { x: number; y: number }, center: { x: number; y: number }, degree: number) => {
+    const rad = (degree * Math.PI) / 180
+    const dx = point.x - center.x
+    const dy = point.y - center.y
+    return {
+      x: center.x + dx * Math.cos(rad) - dy * Math.sin(rad),
+      y: center.y + dx * Math.sin(rad) + dy * Math.cos(rad),
+    }
+  }
+  const distanceToRect = (cx: number, cy: number, rect: BoardBox) => {
+    const dx = Math.max(rect.x - cx, 0, cx - (rect.x + rect.width))
+    const dy = Math.max(rect.y - cy, 0, cy - (rect.y + rect.height))
+    return Math.hypot(dx, dy)
+  }
+  const dotsClearHandles = (node: BoardNode): boolean => {
+    const center = { x: node.x + node.width / 2, y: node.y + node.height / 2 }
+    const box = { x: node.x, y: node.y, width: node.width, height: node.height }
+    const handles = resizeHandlePoints([node], box, (item) => ({ x: item.x, y: item.y, width: item.width, height: item.height }), () => center)
+    if (handles.length !== 8) return false
+    const reach = ROTATE_HANDLE_OFFSET / Math.SQRT2
+    let rotate = { x: node.x - reach, y: node.y + node.height + reach }
+    if (node.rotation) rotate = turn(rotate, center, node.rotation)
+    for (const dot of quickCreateDotsFor(node, 1)) {
+      for (const radius of [QUICK_CREATE_DOT_RADIUS, QUICK_CREATE_HOVER_RADIUS]) {
+        for (const handle of handles) {
+          const rect = {
+            x: handle.x - HANDLE_HALF,
+            y: handle.y - HANDLE_HALF,
+            width: HANDLE_HALF * 2,
+            height: HANDLE_HALF * 2,
+          }
+          if (distanceToRect(dot.x, dot.y, rect) <= radius) return false
+        }
+        if (Math.hypot(dot.x - rotate.x, dot.y - rotate.y) <= radius + ROTATE_RADIUS) return false
+      }
+    }
+    return true
+  }
+  check('hovered dot inner edge (8px) and resting dot inner edge (15px) clear the 9px handle + stroke (5.25px)',
+    QUICK_CREATE_DOT_OFFSET === 20
+    && QUICK_CREATE_DOT_OFFSET - QUICK_CREATE_HOVER_RADIUS === 8
+    && QUICK_CREATE_DOT_OFFSET - QUICK_CREATE_DOT_RADIUS === 15
+    && 8 > HANDLE_HALF && 15 > HANDLE_HALF)
+  const sizes: { label: string; node: BoardNode }[] = [
+    { label: '120x80', node: createShapeNode('roundRect', 100, 100, 1) },
+    { label: '40x24', node: { ...createShapeNode('rect', 50, 50, 1), width: 40, height: 24 } },
+    { label: '16x16', node: { ...createShapeNode('rect', 10, 10, 1), width: 16, height: 16 } },
+  ]
+  for (const { label, node } of sizes) {
+    for (const rotation of [0, 30, 45, 90]) {
+      check(`quick create dots (resting and hovered) clear every handle at ${label}, rotation ${rotation}`,
+        dotsClearHandles({ ...node, rotation }))
+    }
+  }
+  // Exact 20px geometry on the small 40x24 shape: all four dots stay outside the frame.
+  const small = { ...createShapeNode('rect', 50, 50, 1), width: 40, height: 24 }
+  const smallDots = quickCreateDotsFor(small, 1)
+  pointNear(smallDots.find((dot) => dot.direction === 'right')!, { x: 110, y: 62 }, 'small shape right dot is 20px outside')
+  pointNear(smallDots.find((dot) => dot.direction === 'left')!, { x: 30, y: 62 }, 'small shape left dot is 20px outside')
+  pointNear(smallDots.find((dot) => dot.direction === 'top')!, { x: 70, y: 30 }, 'small shape top dot is 20px outside')
+  pointNear(smallDots.find((dot) => dot.direction === 'bottom')!, { x: 70, y: 94 }, 'small shape bottom dot is 20px outside')
 }
 
 {

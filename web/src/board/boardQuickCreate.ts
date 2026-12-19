@@ -50,8 +50,13 @@ export const QUICK_CREATE_ARROW_HEAD_WIDTH = 7.5
 export const QUICK_CREATE_ARROW_HEAD_DEPTH = 3.5
 /** Arrow stroke width, in CSS px. */
 export const QUICK_CREATE_ARROW_STROKE_WIDTH = 1.75
-/** The centre of a dot sits 14.5 CSS px outside the side midpoint of the selection frame. */
-export const QUICK_CREATE_DOT_OFFSET = 14.5
+/**
+ * The centre of a dot sits 20 CSS px outside the side midpoint of the selection frame (E11).
+ * A hovered button (radius 12) keeps its inner edge 8 CSS px from the frame, clear of the
+ * 9 CSS px resize handles (half 4.5 px + half of the 1.5 px stroke = 5.25 px); a resting dot
+ * (radius 5) sits 15 CSS px off the frame. Neither touches a handle at any shape size.
+ */
+export const QUICK_CREATE_DOT_OFFSET = 20
 /** The gap between the original object and the new one, in world units (Feishu: 120). */
 export const QUICK_CREATE_GAP = 120
 /** The gap between stacked quick-created objects, in world units (Feishu: 40). */
@@ -64,10 +69,10 @@ export const QUICK_CREATE_OVERLAP_EPS = 0.5
 export const QUICK_CREATE_HIT_RADIUS = 4
 /**
  * Distance in CSS px between the selection frame and the object floating toolbar while the
- * quick create dots are shown. A hovered dot button reaches 14.5 + 12 = 26.5 CSS px from
- * the frame, so 28 keeps the toolbar (above or below) clear of the top / bottom dot.
+ * quick create dots are shown. A hovered dot button reaches 20 + 12 = 32 CSS px from the
+ * frame (E11), so 34 keeps the toolbar (above or below) clear of the top / bottom dot.
  */
-export const QUICK_CREATE_TOOLBAR_GAP = 28
+export const QUICK_CREATE_TOOLBAR_GAP = 34
 
 /** Whether a single selected object offers quick create dots. */
 export function canQuickCreate(node: BoardNode): boolean {
