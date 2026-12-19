@@ -122,6 +122,8 @@ const emit = defineEmits<{
   (e: 'exit'): void
   (e: 'comments-changed'): void
   (e: 'insert-image', image: { url: string; width: number; height: number; alt: string }): void
+  /** Full screen + editable + edit mode changed; the page reports it as editing presence. */
+  (e: 'editing-change', editing: boolean): void
 }>()
 
 const bs = useBoardStore()
@@ -149,6 +151,11 @@ const editingTextId = ref<string | null>(null)
 /** Edit / read mode (PRD F-10): a read-only account always starts (and stays) in read. */
 const viewMode = ref<'edit' | 'read'>(props.editable ? 'edit' : 'read')
 const canEditMode = computed(() => props.editable && viewMode.value === 'edit')
+// Presence (board-editing-presence F-1): the page owns the heartbeat, so the editor only
+// reports this boolean and never sends a presence request itself. Closing the editor
+// unmounts it, which reports false as well.
+watch(canEditMode, (editing) => emit('editing-change', editing), { immediate: true })
+onBeforeUnmount(() => { emit('editing-change', false) })
 const stageReadOnly = computed(() => !canEditMode.value)
 /** The 25-shape panel (PRD F-31): open state, last shape used and the panel position. */
 const shapePanelOpen = ref(false)

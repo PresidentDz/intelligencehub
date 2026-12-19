@@ -23,6 +23,9 @@ import type { DecorationWithType, Editor } from '@tiptap/core'
 import type { Node as TiptapNode } from '@tiptap/core'
 import BoardStage from '../board/BoardStage.vue'
 import { documentEditable, emitBoardEnter, openBoardId } from '../board/boardEvents'
+import {
+  boardEditors, editorAvatars, editorColor, editorLabel, editorTitle, presenceReaders, selfUserId,
+} from '../board/boardPresence'
 import { errorMessage } from '../api'
 import { useBoardStore } from '../stores/board'
 import { toast } from '../utils'
@@ -91,6 +94,17 @@ const nodes = computed(() => {
 })
 const editable = computed(() => documentEditable.value)
 const failed = computed(() => !!doc.value?.error)
+/**
+ * Other people currently editing this board (PRD board-editing-presence F-4/F-5/F-6).
+ * Read-only readers see them too; the current user never highlights their own board.
+ */
+const boardEditingReaders = computed(() =>
+  boardEditors(presenceReaders.value, boardId.value, selfUserId.value))
+const editingActive = computed(() => boardEditingReaders.value.length > 0)
+const editingColor = computed(() => editorColor(boardEditingReaders.value))
+const editingLabel = computed(() => editorLabel(boardEditingReaders.value))
+const editingTitle = computed(() => editorTitle(boardEditingReaders.value))
+const editingAvatars = computed(() => editorAvatars(boardEditingReaders.value))
 
 let observer: IntersectionObserver | undefined
 
@@ -240,11 +254,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <NodeViewWrapper ref="wrapper" class="board-block" :contenteditable="false"
+  <NodeViewWrapper ref="wrapper" class="board-block" :class="{ 'is-editing': editingActive }"
+                  :contenteditable="false"
                   data-type="board" :data-board-id="boardId ?? undefined"
+                  :data-editing="editingActive ? 'true' : null"
+                  :style="editingActive ? { '--board-editing-color': editingColor } : undefined"
                   @pointerenter="pointerInside = true" @pointerleave="pointerInside = false">
+    <span v-if="editingActive" class="board-block-editing-outline" aria-hidden="true" />
     <div class="board-block-head">
-      <span class="board-block-title">{{ title }}</span>
+      <span class="board-block-title" :title="title">{{ title }}</span>
+      <span v-if="editingActive" class="board-block-editing" :title="editingTitle"
+            :data-editing-label="editingLabel">
+        <span class="board-block-editing-avatars" aria-hidden="true">
+          <span v-for="person in editingAvatars.visible" :key="person.id"
+                class="board-block-editing-avatar">{{ person.initial }}</span>
+          <span v-if="editingAvatars.more > 0" class="board-block-editing-more">+{{ editingAvatars.more }}</span>
+        </span>
+        <span class="board-block-editing-text">{{ editingLabel }}</span>
+      </span>
       <span class="board-block-hint">{{ editable ? '双击进入画板' : '双击阅读画板' }}</span>
     </div>
     <div ref="canvasEl" class="board-block-canvas"
@@ -261,3 +288,80 @@ onBeforeUnmount(() => {
     </div>
   </NodeViewWrapper>
 </template>
+
+<style scoped>
+/* Editing presence (PRD board-editing-presence F-4): a 2px border inside the rounded card
+   plus a 3px ~20% glow outside; neither changes the block's size nor takes pointer events. */
+.board-block.is-editing {
+  position: relative;
+  border-color: var(--board-editing-color);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--board-editing-color) 20%, transparent);
+  transition: box-shadow 160ms ease, border-color 160ms ease;
+}
+.board-block-editing-outline {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  border: 2px solid var(--board-editing-color);
+  border-radius: 10px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+/* The title gives up space first so the capsule and the hint stay readable (F-5). */
+.board-block .board-block-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.board-block .board-block-hint {
+  flex: none;
+  margin-left: 0;
+}
+.board-block-editing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 8px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  background: var(--board-editing-color);
+  box-shadow: 0 1px 3px rgba(31, 35, 41, 0.16);
+}
+.board-block-editing-avatars {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+.board-block-editing-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+.board-block-editing-more {
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+.board-block-editing-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+</style>

@@ -86,6 +86,32 @@ public class PagePresenceService {
         return result(readers(pageId));
     }
 
+    /**
+     * Records which board of the page this person is editing, or clears it with {@code null}.
+     * The caller has already validated the board and the user's write permission. The caret
+     * and comment anchor of the row are left untouched.
+     */
+    public Map<String, Object> setEditingBoardId(int pageId, int userId, Integer boardId) {
+        jdbc.update("INSERT INTO page_presence(page_id,user_id,last_seen,editing_board_id)" +
+                        " VALUES(?,?,CURRENT_TIMESTAMP,?)" +
+                        " ON DUPLICATE KEY UPDATE last_seen=CURRENT_TIMESTAMP," +
+                        " editing_board_id=VALUES(editing_board_id)",
+                pageId, userId, boardId);
+        jdbc.update("DELETE FROM page_presence WHERE last_seen < NOW() - INTERVAL " + PRUNE_MINUTES + " MINUTE");
+        return result(readers(pageId));
+    }
+
+    /**
+     * Whether the board exists on this page and has not been deleted. Used to ignore a
+     * forged or stale {@code editingBoardId} without failing the heartbeat.
+     */
+    public boolean boardBelongsToPage(int pageId, int boardId) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM boards WHERE id=? AND page_id=? AND deleted_at IS NULL",
+                Integer.class, boardId, pageId);
+        return count != null && count > 0;
+    }
+
     /** Removes the caret/selection while keeping the person in the reader list (read mode, blur, leave). */
     public Map<String, Object> clearCursor(int pageId, int userId) {
         // Upsert: a reader who has not focused the editor yet still needs a presence row,
@@ -114,7 +140,8 @@ public class PagePresenceService {
                 "SELECT u.id,u.name,u.department,p.cursor_block cursorBlock,p.cursor_offset cursorOffset," +
                         " p.cursor_end_block cursorEndBlock,p.cursor_end_offset cursorEndOffset," +
                         " p.comment_block commentBlock,p.comment_offset commentOffset," +
-                        " p.comment_end_block commentEndBlock,p.comment_end_offset commentEndOffset" +
+                        " p.comment_end_block commentEndBlock,p.comment_end_offset commentEndOffset," +
+                        " p.editing_board_id editingBoardId" +
                         " FROM page_presence p JOIN users u ON u.id=p.user_id" +
                         " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
                         " ORDER BY p.last_seen DESC, u.name",

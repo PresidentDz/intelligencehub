@@ -101,6 +101,8 @@ export interface PageReader {
   commentOffset?: number | null
   commentEndBlock?: number | null
   commentEndOffset?: number | null
+  /** Board of this page the reader is editing in the full screen editor; null when not editing. */
+  editingBoardId?: number | null
 }
 
 export interface NotificationItem {

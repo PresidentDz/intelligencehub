@@ -18,6 +18,9 @@ import BlockEditor from '../editor/BlockEditor.vue'
 import { isAtomicBlockElement } from '../editor/cursorPosition'
 import BoardEditor from '../board/BoardEditor.vue'
 import { emitBoardExit, openBoardId } from '../board/boardEvents'
+import {
+  cursorColor, effectiveEditingBoardId, presencePayload, presenceReaders, presenceStateKey, selfUserId,
+} from '../board/boardPresence'
 import { mergeArticle, mergeTitle } from '../editor/mergeContent'
 import CommentPanel from '../components/CommentPanel.vue'
 import AppIcon from '../components/AppIcon.vue'
@@ -202,6 +205,24 @@ const commentCount = computed(() =>
 
 /** Everyone whose open tab is currently heartbeating this page (including this user). */
 const readers = ref<PageReader[]>([])
+/** The board blocks read the same list through the shared presence module. */
+watch(readers, (value) => { presenceReaders.value = value }, { immediate: true })
+watch(() => auth.user?.id ?? null, (id) => { selfUserId.value = id }, { immediate: true })
+/**
+ * Board editing presence (PRD board-editing-presence F-1): BoardEditor reports whether the
+ * full screen editor is open and editable in edit mode; a hidden tab clears the report while
+ * keeping the user in the reader list.
+ */
+const boardEditing = ref(false)
+const tabHidden = ref(false)
+const editingBoardId = computed(() => effectiveEditingBoardId({
+  openBoardId: openBoardId.value,
+  boardEditing: boardEditing.value,
+  tabHidden: tabHidden.value,
+}))
+function onBoardEditingChange(editing: boolean) {
+  boardEditing.value = editing
+}
 /** At most this many avatars are drawn; the rest collapse into a count bubble. */
 const READER_AVATAR_LIMIT = 5
 const visibleReaders = computed(() => readers.value.slice(0, READER_AVATAR_LIMIT))
@@ -313,6 +334,8 @@ function onDocumentPointerDown(event: PointerEvent) {
   }
 }
 let presenceTimer: ReturnType<typeof setInterval> | undefined
+/** Set when the page unmounts: late watcher callbacks must not send presence after the leave DELETE. */
+let presenceStopped = false
 
 /** Sentinel block index: the cursor is inside the page title, not the article body. */
 const TITLE_CURSOR_BLOCK = -1
@@ -346,7 +369,7 @@ function cursorKey(cursor: CursorPosition | null): string {
 
 /** Identity of everything this tab broadcasts; duplicated positions must not re-send. */
 function presenceKey(): string {
-  return `${cursorKey(currentCursor)}|${cursorKey(currentCommentCursor)}`
+  return presenceStateKey(cursorKey(currentCursor), cursorKey(currentCommentCursor), editingBoardId.value)
 }
 
 /**
@@ -354,14 +377,17 @@ function presenceKey(): string {
  * on every beat also picks up people who just opened or closed the page.
  */
 async function heartbeat() {
-  if (!hasActiveSession(auth) || document.visibilityState !== 'visible') return
+  if (presenceStopped || !hasActiveSession(auth) || document.visibilityState !== 'visible') return
   const key = pageKey.value
   if (!key) return
   try {
+    const sentKey = presenceKey()
     const data = await api.post<{ readers: PageReader[] }>(
-      `/pages/${encodeURIComponent(key)}/presence`, { cursor: currentCursor, comment: currentCommentCursor })
+      `/pages/${encodeURIComponent(key)}/presence`,
+      presencePayload(currentCursor, currentCommentCursor, editingBoardId.value))
     readers.value = data.readers
-    lastPresenceKey = presenceKey()
+    // A change made while the beat was on the wire must still be sent by its own watch.
+    lastPresenceKey = sentKey
     lastCursorAt = Date.now()
   } catch {
     // Ignore: the next beat retries.
@@ -388,7 +414,7 @@ function onCursor(cursor: CursorPosition | null) {
 }
 
 async function sendPresence() {
-  if (!hasActiveSession(auth)) return
+  if (presenceStopped || !hasActiveSession(auth)) return
   const key = presenceKey()
   if (key === lastPresenceKey) return
   const page = pageKey.value
@@ -397,12 +423,17 @@ async function sendPresence() {
   lastCursorAt = Date.now()
   try {
     const data = await api.post<{ readers: PageReader[] }>(
-      `/pages/${encodeURIComponent(page)}/presence`, { cursor: currentCursor, comment: currentCommentCursor })
+      `/pages/${encodeURIComponent(page)}/presence`,
+      presencePayload(currentCursor, currentCommentCursor, editingBoardId.value))
     if (data.readers) readers.value = data.readers
   } catch {
     lastPresenceKey = '' // retry with the next selection change or heartbeat
   }
 }
+
+// Entering / leaving edit mode, closing the board or hiding the tab reports at once; this
+// path is not behind the caret's throttle (PRD F-2, F-7).
+watch(editingBoardId, () => { void sendPresence() })
 
 /** Presence coordinate of the range a selection-comment composer is quoting. */
 function commentCursorForAnchor(anchor: TextAnchor): CursorPosition | null {
@@ -542,6 +573,7 @@ function onDocumentSelectionChange() {
 
 function onVisibilityChange() {
   if (document.visibilityState === 'visible') {
+    tabHidden.value = false
     void heartbeat()
     // Background tabs may not have received every SSE event; catch up once on return even
     // while the live channel reports itself open.
@@ -552,13 +584,15 @@ function onVisibilityChange() {
     return
   }
   if (hasActiveSession(auth) && (status.value === 'dirty' || status.value === 'error')) void save()
-  // Leaving the tab means the caret and any open composer are no longer live.
+  // Leaving the tab means the caret, any open composer and board editing are no longer live.
+  tabHidden.value = true
   currentCursor = null
   currentCommentCursor = null
   void sendPresence()
 }
 
 function stopPresence() {
+  presenceStopped = true
   clearInterval(presenceTimer)
   presenceTimer = undefined
   const key = pageKey.value
@@ -640,8 +674,6 @@ function restoreScrollAnchor(saved: ScrollAnchor) {
   }
 }
 
-const CURSOR_COLORS = ['#3370ff', '#f54a45', '#2ea121', '#de7802', '#7f3bf5', '#0e9fa9']
-
 interface SelectionRect {
   top: number
   left: number
@@ -675,10 +707,6 @@ const cursorMarks = ref<CursorMark[]>([])
 /** Open selection-comment composers, anchored to the quoted range. */
 const commentMarks = ref<CommentMark[]>([])
 let cursorFrame = 0
-
-function cursorColor(id: number): string {
-  return CURSOR_COLORS[Math.abs(id) % CURSOR_COLORS.length]
-}
 
 /** Converts selected line boxes to the scrolling article's coordinates, dropping duplicates. */
 function toSelectionRects(lines: DOMRect[], box: DOMRect, scroll: HTMLElement): SelectionRect[] {
@@ -2433,6 +2461,7 @@ watch(editorKey, () => {
  */
 function closeBoard(): void {
   openBoardId.value = null
+  boardEditing.value = false
   emitBoardExit()
 }
 
@@ -3531,6 +3560,7 @@ function onPageShow() {
 }
 
 onMounted(() => {
+  presenceStopped = false
   load()
   window.addEventListener('beforeunload', beforeUnload)
   window.addEventListener('pagehide', onPageHide)
@@ -3921,6 +3951,6 @@ onBeforeRouteLeave(async () => {
          does not re-render the document editor. -->
     <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"
                  @exit="closeBoard" :insert-image="insertOpenBoardImage"
-                 @comments-changed="onBoardCommentsChanged" />
+                 @comments-changed="onBoardCommentsChanged" @editing-change="onBoardEditingChange" />
   </div>
 </template>
