@@ -23,7 +23,9 @@ const props = withDefaults(defineProps<{
   /** Close on a press outside the toolbar (connector toolbar's behaviour); object toolbars
    *  follow the selection instead, so dragging the selected object keeps the toolbar. */
   dismissOnOutside?: boolean
-}>(), { gap: 8, dismissOnEscape: true, dismissOnOutside: true })
+  /** Stacking order inside the page; sections sit above the document bubble toolbar (AC-5/6). */
+  zIndex?: number
+}>(), { gap: 8, dismissOnEscape: true, dismissOnOutside: true, zIndex: 940 })
 
 const emit = defineEmits<{ (e: 'close'): void }>()
 
@@ -47,8 +49,12 @@ const placement = computed(() => {
     Math.max(8, viewportWidth - width.value - 8),
   )
   const above = anchor.top - props.gap - height.value >= 8
-  const top = above ? anchor.top - props.gap - height.value : anchor.bottom + props.gap
-  return { style: { left: `${left}px`, top: `${top}px` }, below: !above }
+  const rawTop = above ? anchor.top - props.gap - height.value : anchor.bottom + props.gap
+  const viewportHeight = typeof window === 'undefined' ? 900 : window.innerHeight
+  // Keep the toolbar on screen when the selection extends past an edge (a large section in a
+  // zoomed view): it would otherwise be placed outside the viewport and be unreachable.
+  const top = Math.max(8, Math.min(rawTop, Math.max(8, viewportHeight - height.value - 8)))
+  return { style: { left: `${left}px`, top: `${top}px`, zIndex: String(props.zIndex) }, below: !above }
 })
 
 function onPointerDown(event: PointerEvent) {

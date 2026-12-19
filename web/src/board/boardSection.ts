@@ -397,14 +397,26 @@ export function dropSectionTarget(
   return { target: sectionAtPoint(nodes, center, entity.localId) }
 }
 
-/** Whether a section being dropped at `center` would land inside another section. */
+/**
+ * Whether a section being dropped at `center` would newly land inside another section.
+ * A section whose centre already overlaps another section at the start of the drag (two
+ * sections can overlap, or a pasted copy sits +24,+24 over its original) may still be moved
+ * around: only entering another section from outside is refused (PRD F-9 / AC-9 ⑥).
+ */
 export function nestsAnotherSection(
   nodes: readonly BoardNode[],
   section: BoardNode,
   center: Point,
+  startCenter?: Point,
 ): boolean {
   if (section.type !== 'section') return false
-  return sectionAtPoint(nodes, center, section.localId) != null
+  const target = sectionAtPoint(nodes, center, section.localId)
+  if (!target) return false
+  if (startCenter) {
+    const startedIn = sectionAtPoint(nodes, startCenter, section.localId)
+    if (startedIn && startedIn.localId === target.localId) return false
+  }
+  return true
 }
 
 /** Top-level objects whose centre is inside `section` (absorbed when a section is created). */

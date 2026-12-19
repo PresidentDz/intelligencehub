@@ -129,6 +129,9 @@ assert.equal(sectionAtPoint([s1, { ...s2, zIndex: 1 }], { x: 150, y: 150 })?.loc
 assert.equal(sectionAtPoint(all, { x: 900, y: 900 }), null)
 assert.equal(nestsAnotherSection(all, s1, { x: 250, y: 250 }), true)
 assert.equal(nestsAnotherSection(all, s1, { x: 50, y: 250 }), false)
+// An already-overlapping section (e.g. a pasted copy) can be moved around freely.
+assert.equal(nestsAnotherSection(all, s1, { x: 250, y: 250 }, { x: 200, y: 150 }), false)
+assert.equal(nestsAnotherSection(all, s1, { x: 250, y: 250 }, { x: -200, y: -200 }), true)
 
 // Drop rules: child out -> top level; top-level into section -> section; unchanged inside
 const loose = { ...createStickyNode(600, 600, 5), localId: 'loose', tempId: null, serverId: 105, parentId: null }

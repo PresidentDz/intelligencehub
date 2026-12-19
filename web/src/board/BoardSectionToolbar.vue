@@ -4,7 +4,7 @@
  * rename title (pencil), fill panel (无填充 + 8 theme colours, opacity slider 0..100%, step 1%)
  * and the `···` menu (copy / paste / duplicate / layer / delete / 移除分区).
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import BoardFloatingToolbar, { type ToolbarAnchor } from './BoardFloatingToolbar.vue'
 import {
   SECTION_COLORS,
@@ -32,7 +32,29 @@ const emit = defineEmits<{
 
 const popover = ref<'fill' | null>(null)
 const root = ref<HTMLElement | null>(null)
+const fillBtnRef = ref<HTMLElement | null>(null)
 const moreRef = ref<HTMLElement | null>(null)
+const fillPanelStyle = ref<Record<string, string>>({})
+const FILL_PANEL_WIDTH = 232
+const FILL_PANEL_HEIGHT = 140
+function positionFillPanel() {
+  const rect = fillBtnRef.value?.getBoundingClientRect()
+  if (!rect || typeof window === 'undefined') return
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - FILL_PANEL_WIDTH - 8))
+  const below = rect.bottom + 6
+  const above = rect.top - 6 - FILL_PANEL_HEIGHT
+  const top = below + FILL_PANEL_HEIGHT <= window.innerHeight - 8 ? below : Math.max(8, above)
+  fillPanelStyle.value = {
+    position: 'fixed', left: `${Math.round(left)}px`, top: `${Math.round(top)}px`,
+    width: `${FILL_PANEL_WIDTH}px`,
+  }
+}
+function toggleFill() {
+  popover.value = popover.value === 'fill' ? null : 'fill'
+  if (popover.value === 'fill') {
+    void nextTick(() => { positionFillPanel(); requestAnimationFrame(positionFillPanel) })
+  }
+}
 watch(() => props.node.localId, () => { popover.value = null })
 watch(() => props.open, (open) => { if (!open) popover.value = null })
 
@@ -64,8 +86,15 @@ function onOutsidePointerDown(event: PointerEvent) {
   if (target instanceof Element && target.closest('[data-board-floating-toolbar]')) return
   popover.value = null
 }
-onMounted(() => document.addEventListener('pointerdown', onOutsidePointerDown, true))
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePointerDown, true))
+function onResize() { if (popover.value === 'fill') positionFillPanel() }
+onMounted(() => {
+  document.addEventListener('pointerdown', onOutsidePointerDown, true)
+  window.addEventListener('resize', onResize)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onOutsidePointerDown, true)
+  window.removeEventListener('resize', onResize)
+})
 
 function openMore() {
   const rect = moreRef.value?.getBoundingClientRect()
@@ -75,7 +104,8 @@ function openMore() {
 </script>
 
 <template>
-  <BoardFloatingToolbar :open="open" :anchor="anchor" :dismiss-on-escape="dismissOnEscape" @close="emit('close')">
+  <BoardFloatingToolbar :open="open" :anchor="anchor" :dismiss-on-escape="dismissOnEscape"
+                        :dismiss-on-outside="false" :z-index="1300" @close="emit('close')">
     <div ref="root" class="section-toolbar" role="toolbar" aria-label="分区工具" data-section-toolbar>
       <button type="button" class="section-toolbar-btn" data-action="section-rename" title="重命名标题" aria-label="重命名标题"
               @click="popover = null; emit('rename')">
@@ -84,13 +114,13 @@ function openMore() {
         </svg>
       </button>
       <span class="section-toolbar-wrap">
-        <button type="button" class="section-toolbar-btn" data-action="section-fill"
+        <button ref="fillBtnRef" type="button" class="section-toolbar-btn" data-action="section-fill"
                 title="填充" aria-label="填充" :aria-expanded="popover === 'fill'"
-                @click="popover = popover === 'fill' ? null : 'fill'">
+                @click="toggleFill">
           <span class="section-toolbar-swatch" :class="{ 'is-none': fill == null }"
                 :style="fill ? { background: fill, borderColor: '#8f959e' } : undefined" />
         </button>
-        <div v-if="popover === 'fill'" class="section-fill-popover" role="dialog" aria-label="填充" data-section-fill-panel>
+        <div v-if="popover === 'fill'" class="section-fill-popover" :style="fillPanelStyle" role="dialog" aria-label="填充" data-section-fill-panel>
           <div class="section-fill-title">填充</div>
           <div class="section-fill-row" role="group" aria-label="填充颜色">
             <button type="button" class="section-fill-swatch is-none" :class="{ 'is-active': fill == null }"
@@ -152,10 +182,8 @@ function openMore() {
   background: linear-gradient(135deg, transparent 45%, #f54a45 45%, #f54a45 55%, transparent 55%);
 }
 .section-fill-popover {
-  position: absolute;
-  top: 36px;
-  left: 0;
-  z-index: 960;
+  position: fixed;
+  z-index: 1310;
   width: 232px;
   padding: 10px;
   box-sizing: border-box;
