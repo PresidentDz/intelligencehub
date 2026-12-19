@@ -434,25 +434,35 @@ function findOwnObstacle(
   obstacles: readonly ConnectorObstacle[],
   point: RoutePoint,
   id: string | number | null,
+  direction: RoutePoint,
 ): number {
   if (id != null) {
     for (let index = 0; index < obstacles.length; index += 1) {
       if (obstacleMatchesId(obstacles[index], id)) return index
     }
   }
-  // Plain boxes (pure callers) or an unlinked endpoint: the source / target box is the
-  // smallest one holding the port point.
+  // Plain boxes (pure callers) or an unlinked endpoint: the source / target box is the one
+  // holding the port point whose body lies behind the outward port direction (a third-party
+  // obstacle touching the port lies ahead of it); the smallest such box wins.
   let best = -1
   let bestArea = Infinity
+  let bestBehind = false
   for (let index = 0; index < obstacles.length; index += 1) {
     const obstacle = obstacles[index]
     if (!containsInclusive(point, obstacle)) continue
     const area = obstacle.width * obstacle.height
-    if (best < 0 || area < bestArea - 1e-9
-      || (Math.abs(area - bestArea) <= 1e-9 && (obstacle.x < obstacles[best].x
-        || (obstacle.x === obstacles[best].x && obstacle.y < obstacles[best].y)))) {
+    const cx = obstacle.x + obstacle.width / 2
+    const cy = obstacle.y + obstacle.height / 2
+    const behind = (cx - point.x) * direction.x + (cy - point.y) * direction.y <= CONNECTOR_ROUTE_EPS
+    const better = best < 0
+      || (behind && !bestBehind)
+      || (behind === bestBehind && (area < bestArea - 1e-9
+        || (Math.abs(area - bestArea) <= 1e-9 && (obstacle.x < obstacles[best].x
+          || (obstacle.x === obstacles[best].x && obstacle.y < obstacles[best].y)))))
+    if (better) {
       best = index
       bestArea = area
+      bestBehind = behind
     }
   }
   return best
@@ -668,24 +678,30 @@ function gridRoute(
     }
   }
   const heapPop = (): { state: number; cost: number } | null => {
-    if (!heapStates.length) return null
+    const length = heapStates.length
+    if (!length) return null
     const state = heapStates[0]
     const cost = heapCosts[0]
-    const lastState = heapStates.pop()!
-    const lastCost = heapCosts.pop()!
-    heapStates[0] = lastState
-    heapCosts[0] = lastCost
-    let index = 0
-    for (;;) {
-      const left = index * 2 + 1
-      const right = left + 1
-      let smallest = index
-      if (left < heapStates.length && heapLess(heapCosts[left], heapStates[left], heapCosts[smallest], heapStates[smallest])) smallest = left
-      if (right < heapStates.length && heapLess(heapCosts[right], heapStates[right], heapCosts[smallest], heapStates[smallest])) smallest = right
-      if (smallest === index) break
-      const ts = heapStates[smallest]; heapStates[smallest] = heapStates[index]; heapStates[index] = ts
-      const tc = heapCosts[smallest]; heapCosts[smallest] = heapCosts[index]; heapCosts[index] = tc
-      index = smallest
+    const lastState = heapStates[length - 1]
+    const lastCost = heapCosts[length - 1]
+    heapStates.pop()
+    heapCosts.pop()
+    const size = heapStates.length
+    if (size > 0) {
+      heapStates[0] = lastState
+      heapCosts[0] = lastCost
+      let index = 0
+      for (;;) {
+        const left = index * 2 + 1
+        const right = left + 1
+        let smallest = index
+        if (left < size && heapLess(heapCosts[left], heapStates[left], heapCosts[smallest], heapStates[smallest])) smallest = left
+        if (right < size && heapLess(heapCosts[right], heapStates[right], heapCosts[smallest], heapStates[smallest])) smallest = right
+        if (smallest === index) break
+        const ts = heapStates[smallest]; heapStates[smallest] = heapStates[index]; heapStates[index] = ts
+        const tc = heapCosts[smallest]; heapCosts[smallest] = heapCosts[index]; heapCosts[index] = tc
+        index = smallest
+      }
     }
     return { state, cost }
   }
@@ -745,8 +761,9 @@ function roundedSafe(
   obstacles: readonly ConnectorObstacle[],
   ownFrom: number,
   ownTo: number,
+  clearance = CONNECTOR_ROUTE_MIN_CLEARANCE,
 ): RoutePoint[] {
-  const clearanceBoxes = obstacles.map((obstacle) => inflate(obstacle, CONNECTOR_ROUTE_MIN_CLEARANCE))
+  const clearanceBoxes = obstacles.map((obstacle) => inflate(obstacle, clearance))
   let radius = preferredRadius
   for (let attempt = 0; attempt < 10; attempt += 1) {
     if (radius < 1e-3) return base.map((point) => ({ ...point }))
@@ -757,12 +774,203 @@ function roundedSafe(
   return base.map((point) => ({ ...point }))
 }
 
+function routePointsFromGrid(
+  from: RoutePoint,
+  stubFrom: RoutePoint,
+  grid: readonly RoutePoint[],
+  stubTo: RoutePoint,
+  to: RoutePoint,
+): RoutePoint[] {
+  const points: RoutePoint[] = [{ x: from.x, y: from.y }]
+  const add = (point: RoutePoint) => {
+    const last = points[points.length - 1]
+    if (Math.hypot(last.x - point.x, last.y - point.y) > 1e-6) points.push({ x: point.x, y: point.y })
+  }
+  add(stubFrom)
+  for (const point of grid) add(point)
+  add(stubTo)
+  add(to)
+  return simplifyPortRoute(points)
+}
+
 /**
- * Plans a route around axis-aligned obstacles (E12). The old route (`base`) is returned
+ * The normal attempt: a fixed outward stub that leaves the source/target boxes (and their
+ * margin) before the grid search; every obstacle, own boxes included, is inflated by the
+ * margin. Returns null when a stub is blocked or the grid has no path.
+ */
+function normalOrthogonalRoute(
+  from: RoutePoint,
+  to: RoutePoint,
+  f: RoutePoint,
+  t: RoutePoint,
+  obstacles: readonly ConnectorObstacle[],
+  ownFrom: number,
+  ownTo: number,
+  margin: number,
+): RoutePoint[] | null {
+  const inflated = obstacles.map((obstacle) => inflate(obstacle, margin))
+  const stubFromDist = stubLength(from, f, ownFrom >= 0 ? inflated[ownFrom] : null)
+  const stubToDist = stubLength(to, t, ownTo >= 0 ? inflated[ownTo] : null)
+  const stubFrom = { x: from.x + f.x * stubFromDist, y: from.y + f.y * stubFromDist }
+  const stubTo = { x: to.x + t.x * stubToDist, y: to.y + t.y * stubToDist }
+  if (!stubClear(from, stubFrom, ownFrom, inflated)) return null
+  if (!stubClear(stubTo, to, ownTo, inflated)) return null
+  if (!pointFree(stubFrom, inflated) || !pointFree(stubTo, inflated)) return null
+  const grid = gridRoute(stubFrom, stubTo, inflated)
+  if (!grid) return null
+  return routePointsFromGrid(from, stubFrom, grid, stubTo, to)
+}
+
+/**
+ * How far a ray from `point` travels before entering the open interior of `rect`.
+ * Returns -1 when the point already lies strictly inside, and Infinity when the ray never
+ * enters the interior (including rays running along the boundary).
+ */
+function rayBlockedDistance(point: RoutePoint, direction: RoutePoint, rect: Rect): number {
+  const left = rect.x + CONNECTOR_ROUTE_EPS
+  const right = rect.x + rect.width - CONNECTOR_ROUTE_EPS
+  const top = rect.y + CONNECTOR_ROUTE_EPS
+  const bottom = rect.y + rect.height - CONNECTOR_ROUTE_EPS
+  if (right <= left || bottom <= top) return Infinity
+  if (point.x > left && point.x < right && point.y > top && point.y < bottom) return -1
+  let tMin = -Infinity
+  let tMax = Infinity
+  const dx = direction.x
+  const dy = direction.y
+  if (Math.abs(dx) < 1e-12) {
+    if (point.x <= left || point.x >= right) return Infinity
+  } else {
+    let t1 = (left - point.x) / dx
+    let t2 = (right - point.x) / dx
+    if (t1 > t2) { const swap = t1; t1 = t2; t2 = swap }
+    if (t1 > tMin) tMin = t1
+    if (t2 < tMax) tMax = t2
+  }
+  if (Math.abs(dy) < 1e-12) {
+    if (point.y <= top || point.y >= bottom) return Infinity
+  } else {
+    let t1 = (top - point.y) / dy
+    let t2 = (bottom - point.y) / dy
+    if (t1 > t2) { const swap = t1; t1 = t2; t2 = swap }
+    if (t1 > tMin) tMin = t1
+    if (t2 < tMax) tMax = t2
+  }
+  if (tMin > tMax || tMax <= 0) return Infinity
+  return Math.max(0, tMin)
+}
+
+/** The largest stub along `direction` that does not enter any third-party inflated box. -1 = already inside. */
+function maxStubBeforeBlocks(point: RoutePoint, direction: RoutePoint, blocks: readonly (Rect | null)[]): number {
+  let best = Infinity
+  for (const block of blocks) {
+    if (!block) continue
+    const entry = rayBlockedDistance(point, direction, block)
+    if (entry < 0) return -1
+    if (entry < best) best = entry
+  }
+  return best
+}
+
+function segmentClearOfBlocks(a: RoutePoint, b: RoutePoint, blocks: readonly (Rect | null)[]): boolean {
+  for (const block of blocks) {
+    if (block && segmentIntersectsRectInterior(a, b, block)) return false
+  }
+  return true
+}
+
+/**
+ * The flexible attempt used when a near-port obstacle blocks the fixed stub (D1):
+ * start the grid at the port itself (or at a stub shortened to stop before the obstacle),
+ * keep third-party obstacles inflated by `margin`, and use the source/target original
+ * boxes (not inflated) as their own blocker so the route can turn right at the port and
+ * leave along the shape boundary. Returns null when the margin is impossible at a port or
+ * the grid has no path.
+ */
+function flexibleOrthogonalRoute(
+  from: RoutePoint,
+  to: RoutePoint,
+  f: RoutePoint,
+  t: RoutePoint,
+  obstacles: readonly ConnectorObstacle[],
+  ownFrom: number,
+  ownTo: number,
+  margin: number,
+): { points: RoutePoint[]; clearance: number } | null {
+  const third: (Rect | null)[] = obstacles.map((obstacle, index) => (
+    index === ownFrom || index === ownTo ? null : inflate(obstacle, margin)
+  ))
+  const maxFrom = maxStubBeforeBlocks(from, f, third)
+  const maxTo = maxStubBeforeBlocks(to, t, third)
+  if (maxFrom < 0 || maxTo < 0) return null
+  const ownExit = (point: RoutePoint, direction: RoutePoint, ownIndex: number): number => {
+    if (ownIndex < 0) return CONNECTOR_ROUTE_STUB
+    const exit = rayExitDistance(point, direction, inflate(obstacles[ownIndex], margin))
+    return Math.max(CONNECTOR_ROUTE_STUB, Math.ceil(exit + 1e-6) + 1)
+  }
+  let stubFromDist = Math.min(ownExit(from, f, ownFrom), maxFrom)
+  let stubToDist = Math.min(ownExit(to, t, ownTo), maxTo)
+  if (stubFromDist < 1e-6) stubFromDist = 0
+  if (stubToDist < 1e-6) stubToDist = 0
+  const stubFrom = { x: from.x + f.x * stubFromDist, y: from.y + f.y * stubFromDist }
+  const stubTo = { x: to.x + t.x * stubToDist, y: to.y + t.y * stubToDist }
+  if (!segmentClearOfBlocks(from, stubFrom, third)) return null
+  if (!segmentClearOfBlocks(stubTo, to, third)) return null
+  const blocked: Rect[] = []
+  for (let index = 0; index < obstacles.length; index += 1) {
+    const obstacle = obstacles[index]
+    if (index === ownFrom || index === ownTo) {
+      blocked.push({ x: obstacle.x, y: obstacle.y, width: obstacle.width, height: obstacle.height })
+    } else {
+      const inflated = third[index]
+      if (inflated) blocked.push(inflated)
+    }
+  }
+  const grid = gridRoute(stubFrom, stubTo, blocked)
+  if (!grid) return null
+  // The grid start/end nodes are the stub points on the merged coordinate grid (within 1e-6);
+  // using them keeps the first/last segments exactly collinear with the port direction.
+  const points: RoutePoint[] = [{ x: from.x, y: from.y }]
+  const add = (point: RoutePoint) => {
+    const last = points[points.length - 1]
+    if (Math.hypot(last.x - point.x, last.y - point.y) > 1e-6) points.push({ x: point.x, y: point.y })
+  }
+  for (const point of grid) add(point)
+  add(to)
+  const orthogonal = simplifyPortRoute(points)
+  const clearance = Math.max(0, Math.min(CONNECTOR_ROUTE_MIN_CLEARANCE, margin - 4))
+  return { points: orthogonal, clearance }
+}
+
+function shapeAvoidingPath(
+  route: RoutingRoute,
+  orthogonal: RoutePoint[],
+  obstacles: readonly ConnectorObstacle[],
+  ownFrom: number,
+  ownTo: number,
+  clearance: number,
+): RoutePoint[] {
+  if (route === 'rightAngle') return orthogonal
+  if (route === 'polyline') {
+    return roundedSafe(orthogonal, CONNECTOR_PORT_ROUND_RADIUS, obstacles, ownFrom, ownTo, clearance)
+  }
+  if (route === 'curve') {
+    return roundedSafe(orthogonal, CONNECTOR_ROUTE_CURVE_RADIUS, obstacles, ownFrom, ownTo, clearance)
+  }
+  return orthogonal
+}
+
+/** Margins tried by the flexible search when the normal margin-12 attempt fails (D1). */
+const CONNECTOR_ROUTE_FALLBACK_MARGINS = [12, 8, 4, 0]
+
+/**
+ * Plans a route around axis-aligned obstacles (E12, D1). The old route (`base`) is returned
  * unchanged when it clears every obstacle by `CONNECTOR_ROUTE_MARGIN`; otherwise an
- * orthogonal grid A* / Dijkstra search with a turn penalty finds a route from an outward
- * stub of the source port to an outward stub of the target port, which is then shaped for
- * the route kind. Returns the old route when no way around exists.
+ * orthogonal grid Dijkstra search with a turn penalty finds a route from an outward stub of
+ * the source port to an outward stub of the target port, which is then shaped for the route
+ * kind. When the fixed 32px stub is blocked by a near-port obstacle, the flexible search
+ * shortens the stub (down to zero) and retries margins 12 → 8 → 4 → 0 so any route that
+ * does not cross a third-party obstacle is found; the old route is returned only when no
+ * such route exists.
  */
 export function routeConnectorAvoiding(
   route: RoutingRoute,
@@ -782,39 +990,20 @@ export function routeConnectorAvoiding(
   if (route === 'straight' || !obstacles.length) return base
   const chordLen = Math.hypot(to.x - from.x, to.y - from.y)
   if (chordLen < 1e-9) return base
-  const ownFrom = findOwnObstacle(obstacles, from, scene.fromNodeId ?? null)
-  const ownTo = findOwnObstacle(obstacles, to, scene.toNodeId ?? null)
-  const inflated = obstacles.map((obstacle) => inflate(obstacle, CONNECTOR_ROUTE_MARGIN))
-  if (pathClearOfBoxes(base, inflated, ownFrom, ownTo)) return base
-
   const chord = { x: (to.x - from.x) / chordLen, y: (to.y - from.y) / chordLen }
   const f = directionOrNull(fromDir) ?? chord
   const t = directionOrNull(toDir) ?? chord
-  const stubFromDist = stubLength(from, f, ownFrom >= 0 ? inflated[ownFrom] : null)
-  const stubToDist = stubLength(to, t, ownTo >= 0 ? inflated[ownTo] : null)
-  const stubFrom = { x: from.x + f.x * stubFromDist, y: from.y + f.y * stubFromDist }
-  const stubTo = { x: to.x + t.x * stubToDist, y: to.y + t.y * stubToDist }
-  if (!stubClear(from, stubFrom, ownFrom, inflated)) return base
-  if (!stubClear(stubTo, to, ownTo, inflated)) return base
-  if (!pointFree(stubFrom, inflated) || !pointFree(stubTo, inflated)) return base
-  const grid = gridRoute(stubFrom, stubTo, inflated)
-  if (!grid) return base
-  const points: RoutePoint[] = [{ x: from.x, y: from.y }]
-  const add = (point: RoutePoint) => {
-    const last = points[points.length - 1]
-    if (Math.hypot(last.x - point.x, last.y - point.y) > 1e-6) points.push({ x: point.x, y: point.y })
+  const ownFrom = findOwnObstacle(obstacles, from, scene.fromNodeId ?? null, f)
+  const ownTo = findOwnObstacle(obstacles, to, scene.toNodeId ?? null, t)
+  const inflated = obstacles.map((obstacle) => inflate(obstacle, CONNECTOR_ROUTE_MARGIN))
+  if (pathClearOfBoxes(base, inflated, ownFrom, ownTo)) return base
+  const normal = normalOrthogonalRoute(from, to, f, t, obstacles, ownFrom, ownTo, CONNECTOR_ROUTE_MARGIN)
+  if (normal) {
+    return shapeAvoidingPath(route, normal, obstacles, ownFrom, ownTo, CONNECTOR_ROUTE_MIN_CLEARANCE)
   }
-  add(stubFrom)
-  for (const point of grid) add(point)
-  add(stubTo)
-  add(to)
-  const orthogonal = simplifyPortRoute(points)
-  if (route === 'rightAngle') return orthogonal
-  if (route === 'polyline') {
-    return roundedSafe(orthogonal, CONNECTOR_PORT_ROUND_RADIUS, obstacles, ownFrom, ownTo)
+  for (const margin of CONNECTOR_ROUTE_FALLBACK_MARGINS) {
+    const flexible = flexibleOrthogonalRoute(from, to, f, t, obstacles, ownFrom, ownTo, margin)
+    if (flexible) return shapeAvoidingPath(route, flexible.points, obstacles, ownFrom, ownTo, flexible.clearance)
   }
-  if (route === 'curve') {
-    return roundedSafe(orthogonal, CONNECTOR_ROUTE_CURVE_RADIUS, obstacles, ownFrom, ownTo)
-  }
-  return orthogonal
+  return base
 }

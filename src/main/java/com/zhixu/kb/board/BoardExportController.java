@@ -1341,7 +1341,7 @@ public class BoardExportController {
                 && y >= obstacle.y - ROUTE_EPS && y <= obstacle.y + obstacle.height + ROUTE_EPS;
     }
 
-    private static int findOwnObstacle(List<RouteObstacle> obstacles, double x, double y, int id) {
+    private static int findOwnObstacle(List<RouteObstacle> obstacles, double x, double y, int id, double[] direction) {
         if (id != Integer.MIN_VALUE) {
             for (int index = 0; index < obstacles.size(); index++) {
                 if (obstacles.get(index).id == id) return index;
@@ -1349,15 +1349,23 @@ public class BoardExportController {
         }
         int best = -1;
         double bestArea = Double.POSITIVE_INFINITY;
+        boolean bestBehind = false;
         for (int index = 0; index < obstacles.size(); index++) {
             RouteObstacle obstacle = obstacles.get(index);
             if (!containsInclusive(obstacle, x, y)) continue;
             double area = obstacle.width * obstacle.height;
-            if (best < 0 || area < bestArea - 1e-9
+            double cx = obstacle.x + obstacle.width / 2;
+            double cy = obstacle.y + obstacle.height / 2;
+            boolean behind = (cx - x) * direction[0] + (cy - y) * direction[1] <= ROUTE_EPS;
+            boolean better = best < 0
+                    || (behind && !bestBehind)
+                    || (behind == bestBehind && (area < bestArea - 1e-9
                     || (Math.abs(area - bestArea) <= 1e-9 && (obstacle.x < obstacles.get(best).x
-                    || (obstacle.x == obstacles.get(best).x && obstacle.y < obstacles.get(best).y)))) {
+                    || (obstacle.x == obstacles.get(best).x && obstacle.y < obstacles.get(best).y)))));
+            if (better) {
                 best = index;
                 bestArea = area;
+                bestBehind = behind;
             }
         }
         return best;
@@ -1685,15 +1693,15 @@ public class BoardExportController {
     }
 
     private static double[][] roundedSafe(List<double[]> base, double preferredRadius,
-                                          List<RouteObstacle> obstacles, int ownFrom, int ownTo) {
-        List<RouteRect> clearance = new ArrayList<>();
-        for (RouteObstacle obstacle : obstacles) clearance.add(inflate(obstacle, ROUTE_MIN_CLEARANCE));
+                                          List<RouteObstacle> obstacles, int ownFrom, int ownTo, double clearance) {
+        List<RouteRect> clearanceBoxes = new ArrayList<>();
+        for (RouteObstacle obstacle : obstacles) clearanceBoxes.add(inflate(obstacle, clearance));
         double radius = preferredRadius;
         for (int attempt = 0; attempt < 10; attempt++) {
             if (radius < 1e-3) return copyPoints(base);
             List<double[]> rounded = roundPortCorners(base, radius);
             double[][] roundedArray = rounded.toArray(new double[0][]);
-            if (pathClearOfBoxes(roundedArray, clearance, ownFrom, ownTo)) return roundedArray;
+            if (pathClearOfBoxes(roundedArray, clearanceBoxes, ownFrom, ownTo)) return roundedArray;
             radius /= 2;
         }
         return copyPoints(base);
@@ -1707,17 +1715,162 @@ public class BoardExportController {
         return out;
     }
 
+    /** The normal attempt: fixed outward stub, all obstacles (own included) inflated by margin. */
+    private static double[][] normalOrthogonalRoute(double[] fromPoint, double[] toPoint, double[] f, double[] t,
+                                                    List<RouteObstacle> obstacles, int ownFrom, int ownTo, double margin) {
+        List<RouteRect> inflated = new ArrayList<>();
+        for (RouteObstacle obstacle : obstacles) inflated.add(inflate(obstacle, margin));
+        double stubFromDist = stubLength(fromPoint, f, ownFrom >= 0 ? inflated.get(ownFrom) : null);
+        double stubToDist = stubLength(toPoint, t, ownTo >= 0 ? inflated.get(ownTo) : null);
+        double[] stubFrom = new double[]{fromPoint[0] + f[0] * stubFromDist, fromPoint[1] + f[1] * stubFromDist};
+        double[] stubTo = new double[]{toPoint[0] + t[0] * stubToDist, toPoint[1] + t[1] * stubToDist};
+        if (!stubClear(fromPoint, stubFrom, ownFrom, inflated)) return null;
+        if (!stubClear(stubTo, toPoint, ownTo, inflated)) return null;
+        if (!pointFree(stubFrom, inflated) || !pointFree(stubTo, inflated)) return null;
+        List<double[]> grid = gridRoute(stubFrom, stubTo, inflated);
+        if (grid == null) return null;
+        List<double[]> points = new ArrayList<>();
+        points.add(new double[]{fromPoint[0], fromPoint[1]});
+        addPoint(points, stubFrom);
+        for (double[] point : grid) addPoint(points, point);
+        addPoint(points, stubTo);
+        addPoint(points, toPoint);
+        return simplifyPortRoute(points).toArray(new double[0][]);
+    }
+
+    /**
+     * How far a ray from `point` travels before entering the open interior of `rect`.
+     * Returns -1 when the point lies strictly inside, Infinity when the ray never enters.
+     */
+    private static double rayBlockedDistance(double[] point, double[] direction, RouteRect rect) {
+        double left = rect.x + ROUTE_EPS;
+        double right = rect.x + rect.width - ROUTE_EPS;
+        double top = rect.y + ROUTE_EPS;
+        double bottom = rect.y + rect.height - ROUTE_EPS;
+        if (right <= left || bottom <= top) return Double.POSITIVE_INFINITY;
+        if (point[0] > left && point[0] < right && point[1] > top && point[1] < bottom) return -1;
+        double tMin = Double.NEGATIVE_INFINITY;
+        double tMax = Double.POSITIVE_INFINITY;
+        double dx = direction[0], dy = direction[1];
+        if (Math.abs(dx) < 1e-12) {
+            if (point[0] <= left || point[0] >= right) return Double.POSITIVE_INFINITY;
+        } else {
+            double t1 = (left - point[0]) / dx;
+            double t2 = (right - point[0]) / dx;
+            if (t1 > t2) { double swap = t1; t1 = t2; t2 = swap; }
+            if (t1 > tMin) tMin = t1;
+            if (t2 < tMax) tMax = t2;
+        }
+        if (Math.abs(dy) < 1e-12) {
+            if (point[1] <= top || point[1] >= bottom) return Double.POSITIVE_INFINITY;
+        } else {
+            double t1 = (top - point[1]) / dy;
+            double t2 = (bottom - point[1]) / dy;
+            if (t1 > t2) { double swap = t1; t1 = t2; t2 = swap; }
+            if (t1 > tMin) tMin = t1;
+            if (t2 < tMax) tMax = t2;
+        }
+        if (tMin > tMax || tMax <= 0) return Double.POSITIVE_INFINITY;
+        return Math.max(0, tMin);
+    }
+
+    private static double maxStubBeforeBlocks(double[] point, double[] direction, List<RouteRect> blocks) {
+        double best = Double.POSITIVE_INFINITY;
+        for (RouteRect block : blocks) {
+            if (block == null) continue;
+            double entry = rayBlockedDistance(point, direction, block);
+            if (entry < 0) return -1;
+            if (entry < best) best = entry;
+        }
+        return best;
+    }
+
+    private static boolean segmentClearOfBlocks(double[] a, double[] b, List<RouteRect> blocks) {
+        for (RouteRect block : blocks) {
+            if (block != null && segmentIntersectsRectInterior(a, b, block)) return false;
+        }
+        return true;
+    }
+
+    private static final class FlexibleRoute {
+        final double[][] points;
+        final double clearance;
+        FlexibleRoute(double[][] points, double clearance) {
+            this.points = points;
+            this.clearance = clearance;
+        }
+    }
+
+    /**
+     * The flexible attempt (D1): start the grid at the port or at a stub shortened to stop
+     * before a near-port obstacle; third-party obstacles are inflated by margin, the own
+     * source/target blocks use their original boxes so the route can turn at the port.
+     */
+    private static FlexibleRoute flexibleOrthogonalRoute(double[] fromPoint, double[] toPoint, double[] f, double[] t,
+                                                         List<RouteObstacle> obstacles, int ownFrom, int ownTo, double margin) {
+        int count = obstacles.size();
+        List<RouteRect> third = new ArrayList<>();
+        for (int index = 0; index < count; index++) {
+            if (index == ownFrom || index == ownTo) third.add(null);
+            else third.add(inflate(obstacles.get(index), margin));
+        }
+        double maxFrom = maxStubBeforeBlocks(fromPoint, f, third);
+        double maxTo = maxStubBeforeBlocks(toPoint, t, third);
+        if (maxFrom < 0 || maxTo < 0) return null;
+        double exitFrom = CONNECTOR_ROUTE_STUB_DEFAULT;
+        if (ownFrom >= 0) {
+            double exit = rayExitDistance(fromPoint, f, inflate(obstacles.get(ownFrom), margin));
+            exitFrom = Math.max(CONNECTOR_ROUTE_STUB_DEFAULT, Math.ceil(exit + 1e-6) + 1);
+        }
+        double exitTo = CONNECTOR_ROUTE_STUB_DEFAULT;
+        if (ownTo >= 0) {
+            double exit = rayExitDistance(toPoint, t, inflate(obstacles.get(ownTo), margin));
+            exitTo = Math.max(CONNECTOR_ROUTE_STUB_DEFAULT, Math.ceil(exit + 1e-6) + 1);
+        }
+        double stubFromDist = Math.min(exitFrom, maxFrom);
+        double stubToDist = Math.min(exitTo, maxTo);
+        if (stubFromDist < 1e-6) stubFromDist = 0;
+        if (stubToDist < 1e-6) stubToDist = 0;
+        double[] stubFrom = new double[]{fromPoint[0] + f[0] * stubFromDist, fromPoint[1] + f[1] * stubFromDist};
+        double[] stubTo = new double[]{toPoint[0] + t[0] * stubToDist, toPoint[1] + t[1] * stubToDist};
+        if (!segmentClearOfBlocks(fromPoint, stubFrom, third)) return null;
+        if (!segmentClearOfBlocks(stubTo, toPoint, third)) return null;
+        List<RouteRect> blocked = new ArrayList<>();
+        for (int index = 0; index < count; index++) {
+            RouteObstacle obstacle = obstacles.get(index);
+            if (index == ownFrom || index == ownTo) {
+                blocked.add(new RouteRect(obstacle.x, obstacle.y, obstacle.width, obstacle.height));
+            } else {
+                blocked.add(third.get(index));
+            }
+        }
+        List<double[]> grid = gridRoute(stubFrom, stubTo, blocked);
+        if (grid == null) return null;
+        List<double[]> points = new ArrayList<>();
+        points.add(new double[]{fromPoint[0], fromPoint[1]});
+        for (double[] point : grid) addPoint(points, point);
+        addPoint(points, toPoint);
+        List<double[]> orthogonal = simplifyPortRoute(points);
+        double clearance = Math.max(0, Math.min(ROUTE_MIN_CLEARANCE, margin - 4));
+        return new FlexibleRoute(orthogonal.toArray(new double[0][]), clearance);
+    }
+
+    private static double[][] shapeAvoidingPath(String route, List<double[]> orthogonal, List<RouteObstacle> obstacles,
+                                                int ownFrom, int ownTo, double clearance) {
+        if ("polyline".equals(route)) return roundedSafe(orthogonal, PORT_ROUND_RADIUS, obstacles, ownFrom, ownTo, clearance);
+        if ("curve".equals(route)) return roundedSafe(orthogonal, ROUTE_CURVE_RADIUS, obstacles, ownFrom, ownTo, clearance);
+        return orthogonal.toArray(new double[0][]);
+    }
+
+    private static final double CONNECTOR_ROUTE_STUB_DEFAULT = 32;
+    private static final double[] ROUTE_FALLBACK_MARGINS = {12, 8, 4, 0};
+
     private static double[][] routeAvoiding(String route, double x1, double y1, double x2, double y2,
                                             double[] fromDir, double[] toDir, double[] bend, double[][] base,
                                             List<RouteObstacle> obstacles, int fromId, int toId) {
         if ("straight".equals(route) || obstacles.isEmpty()) return base;
         double chordLen = Math.hypot(x2 - x1, y2 - y1);
         if (chordLen < ROUTE_EPS) return base;
-        int ownFrom = findOwnObstacle(obstacles, x1, y1, fromId);
-        int ownTo = findOwnObstacle(obstacles, x2, y2, toId);
-        List<RouteRect> inflated = new ArrayList<>();
-        for (RouteObstacle obstacle : obstacles) inflated.add(inflate(obstacle, ROUTE_MARGIN));
-        if (pathClearOfBoxes(base, inflated, ownFrom, ownTo)) return base;
         double[] chord = chordLen > ROUTE_EPS
                 ? new double[]{(x2 - x1) / chordLen, (y2 - y1) / chordLen}
                 : new double[]{1, 0};
@@ -1725,28 +1878,28 @@ public class BoardExportController {
         double[] tNormal = normalizeDir(toDir);
         double[] f = fNormal != null ? fNormal : chord;
         double[] t = tNormal != null ? tNormal : chord;
+        int ownFrom = findOwnObstacle(obstacles, x1, y1, fromId, f);
+        int ownTo = findOwnObstacle(obstacles, x2, y2, toId, t);
+        List<RouteRect> inflated = new ArrayList<>();
+        for (RouteObstacle obstacle : obstacles) inflated.add(inflate(obstacle, ROUTE_MARGIN));
+        if (pathClearOfBoxes(base, inflated, ownFrom, ownTo)) return base;
         double[] fromPoint = new double[]{x1, y1};
         double[] toPoint = new double[]{x2, y2};
-        double stubFromDist = stubLength(fromPoint, f, ownFrom >= 0 ? inflated.get(ownFrom) : null);
-        double stubToDist = stubLength(toPoint, t, ownTo >= 0 ? inflated.get(ownTo) : null);
-        double[] stubFrom = new double[]{x1 + f[0] * stubFromDist, y1 + f[1] * stubFromDist};
-        double[] stubTo = new double[]{x2 + t[0] * stubToDist, y2 + t[1] * stubToDist};
-        if (!stubClear(fromPoint, stubFrom, ownFrom, inflated)) return base;
-        if (!stubClear(stubTo, toPoint, ownTo, inflated)) return base;
-        if (!pointFree(stubFrom, inflated) || !pointFree(stubTo, inflated)) return base;
-        List<double[]> grid = gridRoute(stubFrom, stubTo, inflated);
-        if (grid == null) return base;
-        List<double[]> points = new ArrayList<>();
-        points.add(new double[]{fromPoint[0], fromPoint[1]});
-        addPoint(points, stubFrom);
-        for (double[] point : grid) addPoint(points, point);
-        addPoint(points, stubTo);
-        addPoint(points, toPoint);
-        List<double[]> orthogonal = simplifyPortRoute(points);
-        if ("rightAngle".equals(route)) return orthogonal.toArray(new double[0][]);
-        if ("polyline".equals(route)) return roundedSafe(orthogonal, PORT_ROUND_RADIUS, obstacles, ownFrom, ownTo);
-        if ("curve".equals(route)) return roundedSafe(orthogonal, ROUTE_CURVE_RADIUS, obstacles, ownFrom, ownTo);
-        return orthogonal.toArray(new double[0][]);
+        double[][] normal = normalOrthogonalRoute(fromPoint, toPoint, f, t, obstacles, ownFrom, ownTo, ROUTE_MARGIN);
+        if (normal != null) {
+            return shapeAvoidingPath(route, toList(normal), obstacles, ownFrom, ownTo, ROUTE_MIN_CLEARANCE);
+        }
+        for (double margin : ROUTE_FALLBACK_MARGINS) {
+            FlexibleRoute flexible = flexibleOrthogonalRoute(fromPoint, toPoint, f, t, obstacles, ownFrom, ownTo, margin);
+            if (flexible != null) return shapeAvoidingPath(route, toList(flexible.points), obstacles, ownFrom, ownTo, flexible.clearance);
+        }
+        return base;
+    }
+
+    private static List<double[]> toList(double[][] points) {
+        List<double[]> out = new ArrayList<>();
+        for (double[] point : points) out.add(point);
+        return out;
     }
 
     private static void addPoint(List<double[]> points, double[] point) {
