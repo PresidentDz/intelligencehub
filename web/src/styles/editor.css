@@ -840,8 +840,11 @@
      band is exactly what the floating table toolbar and edge insert dots need, so the
      editing and reading layouts share the same document rhythm. */
   margin: 30px 0 24px;
-  max-height: min(70vh, 640px);
-  overflow: auto;
+  /* Long tables stay in the article's single vertical flow. Only the horizontal axis
+     scrolls locally for wide tables; hiding the other axis avoids a second vertical
+     scroll container without imposing a fixed height. */
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 .doc-body.is-editing .tableWrapper {
   margin: 30px 0 24px;
@@ -1324,29 +1327,7 @@
   pointer-events: none;
 }
 
-/* Table top-left block menu (PRD F-13/F-14): trigger sits beside the drag handle. */
-.table-block-menu-trigger {
-  position: absolute;
-  z-index: 17;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 18px;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: #8f949e;
-  cursor: pointer;
-}
-.table-block-menu-trigger:hover,
-.table-block-menu-trigger:focus-visible,
-.table-block-menu-trigger[aria-expanded='true'] {
-  background: #eff0f2;
-  color: #5c6270;
-}
-.table-block-menu-trigger:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.35); outline-offset: 1px; }
+/* Table block menu anchors to the existing block drag handle (PRD F-13/F-14). */
 .table-block-menu {
   position: absolute;
   z-index: 18;
@@ -1421,10 +1402,12 @@
   user-select: none;
 }
 .block-drag-handle:hover,
-.block-drag-handle:focus-visible {
+.block-drag-handle:focus-visible,
+.block-drag-handle[aria-expanded='true'] {
   background: #eff0f2;
   color: #5c6270;
 }
+.block-drag-handle:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.35); outline-offset: 1px; }
 .block-drag-handle.is-dragging {
   background: #e5e7eb;
   color: #3c4351;

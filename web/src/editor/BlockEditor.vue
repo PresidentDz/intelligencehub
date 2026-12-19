@@ -48,21 +48,28 @@ import {
   colwidthForCell,
   describeTableSelection,
   equalizeColumnWidths,
+  intersectTableRects,
   planTableHeaderCells,
   planTitleColumnToggle,
   planTitleRowToggle,
+  resolveBlockHandleBehavior,
+  resolveBlockHandleGesture,
   summarizeCellAttribute,
   tableBlockMenuState as computeTableBlockMenuState,
+  tableHandleMenuPlacement,
+  tableRevealScrollLeft,
+  tableRevealScrollTop,
   tableStickyOffsetPx,
+  tableToolbarAnchorRect,
   type TableBlockMenuState,
   type TableMenuCellShape,
   type TableMenuRowShape,
   type TableToolbarInfo,
   type TableToolbarState,
+  type SelectionRectLike,
 } from './tableInteractions'
 import TableBlockMenu from './TableBlockMenu.vue'
 import TableToolbar from './TableToolbar.vue'
-import TableToolIcon from './TableToolIcon.vue'
 import {
   TableInsertGuard,
   appendTableRow,
@@ -84,6 +91,7 @@ import {
   keyboardTableLayout,
   planTableArrowMove,
   planTableModA,
+  planTablePageScroll,
   planTableTabMove,
   type TableArrowDirection,
 } from './tableKeyboard'
@@ -1020,6 +1028,36 @@ function pageScroller(): HTMLElement | null {
   return editorRoot.value?.closest<HTMLElement>('.page-scroll') ?? null
 }
 
+function rectLike(rect: DOMRect | SelectionRectLike): SelectionRectLike {
+  return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right }
+}
+
+/** Client-coordinate reading viewport; falls back to the window outside PageView. */
+function tableViewportRect(element: Element): SelectionRectLike | null {
+  const scroller = element.closest<HTMLElement>('.page-scroll') ?? pageScroller()
+  if (scroller) return rectLike(scroller.getBoundingClientRect())
+  if (typeof window === 'undefined') return null
+  return { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth }
+}
+
+/**
+ * The part of a table that is actually visible: the table itself, its horizontal scroll
+ * frame, and the article page viewport. Every table control and toolbar anchor uses this
+ * geometry so removing the old vertical wrapper limit does not anchor them to off-screen
+ * rows at the table's original top.
+ */
+function visibleTableRect(
+  table: HTMLTableElement,
+  options: { tableRect?: SelectionRectLike; frame?: HTMLElement } = {},
+): SelectionRectLike | null {
+  const frame = options.frame ?? table.closest<HTMLElement>('.tableWrapper') ?? table
+  return intersectTableRects(
+    options.tableRect ?? rectLike(table.getBoundingClientRect()),
+    rectLike(frame.getBoundingClientRect()),
+    tableViewportRect(table),
+  )
+}
+
 function rememberTextSelection(current: { state: { selection: Selection } }): void {
   if (!shouldRememberBodySelection({ boardOpen: openBoardId.value != null, pressingBoard: boardPressActive })) return
   const next = selectionInBody(current)
@@ -1408,17 +1446,16 @@ function refreshTableCellInsertTarget(): void {
 
   const rootRect = root.getBoundingClientRect()
   const cellRect = cell.dom.getBoundingClientRect()
-  const wrapper = cell.dom.closest<HTMLElement>('.tableWrapper')
-  const wrapperRect = wrapper?.getBoundingClientRect()
+  const table = cell.dom.closest<HTMLTableElement>('table')
+  const visible = table ? visibleTableRect(table) : null
   if (
     cellRect.width <= 0 ||
     cellRect.height <= 0 ||
-    (wrapperRect != null && (
-      cellRect.bottom <= wrapperRect.top ||
-      cellRect.top >= wrapperRect.bottom ||
-      cellRect.right <= wrapperRect.left ||
-      cellRect.left >= wrapperRect.right
-    ))
+    !visible ||
+    cellRect.bottom <= visible.top ||
+    cellRect.top >= visible.bottom ||
+    cellRect.right <= visible.left ||
+    cellRect.left >= visible.right
   ) {
     tableCellInsertTarget.value = null
     return
@@ -1635,6 +1672,13 @@ const activeBlockDragHandle = computed<BlockDragHandle | null>(() => {
   }
   return genericBlockDragHandle.value
 })
+const activeBlockDragHandleTitle = computed(() => {
+  const handle = activeBlockDragHandle.value
+  if (!handle) return ''
+  return handle.kind === 'table'
+    ? '点击打开表格菜单，拖动移动表格'
+    : `拖动${BLOCK_DRAG_LABELS[handle.kind]}`
+})
 let blockHandleHideTimer: ReturnType<typeof setTimeout> | undefined
 let blockHandleFrame = 0
 
@@ -1655,6 +1699,8 @@ interface BlockDrag {
   lift: (TableInsertFrame & { rootTop: number; rootLeft: number }) | null
 }
 let blockDrag: BlockDrag | null = null
+/** Suppresses the synthetic click that follows a handled pointer gesture on the table handle. */
+let suppressTableHandleClick = false
 
 function cancelHideTableInsertHandles(): void {
   clearTimeout(tableHandleHideTimer)
@@ -1676,6 +1722,9 @@ function hideTableInsertHandles(): void {
   clearTableDragGhost()
   tableInsertHoveredKey.value = null
   tableInsertHandles.value = []
+  tableBlockMenuAnchor.value = null
+  tableBlockMenuTargetPos.value = null
+  if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
 }
 
 /** Column widths and the editor width can change without another pointer event. */
@@ -1772,14 +1821,14 @@ function tableInsertRailAt(event: PointerEvent, kind: 'row' | 'column'): TableIn
   if (!table || !table.isConnected) return null
   const frame = table.closest<HTMLElement>('.tableWrapper') ?? table
   const frameRect = frame.getBoundingClientRect()
-  const tableRect = table.getBoundingClientRect()
+  const visible = visibleTableRect(table, { frame })
+  if (!visible) return null
   const clipLeft = frameRect.left - TABLE_INSERT_SHADOW_SIZE
   const clipTop = frameRect.top - TABLE_INSERT_SHADOW_SIZE
-  const visibleLeft = Math.max(tableRect.left, frameRect.left)
-  const visibleRight = Math.min(tableRect.right, frameRect.right)
-  const visibleTop = Math.max(tableRect.top, frameRect.top)
-  const visibleBottom = Math.min(tableRect.bottom, frameRect.bottom)
-  if (visibleRight <= visibleLeft || visibleBottom <= visibleTop) return null
+  const visibleLeft = visible.left
+  const visibleRight = visible.right
+  const visibleTop = visible.top
+  const visibleBottom = visible.bottom
 
   if (kind === 'column') {
     const firstRow = table.rows.item(0)
@@ -2045,6 +2094,21 @@ function refreshTableInsertHandles(): void {
   }
   const frame = table.closest<HTMLElement>('.tableWrapper') ?? table
   const frameRect = frame.getBoundingClientRect()
+  const viewport = tableViewportRect(table)
+  const visible = visibleTableRect(table, { frame, tableRect: rectLike(tableRect) })
+  if (!viewport || !visible) {
+    tableInsertHandles.value = []
+    tableInsertClipStyle.value = null
+    tableInsertTopShadowStyle.value = null
+    tableDragHandleStyle.value = null
+    tableDragHandleElement.value = null
+    tableInsertRailTrack.value = null
+    tableInsertHoveredKey.value = null
+    refreshTableBlockMenuAnchor()
+    return
+  }
+  const viewportTop = viewport.top
+  const viewportBottom = viewport.bottom
   tableInsertClipStyle.value = {
     top: frameRect.top - rootRect.top - TABLE_INSERT_SHADOW_SIZE,
     left: frameRect.left - rootRect.left - TABLE_INSERT_SHADOW_SIZE,
@@ -2053,35 +2117,22 @@ function refreshTableInsertHandles(): void {
   }
   // Only tables that are direct children of the document can be reordered between
   // top-level blocks. Nested tables keep their insert dots but do not get a drag button.
+  const minHandleTop = viewportTop - rootRect.top + 4
   tableDragHandleStyle.value = tableBlockPosition(current.view, table) == null
     ? null
     : {
-        top: frameRect.top - rootRect.top - TABLE_DRAG_HANDLE_OFFSET,
+        top: Math.max(minHandleTop, visible.top - rootRect.top - TABLE_DRAG_HANDLE_OFFSET),
         left:
-          frameRect.left -
+          visible.left -
           rootRect.left -
           TABLE_DRAG_HANDLE_RIGHT -
           TABLE_DRAG_HANDLE_WIDTH,
       }
   tableDragHandleElement.value = tableDragHandleStyle.value ? table : null
-  const visibleLeft = Math.max(tableRect.left, frameRect.left)
-  const visibleRight = Math.min(tableRect.right, frameRect.right)
-  const visibleTop = Math.max(tableRect.top, frameRect.top)
-  const visibleBottom = Math.min(tableRect.bottom, frameRect.bottom)
-  const scroller = root.closest<HTMLElement>('.page-scroll')
-  const viewportTop = scroller ? scroller.getBoundingClientRect().top : 0
-  const viewportBottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight
-  if (frameRect.bottom <= viewportTop || frameRect.top >= viewportBottom) {
-    // Keep the table anchored so scrolling back restores the dots without a pointer move.
-    tableInsertHandles.value = []
-    tableInsertClipStyle.value = null
-    tableInsertTopShadowStyle.value = null
-    tableDragHandleStyle.value = null
-    tableDragHandleElement.value = null
-    tableInsertRailTrack.value = null
-    tableInsertHoveredKey.value = null
-    return
-  }
+  const visibleLeft = visible.left
+  const visibleRight = visible.right
+  const visibleTop = visible.top
+  const visibleBottom = visible.bottom
   const dotHalf = TABLE_INSERT_DOT_SIZE / 2
   const firstRow = table.rows.item(0)
   const legacySticky = table.getAttribute('data-sticky-header')
@@ -2094,12 +2145,10 @@ function refreshTableInsertHandles(): void {
     viewportTop + dotHalf,
   )
   const columnsVisible =
-    visibleBottom > viewportTop &&
-    visibleTop < viewportBottom &&
     columnCenter >= viewportTop &&
     columnCenter <= viewportBottom
-  const minRowBoundary = Math.max(frameRect.top, viewportTop + dotHalf)
-  const maxRowBoundary = Math.min(frameRect.bottom, viewportBottom - dotHalf)
+  const minRowBoundary = Math.max(visibleTop, viewportTop + dotHalf)
+  const maxRowBoundary = Math.min(visibleBottom, viewportBottom - dotHalf)
   // Both rails start after the corner square, leaving the top-left intersection empty.
   tableInsertTopShadowStyle.value = {
     top: Math.max(0, columnRailTop - (frameRect.top - TABLE_INSERT_SHADOW_SIZE)),
@@ -2164,8 +2213,7 @@ function refreshTableInsertHandles(): void {
     const rect = index === 0 && firstRowSticky
       ? cell.getBoundingClientRect()
       : row.getBoundingClientRect()
-    if (rect.bottom <= frameRect.top || rect.top >= frameRect.bottom) continue
-    if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue
+    if (rect.bottom <= visibleTop || rect.top >= visibleBottom) continue
     // Left dots mark the horizontal cell boundaries, not the middle of each row.
     const boundary = rect.top
     if (boundary < minRowBoundary || boundary > maxRowBoundary) continue
@@ -2189,7 +2237,7 @@ function refreshTableInsertHandles(): void {
     .find((cell) => !cell.classList.contains('table-serial-cell'))
   if (lastRow && lastRowCell) {
     const bottom = lastRow.getBoundingClientRect().bottom
-    if (bottom >= viewportTop && bottom <= Math.min(visibleBottom, viewportBottom)) {
+    if (bottom >= visibleTop && bottom <= visibleBottom) {
       handles.push({
         key: 'row-end',
         kind: 'row',
@@ -2208,6 +2256,7 @@ function refreshTableInsertHandles(): void {
     }
   }
   tableInsertHandles.value = handles
+  refreshTableBlockMenuAnchor()
 }
 
 function scheduleRefreshTableInsertHandles(): void {
@@ -2465,6 +2514,7 @@ function startBlockDrag(event: PointerEvent): void {
   if (!block) return
   cancelHideTableInsertHandles()
   cancelHideBlockDragHandle()
+  if (handle.kind === 'table') cancelTableBlockMenuHoverOpen()
   blockDrag = {
     view: current.view,
     kind: handle.kind,
@@ -2480,12 +2530,46 @@ function startBlockDrag(event: PointerEvent): void {
     drop: null,
     lift: null,
   }
-  setBlockDragHighlight(blockDrag, true)
+  // A table handle doubles as a menu button, so its pickup highlight waits until the
+  // pointer actually travels past the drag threshold.
+  if (blockDrag.kind !== 'table') setBlockDragHighlight(blockDrag, true)
   window.addEventListener('pointermove', onBlockDragMove, true)
   window.addEventListener('pointerup', onBlockDragEnd, true)
   window.addEventListener('pointercancel', onBlockDragCancel, true)
   window.addEventListener('keydown', onBlockDragKey, true)
   event.preventDefault()
+}
+
+function onBlockDragHandlePointerEnter(): void {
+  cancelHideBlockDragHandle()
+  if (activeBlockDragHandle.value?.kind === 'table') scheduleTableBlockMenuHoverOpen()
+}
+
+function onBlockDragHandlePointerLeave(): void {
+  cancelTableBlockMenuHoverOpen()
+  scheduleHideBlockDragHandle()
+}
+
+function onBlockDragHandleKeyDown(event: KeyboardEvent): void {
+  const handle = activeBlockDragHandle.value
+  if (!handle || handle.kind !== 'table') return
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.repeat) return
+  toggleTableBlockMenuFromHandle()
+}
+
+function onBlockDragHandleClick(event: MouseEvent): void {
+  const handle = activeBlockDragHandle.value
+  if (!handle || handle.kind !== 'table') return
+  if (suppressTableHandleClick) {
+    suppressTableHandleClick = false
+    event.preventDefault()
+    return
+  }
+  // Assistive technology can dispatch a click with detail 0 and no pointer gesture.
+  if (event.detail === 0) toggleTableBlockMenuFromHandle()
 }
 
 /** A static copy of the table for the lifted preview, with editing affordances removed. */
@@ -2561,16 +2645,16 @@ function updateTableDragLift(drag: BlockDrag, table: HTMLTableElement): void {
   if (!drag.lift || !drag.moved) {
     const rootRect = root.getBoundingClientRect()
     const tableRect = untransformedRect(table)
-    const frameRect = (table.closest<HTMLElement>('.tableWrapper') ?? table).getBoundingClientRect()
-    const top = Math.max(tableRect.top, frameRect.top)
-    const left = Math.max(tableRect.left, frameRect.left)
-    const right = Math.min(tableRect.right, frameRect.right)
-    const bottom = Math.min(tableRect.bottom, frameRect.bottom)
-    if (right <= left || bottom <= top) {
+    const visible = visibleTableRect(table, { tableRect: rectLike(tableRect) })
+    if (!visible) {
       tableDragLiftStyle.value = null
       clearTableDragGhost()
       return
     }
+    const top = visible.top
+    const left = visible.left
+    const right = visible.right
+    const bottom = visible.bottom
     drag.lift = {
       top: top - rootRect.top,
       left: left - rootRect.left,
@@ -2634,6 +2718,10 @@ function onBlockDragMove(event: PointerEvent): void {
     drag.moved = true
     tableDragActive.value = true
     editorRoot.value?.classList.add('block-drag-active')
+    if (drag.kind === 'table') {
+      cancelTableBlockMenuHoverOpen()
+      closeTableBlockMenu(false)
+    }
   }
   event.preventDefault()
   const scroller = drag.view.dom.closest<HTMLElement>('.page-scroll')
@@ -2657,9 +2745,20 @@ function onBlockDragMove(event: PointerEvent): void {
 }
 
 function onBlockDragEnd(event: PointerEvent): void {
-  if (!blockDrag || event.pointerId !== blockDrag.pointerId) return
+  const drag = blockDrag
+  if (!drag || event.pointerId !== drag.pointerId) return
   event.preventDefault()
+  const outcome = resolveBlockHandleGesture({
+    kind: drag.kind,
+    moved: drag.moved,
+    button: event.button,
+  })
+  if (drag.kind === 'table') {
+    suppressTableHandleClick = true
+    window.setTimeout(() => { suppressTableHandleClick = false }, 0)
+  }
   finishBlockDrag(true)
+  if (outcome === 'toggle-menu') toggleTableBlockMenuFromHandle()
 }
 
 function onBlockDragCancel(): void {
@@ -2789,7 +2888,7 @@ function updateTableInsertHandles(event: PointerEvent): void {
   tablePointerX = event.clientX
   tablePointerY = event.clientY
   const target = event.target instanceof Element ? event.target : null
-  if (target?.closest('.table-insert-dot, .block-drag-handle, .table-block-menu-trigger, .table-block-menu')) {
+  if (target?.closest('.table-insert-dot, .block-drag-handle, .table-block-menu')) {
     cancelHideTableInsertHandles()
     return
   }
@@ -2827,16 +2926,98 @@ function selectTableDomCell(view: Editor['view'], cell: HTMLTableCellElement): S
   }
 }
 
+function selectedTableCellElement(view: Editor['view']): HTMLTableCellElement | null {
+  const selection = view.state.selection
+  let node: Node | null = null
+  if (selection instanceof CellSelection) {
+    const dom = view.nodeDOM(selection.$anchorCell.pos)
+    if (dom instanceof Element) return dom.closest<HTMLTableCellElement>('td, th')
+    node = dom
+  } else {
+    node = view.domAtPos(selection.from).node
+  }
+  const element = node instanceof Element ? node : node?.parentElement
+  return element?.closest<HTMLTableCellElement>('td, th') ?? null
+}
+
 /**
- * Brings the caret cell into view after an insert. ProseMirror's scroll flag relies on
- * an active DOM selection, so the new edge row/column could otherwise stay clipped by
- * the table wrapper or the page scroller.
+ * Reveals the active cell after keyboard navigation or a new row. The page owns vertical
+ * scrolling; a wide table only adjusts its own scrollLeft. Sticky headers, a sticky column
+ * and the floating table toolbar are reserved so the target is not merely inside the raw
+ * viewport but actually readable.
  */
 function revealSelectionCell(view: Editor['view']): void {
-  const dom = view.domAtPos(view.state.selection.from).node
-  const element = dom instanceof Element ? dom : dom.parentElement
-  const cell = element?.closest<HTMLTableCellElement>('td, th')
-  cell?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  const cell = selectedTableCellElement(view)
+  if (!cell) return
+  const scroller = view.dom.closest<HTMLElement>('.page-scroll')
+  const table = cell.closest<HTMLTableElement>('table')
+  const frame = cell.closest<HTMLElement>('.tableWrapper')
+  if (!table) {
+    cell.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    return
+  }
+  const cellRect = cell.getBoundingClientRect()
+  const tableRect = table.getBoundingClientRect()
+  const legacySticky = table.getAttribute('data-sticky-header')
+  if (scroller) {
+    const viewport = scroller.getBoundingClientRect()
+    let topInset = 0
+    const stickyRow = table.querySelector<HTMLTableRowElement>('tr[data-sticky-row="true"]') ??
+      (legacySticky === 'row' || legacySticky === 'both'
+        ? table.querySelector<HTMLTableRowElement>('tbody > tr:first-child')
+        : null)
+    if (stickyRow && !stickyRow.contains(cell) && tableRect.top < viewport.top - 0.5) {
+      const stickyHeight = stickyRow.getBoundingClientRect().height
+      if (stickyHeight > 0) topInset = Math.max(topInset, stickyHeight)
+    }
+    if (bodyEditable.value) {
+      const toolbar = editorRoot.value?.querySelector<HTMLElement>('.table-tools')
+      const toolbarVisible = !!toolbar &&
+        toolbar.style.visibility !== 'hidden' &&
+        toolbar.getBoundingClientRect().height > 0
+      const toolbarInset = (toolbarVisible && toolbar ? toolbar.getBoundingClientRect().height : 38) + 8
+      if (tableRect.top < viewport.top + toolbarInset) {
+        topInset = Math.max(topInset, toolbarInset)
+      }
+    }
+    scroller.scrollTop = tableRevealScrollTop({
+      rectTop: cellRect.top,
+      rectBottom: cellRect.bottom,
+      viewportTop: viewport.top,
+      viewportBottom: viewport.bottom,
+      scrollTop: scroller.scrollTop,
+      maxScrollTop: Math.max(0, scroller.scrollHeight - scroller.clientHeight),
+      topInset,
+    })
+    updateTableStickyOffsets()
+  } else {
+    cell.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+  if (frame) {
+    const frameRect = frame.getBoundingClientRect()
+    const stickyColumn = table.querySelector<HTMLTableCellElement>('th[data-sticky-column="true"], td[data-sticky-column="true"]')
+    let leftInset = 0
+    const legacyStickyColumn = legacySticky === 'column' || legacySticky === 'both'
+    const cellIsStickyColumn = cell.matches('[data-sticky-column="true"]') ||
+      (legacyStickyColumn && cell.cellIndex === 0)
+    if (
+      stickyColumn &&
+      !cellIsStickyColumn &&
+      !stickyColumn.contains(cell) &&
+      tableRect.left < frameRect.left - 0.5
+    ) {
+      leftInset = Math.max(0, stickyColumn.getBoundingClientRect().right - frameRect.left)
+    }
+    frame.scrollLeft = tableRevealScrollLeft({
+      rectLeft: cellRect.left,
+      rectRight: cellRect.right,
+      viewportLeft: frameRect.left,
+      viewportRight: frameRect.right,
+      scrollLeft: frame.scrollLeft,
+      maxScrollLeft: Math.max(0, frame.scrollWidth - frame.clientWidth),
+      leftInset,
+    })
+  }
 }
 
 function applyTableInsert(handle: TableInsertHandle, kind: 'row' | 'column'): boolean {
@@ -3171,7 +3352,7 @@ function releaseNativeSelectionSync(view: Editor['view']): void {
 
 function onCellRangeOutsideMouseDown(event: MouseEvent): void {
   const target = event.target instanceof Element ? event.target : null
-  if (target?.closest('.table-copy, .table-tools, .table-block-menu, .table-block-menu-trigger')) return
+  if (target?.closest('.table-copy, .table-tools, .table-block-menu, .block-drag-handle')) return
   clearCellRangeMemory()
   if (editor.value) releaseNativeSelectionSync(editor.value.view)
   const inTableCell = !!target?.closest('.doc-body td, .doc-body th')
@@ -4256,7 +4437,10 @@ function buildTableSelectionPayload(current: Editor, selection: CellSelection): 
  * Copies the current cell selection (or the whole table when `wholeTable` is true / no
  * cell range is selected). Returns whether the clipboard was written.
  */
-async function copyTableSelection(wholeTable = false): Promise<boolean> {
+async function copyTableSelection(
+  wholeTable = false,
+  wholeTableTarget: { node: PMNode; pos: number } | null = null,
+): Promise<boolean> {
   const current = editor.value
   if (!current) return false
   const view = current.view
@@ -4272,7 +4456,7 @@ async function copyTableSelection(wholeTable = false): Promise<boolean> {
         cellRangeMemory.headCell,
       )
     } else {
-      const table = currentTableNode()
+      const table = wholeTableTarget ?? currentTableNode()
       if (!table) return false
       const map = TableMap.get(table.node)
       if (map.map.length === 0) return false
@@ -4440,6 +4624,22 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
   const mod = event.metaKey || event.ctrlKey
   const plainMod = mod && !event.altKey && !event.shiftKey
 
+  if (!mod && selectionInTable(state) && !insertMenuOpen.value && !tableBlockMenuOpen.value && openBoardId.value == null) {
+    const scroller = pageScroller()
+    if (scroller) {
+      const pageScroll = planTablePageScroll(event, {
+        scrollTop: scroller.scrollTop,
+        clientHeight: scroller.clientHeight,
+        maxScrollTop: Math.max(0, scroller.scrollHeight - scroller.clientHeight),
+      })
+      if (pageScroll) {
+        scroller.scrollTop = pageScroll.scrollTop
+        event.preventDefault()
+        return true
+      }
+    }
+  }
+
   if (plainMod && lower === 'a') {
     if (!bodyEditable.value) return false
     if (selection instanceof CellSelection) {
@@ -4518,12 +4718,14 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
         'start',
       )
       if (moved) {
-        tr.scrollIntoView()
         view.dispatch(tr)
+        revealSelectionCell(view)
       }
       return true
     }
-    appendTableRow(state, view.dispatch, context.tablePos, plan.column)
+    if (appendTableRow(state, view.dispatch, context.tablePos, plan.column)) {
+      revealSelectionCell(view)
+    }
     return true
   }
 
@@ -4577,22 +4779,22 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
       plan.column,
       where,
     )) return false
-    tr.scrollIntoView()
     view.dispatch(tr)
+    revealSelectionCell(view)
     return true
   }
   return false
 }
 
 async function copyWholeTable(): Promise<void> {
-  const copied = await copyTableSelection(true)
+  const copied = await copyTableSelection(true, tableMenuNode())
   closeTableBlockMenu(false)
   if (copied) toast('已复制整张表格')
   else toast('复制失败', 'error')
 }
 
 async function cutWholeTable(): Promise<void> {
-  const copied = await copyTableSelection(true)
+  const copied = await copyTableSelection(true, tableMenuNode())
   if (!copied) {
     closeTableBlockMenu(false)
     toast('复制失败', 'error')
@@ -4606,8 +4808,16 @@ async function cutWholeTable(): Promise<void> {
 function deleteWholeTable(): void {
   const current = editor.value
   if (!current || !bodyEditable.value) return
+  const target = tableMenuNode()
   closeTableBlockMenu(false)
-  current.chain().focus().deleteTable().run()
+  if (!target) return
+  const selectionTable = currentTableNode()
+  if (selectionTable && selectionTable.pos === target.pos) {
+    current.chain().focus().deleteTable().run()
+    return
+  }
+  current.view.dispatch(current.state.tr.delete(target.pos, target.pos + target.node.nodeSize))
+  current.commands.focus()
 }
 
 /** The zero-based row and column of the cell containing the current selection. */
@@ -4978,7 +5188,7 @@ function legacyStickyHeaderValue(node: PMNode): string {
 /** Single transaction: title row = header row + first row sticky (PRD F-14). */
 function toggleTableTitleRow(): void {
   const current = editor.value
-  const found = currentTableNode()
+  const found = tableMenuNode()
   if (!current || !found || !bodyEditable.value) return
   const rows = tableMenuRows(found.node)
   const serial = !!found.node.attrs.serial
@@ -5034,7 +5244,7 @@ function toggleTableTitleRow(): void {
 /** Single transaction: title column = first column header, skipping the serial column. */
 function toggleTableTitleColumn(): void {
   const current = editor.value
-  const found = currentTableNode()
+  const found = tableMenuNode()
   if (!current || !found || !bodyEditable.value) return
   const rows = tableMenuRows(found.node)
   const serial = !!found.node.attrs.serial
@@ -5071,7 +5281,7 @@ function toggleTableTitleColumn(): void {
 /** F-15: equalise data columns over their current total width; serial column stays fixed. */
 function equalizeTableColumns(): void {
   const current = editor.value
-  const found = currentTableNode()
+  const found = tableMenuNode()
   if (!current || !found || !bodyEditable.value) return
   const rows = tableMenuRows(found.node)
   const serial = !!found.node.attrs.serial
@@ -5296,9 +5506,23 @@ const tableToolbarState = computed<TableToolbarState>(() => {
   }
 })
 
+/** Table position captured when the unified handle opens the menu, so actions always target it. */
+const tableBlockMenuTargetPos = ref<number | null>(null)
+
+function tableMenuNode(): { node: PMNode; pos: number } | null {
+  const current = editor.value
+  if (!current) return null
+  const target = tableBlockMenuTargetPos.value
+  if (target != null) {
+    const node = current.state.doc.nodeAt(target)
+    if (node?.type.name === 'table') return { node, pos: target }
+  }
+  return currentTableNode()
+}
+
 const tableBlockMenuState = computed<TableBlockMenuState | null>(() => {
   void editorRevision.value
-  const found = currentTableNode()
+  const found = tableMenuNode()
   if (!found) return null
   return computeTableBlockMenuState(tableMenuRows(found.node), {
     serial: !!found.node.attrs.serial,
@@ -5308,14 +5532,12 @@ const tableBlockMenuState = computed<TableBlockMenuState | null>(() => {
 
 const tableBlockMenuCanEqualize = computed(() => {
   void editorRevision.value
-  const found = currentTableNode()
+  const found = tableMenuNode()
   if (!found) return false
   return equalizeColumnWidths(tableMenuRows(found.node), { serial: !!found.node.attrs.serial }) !== null
 })
 
 interface TableBlockMenuAnchor {
-  top: number
-  left: number
   menuTop: number
   menuLeft: number
 }
@@ -5323,6 +5545,11 @@ interface TableBlockMenuAnchor {
 const tableBlockMenuAnchor = shallowRef<TableBlockMenuAnchor | null>(null)
 const tableBlockMenuOpen = ref(false)
 const tableBlockMenuAutofocus = ref(false)
+const activeBlockDragHandleBehavior = computed(() =>
+  activeBlockDragHandle.value
+    ? resolveBlockHandleBehavior(activeBlockDragHandle.value.kind, tableBlockMenuOpen.value)
+    : null,
+)
 let tableBlockMenuHoverTimer: ReturnType<typeof setTimeout> | undefined
 let tableBlockMenuFrame = 0
 const TABLE_BLOCK_MENU_WIDTH = 220
@@ -5330,56 +5557,62 @@ const TABLE_BLOCK_MENU_WIDTH = 220
 function closeTableBlockMenu(restoreFocus = false): void {
   if (!tableBlockMenuOpen.value) return
   tableBlockMenuOpen.value = false
+  tableBlockMenuTargetPos.value = null
   tableBlockMenuAutofocus.value = false
   clearTimeout(tableBlockMenuHoverTimer)
   tableBlockMenuHoverTimer = undefined
   if (restoreFocus) editor.value?.commands.focus()
 }
 
-function refreshTableBlockMenuAnchor(): void {
-  const current = editor.value
-  const root = editorRoot.value
-  if (!bodyEditable.value || !current || !root) {
-    tableBlockMenuAnchor.value = null
-    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
-    return
-  }
-  const found = currentTableNode()
-  if (!found) {
-    tableBlockMenuAnchor.value = null
-    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
-    return
-  }
-  const nodeDom = current.view.nodeDOM(found.pos)
+function tableBlockMenuTableAtPosition(
+  current: Editor,
+  position: number,
+): HTMLTableElement | null {
+  if (position < 0 || current.state.doc.nodeAt(position)?.type.name !== 'table') return null
+  const nodeDom = current.view.nodeDOM(position)
   const table = nodeDom instanceof HTMLTableElement
     ? nodeDom
     : nodeDom instanceof HTMLElement
       ? nodeDom.querySelector<HTMLTableElement>('table')
       : null
-  const frame = table?.closest<HTMLElement>('.tableWrapper') ?? table
-  if (!frame || !frame.isConnected) {
-    tableBlockMenuAnchor.value = null
-    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+  return table?.isConnected ? table : null
+}
+
+function clearTableBlockMenuAnchor(): void {
+  tableBlockMenuAnchor.value = null
+  if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+  else tableBlockMenuTargetPos.value = null
+}
+
+function refreshTableBlockMenuAnchor(): void {
+  const current = editor.value
+  const root = editorRoot.value
+  const handle = activeBlockDragHandle.value
+  if (!bodyEditable.value || !current || !root || !handle || handle.kind !== 'table') {
+    clearTableBlockMenuAnchor()
     return
   }
-  const rootRect = root.getBoundingClientRect()
-  const frameRect = frame.getBoundingClientRect()
-  if (frameRect.width <= 0 || frameRect.height <= 0) {
-    tableBlockMenuAnchor.value = null
-    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+  // The menu always belongs to the table owned by the single visible handle.
+  const targetPos = tableBlockMenuTargetPos.value
+  const targetTable = targetPos == null
+    ? null
+    : tableBlockMenuTableAtPosition(current, targetPos)
+  if (!targetTable || handle.element !== targetTable) {
+    clearTableBlockMenuAnchor()
     return
   }
-  const scroller = root.closest<HTMLElement>('.page-scroll')
-  const viewport = scroller?.getBoundingClientRect()
-  if (viewport && (frameRect.bottom <= viewport.top || frameRect.top >= viewport.bottom)) {
-    tableBlockMenuAnchor.value = null
-    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+  const placement = tableHandleMenuPlacement({
+    handleTop: handle.top,
+    handleLeft: handle.left,
+    handleHeight: TABLE_DRAG_HANDLE_HEIGHT,
+    containerWidth: root.getBoundingClientRect().width,
+    menuWidth: TABLE_BLOCK_MENU_WIDTH,
+  })
+  if (!placement) {
+    clearTableBlockMenuAnchor()
     return
   }
-  const top = frameRect.top - rootRect.top - TABLE_DRAG_HANDLE_OFFSET
-  const left = frameRect.left - rootRect.left - TABLE_DRAG_HANDLE_RIGHT - TABLE_DRAG_HANDLE_WIDTH - 4 - 24
-  const menuLeft = Math.max(8, Math.min(left, Math.max(8, rootRect.width - TABLE_BLOCK_MENU_WIDTH - 8)))
-  tableBlockMenuAnchor.value = { top, left, menuTop: top + 22, menuLeft }
+  tableBlockMenuAnchor.value = placement
 }
 
 function scheduleRefreshTableBlockMenuAnchor(): void {
@@ -5391,14 +5624,24 @@ function scheduleRefreshTableBlockMenuAnchor(): void {
 }
 
 function openTableBlockMenu(autofocus: boolean): void {
-  if (!bodyEditable.value || !currentTableNode()) return
+  const current = editor.value
+  const handle = activeBlockDragHandle.value
+  if (!bodyEditable.value || !current || !handle || handle.kind !== 'table') return
+  if (!(handle.element instanceof HTMLTableElement)) return
+  const pos = tableBlockPosition(current.view, handle.element)
+  if (pos == null) return
+  tableBlockMenuTargetPos.value = pos
+  cancelTableBlockMenuHoverOpen()
   refreshTableBlockMenuAnchor()
-  if (!tableBlockMenuAnchor.value) return
+  if (!tableBlockMenuAnchor.value) {
+    tableBlockMenuTargetPos.value = null
+    return
+  }
   tableBlockMenuAutofocus.value = autofocus
   tableBlockMenuOpen.value = true
 }
 
-function toggleTableBlockMenuFromClick(): void {
+function toggleTableBlockMenuFromHandle(): void {
   if (tableBlockMenuOpen.value) closeTableBlockMenu()
   else openTableBlockMenu(true)
 }
@@ -5421,7 +5664,8 @@ function cancelTableBlockMenuHoverOpen(): void {
 function onTableBlockMenuOutsidePointerDown(event: PointerEvent): void {
   if (!tableBlockMenuOpen.value) return
   const target = event.target instanceof Element ? event.target : null
-  if (target?.closest('.table-block-menu, .table-block-menu-trigger')) return
+  if (target?.closest('.table-block-menu')) return
+  if (target?.closest('.block-drag-handle') && activeBlockDragHandle.value?.kind === 'table') return
   closeTableBlockMenu()
 }
 
@@ -5521,16 +5765,16 @@ function scheduleTableStickyOffsets(): void {
 }
 
 /**
- * Anchor the unified toolbar to the current cell-selection rectangle (PRD §4.1.2); for a
- * text caret/selection it anchors above the whole table, clear of the first row. The
- * reference rect is expanded upward so the toolbar sits 30px above the table (above the
- * edge-insert rail), and flipping puts it below the whole table instead of over the row.
+ * Anchor the unified toolbar to the visible part of the current selection. For a text
+ * caret in a long table it anchors to the visible table top, never to the original table
+ * header that may now be far above the reading viewport.
  */
 function tableVirtualElement() {
   const current = editor.value
   if (!current) return null
   const selection = current.state.selection
-  let rect: DOMRect | null = null
+  let selectionRect: SelectionRectLike | null = null
+  let table: HTMLTableElement | null = null
   if (selection instanceof CellSelection) {
     let top = Infinity
     let left = Infinity
@@ -5540,6 +5784,7 @@ function tableVirtualElement() {
     selection.forEachCell((_node, pos) => {
       const dom = current.view.nodeDOM(pos)
       if (!(dom instanceof HTMLElement)) return
+      table ??= dom.closest<HTMLTableElement>('table')
       const cellRect = dom.getBoundingClientRect()
       if (cellRect.width <= 0 || cellRect.height <= 0) return
       top = Math.min(top, cellRect.top)
@@ -5548,17 +5793,24 @@ function tableVirtualElement() {
       right = Math.max(right, cellRect.right)
       found = true
     })
-    if (found) rect = new DOMRect(left, top, right - left, bottom - top)
+    if (found) selectionRect = { top, left, bottom, right }
   }
-  if (!rect) {
+  if (!table) {
     const dom = tableDom()
     if (!dom) return null
-    // `tableDom()` is the table frame (`.tableWrapper` when Tiptap renders one), so a
-    // scrolled tall table still anchors to its visible frame rather than its full height.
-    const frameRect = dom.getBoundingClientRect()
-    rect = new DOMRect(frameRect.left, frameRect.top - 22, frameRect.width, frameRect.height + 22)
+    table = dom instanceof HTMLTableElement ? dom : dom.querySelector<HTMLTableElement>('table')
   }
-  if (!rect) return null
+  if (!table) return null
+  const visible = visibleTableRect(table)
+  if (!visible) return null
+  const anchor = tableToolbarAnchorRect(selectionRect, visible)
+  const expandUp = selectionRect ? 0 : 22
+  const rect = new DOMRect(
+    anchor.left,
+    anchor.top - expandUp,
+    anchor.right - anchor.left,
+    anchor.bottom - anchor.top + expandUp,
+  )
   const reference = rect
   return {
     getBoundingClientRect: () => reference,
@@ -5971,16 +6223,6 @@ defineExpose({
       <div v-if="tableInsertRailTrack" class="table-insert-rail-highlight"
            :style="{ top: `${tableInsertRailTrack.rail.top}px`, left: `${tableInsertRailTrack.rail.left}px`, width: `${tableInsertRailTrack.rail.width}px`, height: `${tableInsertRailTrack.rail.height}px` }" />
     </div>
-    <button v-if="bodyEditable && tableBlockMenuAnchor" class="table-block-menu-trigger" type="button"
-            :style="{ top: `${tableBlockMenuAnchor.top}px`, left: `${tableBlockMenuAnchor.left}px` }"
-            title="表格菜单" aria-label="表格菜单" aria-haspopup="menu"
-            :aria-expanded="tableBlockMenuOpen"
-            @pointerdown.prevent.stop
-            @pointerenter="scheduleTableBlockMenuHoverOpen"
-            @pointerleave="cancelTableBlockMenuHoverOpen"
-            @click.stop="toggleTableBlockMenuFromClick">
-      <TableToolIcon name="table" :size="14" />
-    </button>
     <TableBlockMenu v-if="bodyEditable && tableBlockMenuOpen && tableBlockMenuAnchor && tableBlockMenuState"
                     :state="tableBlockMenuState" :can-equalize="tableBlockMenuCanEqualize"
                     :top="tableBlockMenuAnchor.menuTop" :left="tableBlockMenuAnchor.menuLeft"
@@ -5996,12 +6238,15 @@ defineExpose({
     <button v-if="bodyEditable && activeBlockDragHandle" class="block-drag-handle"
             :class="{ 'is-dragging': tableDragActive }" type="button"
             :style="{ top: `${activeBlockDragHandle.top}px`, left: `${activeBlockDragHandle.left}px`, width: `${TABLE_DRAG_HANDLE_WIDTH}px`, height: `${TABLE_DRAG_HANDLE_HEIGHT}px` }"
-            :title="`拖动${BLOCK_DRAG_LABELS[activeBlockDragHandle.kind]}`"
-            :aria-label="`拖动${BLOCK_DRAG_LABELS[activeBlockDragHandle.kind]}`"
+            :title="activeBlockDragHandleTitle"
+            :aria-label="activeBlockDragHandleTitle"
+            :aria-haspopup="activeBlockDragHandleBehavior?.ariaHasPopup"
+            :aria-expanded="activeBlockDragHandleBehavior?.ariaExpanded"
             @pointerdown.prevent.stop="startBlockDrag"
-            @pointerenter="cancelHideBlockDragHandle"
-            @pointerleave="scheduleHideBlockDragHandle"
-            @click.stop>
+            @pointerenter="onBlockDragHandlePointerEnter"
+            @pointerleave="onBlockDragHandlePointerLeave"
+            @keydown="onBlockDragHandleKeyDown"
+            @click.stop="onBlockDragHandleClick">
       <svg v-if="activeBlockDragHandle.kind === 'table'" class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
         <rect x="2" y="2.75" width="12" height="10.5" rx="2"
               fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
@@ -6016,12 +6261,14 @@ defineExpose({
               stroke-linecap="round" stroke-linejoin="round" />
       </svg>
       <svg v-else-if="activeBlockDragHandle.kind === 'board'" class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
-        <rect x="2" y="2.75" width="12" height="10.5" rx="2"
+        <rect x="2" y="1.75" width="12" height="8.75" rx="1.8"
               fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
-        <circle cx="5.5" cy="6.5" r="1.15" fill="currentColor" />
-        <rect x="8.6" y="7.6" width="3.2" height="2.7" rx="0.8"
-              fill="none" stroke="currentColor" stroke-width="1" />
-        <path d="M6.5 7.2 8.6 8.6" stroke="currentColor" stroke-width="1" />
+        <path d="M8 10.5v1.65M5.1 14.1 8 12.15l2.9 1.95"
+              fill="none" stroke="currentColor" stroke-width="1.3"
+              stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M5 7.55 6.95 5.15l1.9 2.05 2.25-2.45"
+              fill="none" stroke="currentColor" stroke-width="1.15"
+              stroke-linecap="round" stroke-linejoin="round" />
       </svg>
       <svg v-else class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
         <rect x="2" y="2.75" width="12" height="10.5" rx="2"
@@ -6030,7 +6277,7 @@ defineExpose({
         <circle cx="5" cy="8" r="0.9" fill="currentColor" />
         <circle cx="11" cy="8" r="0.9" fill="currentColor" />
       </svg>
-      <span class="block-drag-grip" aria-hidden="true" />
+      <span v-if="activeBlockDragHandleBehavior?.showGrip" class="block-drag-grip" aria-hidden="true" />
     </button>
     <div v-if="tableDragDropLine" class="block-drag-drop-line"
          :style="{ top: `${tableDragDropLine.top}px`, left: `${tableDragDropLine.left}px`, width: `${tableDragDropLine.width}px` }" />

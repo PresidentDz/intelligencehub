@@ -16,6 +16,7 @@ import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
 import { isAtomicBlockElement } from '../editor/cursorPosition'
+import { planTablePageScroll } from '../editor/tableKeyboard'
 import BoardEditor from '../board/BoardEditor.vue'
 import { emitBoardExit, openBoardId, titleBlurClearsCursor } from '../board/boardEvents'
 import {
@@ -3882,6 +3883,23 @@ function onPageWheel(event: WheelEvent) {
   scrollByWheel(delta)
 }
 
+/** In read-only mode the article scroller has no editable focus owner; keep PageUp/PageDown useful. */
+function onPageScrollKeyDown(event: KeyboardEvent) {
+  if (canEdit.value || event.defaultPrevented) return
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('input, textarea, select, [contenteditable="true"], [role="dialog"], .board-editor')) return
+  const scroll = scrollRef.value
+  if (!scroll) return
+  const plan = planTablePageScroll(event, {
+    scrollTop: scroll.scrollTop,
+    clientHeight: scroll.clientHeight,
+    maxScrollTop: Math.max(0, scroll.scrollHeight - scroll.clientHeight),
+  })
+  if (!plan) return
+  scroll.scrollTop = plan.scrollTop
+  event.preventDefault()
+}
+
 function onPageScroll() {
   showPageScrollbar()
   markCursorScrolling()
@@ -4476,7 +4494,8 @@ onBeforeRouteLeave(async () => {
 
       <div class="page-body">
         <TocPanel :headings="headings" :active-index="activeHeading" @jump="jumpToHeading" />
-        <div ref="scrollRef" class="page-scroll" @scroll="onPageScroll" @wheel="onPageWheel"
+        <div ref="scrollRef" class="page-scroll" tabindex="-1"
+             @scroll="onPageScroll" @wheel="onPageWheel" @keydown="onPageScrollKeyDown"
              @pointerdown="cancelPageScrollAnimation">
         <div v-if="flashRect" :key="flashTick" class="toc-flash-overlay"
              :style="{ top: flashRect.top + 'px', left: flashRect.left + 'px', width: flashRect.width + 'px', height: flashRect.height + 'px' }" />

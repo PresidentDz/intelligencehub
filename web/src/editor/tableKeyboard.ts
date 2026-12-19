@@ -173,3 +173,60 @@ export function planTableModA(selection: 'cell-selection' | 'text-in-cell' | 'ot
 export function isImeCompositionEvent(event: { isComposing?: boolean; keyCode?: number; key?: string }): boolean {
   return event.isComposing === true || event.keyCode === 229 || event.key === 'Process'
 }
+
+export type TablePageScrollDirection = 'up' | 'down'
+
+export interface TablePageScrollEvent {
+  key?: string
+  isComposing?: boolean
+  keyCode?: number
+  metaKey?: boolean
+  ctrlKey?: boolean
+  altKey?: boolean
+  shiftKey?: boolean
+}
+
+export interface TablePageScrollViewport {
+  scrollTop: number
+  /** Effective height of the page reading viewport (`.page-scroll.clientHeight`). */
+  clientHeight: number
+  maxScrollTop: number
+  /** Visible overlap retained between consecutive screens (PRD AC-208: about 20px). */
+  overlapPx?: number
+}
+
+export interface TablePageScrollPlan {
+  direction: TablePageScrollDirection
+  scrollTop: number
+}
+
+/**
+ * PageUp/PageDown inside an editable table cell scrolls only the article page. It never
+ * moves the active cell or changes the document (PRD F-203 / AC-208). Any modifier or IME
+ * composition leaves the event to the browser/editor.
+ */
+export function planTablePageScroll(
+  event: TablePageScrollEvent,
+  viewport: TablePageScrollViewport,
+): TablePageScrollPlan | null {
+  if (isImeCompositionEvent(event)) return null
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return null
+  if (event.key !== 'PageUp' && event.key !== 'PageDown') return null
+  const direction: TablePageScrollDirection = event.key === 'PageUp' ? 'up' : 'down'
+  const height = Number.isFinite(viewport.clientHeight) ? Math.max(0, viewport.clientHeight) : 0
+  const overlap = Number.isFinite(viewport.overlapPx)
+    ? Math.max(0, viewport.overlapPx ?? 20)
+    : 20
+  const step = Math.max(0, height - overlap)
+  const maxScrollTop = Number.isFinite(viewport.maxScrollTop)
+    ? Math.max(0, viewport.maxScrollTop)
+    : 0
+  const current = Number.isFinite(viewport.scrollTop)
+    ? Math.min(maxScrollTop, Math.max(0, viewport.scrollTop))
+    : 0
+  const target = direction === 'down' ? current + step : current - step
+  return {
+    direction,
+    scrollTop: Math.min(maxScrollTop, Math.max(0, target)),
+  }
+}

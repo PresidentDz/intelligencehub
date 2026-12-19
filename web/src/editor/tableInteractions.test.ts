@@ -14,14 +14,21 @@ import {
   describeTableSelection,
   effectiveStickyFlags,
   equalizeColumnWidths,
+  intersectTableRects,
   parseLegacyStickyHeader,
   planTableHeaderCells,
   planTitleColumnToggle,
   planTitleRowToggle,
+  resolveBlockHandleBehavior,
+  resolveBlockHandleGesture,
   rowsForTableMenu,
   summarizeCellAttribute,
   tableBlockMenuState,
+  tableHandleMenuPlacement,
+  tableRevealScrollLeft,
+  tableRevealScrollTop,
   tableStickyOffsetPx,
+  tableToolbarAnchorRect,
 } from './tableInteractions'
 
 // --- F-11 palette metadata ------------------------------------------------------------
@@ -383,5 +390,266 @@ assert.equal(tableStickyOffsetPx({ viewportTop: 56, wrapperTop: -63.5, wrapperHe
 assert.equal(tableStickyOffsetPx({ viewportTop: 56, wrapperTop: Number.NaN, wrapperHeight: 630, stickyHeight: 48 }), 0, 'non-finite geometry is ignored')
 // Small table: scrolling the page moves its wrapper fully past the viewport top; offset capped by frame height.
 assert.equal(tableStickyOffsetPx({ viewportTop: 56, wrapperTop: -200, wrapperHeight: 150, stickyHeight: 48 }), 102)
+// Full-height long table: the sticky row follows the page, then stops at the real table bottom.
+assert.equal(tableStickyOffsetPx({ viewportTop: 56, wrapperTop: -1000, wrapperHeight: 2400, stickyHeight: 48 }), 1056)
+assert.equal(tableStickyOffsetPx({ viewportTop: 56, wrapperTop: -2600, wrapperHeight: 2400, stickyHeight: 48 }), 2352)
+
+// --- F-201～F-205 viewport geometry ---------------------------------------------------
+
+assert.deepEqual(
+  intersectTableRects(
+    { top: 100, bottom: 900, left: 200, right: 1800 },
+    { top: 0, bottom: 700, left: 120, right: 920 },
+    { top: 50, bottom: 750, left: 0, right: 1000 },
+  ),
+  { top: 100, bottom: 700, left: 200, right: 920 },
+  'visible table area is the intersection of table, horizontal frame and page viewport',
+)
+assert.equal(
+  intersectTableRects(
+    { top: 800, bottom: 900, left: 0, right: 100 },
+    { top: 0, bottom: 700, left: 0, right: 100 },
+  ),
+  null,
+  'an off-screen table yields no control rectangle',
+)
+
+{
+  const base = {
+    viewportTop: 56,
+    viewportBottom: 756,
+    scrollTop: 1000,
+    maxScrollTop: 3000,
+  }
+  assert.equal(
+    tableRevealScrollTop({ ...base, rectTop: 780, rectBottom: 828 }),
+    1072,
+    'a cell below the viewport scrolls down just enough to become visible',
+  )
+  assert.equal(
+    tableRevealScrollTop({ ...base, rectTop: 10, rectBottom: 58 }),
+    954,
+    'a cell above the viewport scrolls up just enough to become visible',
+  )
+  assert.equal(
+    tableRevealScrollTop({ ...base, rectTop: 200, rectBottom: 248 }),
+    1000,
+    'an already visible cell does not move the page',
+  )
+  assert.equal(
+    tableRevealScrollTop({ ...base, rectTop: 60, rectBottom: 108, topInset: 96 }),
+    908,
+    'sticky header / toolbar inset pushes a partially covered cell into the safe area',
+  )
+  assert.equal(
+    tableRevealScrollTop({ ...base, scrollTop: 2990, rectTop: 780, rectBottom: 828 }),
+    3000,
+    'revealing a cell clamps at the page bottom',
+  )
+  assert.equal(
+    tableRevealScrollTop({ ...base, rectTop: Number.NaN, rectBottom: 828 }),
+    1000,
+    'invalid geometry leaves the scroll position unchanged',
+  )
+}
+
+{
+  const base = {
+    viewportLeft: 200,
+    viewportRight: 900,
+    scrollLeft: 120,
+    maxScrollLeft: 600,
+  }
+  assert.equal(
+    tableRevealScrollLeft({ ...base, rectLeft: 940, rectRight: 1060 }),
+    280,
+    'a cell beyond the right edge scrolls the table locally by the minimum amount',
+  )
+  assert.equal(
+    tableRevealScrollLeft({ ...base, rectLeft: 120, rectRight: 240 }),
+    40,
+    'a cell behind the left edge scrolls the table back',
+  )
+  assert.equal(
+    tableRevealScrollLeft({ ...base, rectLeft: 400, rectRight: 520 }),
+    120,
+    'an already visible cell keeps the horizontal offset',
+  )
+  assert.equal(
+    tableRevealScrollLeft({ ...base, rectLeft: 230, rectRight: 290, leftInset: 48 }),
+    102,
+    'a sticky column reserves the left edge when revealing another cell',
+  )
+  assert.equal(
+    tableRevealScrollLeft({ ...base, scrollLeft: 590, rectLeft: 940, rectRight: 1060 }),
+    600,
+    'local horizontal reveal clamps at the table boundary',
+  )
+}
+
+{
+  const visibleTable = { top: 56, bottom: 756, left: 200, right: 900 }
+  assert.deepEqual(
+    tableToolbarAnchorRect({ top: 300, bottom: 348, left: 260, right: 420 }, visibleTable),
+    { top: 300, bottom: 348, left: 260, right: 420 },
+    'a visible cell selection anchors the toolbar to the selected cell',
+  )
+  assert.deepEqual(
+    tableToolbarAnchorRect({ top: -900, bottom: 1200, left: 260, right: 420 }, visibleTable),
+    { top: 56, bottom: 56, left: 260, right: 420 },
+    'a selection spanning beyond the viewport collapses to its visible top edge',
+  )
+  assert.deepEqual(
+    tableToolbarAnchorRect(null, visibleTable),
+    { top: 56, bottom: 56, left: 200, right: 900 },
+    'a caret in a long table anchors the toolbar to the visible table top',
+  )
+}
+
+// --- F-13/F-205 single table entry handle --------------------------------------------
+
+{
+  const tableClosed = resolveBlockHandleBehavior('table', false)
+  assert.deepEqual(tableClosed, {
+    kind: 'table',
+    menuEntry: 'handle',
+    separateMenuTrigger: false,
+    clickAction: 'toggle-menu',
+    dragAction: 'drag-block',
+    showGrip: false,
+    ariaHasPopup: 'menu',
+    ariaExpanded: false,
+  })
+  assert.deepEqual(
+    resolveBlockHandleBehavior('table', true),
+    {
+      kind: 'table',
+      menuEntry: 'handle',
+      separateMenuTrigger: false,
+      clickAction: 'toggle-menu',
+      dragAction: 'drag-block',
+      showGrip: false,
+      ariaHasPopup: 'menu',
+      ariaExpanded: true,
+    },
+    'the one table handle reflects the open menu state for assistive technology',
+  )
+  assert.equal(
+    [tableClosed].filter((behavior) => behavior.menuEntry === 'handle').length,
+    1,
+    'a table has exactly one visible menu entry: the shared drag handle',
+  )
+  assert.equal(tableClosed.separateMenuTrigger, false, 'no second table menu trigger is rendered')
+  assert.equal(
+    tableClosed.showGrip,
+    false,
+    'the table handle renders only its table SVG; the six-dot grip is not a second icon',
+  )
+
+  for (const kind of ['code', 'board', 'divider'] as const) {
+    const behavior = resolveBlockHandleBehavior(kind, true)
+    assert.deepEqual(behavior, {
+      kind,
+      menuEntry: 'none',
+      separateMenuTrigger: false,
+      clickAction: 'none',
+      dragAction: 'drag-block',
+      showGrip: true,
+    })
+    assert.equal(behavior.showGrip, true, `${kind} handles keep their existing icon plus grip`)
+    assert.equal(behavior.ariaHasPopup, undefined, `${kind} handles stay drag-only`)
+    assert.equal(behavior.ariaExpanded, undefined, `${kind} handles expose no menu state`)
+  }
+}
+
+{
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'table', moved: false, button: 0 }),
+    'toggle-menu',
+    'an unmoved primary click on the table handle toggles the menu',
+  )
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'table', moved: true, button: 0 }),
+    'drag',
+    'pressing and moving the same table handle drags the table without opening the menu',
+  )
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'table', moved: false, cancelled: true }),
+    'ignore',
+    'a cancelled gesture never opens the table menu',
+  )
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'table', moved: true, cancelled: true }),
+    'ignore',
+    'a cancelled drag never opens the table menu',
+  )
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'table', moved: false, button: 2 }),
+    'ignore',
+    'secondary-button presses do not toggle the table menu',
+  )
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'code', moved: false, button: 0 }),
+    'ignore',
+    'a plain click on another block handle keeps the existing drag-only behavior',
+  )
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'board', moved: true, button: 0 }),
+    'drag',
+    'other block handles still start a drag after pointer travel',
+  )
+  assert.equal(
+    resolveBlockHandleGesture({ kind: 'divider', moved: true, cancelled: true }),
+    'ignore',
+    'cancelling another block drag never turns into an action',
+  )
+}
+
+{
+  assert.deepEqual(
+    tableHandleMenuPlacement({
+      handleTop: 100,
+      handleLeft: 200,
+      handleHeight: 18,
+      containerWidth: 1000,
+      menuWidth: 220,
+    }),
+    { menuTop: 122, menuLeft: 200 },
+    'the table menu opens below and aligns with the single handle',
+  )
+  assert.deepEqual(
+    tableHandleMenuPlacement({
+      handleTop: 40,
+      handleLeft: 950,
+      handleHeight: 18,
+      containerWidth: 1000,
+      menuWidth: 220,
+    }),
+    { menuTop: 62, menuLeft: 772 },
+    'the table menu stays inside the editor when the handle is near the right edge',
+  )
+  assert.deepEqual(
+    tableHandleMenuPlacement({
+      handleTop: 40,
+      handleLeft: -30,
+      handleHeight: 18,
+      containerWidth: 1000,
+      menuWidth: 220,
+    }),
+    { menuTop: 62, menuLeft: 8 },
+    'a handle in the left gutter keeps the menu inside the editor',
+  )
+  assert.equal(
+    tableHandleMenuPlacement({
+      handleTop: Number.NaN,
+      handleLeft: 200,
+      handleHeight: 18,
+      containerWidth: 1000,
+      menuWidth: 220,
+    }),
+    null,
+    'invalid handle geometry hides the menu instead of anchoring it off-screen',
+  )
+}
 
 console.log('ok tableInteractions tests')
