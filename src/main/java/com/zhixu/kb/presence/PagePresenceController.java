@@ -5,6 +5,7 @@ import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
 import com.zhixu.kb.page.PageLiveService;
 import com.zhixu.kb.page.PageService;
+import com.zhixu.kb.space.SpaceAccess;
 import com.zhixu.kb.space.SpaceAccess.Role;
 import org.springframework.web.bind.annotation.*;
 
@@ -15,11 +16,14 @@ import java.util.Map;
 @RequestMapping("/api/pages/{pageId}/presence")
 public class PagePresenceController {
     private final PageService pages;
+    private final SpaceAccess access;
     private final PagePresenceService presence;
     private final PageLiveService liveEvents;
 
-    public PagePresenceController(PageService pages, PagePresenceService presence, PageLiveService liveEvents) {
+    public PagePresenceController(PageService pages, SpaceAccess access, PagePresenceService presence,
+                                  PageLiveService liveEvents) {
         this.pages = pages;
+        this.access = access;
         this.presence = presence;
         this.liveEvents = liveEvents;
     }
@@ -32,28 +36,67 @@ public class PagePresenceController {
      * character position in the title textarea. An explicit {@code cursor: null} removes it.
      * An optional {@code comment} uses the same shape for the range a selection comment is
      * being written about, so other readers can show who is commenting where. {@code null}
-     * closes that composer's indicator.
+     * closes that composer's indicator. An optional {@code editingBoardId} (positive integer
+     * or {@code null}) shares which board of this page the caller is editing; omitted keeps
+     * the previous value and an explicit {@code null} clears it. It is ignored as {@code null}
+     * when the caller cannot edit the page or the board does not belong to it and is not
+     * deleted; a malformed value is a 400 like the cursor fields.
      */
     @PostMapping
     @SuppressWarnings("unchecked")
     Map<String, Object> heartbeat(@PathVariable String pageId, @RequestBody(required = false) Map<String, Object> body,
                                   User user) {
-        int key = pages.refByKey(pageId).id();
+        PageService.PageRef ref = pages.refByKey(pageId);
+        int key = ref.id();
         pages.require(key, user, Role.reader);
         boolean hasCursor = body != null && body.containsKey("cursor");
         boolean hasComment = body != null && body.containsKey("comment");
+        boolean hasEditing = body != null && body.containsKey("editingBoardId");
         PagePresenceService.Cursor cursor = hasCursor ? parseCursor(body.get("cursor")) : null;
         PagePresenceService.Cursor comment = hasComment ? parseCursor(body.get("comment")) : null;
-        if (!hasCursor && !hasComment) return broadcast(key, presence.touch(key, user.id()));
-        if (hasCursor && hasComment) return broadcast(key, presence.touchBoth(key, user.id(), cursor, comment));
-        if (hasCursor) {
-            return broadcast(key, cursor == null
-                    ? presence.clearCursor(key, user.id())
-                    : presence.touchCursor(key, user.id(), cursor));
+        Integer requestedBoard = hasEditing ? parseEditingBoardId(body.get("editingBoardId")) : null;
+        Integer editingBoardId = null;
+        if (requestedBoard != null) {
+            Role role = access.roleOf(ref.spaceId(), user);
+            boolean canWrite = role == Role.editor || role == Role.admin;
+            if (canWrite && presence.boardBelongsToPage(key, requestedBoard)) editingBoardId = requestedBoard;
         }
-        return broadcast(key, comment == null
-                ? presence.clearComment(key, user.id())
-                : presence.touchComment(key, user.id(), comment));
+        Map<String, Object> result;
+        if (!hasCursor && !hasComment) result = presence.touch(key, user.id());
+        else if (hasCursor && hasComment) result = presence.touchBoth(key, user.id(), cursor, comment);
+        else if (hasCursor) {
+            result = cursor == null
+                    ? presence.clearCursor(key, user.id())
+                    : presence.touchCursor(key, user.id(), cursor);
+        } else {
+            result = comment == null
+                    ? presence.clearComment(key, user.id())
+                    : presence.touchComment(key, user.id(), comment);
+        }
+        if (hasEditing) result = presence.setEditingBoardId(key, user.id(), editingBoardId);
+        return broadcast(key, result);
+    }
+
+    /**
+     * Parses {@code editingBoardId}: null clears, a positive integer is a board id. Strings,
+     * booleans, fractions, zero and negative values are rejected with 400.
+     */
+    static Integer parseEditingBoardId(Object value) {
+        if (value == null) return null;
+        long id;
+        if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
+            id = ((Number) value).longValue();
+        } else if (value instanceof Long) {
+            id = (Long) value;
+        } else if (value instanceof java.math.BigInteger) {
+            java.math.BigInteger big = (java.math.BigInteger) value;
+            if (big.bitLength() > 31) throw ApiException.badRequest("画板编辑状态参数无效");
+            id = big.longValue();
+        } else {
+            throw ApiException.badRequest("画板编辑状态参数无效");
+        }
+        if (id <= 0 || id > Integer.MAX_VALUE) throw ApiException.badRequest("画板编辑状态参数无效");
+        return (int) id;
     }
 
     /** Parses and validates one cursor/selection payload; null means "clear this presence". */
