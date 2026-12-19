@@ -122,3 +122,44 @@ export function bodyCursorRefreshable(input: {
 }): boolean {
   return input.editable && input.hasFocus && input.visibilityState === 'visible' && !input.suppressed
 }
+
+export interface TextSelectionRange {
+  from: number
+  to: number
+}
+
+/**
+ * Whether a ProseMirror selection update should update the remembered body caret
+ * (PRD AC-3 / F-21). A press on an embedded board block makes ProseMirror map the click to
+ * a text position next to the block; while that press is in flight, and while the full
+ * screen board is open, the real caret the user left in the body must stay remembered.
+ */
+export function shouldRememberBodySelection(input: { boardOpen: boolean; pressingBoard: boolean }): boolean {
+  return !input.boardOpen && !input.pressingBoard
+}
+
+/**
+ * The body caret to restore when a board is opened. `pending` is the selection frozen on
+ * the pointerdown/mousedown of the board block before ProseMirror moved its selection; it
+ * wins over `remembered` because the press may already have overwritten the remembered
+ * position. Without body focus before the press (and without a frozen caret) no caret is
+ * restored (PRD F-21).
+ */
+export function boardEntryCaret(input: {
+  bodyFocused: boolean
+  pending: TextSelectionRange | null
+  remembered: TextSelectionRange | null
+}): TextSelectionRange | null {
+  if (!input.bodyFocused && !input.pending) return null
+  return input.pending ?? input.remembered
+}
+
+/**
+ * Whether a `focusout` means focus left the body (and its board previews) altogether.
+ * Moving the focus from the body into a `.board-block` keeps the body-focused state so a
+ * double click can still restore the caret on exit; moving it to a board's preview and
+ * then to nothing clears it, as does blurring the body to a non-focusable area.
+ */
+export function focusoutClearsBodyFocus(input: { relatedInsideBody: boolean; relatedInsideBoard: boolean }): boolean {
+  return !input.relatedInsideBody && !input.relatedInsideBoard
+}
