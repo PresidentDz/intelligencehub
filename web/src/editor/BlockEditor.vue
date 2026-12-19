@@ -33,6 +33,7 @@ import { cursorSelectionPoints, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
 import { boardEntryCaret, bodyCursorRefreshable, documentEditable, focusoutClearsBodyFocus, onBoardEnter, onBoardExit, openBoardId, shouldRememberBodySelection } from '../board/boardEvents'
+import BoardIcon from './BoardIcon.vue'
 import type { CommentAnchor, TextAnchor } from '../types'
 import {
   cellInlineStyle,
@@ -6260,16 +6261,7 @@ defineExpose({
               fill="none" stroke="currentColor" stroke-width="1.15"
               stroke-linecap="round" stroke-linejoin="round" />
       </svg>
-      <svg v-else-if="activeBlockDragHandle.kind === 'board'" class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
-        <rect x="2" y="1.75" width="12" height="8.75" rx="1.8"
-              fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
-        <path d="M8 10.5v1.65M5.1 14.1 8 12.15l2.9 1.95"
-              fill="none" stroke="currentColor" stroke-width="1.3"
-              stroke-linecap="round" stroke-linejoin="round" />
-        <path d="M5 7.55 6.95 5.15l1.9 2.05 2.25-2.45"
-              fill="none" stroke="currentColor" stroke-width="1.15"
-              stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
+      <BoardIcon v-else-if="activeBlockDragHandle.kind === 'board'" class="block-drag-icon" :size="14" />
       <svg v-else class="block-drag-icon" viewBox="0 0 16 16" aria-hidden="true">
         <rect x="2" y="2.75" width="12" height="10.5" rx="2"
               fill="#e9f8ef" stroke="currentColor" stroke-width="1.3" />
