@@ -15,6 +15,7 @@ import type { Comment, CommentAnchor, PageDetail, PageLiker, PageReader, TextAnc
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
 import BlockEditor from '../editor/BlockEditor.vue'
+import { isAtomicBlockElement } from '../editor/cursorPosition'
 import BoardEditor from '../board/BoardEditor.vue'
 import { emitBoardExit, openBoardId } from '../board/boardEvents'
 import { mergeArticle, mergeTitle } from '../editor/mergeContent'
@@ -1423,7 +1424,9 @@ function updateCursorMarks() {
     }
     const block = doc.children[reader.cursorBlock]
     if (!block) continue
-    const caret = caretRectAt(block, reader.cursorOffset)
+    const caret = isAtomicBlockElement(block) && reader.cursorOffset === 0
+      ? null
+      : caretRectAt(block, reader.cursorOffset)
     const blockRect = block.getBoundingClientRect()
     // A folded heading hides its section; do not draw that caret at the top-left corner.
     if (!blockRect.width && !blockRect.height) continue
@@ -1684,11 +1687,15 @@ async function onLiveMessage(message: LiveMessage) {
   }
   if (message.type === 'board-ops') {
     // Somebody else changed a board of this page (PRD §6.4). The server broadcasts the
-    // operations with their sequence number; until the attribute level merge of iteration 3
-    // exists, the board is read again as a whole. The operations that are still waiting
-    // to be sent are kept and sent again afterwards.
+    // committed batch with its sequence number and client id; until the attribute level merge
+    // exists, the board is read again as a whole. The store ignores this document's own echo
+    // and replays local pending operations (and drafts) on top of the fresh rows.
     if (message.boardId == null) return
-    void boardStore.reloadBoard(message.boardId)
+    void boardStore.reloadBoard(message.boardId, {
+      seq: message.seq,
+      clientId: message.clientId,
+      clientIds: message.clientIds,
+    })
     return
   }
   if (message.type === 'collab-snapshot' || message.type === 'collab-meta') {

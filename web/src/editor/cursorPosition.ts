@@ -1,3 +1,6 @@
+import { NodeSelection, type Selection } from '@tiptap/pm/state'
+import { CellSelection } from '@tiptap/pm/tables'
+
 /**
  * Collaborative cursor positions travel as a top-level block index plus a character offset.
  *
@@ -21,6 +24,36 @@ const STRUCTURE_TAGS = new Set([
 export interface DomPoint {
   node: Node
   offset: number
+}
+
+export interface CursorSelectionPoints {
+  head: number
+  anchor: number | null
+}
+
+/**
+ * Maps a ProseMirror selection to the two positions carried by presence.
+ *
+ * NodeSelection spans from before an atom node to after it, but an atom has no text range to
+ * highlight. Reporting its `to` position as the moving caret makes the following block look
+ * selected, so atom selections collapse to their start and never become cross-block ranges.
+ */
+export function cursorSelectionPoints(selection: Selection): CursorSelectionPoints {
+  if (selection instanceof NodeSelection) return { head: selection.from, anchor: null }
+  if (selection instanceof CellSelection) {
+    const head = selection.$headCell.pos
+    const anchor = selection.$anchorCell.pos
+    return { head, anchor: anchor === head ? null : anchor }
+  }
+  return {
+    head: selection.head,
+    anchor: selection.empty ? null : selection.anchor,
+  }
+}
+
+/** Whether a rendered top-level block is an atom and has no native text caret. */
+export function isAtomicBlockElement(element: Element): boolean {
+  return element.matches('[data-type="board"], img, hr, iframe, video, audio, object, embed')
 }
 
 function isStructure(node: Node): boolean {

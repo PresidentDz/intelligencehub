@@ -107,6 +107,24 @@ public class PageLiveService {
     }
 
     /**
+     * One committed board operation batch. The originating client is named so its tab can
+     * ignore its own echo, while every other subscriber refreshes the board.
+     */
+    public void publishBoardOps(int pageId, int boardId, long seq, List<?> ops, List<String> clientIds,
+                                String clientId, String by) {
+        if (ops == null || ops.isEmpty()) return;
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "board-ops");
+        message.put("boardId", boardId);
+        message.put("seq", seq);
+        message.put("ops", ops);
+        message.put("clientIds", clientIds == null ? List.of() : clientIds);
+        message.put("clientId", clientId == null ? "" : clientId);
+        message.put("by", by == null ? "" : by);
+        broadcast(pageId, null, message);
+    }
+
+    /**
      * A debounced snapshot hit the database. Editors already have this state through the step
      * stream, so they only refresh metadata; readers without the step history use the body.
      */
