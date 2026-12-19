@@ -16,6 +16,7 @@ import { MermaidCodeBlock } from './mermaid'
 import { MentionNode } from './MentionNode'
 import { VueNodeViewRenderer } from '@tiptap/vue-3'
 import BoardBlock from '../components/BoardBlock.vue'
+import { normalizeBgColor, normalizeTextAlign, normalizeValign } from './tableModel'
 
 /**
  * A board inside the document (PRD F-1).
@@ -69,19 +70,35 @@ export const BoardNode = Node.create({
   },
 })
 
-/** 表格单元格额外属性：背景色 + 文字对齐（继承原 colspan/rowspan/colwidth）。 */
+/**
+ * 表格单元格额外属性：背景色 + 水平/垂直对齐（继承原 colspan/rowspan/colwidth）。
+ * 只序列化 data-* 属性：服务端 HtmlSanitizer 会剥离 style，渲染由 editor.css 的
+ * `[data-bg-color]` / `[data-text-align]` / `[data-valign]` 规则驱动（PRD F-01～F-03）。
+ */
 const cellExtraAttrs = () => ({
   backgroundColor: {
     default: null,
-    parseHTML: (element: HTMLElement) => element.getAttribute('data-bg-color'),
-    renderHTML: (attributes: Record<string, any>) =>
-      attributes.backgroundColor ? { 'data-bg-color': attributes.backgroundColor, style: `background-color:${attributes.backgroundColor}` } : {},
+    parseHTML: (element: HTMLElement) => normalizeBgColor(element.getAttribute('data-bg-color')),
+    renderHTML: (attributes: Record<string, any>) => {
+      const color = normalizeBgColor(attributes.backgroundColor)
+      return color ? { 'data-bg-color': color } : {}
+    },
   },
   textAlign: {
     default: null,
-    parseHTML: (element: HTMLElement) => element.getAttribute('data-text-align'),
-    renderHTML: (attributes: Record<string, any>) =>
-      attributes.textAlign ? { 'data-text-align': attributes.textAlign } : {},
+    parseHTML: (element: HTMLElement) => normalizeTextAlign(element.getAttribute('data-text-align')),
+    renderHTML: (attributes: Record<string, any>) => {
+      const align = normalizeTextAlign(attributes.textAlign)
+      return align ? { 'data-text-align': align } : {}
+    },
+  },
+  verticalAlign: {
+    default: null,
+    parseHTML: (element: HTMLElement) => normalizeValign(element.getAttribute('data-valign')),
+    renderHTML: (attributes: Record<string, any>) => {
+      const valign = normalizeValign(attributes.verticalAlign)
+      return valign ? { 'data-valign': valign } : {}
+    },
   },
   stickyColumn: {
     default: false,

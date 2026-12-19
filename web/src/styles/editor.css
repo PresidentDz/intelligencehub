@@ -871,6 +871,8 @@
   height: 320px;
   background: #fbfbfc;
 }
+/* The embedded preview takes focus for its own board undo / redo (T7); no focus ring. */
+.doc-body .board-block-canvas:focus { outline: none; }
 .doc-body .board-block-loading,
 .doc-body .board-block-error {
   margin: 0;
@@ -938,10 +940,10 @@
 .doc-body th[data-sticky-column='true'],
 .doc-body td[data-sticky-column='true'] {
   position: sticky;
-  background: var(--bg);
+  background: var(--cell-bg, var(--bg));
 }
 .doc-body tr[data-sticky-row='true'] > th,
-.doc-body th[data-sticky-column='true'] { background: var(--table-head-bg); }
+.doc-body th[data-sticky-column='true'] { background: var(--cell-bg, var(--table-head-bg)); }
 .doc-body tr[data-sticky-row='true'] > th,
 .doc-body tr[data-sticky-row='true'] > td {
   top: var(--table-sticky-top, 0px);
@@ -967,7 +969,7 @@
 .doc-body table[data-sticky-header='both'] > tbody > tr:first-child > th,
 .doc-body table[data-sticky-header='both'] > tbody > tr > th:first-child {
   position: sticky;
-  background: var(--table-head-bg);
+  background: var(--cell-bg, var(--table-head-bg));
 }
 .doc-body table[data-sticky-header='row'] > tbody > tr:first-child > th,
 .doc-body table[data-sticky-header='both'] > tbody > tr:first-child > th {
@@ -988,6 +990,7 @@
     linear-gradient(to top, var(--line) 1px, transparent 1px);
 }
 .doc-body .selectedCell::after { content: ''; position: absolute; inset: 0; background: rgba(51, 112, 255, 0.12); pointer-events: none; }
+.doc-body[contenteditable='false'] .selectedCell::after { content: none; }
 .doc-body.cell-range-dragging,
 .doc-body.cell-range-dragging * { cursor: cell !important; user-select: none; }
 .doc-body.row-resize-cursor,
@@ -1009,20 +1012,141 @@
 .bubble-menu button.on { color: var(--primary); background: var(--primary-soft); }
 .bubble-menu .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
 
-/* The toolbar must paint above the edge insert dots: their hit boxes are mostly
-   transparent, so a lower toolbar would silently swallow the button clicks. */
-.table-tools { z-index: 63; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: min(720px, calc(100vw - 24px)); padding: 6px 8px; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); }
-.table-tools .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
-.table-tools button { height: 26px; padding: 0 10px; border: 1px solid var(--line); background: #fff; border-radius: 5px; font-size: 12px; }
-.table-tools button:hover { background: #f2f3f5; }
-.table-tools button.on { color: var(--primary); border-color: rgba(51, 112, 255, 0.4); background: var(--primary-soft); }
-.table-tools .bg-dot { width: 18px; height: 18px; padding: 0; border: 1px solid var(--line); border-radius: 4px; }
-.table-tools .bg-dot[title='背景·黄'] { background: #fff2cc; }
-.table-tools .bg-dot[title='背景·绿'] { background: #d9ead3; }
-.table-tools .bg-dot[title='背景·蓝'] { background: #cfe2f3; }
+/* Unified selection-aware table toolbar (PRD F-10/F-22). Single row, never wraps; secondary
+   entries live in the "更多" popover so the bar stays above the first row at 1280×720. */
+.table-tools {
+  /* Below the page header (z-index 20) so the header and its dropdown menus stay clickable
+     when a scrolled table's toolbar floats near the top of the page. */
+  z-index: 18;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+.table-toolbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 2px; white-space: nowrap; }
+.table-tool-sep { width: 1px; height: 18px; background: var(--line); margin: 0 3px; flex: none; }
+.table-tool-wrap { position: relative; display: inline-flex; flex: none; }
+.table-tool-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 2px;
+  width: 28px; height: 28px; padding: 0; flex: none;
+  border: 0; border-radius: 5px; background: none; color: var(--text);
+  font-size: 13px; line-height: 1; cursor: pointer;
+}
+.table-tool-btn:hover { background: #f2f3f5; }
+.table-tool-btn:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.35); outline-offset: 1px; }
+.table-tool-btn.on { color: var(--primary); background: var(--primary-soft); }
+.table-tool-btn:disabled { color: #b6bbc3; cursor: not-allowed; background: none; }
+.table-tool-btn--glyph b, .table-tool-btn--glyph i, .table-tool-btn--glyph u, .table-tool-btn--glyph s { font-size: 14px; }
+.table-tool-btn-text { width: auto; padding: 0 8px; font-size: 12px; }
+.table-tool-btn--text-danger { width: auto; padding: 0 8px; gap: 4px; font-size: 12px; color: #d83931; }
+.table-tool-btn--text-danger:hover { background: #fef0ef; }
+.table-tool-code { font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.table-tool-icon { flex: none; display: block; }
+.table-tools-popover {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 19;
+  padding: 8px; background: #fff; border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(31, 35, 41, 0.16);
+  white-space: normal; text-align: left;
+}
+.table-tools-popover--right { left: auto; right: 0; }
+.table-tools-palette { width: 232px; }
+.table-tools-palette-title { padding: 0 2px 8px; font-size: 12px; color: var(--text-2); }
+.table-tools-palette-grid { display: grid; grid-template-columns: repeat(8, 22px); grid-auto-rows: 22px; gap: 4px; }
+.table-bg-swatch {
+  position: relative; width: 22px; height: 22px; padding: 0; border: 0;
+  border-radius: 4px; box-shadow: inset 0 0 0 1px rgba(31, 35, 41, 0.14); cursor: pointer;
+}
+.table-bg-swatch:hover { box-shadow: inset 0 0 0 1px rgba(31, 35, 41, 0.14), 0 0 0 1px rgba(31, 35, 41, 0.18); }
+.table-bg-swatch.on { box-shadow: inset 0 0 0 1px rgba(31, 35, 41, 0.14), 0 0 0 2px #3370ff; }
+.table-bg-swatch:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.45); outline-offset: 2px; }
+.table-tools-palette-reset {
+  width: 100%; height: 28px; margin-top: 8px; padding: 0;
+  border: 1px solid var(--line); border-radius: 5px; background: #fff;
+  font-size: 12px; color: var(--text); cursor: pointer;
+}
+.table-tools-palette-reset:hover { background: #f2f3f5; }
+.table-tools-palette-reset.on { color: var(--primary); border-color: rgba(51, 112, 255, 0.4); background: var(--primary-soft); }
+.table-tools-align { width: 160px; display: flex; flex-direction: column; gap: 2px; padding: 6px; }
+.table-tools-align-title { padding: 4px 8px 2px; font-size: 11px; color: var(--text-3); }
+.table-tools-align-title:not(:first-child) { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
+.table-tools-align-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 8px;
+  border: 0; border-radius: 5px; background: none; color: var(--text);
+  font-size: 12px; text-align: left; cursor: pointer;
+}
+.table-tools-align-btn:hover { background: #f2f3f5; }
+.table-tools-align-btn.on { color: var(--primary); background: var(--primary-soft); }
+.table-tools-align-glyph {
+  display: inline-block; flex: none; width: 14px; height: 12px;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 14px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 5px / 14px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 10px / 14px 1.5px no-repeat;
+}
+.table-tools-align-glyph--center {
+  background-size: 14px 1.5px, 8px 1.5px, 14px 1.5px;
+  background-position: 0 0, center 5px, 0 10px;
+}
+.table-tools-align-glyph--right {
+  background-size: 14px 1.5px, 8px 1.5px, 14px 1.5px;
+  background-position: 0 0, right 5px, 0 10px;
+}
+.table-tools-valign-glyph {
+  position: relative; display: inline-block; flex: none; width: 14px; height: 14px;
+  border-top: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  box-sizing: border-box;
+}
+.table-tools-valign-glyph::before {
+  content: ''; position: absolute; left: 50%; width: 8px; height: 2px;
+  border-radius: 1px; background: currentColor; transform: translateX(-50%);
+}
+.table-tools-valign-glyph--top::before { top: 2px; }
+.table-tools-valign-glyph--middle::before { top: 50%; transform: translate(-50%, -50%); }
+.table-tools-valign-glyph--bottom::before { bottom: 2px; }
+.table-tools-menu { width: 196px; max-height: min(70vh, 440px); overflow-y: auto; display: flex; flex-direction: column; gap: 1px; padding: 6px; }
+.table-tools-menu-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; height: 30px; padding: 0 10px; flex: none;
+  border: 0; border-radius: 5px; background: none; color: var(--text);
+  font-size: 12px; text-align: left; cursor: pointer;
+}
+.table-tools-menu-item:hover { background: #f2f3f5; }
+.table-tools-menu-item.on { color: var(--primary); background: var(--primary-soft); }
+.table-tools-menu-item:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.35); outline-offset: -2px; }
+.table-tools-menu-item--danger { color: #d83931; }
+.table-tools-menu-item--danger:hover { background: #fef0ef; }
+.table-tools-menu-sep { height: 1px; margin: 4px 2px; background: var(--line); flex: none; }
 .doc-body td[data-text-align='center'], .doc-body th[data-text-align='center'] { text-align: center; }
 .doc-body td[data-text-align='right'], .doc-body th[data-text-align='right'] { text-align: right; }
 .doc-body td[data-text-align='left'], .doc-body th[data-text-align='left'] { text-align: left; }
+/* Vertical alignment (data-valign; unset keeps the default top alignment). */
+.doc-body td[data-valign='top'], .doc-body th[data-valign='top'] { vertical-align: top; }
+.doc-body td[data-valign='middle'], .doc-body th[data-valign='middle'] { vertical-align: middle; }
+.doc-body td[data-valign='bottom'], .doc-body th[data-valign='bottom'] { vertical-align: bottom; }
+/* Cell background palette: legacy 3 colours + Feishu 16 colours (PRD F-02/F-07).
+   --cell-bg also feeds the sticky-cell background rules above so a coloured sticky cell
+   keeps its colour. */
+.doc-body td[data-bg-color='#fff2cc'], .doc-body th[data-bg-color='#fff2cc'] { --cell-bg: #fff2cc; background-color: #fff2cc; }
+.doc-body td[data-bg-color='#d9ead3'], .doc-body th[data-bg-color='#d9ead3'] { --cell-bg: #d9ead3; background-color: #d9ead3; }
+.doc-body td[data-bg-color='#cfe2f3'], .doc-body th[data-bg-color='#cfe2f3'] { --cell-bg: #cfe2f3; background-color: #cfe2f3; }
+.doc-body td[data-bg-color='#ffffff'], .doc-body th[data-bg-color='#ffffff'] { --cell-bg: #ffffff; background-color: #ffffff; }
+.doc-body td[data-bg-color='rgba(239,240,241,.6)'], .doc-body th[data-bg-color='rgba(239,240,241,.6)'] { --cell-bg: rgba(239,240,241,.6); background-color: rgba(239,240,241,.6); }
+.doc-body td[data-bg-color='#fde2e2'], .doc-body th[data-bg-color='#fde2e2'] { --cell-bg: #fde2e2; background-color: #fde2e2; }
+.doc-body td[data-bg-color='#feead2'], .doc-body th[data-bg-color='#feead2'] { --cell-bg: #feead2; background-color: #feead2; }
+.doc-body td[data-bg-color='#ffffcc'], .doc-body th[data-bg-color='#ffffcc'] { --cell-bg: #ffffcc; background-color: #ffffcc; }
+.doc-body td[data-bg-color='#d9f5d6'], .doc-body th[data-bg-color='#d9f5d6'] { --cell-bg: #d9f5d6; background-color: #d9f5d6; }
+.doc-body td[data-bg-color='#e1eaff'], .doc-body th[data-bg-color='#e1eaff'] { --cell-bg: #e1eaff; background-color: #e1eaff; }
+.doc-body td[data-bg-color='#ece2fe'], .doc-body th[data-bg-color='#ece2fe'] { --cell-bg: #ece2fe; background-color: #ece2fe; }
+.doc-body td[data-bg-color='rgba(222,224,227,.7)'], .doc-body th[data-bg-color='rgba(222,224,227,.7)'] { --cell-bg: rgba(222,224,227,.7); background-color: rgba(222,224,227,.7); }
+.doc-body td[data-bg-color='rgba(187,191,196,.5)'], .doc-body th[data-bg-color='rgba(187,191,196,.5)'] { --cell-bg: rgba(187,191,196,.5); background-color: rgba(187,191,196,.5); }
+.doc-body td[data-bg-color='#fbbfbc'], .doc-body th[data-bg-color='#fbbfbc'] { --cell-bg: #fbbfbc; background-color: #fbbfbc; }
+.doc-body td[data-bg-color='#fed4a4'], .doc-body th[data-bg-color='#fed4a4'] { --cell-bg: #fed4a4; background-color: #fed4a4; }
+.doc-body td[data-bg-color='#fffca3'], .doc-body th[data-bg-color='#fffca3'] { --cell-bg: #fffca3; background-color: #fffca3; }
+.doc-body td[data-bg-color='#b7edb1'], .doc-body th[data-bg-color='#b7edb1'] { --cell-bg: #b7edb1; background-color: #b7edb1; }
+.doc-body td[data-bg-color='#bacefd'], .doc-body th[data-bg-color='#bacefd'] { --cell-bg: #bacefd; background-color: #bacefd; }
+.doc-body td[data-bg-color='#cdb2fa'], .doc-body th[data-bg-color='#cdb2fa'] { --cell-bg: #cdb2fa; background-color: #cdb2fa; }
 .doc-body .column-resize-handle { position: absolute; top: 0; right: -2px; bottom: 0; width: 4px; background: var(--primary); cursor: col-resize; }
 
 /* Inline @mention in the article: coloured text only. The mentioned person's own
@@ -1132,7 +1256,7 @@
 /* Table rails: add rows/columns from the dots, or select a whole row/column from the rail. */
 .table-insert-shadow-clip {
   position: absolute;
-  z-index: 61;
+  z-index: 14;
   overflow: hidden;
   pointer-events: none;
 }
@@ -1175,14 +1299,95 @@
 }
 .table-insert-guide {
   position: absolute;
-  z-index: 61;
+  z-index: 15;
   border-radius: 999px;
   background: #3370ff;
   pointer-events: none;
 }
+
+/* Table top-left block menu (PRD F-13/F-14): trigger sits beside the drag handle. */
+.table-block-menu-trigger {
+  position: absolute;
+  z-index: 17;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #8f949e;
+  cursor: pointer;
+}
+.table-block-menu-trigger:hover,
+.table-block-menu-trigger:focus-visible,
+.table-block-menu-trigger[aria-expanded='true'] {
+  background: #eff0f2;
+  color: #5c6270;
+}
+.table-block-menu-trigger:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.35); outline-offset: 1px; }
+.table-block-menu {
+  position: absolute;
+  z-index: 18;
+  width: 220px;
+  padding: 6px;
+  outline: none;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(31, 35, 41, 0.16);
+}
+.table-block-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.table-block-menu-item:hover { background: #f2f3f5; }
+.table-block-menu-item:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.35); outline-offset: -2px; }
+.table-block-menu-item:disabled { color: #b6bbc3; cursor: not-allowed; background: none; }
+.table-block-menu-item--danger { color: #d83931; }
+.table-block-menu-item--danger:hover { background: #fef0ef; }
+.table-block-menu-switch { justify-content: space-between; }
+.table-block-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 28px;
+  height: 16px;
+  flex: none;
+  border-radius: 999px;
+  background: #d0d3d9;
+  transition: background-color 0.12s ease;
+}
+.table-block-switch > span {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.12s ease;
+}
+.table-block-switch.on { background: #3370ff; }
+.table-block-switch.on > span { transform: translateX(12px); }
+.table-block-menu-sep { height: 1px; margin: 4px 2px; background: var(--line); }
+.table-block-menu-hint { padding: 4px 10px 2px; font-size: 11px; line-height: 18px; color: var(--text-3); }
 .block-drag-handle {
   position: absolute;
-  z-index: 63;
+  z-index: 16;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1244,7 +1449,7 @@
 }
 .table-insert-dot {
   position: absolute;
-  z-index: 62;
+  z-index: 16;
   width: 22px;
   height: 22px;
   padding: 0;

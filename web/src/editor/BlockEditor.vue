@@ -23,7 +23,7 @@ import { BubbleMenu } from '@tiptap/vue-3/menus'
 import { Placeholder } from '@tiptap/extensions'
 import { ApiError, api, uploadImage, errorMessage } from '../api'
 import { toast } from '../utils'
-import { blockCommands, pickImage, type BlockCommand } from './commands'
+import { blockCommands, commandsForTableCellContext, pickImage, type BlockCommand } from './commands'
 import { SlashCommands } from './slashCommands'
 import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
@@ -34,6 +34,60 @@ import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
 import { documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
 import type { CommentAnchor, TextAnchor } from '../types'
+import {
+  cellInlineStyle,
+  layoutTableRows,
+  normalizeBgColor,
+  normalizeTextAlign,
+  normalizeValign,
+  tableSerialPlan,
+  type SerialRowPlan,
+  type TableCellShape,
+} from './tableModel'
+import {
+  colwidthForCell,
+  describeTableSelection,
+  equalizeColumnWidths,
+  planTableHeaderCells,
+  planTitleColumnToggle,
+  planTitleRowToggle,
+  summarizeCellAttribute,
+  tableBlockMenuState as computeTableBlockMenuState,
+  tableStickyOffsetPx,
+  type TableBlockMenuState,
+  type TableMenuCellShape,
+  type TableMenuRowShape,
+  type TableToolbarInfo,
+  type TableToolbarState,
+} from './tableInteractions'
+import TableBlockMenu from './TableBlockMenu.vue'
+import TableToolbar from './TableToolbar.vue'
+import TableToolIcon from './TableToolIcon.vue'
+import {
+  TableInsertGuard,
+  appendTableRow,
+  clearSelectedTableCells,
+  mergeSelectedTableCells,
+  splitSelectedTableCells,
+  tableCellContextAtSelection,
+  tableCellContextForSelection,
+} from './tableCommands'
+import {
+  applyCellTablePaste,
+  insertPlainTextIntoTableCell,
+  parseClipboardTableHtml,
+  serializeTableRectTsv,
+  type TsvCellEntry,
+} from './tableClipboard'
+import {
+  isImeCompositionEvent,
+  keyboardTableLayout,
+  planTableArrowMove,
+  planTableModA,
+  planTableTabMove,
+  type TableArrowDirection,
+} from './tableKeyboard'
+import { selectAll } from '@tiptap/pm/commands'
 
 const props = withDefaults(defineProps<{
   content: string
@@ -942,11 +996,16 @@ interface BlockInsertTarget {
   safeRight: number
   /** Row whose insert dot is covered by a first-column block button. */
   cellRow: number | null
+  /** True when the target block lives inside a table cell (hides the nested table item). */
+  inTableCell: boolean
 }
 
-const insertCommands = blockCommands(chooseImage, insertBoard)
+const baseInsertCommands = blockCommands(chooseImage, insertBoard)
 const insertTarget = ref<BlockInsertTarget | null>(null)
 const tableCellInsertTarget = shallowRef<BlockInsertTarget | null>(null)
+const insertCommands = computed(() =>
+  commandsForTableCellContext(baseInsertCommands, insertTarget.value?.inTableCell === true),
+)
 const insertMenuOpen = ref(false)
 const insertMenuPanel = ref<HTMLElement>()
 const insertMenuRef = ref<InstanceType<typeof SlashMenu>>()
@@ -1112,6 +1171,7 @@ function updateInsertTarget(event: PointerEvent): void {
     safeLeft: rect.left - 56,
     safeRight: rect.left + 4,
     cellRow: null,
+    inTableCell: false,
   }
 }
 
@@ -1286,6 +1346,7 @@ function refreshTableCellInsertTarget(): void {
     safeLeft: safeLeft - 12,
     safeRight: safeLeft + INSERT_BUTTON_SIZE + 12,
     cellRow,
+    inTableCell: true,
   }
 }
 
@@ -1494,7 +1555,7 @@ function observeTableInsertLayout(table: HTMLTableElement): void {
 }
 
 function scheduleHideTableInsertHandles(): void {
-  if (blockDrag) return
+  if (blockDrag || columnRailDrag) return
   cancelHideTableInsertHandles()
   tableHandleHideTimer = setTimeout(hideTableInsertHandles, 180)
 }
@@ -1683,22 +1744,148 @@ function onTableInsertRailLeave(): void {
   tableInsertRailTrack.value = null
 }
 
-function selectTableInsertRailTrack(): void {
-  const current = editor.value
-  const track = tableInsertRailTrack.value
-  if (!current || !track || track.cells.length === 0) return
-  const first = track.cells[0]
-  const last = track.cells[track.cells.length - 1]
-  if (!first || !last) return
+function tableCellOuterPos(view: Editor['view'], cell: HTMLTableCellElement): number | null {
   try {
-    const anchor = current.view.posAtDOM(first, 0) - 1
-    const head = current.view.posAtDOM(last, 0) - 1
-    const selection = CellSelection.create(current.state.doc, anchor, head)
-    current.view.dispatch(current.state.tr.setSelection(selection))
-    current.view.focus()
+    const pos = view.posAtDOM(cell, 0) - 1
+    return pos >= 0 ? pos : null
+  } catch {
+    return null
+  }
+}
+
+function tableRowAtY(table: HTMLTableElement, clientY: number): HTMLTableRowElement | null {
+  let best: HTMLTableRowElement | null = null
+  let bestDistance = Infinity
+  for (let index = 0; index < table.rows.length; index++) {
+    const row = table.rows.item(index)
+    if (!row) continue
+    const rect = row.getBoundingClientRect()
+    const distance = clientY < rect.top
+      ? rect.top - clientY
+      : clientY > rect.bottom
+        ? clientY - rect.bottom
+        : 0
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = row
+    }
+  }
+  return best
+}
+
+function tableColumnCellAt(table: HTMLTableElement, clientX: number, rowIndex: number): HTMLTableCellElement | null {
+  if (table.rows.length === 0) return null
+  const row = table.rows.item(Math.max(0, Math.min(rowIndex, table.rows.length - 1)))
+  if (!row) return null
+  let best: HTMLTableCellElement | null = null
+  let bestDistance = Infinity
+  for (const cell of Array.from(row.cells)) {
+    const rect = cell.getBoundingClientRect()
+    if (rect.width <= 0) continue
+    const distance = clientX < rect.left
+      ? rect.left - clientX
+      : clientX > rect.right
+        ? clientX - rect.right
+        : 0
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = cell
+    }
+  }
+  return best
+}
+
+function selectTableRailCells(view: Editor['view'], anchor: number, head: number): void {
+  try {
+    const selection = CellSelection.create(view.state.doc, anchor, head)
+    if (!view.state.selection.eq(selection)) {
+      view.dispatch(view.state.tr.setSelection(selection))
+    }
+    holdNativeSelectionSync(view)
+    view.focus()
   } catch {
     // The table can be replaced by a collaborative update while the rail is pressed.
   }
+}
+
+interface ColumnRailDrag {
+  view: Editor['view']
+  table: HTMLTableElement
+  anchorPos: number
+  headPos: number
+  pointerId: number
+}
+let columnRailDrag: ColumnRailDrag | null = null
+
+function onColumnRailPointerMove(event: PointerEvent): void {
+  const drag = columnRailDrag
+  if (!drag || event.pointerId !== drag.pointerId) return
+  const bottomCell = tableColumnCellAt(drag.table, event.clientX, drag.table.rows.length - 1)
+  if (!bottomCell) return
+  const headPos = tableCellOuterPos(drag.view, bottomCell)
+  if (headPos == null || headPos === drag.headPos) return
+  drag.headPos = headPos
+  clearNativeSelection(drag.view)
+  selectTableRailCells(drag.view, drag.anchorPos, headPos)
+  event.preventDefault()
+  event.stopPropagation()
+}
+
+function onColumnRailPointerEnd(event: PointerEvent): void {
+  const drag = columnRailDrag
+  if (!drag || event.pointerId !== drag.pointerId) return
+  endColumnRailDrag()
+}
+
+function endColumnRailDrag(): void {
+  const drag = columnRailDrag
+  columnRailDrag = null
+  const win = drag?.view.dom.ownerDocument.defaultView ?? window
+  win.removeEventListener('pointermove', onColumnRailPointerMove, true)
+  win.removeEventListener('pointerup', onColumnRailPointerEnd, true)
+  win.removeEventListener('pointercancel', onColumnRailPointerEnd, true)
+}
+
+/** Clicking a row rail selects the whole row; the column rail starts a column drag. */
+function selectTableInsertRailTrack(kind: 'row' | 'column', event: PointerEvent): void {
+  const current = editor.value
+  const table = tableInsertTable
+  if (!bodyEditable.value || !current || !table || !table.isConnected) return
+  if (kind === 'row') {
+    const row = tableRowAtY(table, event.clientY)
+    if (!row) return
+    const cells = Array.from(row.cells)
+    const first = cells[0]
+    const last = cells[cells.length - 1]
+    if (!first || !last) return
+    const anchor = tableCellOuterPos(current.view, first)
+    const head = tableCellOuterPos(current.view, last)
+    if (anchor == null || head == null) return
+    clearCellRangeMemory()
+    selectTableRailCells(current.view, anchor, head)
+    return
+  }
+  const topCell = tableColumnCellAt(table, event.clientX, 0)
+  const bottomCell = tableColumnCellAt(table, event.clientX, table.rows.length - 1)
+  if (!topCell || !bottomCell) return
+  const anchorPos = tableCellOuterPos(current.view, topCell)
+  const headPos = tableCellOuterPos(current.view, bottomCell)
+  if (anchorPos == null || headPos == null) return
+  endColumnRailDrag()
+  columnRailDrag = {
+    view: current.view,
+    table,
+    anchorPos,
+    headPos,
+    pointerId: event.pointerId,
+  }
+  clearCellRangeMemory()
+  selectTableRailCells(current.view, anchorPos, headPos)
+  clearNativeSelection(current.view)
+  const win = current.view.dom.ownerDocument.defaultView ?? window
+  win.addEventListener('pointermove', onColumnRailPointerMove, true)
+  win.addEventListener('pointerup', onColumnRailPointerEnd, true)
+  win.addEventListener('pointercancel', onColumnRailPointerEnd, true)
 }
 
 /** Recomputes the row and column affordances from the table's rendered geometry. */
@@ -1707,7 +1894,7 @@ function refreshTableInsertHandles(): void {
   const current = editor.value
   const root = editorRoot.value
   const table = tableInsertTable
-  if (!current || !root || !table || !table.isConnected || !current.view.dom.contains(table)) {
+  if (!bodyEditable.value || !current || !root || !table || !table.isConnected || !current.view.dom.contains(table)) {
     hideTableInsertHandles()
     return
   }
@@ -2463,7 +2650,7 @@ function updateTableInsertHandles(event: PointerEvent): void {
   tablePointerX = event.clientX
   tablePointerY = event.clientY
   const target = event.target instanceof Element ? event.target : null
-  if (target?.closest('.table-insert-dot, .block-drag-handle')) {
+  if (target?.closest('.table-insert-dot, .block-drag-handle, .table-block-menu-trigger, .table-block-menu')) {
     cancelHideTableInsertHandles()
     return
   }
@@ -2583,6 +2770,7 @@ function onViewportChange(): void {
   if (tableInsertTable) cancelHideTableInsertHandles()
   scheduleRefreshTableInsertHandles()
   scheduleRefreshTableCellInsertTarget()
+  scheduleRefreshTableBlockMenuAnchor()
   refreshBlockDragHandle()
 }
 
@@ -2621,6 +2809,10 @@ function chooseInsertCommand(item: BlockCommand): void {
   const current = editor.value
   const target = insertTarget.value
   if (!current || !target) return
+  if (target.inTableCell && (item.picker === 'table' || item.icon === 'table')) {
+    closeInsertMenu()
+    return
+  }
   let position = target.start + 1
   if (!target.empty) {
     current.chain().focus().insertContentAt(target.end, { type: 'paragraph' }).run()
@@ -2653,6 +2845,7 @@ function onInsertMenuOutsidePointer(event: PointerEvent): void {
 function onInsertMenuEscape(event: KeyboardEvent): void {
   if (event.key !== 'Escape') return
   event.preventDefault()
+  event.stopPropagation()
   closeInsertMenu()
   editor.value?.commands.focus()
 }
@@ -2701,6 +2894,8 @@ interface CellRangeDrag {
 let cellRangeDrag: CellRangeDrag | null = null
 let cellRangeMemory: { view: Editor['view']; anchorCell: number; headCell: number } | null = null
 let cellRangeRestoreFrame = 0
+/** Last plainly clicked cell, used as the anchor for Shift+click rectangular selection. */
+let cellClickAnchor: { view: Editor['view']; table: HTMLTableElement; cellPos: number } | null = null
 
 function restoreCellClickScroll(click: CellClick): void {
   if (click.frame) {
@@ -2769,6 +2964,28 @@ function cellPosAround(doc: PMNode, pos: number): number | null {
   return null
 }
 
+/** Cell position of the current selection when it lives inside the rendered `table`. */
+function cellSelectionPosForTable(view: Editor['view'], table: HTMLTableElement): number | null {
+  const selection = view.state.selection
+  const $pos = selection instanceof CellSelection ? selection.$anchorCell : selection.$from
+  for (let depth = $pos.depth; depth > 0; depth--) {
+    const role = ($pos.node(depth).type.spec as { tableRole?: string }).tableRole
+    if (role !== 'cell' && role !== 'header_cell') continue
+    const cellPos = $pos.before(depth)
+    let tableDepth = depth
+    while (tableDepth > 0 && $pos.node(tableDepth).type.name !== 'table') tableDepth--
+    if (tableDepth <= 0) return null
+    const dom = view.nodeDOM($pos.before(tableDepth))
+    const domTable = dom instanceof HTMLTableElement
+      ? dom
+      : dom instanceof HTMLElement
+        ? dom.querySelector('table')
+        : null
+    return domTable === table ? cellPos : null
+  }
+  return null
+}
+
 /** Table cell position for a rendered `<td>` / `<th>`, independent of hit testing. */
 function cellPositionForDom(view: Editor['view'], cell: HTMLElement): number | null {
   if (!view.dom.contains(cell)) return null
@@ -2815,9 +3032,12 @@ function releaseNativeSelectionSync(view: Editor['view']): void {
 
 function onCellRangeOutsideMouseDown(event: MouseEvent): void {
   const target = event.target instanceof Element ? event.target : null
-  if (target?.closest('.table-copy')) return
+  if (target?.closest('.table-copy, .table-tools, .table-block-menu, .table-block-menu-trigger')) return
   clearCellRangeMemory()
   if (editor.value) releaseNativeSelectionSync(editor.value.view)
+  const inTableCell = !!target?.closest('.doc-body td, .doc-body th')
+  const inTableOverlay = !!target?.closest('.block-insert-panel, .block-insert-trigger, .table-insert-dot')
+  if (!inTableCell && !inTableOverlay) cellClickAnchor = null
 }
 
 function removeDraggedNativeSelection(): void {
@@ -3146,6 +3366,60 @@ const cellClickHandlers = {
     cellClick = null
     if (!view.editable) return false
     const e = event as MouseEvent
+    if (e.button === 0) {
+      const targetElement = e.target instanceof Element ? e.target : null
+      const cellElement = targetElement?.closest('td, th')
+      const clickedCell = cellElement instanceof HTMLTableCellElement && view.dom.contains(cellElement)
+        ? cellPositionForDom(view, cellElement)
+        : null
+      const tableElement = cellElement instanceof HTMLTableCellElement
+        ? cellElement.closest<HTMLTableElement>('table')
+        : null
+      if (clickedCell != null && cellElement instanceof HTMLTableCellElement && tableElement) {
+        if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          const storedAnchor = cellClickAnchor?.view === view && cellClickAnchor.table === tableElement
+            ? cellClickAnchor.cellPos
+            : cellSelectionPosForTable(view, tableElement)
+          if (storedAnchor != null && storedAnchor !== clickedCell) {
+            try {
+              const selection = CellSelection.create(view.state.doc, storedAnchor, clickedCell)
+              view.dispatch(view.state.tr.setSelection(selection))
+              cellClickAnchor = { view, table: tableElement, cellPos: storedAnchor }
+              cellRangeMemory = { view, anchorCell: storedAnchor, headCell: clickedCell }
+              holdNativeSelectionSync(view)
+              scheduleCellRangeRestore()
+              view.focus()
+              e.preventDefault()
+              return true
+            } catch {
+              // The anchor cell may have been replaced by a concurrent update; fall back below.
+            }
+          }
+        } else if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+          // Cmd/Ctrl+click does not add disjoint cells (PRD F-16): collapse the caret into
+          // the clicked cell instead of extending a selection.
+          const rect = cellElement.getBoundingClientRect()
+          const pos =
+            textPositionAtPoint(view, clickedCell, e.clientX, e.clientY) ??
+            cellTextPosition(view.state.doc, clickedCell, e.clientY > rect.top + rect.height / 2)
+          if (pos != null) {
+            const $pos = view.state.doc.resolve(pos)
+            let target = TextSelection.near($pos, -1) as TextSelection
+            if (cellPosAround(view.state.doc, target.from) !== clickedCell) {
+              target = TextSelection.near($pos, 1) as TextSelection
+            }
+            if (cellPosAround(view.state.doc, target.from) === clickedCell) {
+              view.dispatch(view.state.tr.setSelection(target))
+            }
+          }
+          cellClickAnchor = { view, table: tableElement, cellPos: clickedCell }
+          releaseNativeSelectionSync(view)
+          view.focus()
+          e.preventDefault()
+          return true
+        }
+      }
+    }
     if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false
     const resizeRow = rowResizeAt(view, e)
     if (resizeRow) {
@@ -3183,7 +3457,10 @@ const cellClickHandlers = {
       pageTop: page?.scrollTop ?? 0,
     }
     const table = cell.closest('table')
-    if (table instanceof HTMLTableElement) startCellRangeTracking(view, table, targetCell)
+    if (table instanceof HTMLTableElement) {
+      startCellRangeTracking(view, table, targetCell)
+      cellClickAnchor = { view, table, cellPos: targetCell }
+    }
     const cellNode = view.state.doc.nodeAt(targetCell)
     const emptyCell =
       cellNode?.childCount === 1 &&
@@ -3455,6 +3732,7 @@ const editor = useEditor({
     TableRowResizePreview,
     HeadingFold,
     TableSerial,
+    TableInsertGuard,
     Placeholder.configure({
       placeholder: ({ node }) => (node.type.name === 'heading' ? '标题' : '输入 / 插入内容块'),
     }),
@@ -3468,12 +3746,16 @@ const editor = useEditor({
       compositionstart: trackTableComposition,
       compositionupdate: trackTableComposition,
       compositionend: settleTableCompositionSelection,
+      copy: (view, event) => handleTableClipboardEvent(view, event, false),
+      cut: (view, event) => handleTableClipboardEvent(view, event, true),
       keydown: (view: Editor['view']) => {
         clearCellRangeMemory()
         releaseNativeSelectionSync(view)
+        cellClickAnchor = null
         return false
       },
     },
+    handleKeyDown: (view: Editor['view'], event: KeyboardEvent) => handleEditorKeyDown(view, event),
     handleClick: (_view, _pos, event) => {
       const eventTarget = event.target
       const target = eventTarget instanceof Element ? eventTarget : eventTarget instanceof Node ? eventTarget.parentElement : null
@@ -3510,11 +3792,41 @@ const editor = useEditor({
       imageAction.value = null
       return false
     },
-    handlePaste: (_view, event) => {
+    handlePaste: (view, event) => {
       const files = Array.from(event.clipboardData?.files ?? [])
-      if (!files.some((f) => IMAGE_TYPES.includes(f.type)) || !editor.value) return false
-      insertFiles(editor.value, files)
-      return true
+      if (files.some((f) => IMAGE_TYPES.includes(f.type)) && editor.value) {
+        insertFiles(editor.value, files)
+        return true
+      }
+      if (!bodyEditable.value || !editor.value) return false
+      const data = event.clipboardData
+      if (!data) return false
+      const html = data.getData('text/html') || ''
+      const text = data.getData('text/plain') || ''
+      // Inside a table cell pasting is governed by the cell spread rules (PRD §4.1.3).
+      if (!tableCellContextForSelection(view.state)) return false
+      if (/<table[\s>]/i.test(html)) {
+        const parsed = parseClipboardTableHtml(html)
+        if (parsed && parsed.width > 0 && parsed.height > 0 &&
+          applyCellTablePaste(view.state, view.dispatch, parsed)) {
+          return true
+        }
+        // Never let a pasted table become a nested table (PRD F-19): fall back to text.
+        if (text && insertPlainTextIntoTableCell(view.state, view.dispatch, text)) return true
+        return true
+      }
+      const stripped = html
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<meta\b[^>]*>/gi, '')
+        .trim()
+      const richHtml = /<[a-z][^>]*>/i.test(stripped)
+      const selection = view.state.selection
+      // Plain text / TSV goes into the current cell only (PRD F-18 ③ / AC-21).
+      // Rich inline HTML with a caret keeps ProseMirror's default in-cell paste.
+      if ((!richHtml || selection instanceof CellSelection) && text) {
+        if (insertPlainTextIntoTableCell(view.state, view.dispatch, text)) return true
+      }
+      return false
     },
     handleDrop: (view, event, _slice, moved) => {
       const files = Array.from(event.dataTransfer?.files ?? [])
@@ -3536,6 +3848,7 @@ const editor = useEditor({
     // changing its size, so the resize observer alone leaves the gutter behind.
     scheduleRefreshTableInsertHandles()
     scheduleRefreshTableCellInsertTarget()
+    scheduleRefreshTableBlockMenuAnchor()
     scheduleRefreshBlockDragHandle()
     emit('update', editor.getHTML())
     markMyMentions()
@@ -3547,11 +3860,13 @@ const editor = useEditor({
     rememberTextSelection(current)
     scheduleSelectionCommentNotice()
     scheduleRefreshTableCellInsertTarget()
+    scheduleRefreshTableBlockMenuAnchor()
     emitCursor()
   },
   onFocus: () => {
     scheduleSelectionCommentNotice()
     scheduleRefreshTableCellInsertTarget()
+    scheduleRefreshTableBlockMenuAnchor()
     emitCursor()
   },
   onBlur: () => {
@@ -3621,7 +3936,9 @@ watch(() => props.currentUserId, markMyMentions)
 
 const tableMenuOptions = computed(() => ({
   placement: 'top' as const,
-  offset: TABLE_TOOLS_OFFSET,
+  offset: 8,
+  flip: { padding: 8 },
+  shift: { padding: 8 },
   scrollTarget: editor.value?.view.dom.closest<HTMLElement>('.page-scroll') ?? window,
 }))
 
@@ -3671,24 +3988,83 @@ function tableCellClipboardText(cell: PMNode): string {
   return blocks.join('\n')
 }
 
+/** Serial column labels derived from the table's row order (F-06); null for non-serial tables. */
+function tableSerialPlanForNode(table: PMNode): SerialRowPlan[] | null {
+  if (!table.attrs.serial) return null
+  const rows: { cells: TableCellShape[] }[] = []
+  table.forEach((rowNode) => {
+    const cells: TableCellShape[] = []
+    rowNode.forEach((cell) => {
+      cells.push({
+        type: cell.type.name,
+        colspan: Number(cell.attrs.colspan ?? 1),
+        rowspan: Number(cell.attrs.rowspan ?? 1),
+        colwidth: cell.attrs.colwidth ?? null,
+      })
+    })
+    rows.push({ cells })
+  })
+  return tableSerialPlan(true, rows)
+}
+
 /** Tab/newline-separated text keeps a copied range usable in Excel and Word. */
 function tableSelectionText(selection: CellSelection): string {
   const table = selection.$anchorCell.node(-1)
   const map = TableMap.get(table)
   const tableStart = selection.$anchorCell.start(-1)
   const rect = map.rectBetween(selection.$anchorCell.pos - tableStart, selection.$headCell.pos - tableStart)
-  const rows = Array.from({ length: rect.bottom - rect.top }, () => [] as { column: number; text: string }[])
+  const serialPlan = tableSerialPlanForNode(table)
+  const entries: TsvCellEntry[] = []
   selection.forEachCell((cell, pos) => {
     const cellRect = map.findCell(pos - tableStart)
-    const row = rows[cellRect.top - rect.top]
-    if (row) row.push({ column: cellRect.left - rect.left, text: tableCellClipboardText(cell) })
+    let text = tableCellClipboardText(cell)
+    // The stored serial cell is empty; the copied text shows the derived row label instead.
+    if (serialPlan && cellRect.left === 0) {
+      const label = serialPlan[cellRect.top]?.label
+      if (label != null) text = label
+    }
+    entries.push({ row: cellRect.top, column: cellRect.left, text })
   })
-  return rows.map((row) => {
-    if (row.length === 0) return ''
-    const cells = new Array(Math.max(...row.map((cell) => cell.column)) + 1).fill('') as string[]
-    for (const cell of row) cells[cell.column] = cell.text
-    return cells.join('\t')
-  }).join('\n')
+  // Merged cells expand into the rectangle: anchor text once, covered slots stay empty.
+  return serializeTableRectTsv(rect, entries)
+}
+
+/**
+ * Adds the serial labels and equivalent inline styles to the copied `text/html` (F-06,
+ * §4.3 复制): the stored attributes stay canonical while the clipboard copy is usable in
+ * other editors. The serial text is only written into this clipboard copy, never storage.
+ */
+function decorateClipboardTableHtml(
+  html: string,
+  table: PMNode,
+  rect: { top: number; left: number },
+): string {
+  const template = document.createElement('template')
+  template.innerHTML = html
+  const serialPlan = tableSerialPlanForNode(table)
+  const tableElement = template.content.querySelector('table')
+  // Marker so Zhixu round-trips (styles/alignment) can be recognised even on plain copies.
+  if (tableElement) tableElement.setAttribute('data-zhixu-table', 'true')
+  const rows = Array.from((tableElement ?? template.content).querySelectorAll('tr'))
+  rows.forEach((rowElement, rowIndex) => {
+    const tableRow = rect.top + rowIndex
+    const cells = Array.from(rowElement.children).filter(
+      (child): child is HTMLTableCellElement => child.tagName === 'TD' || child.tagName === 'TH',
+    )
+    cells.forEach((cell, cellIndex) => {
+      const style = cellInlineStyle({
+        backgroundColor: cell.getAttribute('data-bg-color'),
+        textAlign: cell.getAttribute('data-text-align'),
+        verticalAlign: cell.getAttribute('data-valign'),
+      })
+      if (style) cell.setAttribute('style', style)
+      if (serialPlan && rect.left === 0 && cellIndex === 0) {
+        const label = serialPlan[tableRow]?.label
+        if (label != null) cell.textContent = label
+      }
+    })
+  })
+  return template.innerHTML
 }
 
 function flashTableCopyState(state: 'copied' | 'failed'): void {
@@ -3697,16 +4073,42 @@ function flashTableCopyState(state: 'copied' | 'failed'): void {
   tableCopyTimer = window.setTimeout(() => { tableCopyState.value = 'idle' }, 1600)
 }
 
-async function copyTableSelection(): Promise<void> {
+interface TableClipboardPayload {
+  html: string
+  text: string
+}
+
+/** Builds the shared TSV + HTML clipboard payload for a cell selection (PRD F-18 ①). */
+function buildTableSelectionPayload(current: Editor, selection: CellSelection): TableClipboardPayload {
+  const view = current.view
+  const table = selection.$anchorCell.node(-1)
+  const map = TableMap.get(table)
+  const tableStart = selection.$anchorCell.start(-1)
+  const rect = map.rectBetween(selection.$anchorCell.pos - tableStart, selection.$headCell.pos - tableStart)
+  return {
+    html: decorateClipboardTableHtml(
+      view.serializeForClipboard(selection.content()).dom.innerHTML,
+      table,
+      rect,
+    ),
+    text: tableSelectionText(selection),
+  }
+}
+
+/**
+ * Copies the current cell selection (or the whole table when `wholeTable` is true / no
+ * cell range is selected). Returns whether the clipboard was written.
+ */
+async function copyTableSelection(wholeTable = false): Promise<boolean> {
   const current = editor.value
-  if (!current) return
+  if (!current) return false
   const view = current.view
   let selection: CellSelection
-  let clipboardPayload: { html: string; text: string }
+  let clipboardPayload: TableClipboardPayload
   try {
-    if (view.state.selection instanceof CellSelection) {
+    if (!wholeTable && view.state.selection instanceof CellSelection) {
       selection = view.state.selection
-    } else if (cellRangeMemory?.view === view) {
+    } else if (!wholeTable && cellRangeMemory?.view === view) {
       selection = CellSelection.create(
         view.state.doc,
         cellRangeMemory.anchorCell,
@@ -3714,22 +4116,19 @@ async function copyTableSelection(): Promise<void> {
       )
     } else {
       const table = currentTableNode()
-      if (!table) return
+      if (!table) return false
       const map = TableMap.get(table.node)
-      if (map.map.length === 0) return
+      if (map.map.length === 0) return false
       selection = CellSelection.create(
         view.state.doc,
         table.pos + 1 + map.map[0],
         table.pos + 1 + map.map[map.map.length - 1],
       )
     }
-    clipboardPayload = {
-      html: view.serializeForClipboard(selection.content()).dom.innerHTML,
-      text: tableSelectionText(selection),
-    }
+    clipboardPayload = buildTableSelectionPayload(current, selection)
   } catch {
     flashTableCopyState('failed')
-    return
+    return false
   }
   try {
     if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) throw new Error('Clipboard unavailable')
@@ -3742,10 +4141,316 @@ async function copyTableSelection(): Promise<void> {
       await navigator.clipboard.writeText(clipboardPayload.text)
     } catch {
       flashTableCopyState('failed')
-      return
+      return false
     }
   }
   flashTableCopyState('copied')
+  return true
+}
+
+/** Clears the selected cells' contents in one undoable transaction (selection preserved). */
+function clearTableSelectionContents(): boolean {
+  const current = editor.value
+  if (!current || !bodyEditable.value) return false
+  const handled = clearSelectedTableCells(current.state, current.view.dispatch)
+  if (handled) current.view.focus()
+  return handled
+}
+
+/** ⌘/Ctrl+X over a CellSelection: copy to clipboard, then clear contents (PRD F-18 ④⑤). */
+async function cutTableSelection(): Promise<void> {
+  const current = editor.value
+  if (!current || !bodyEditable.value) return
+  if (!(current.state.selection instanceof CellSelection)) return
+  const copied = await copyTableSelection()
+  if (!copied) return
+  clearTableSelectionContents()
+}
+
+/** Native copy / cut events (also fired by execCommand): write the shared table payload. */
+function handleTableClipboardEvent(view: Editor['view'], event: ClipboardEvent, cut: boolean): boolean {
+  const current = editor.value
+  if (!current) return false
+  const selection = view.state.selection
+  if (!(selection instanceof CellSelection)) return false
+  if (cut && !bodyEditable.value) return false
+  const clipboard = event.clipboardData
+  if (!clipboard) return false
+  let payload: TableClipboardPayload
+  try {
+    payload = buildTableSelectionPayload(current, selection)
+  } catch {
+    return false
+  }
+  event.preventDefault()
+  try { clipboard.clearData?.() } catch { /* ignore */ }
+  clipboard.setData('text/plain', payload.text)
+  clipboard.setData('text/html', payload.html)
+  flashTableCopyState('copied')
+  if (cut) {
+    clearSelectedTableCells(view.state, view.dispatch)
+    view.focus()
+  }
+  return true
+}
+
+/** Places the caret at the start/end of the table cell at (row, column) in `tr`. */
+function setTextSelectionInTableCell(
+  tr: Transaction,
+  tablePos: number,
+  table: PMNode,
+  map: TableMap,
+  row: number,
+  column: number,
+  where: 'start' | 'end',
+): boolean {
+  if (row < 0 || column < 0 || row >= map.height || column >= map.width) return false
+  const offset = map.positionAt(row, column, table)
+  if (offset == null) return false
+  const cell = table.nodeAt(offset)
+  if (!cell) return false
+  const cellPos = tablePos + 1 + offset
+  if (where === 'start') {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(cellPos + 1), 1))
+  } else {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(cellPos + cell.nodeSize - 1), -1))
+  }
+  return true
+}
+
+/**
+ * Mirrors ProseMirror's `atEndOfCell`: the caret is at the cell edge for the requested
+ * axis/direction. Horizontal moves also require the textblock edge (`endOfTextblock`).
+ */
+function caretAtCellBoundary(
+  view: Editor['view'],
+  state: EditorState,
+  axis: 'horiz' | 'vert',
+  dir: 1 | -1,
+): boolean {
+  const selection = state.selection
+  if (!(selection instanceof TextSelection) || !selection.empty) return false
+  const { $head } = selection
+  for (let depth = $head.depth - 1; depth >= 0; depth--) {
+    const parent = $head.node(depth)
+    if ((dir < 0 ? $head.index(depth) : $head.indexAfter(depth)) !== (dir < 0 ? 0 : parent.childCount)) {
+      return false
+    }
+    if (parent.type.spec.tableRole === 'cell' || parent.type.spec.tableRole === 'header_cell') {
+      const direction = axis === 'vert'
+        ? (dir > 0 ? 'down' : 'up')
+        : (dir > 0 ? 'right' : 'left')
+      return view.endOfTextblock(direction)
+    }
+  }
+  return false
+}
+
+/** Exits the table to the adjacent top-level block (serial column must never get the caret). */
+function moveSelectionOutsideTable(
+  tr: Transaction,
+  doc: PMNode,
+  tablePos: number,
+  table: PMNode,
+  direction: 'left' | 'right',
+): boolean {
+  const pos = direction === 'left' ? tablePos : tablePos + table.nodeSize
+  const found = TextSelection.findFrom(doc.resolve(pos), direction === 'left' ? -1 : 1, true)
+  if (!found) return false
+  const $found = found.$from
+  for (let depth = $found.depth; depth > 0; depth--) {
+    if ($found.node(depth) === table) return false
+  }
+  tr.setSelection(found)
+  tr.scrollIntoView()
+  return true
+}
+
+/**
+ * Table keyboard handling (PRD F-20 / AC-24), run before ProseMirror's table keymap:
+ * Tab / Shift+Tab, boundary arrows, Esc from CellSelection, cell-select then select-all
+ * for Mod-A, Delete/Backspace clearing, and copy/cut shortcuts. IME composition and
+ * ordinary in-cell text editing are left to the default handlers.
+ */
+function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolean {
+  if (isImeCompositionEvent(event) || view.composing) return false
+  const current = editor.value
+  if (!current) return false
+  const state = view.state
+  const selection = state.selection
+  const key = event.key
+  const lower = key.length === 1 ? key.toLowerCase() : key
+  const mod = event.metaKey || event.ctrlKey
+  const plainMod = mod && !event.altKey && !event.shiftKey
+
+  if (plainMod && lower === 'a') {
+    if (!bodyEditable.value) return false
+    if (selection instanceof CellSelection) {
+      if (!tableCellContextForSelection(state)) return false
+      if (planTableModA('cell-selection') !== 'select-all') return false
+      selectAll(state, (tr) => view.dispatch(tr))
+      return true
+    }
+    if (selection instanceof TextSelection) {
+      const context = tableCellContextForSelection(state)
+      if (!context) return false
+      if (planTableModA('text-in-cell') !== 'select-cell') return false
+      const tr = state.tr.setSelection(CellSelection.create(state.doc, context.cellPos, context.cellPos))
+      view.dispatch(tr)
+      return true
+    }
+    return false
+  }
+
+  if (plainMod && lower === 'c') {
+    if (!(selection instanceof CellSelection)) return false
+    if (!tableCellContextForSelection(state)) return false
+    void copyTableSelection()
+    return true
+  }
+
+  if (plainMod && lower === 'x') {
+    if (!bodyEditable.value) return false
+    if (!(selection instanceof CellSelection)) return false
+    if (!tableCellContextForSelection(state)) return false
+    void cutTableSelection()
+    return true
+  }
+
+  if ((key === 'Delete' || key === 'Backspace') && !event.altKey && !event.shiftKey) {
+    if (!bodyEditable.value) return false
+    if (!(selection instanceof CellSelection)) return false
+    if (!tableCellContextForSelection(state)) return false
+    clearSelectedTableCells(state, view.dispatch)
+    return true
+  }
+
+  if (key === 'Escape') {
+    if (!bodyEditable.value) return false
+    if (!(selection instanceof CellSelection)) return false
+    if (!tableCellContextForSelection(state)) return false
+    const anchor = selection.$anchorCell
+    const tr = state.tr
+    tr.setSelection(TextSelection.near(tr.doc.resolve(anchor.pos + 1), 1))
+    view.dispatch(tr)
+    return true
+  }
+
+  if (key === 'Tab' && !mod && !event.altKey) {
+    if (!bodyEditable.value) return false
+    const context = tableCellContextAtSelection(state, event.shiftKey ? 'anchor' : 'head')
+    if (!context) return false
+    const layout = keyboardTableLayout(tableMenuRows(context.table))
+    const serial = context.table.attrs.serial === true
+    const plan = planTableTabMove(
+      layout,
+      { row: context.cellRect.top, column: context.cellRect.left },
+      event.shiftKey ? 'backward' : 'forward',
+      { serial },
+    )
+    if (plan.kind === 'noop') return true
+    if (plan.kind === 'cell') {
+      const tr = state.tr
+      const moved = setTextSelectionInTableCell(
+        tr,
+        context.tablePos,
+        context.table,
+        context.map,
+        plan.row,
+        plan.column,
+        'start',
+      )
+      if (moved) {
+        tr.scrollIntoView()
+        view.dispatch(tr)
+      }
+      return true
+    }
+    appendTableRow(state, view.dispatch, context.tablePos, plan.column)
+    return true
+  }
+
+  const arrowDirection: TableArrowDirection | null =
+    key === 'ArrowLeft' ? 'left'
+      : key === 'ArrowRight' ? 'right'
+        : key === 'ArrowUp' ? 'up'
+          : key === 'ArrowDown' ? 'down'
+            : null
+  if (arrowDirection) {
+    if (event.shiftKey || event.altKey || mod) return false
+    if (!bodyEditable.value) return false
+    if (!(selection instanceof TextSelection) || !selection.empty) return false
+    const context = tableCellContextAtSelection(state, 'head')
+    if (!context) return false
+    const axis = arrowDirection === 'left' || arrowDirection === 'right' ? 'horiz' : 'vert'
+    const dir: 1 | -1 = arrowDirection === 'right' || arrowDirection === 'down' ? 1 : -1
+    if (!caretAtCellBoundary(view, state, axis, dir)) return false
+    const layout = keyboardTableLayout(tableMenuRows(context.table))
+    const serial = context.table.attrs.serial === true
+    const plan = planTableArrowMove(
+      layout,
+      { row: context.cellRect.top, column: context.cellRect.left },
+      arrowDirection,
+      { serial },
+    )
+    if (!plan) {
+      if (serial && axis === 'horiz') {
+        const tr = state.tr
+        if (moveSelectionOutsideTable(
+          tr,
+          state.doc,
+          context.tablePos,
+          context.table,
+          arrowDirection === 'left' ? 'left' : 'right',
+        )) {
+          view.dispatch(tr)
+        }
+        return true
+      }
+      return false
+    }
+    const tr = state.tr
+    const where = arrowDirection === 'left' ? 'end' : 'start'
+    if (!setTextSelectionInTableCell(
+      tr,
+      context.tablePos,
+      context.table,
+      context.map,
+      plan.row,
+      plan.column,
+      where,
+    )) return false
+    tr.scrollIntoView()
+    view.dispatch(tr)
+    return true
+  }
+  return false
+}
+
+async function copyWholeTable(): Promise<void> {
+  const copied = await copyTableSelection(true)
+  closeTableBlockMenu(false)
+  if (copied) toast('已复制整张表格')
+  else toast('复制失败', 'error')
+}
+
+async function cutWholeTable(): Promise<void> {
+  const copied = await copyTableSelection(true)
+  if (!copied) {
+    closeTableBlockMenu(false)
+    toast('复制失败', 'error')
+    return
+  }
+  deleteWholeTable()
+  toast('已剪切整张表格')
+}
+
+/** Removes the whole table in a single undoable transaction (PRD F-13/F-16). */
+function deleteWholeTable(): void {
+  const current = editor.value
+  if (!current || !bodyEditable.value) return
+  closeTableBlockMenu(false)
+  current.chain().focus().deleteTable().run()
 }
 
 /** The zero-based row and column of the cell containing the current selection. */
@@ -4090,43 +4795,562 @@ function clearTableSticky(): void {
   setTableStickyFlags(found, new Set(), new Set())
 }
 
+/** Rows of the table menu model from a ProseMirror table node (including sticky flags). */
+function tableMenuRows(node: PMNode): TableMenuRowShape[] {
+  const rows: TableMenuRowShape[] = []
+  node.forEach((row) => {
+    const cells: TableMenuCellShape[] = []
+    row.forEach((cell) => {
+      cells.push({
+        type: cell.type.name,
+        colspan: Number(cell.attrs.colspan ?? 1),
+        rowspan: Number(cell.attrs.rowspan ?? 1),
+        colwidth: (cell.attrs.colwidth ?? null) as TableCellShape['colwidth'],
+        stickyColumn: cell.attrs.stickyColumn === true,
+      })
+    })
+    rows.push({ stickyRow: row.attrs.stickyRow === true, cells })
+  })
+  return rows
+}
+
+function legacyStickyHeaderValue(node: PMNode): string {
+  return typeof node.attrs.stickyHeader === 'string' ? node.attrs.stickyHeader : 'none'
+}
+
+/** Single transaction: title row = header row + first row sticky (PRD F-14). */
+function toggleTableTitleRow(): void {
+  const current = editor.value
+  const found = currentTableNode()
+  if (!current || !found || !bodyEditable.value) return
+  const rows = tableMenuRows(found.node)
+  const serial = !!found.node.attrs.serial
+  const plan = planTitleRowToggle(rows, {
+    serial,
+    legacyStickyHeader: legacyStickyHeaderValue(found.node),
+  })
+  const headerPlan = planTableHeaderCells(rows, { row: plan.headerRow, column: plan.headerColumn }, { serial })
+  const headerType = current.schema.nodes.tableHeader
+  const cellType = current.schema.nodes.tableCell
+  if (!headerType || !cellType) return
+  const stickyRows = new Set(plan.stickyRows)
+  const stickyCells = new Set<number>()
+  const map = TableMap.get(found.node)
+  for (const column of plan.stickyColumns) {
+    if (column < 0 || column >= map.width) continue
+    for (const offset of map.cellsInRect({ left: column, right: column + 1, top: 0, bottom: map.height })) {
+      stickyCells.add(offset)
+    }
+  }
+  const tr = current.state.tr
+  let rowIndex = 0
+  found.node.forEach((rowNode, rowOffset) => {
+    const rowPosition = found.pos + 1 + rowOffset
+    const wantedRowSticky = stickyRows.has(rowIndex)
+    if (!!rowNode.attrs.stickyRow !== wantedRowSticky) {
+      tr.setNodeMarkup(rowPosition, undefined, { ...rowNode.attrs, stickyRow: wantedRowSticky })
+    }
+    let cellIndex = 0
+    rowNode.forEach((cell, cellOffset) => {
+      const isCell = cell.type.name === 'tableCell' || cell.type.name === 'tableHeader'
+      if (isCell) {
+        const cellPosition = rowPosition + 1 + cellOffset
+        const offset = cellPosition - (found.pos + 1)
+        const shouldBeHeader = headerPlan[rowIndex]?.[cellIndex] ?? false
+        const targetType = shouldBeHeader ? headerType : cellType
+        const wantedCellSticky = stickyCells.has(offset)
+        if (cell.type !== targetType || !!cell.attrs.stickyColumn !== wantedCellSticky) {
+          tr.setNodeMarkup(cellPosition, targetType, { ...cell.attrs, stickyColumn: wantedCellSticky }, cell.marks)
+        }
+      }
+      cellIndex++
+    })
+    rowIndex++
+  })
+  if (plan.clearLegacy) {
+    tr.setNodeMarkup(found.pos, undefined, { ...found.node.attrs, stickyHeader: 'none' })
+  }
+  if (tr.docChanged) current.view.dispatch(tr)
+  current.commands.focus()
+}
+
+/** Single transaction: title column = first column header, skipping the serial column. */
+function toggleTableTitleColumn(): void {
+  const current = editor.value
+  const found = currentTableNode()
+  if (!current || !found || !bodyEditable.value) return
+  const rows = tableMenuRows(found.node)
+  const serial = !!found.node.attrs.serial
+  const plan = planTitleColumnToggle(rows, {
+    serial,
+    legacyStickyHeader: legacyStickyHeaderValue(found.node),
+  })
+  const headerPlan = planTableHeaderCells(rows, { row: plan.headerRow, column: plan.headerColumn }, { serial })
+  const headerType = current.schema.nodes.tableHeader
+  const cellType = current.schema.nodes.tableCell
+  if (!headerType || !cellType) return
+  const tr = current.state.tr
+  let rowIndex = 0
+  found.node.forEach((rowNode, rowOffset) => {
+    const rowPosition = found.pos + 1 + rowOffset
+    let cellIndex = 0
+    rowNode.forEach((cell, cellOffset) => {
+      const isCell = cell.type.name === 'tableCell' || cell.type.name === 'tableHeader'
+      if (isCell) {
+        const shouldBeHeader = headerPlan[rowIndex]?.[cellIndex] ?? false
+        const targetType = shouldBeHeader ? headerType : cellType
+        if (cell.type !== targetType) {
+          tr.setNodeMarkup(rowPosition + 1 + cellOffset, targetType, cell.attrs, cell.marks)
+        }
+      }
+      cellIndex++
+    })
+    rowIndex++
+  })
+  if (tr.docChanged) current.view.dispatch(tr)
+  current.commands.focus()
+}
+
+/** F-15: equalise data columns over their current total width; serial column stays fixed. */
+function equalizeTableColumns(): void {
+  const current = editor.value
+  const found = currentTableNode()
+  if (!current || !found || !bodyEditable.value) return
+  const rows = tableMenuRows(found.node)
+  const serial = !!found.node.attrs.serial
+  const widths = equalizeColumnWidths(rows, { serial })
+  if (!widths) {
+    current.commands.focus()
+    return
+  }
+  const layout = layoutTableRows(rows)
+  const tr = current.state.tr
+  let rowIndex = 0
+  found.node.forEach((rowNode, rowOffset) => {
+    const rowPosition = found.pos + 1 + rowOffset
+    let cellIndex = 0
+    rowNode.forEach((cell, cellOffset) => {
+      const isCell = cell.type.name === 'tableCell' || cell.type.name === 'tableHeader'
+      if (isCell) {
+        const start = layout.rows[rowIndex]?.starts[cellIndex] ?? cellIndex
+        const colspan = Number(cell.attrs.colspan ?? 1)
+        const nextColwidth = colwidthForCell(widths, start, colspan)
+        const currentColwidth = cell.attrs.colwidth ?? null
+        if (nextColwidth && JSON.stringify(currentColwidth) !== JSON.stringify(nextColwidth)) {
+          tr.setNodeMarkup(rowPosition + 1 + cellOffset, undefined, {
+            ...cell.attrs,
+            colwidth: nextColwidth,
+          })
+        }
+      }
+      cellIndex++
+    })
+    rowIndex++
+  })
+  if (tr.docChanged) current.view.dispatch(tr)
+  current.commands.focus()
+}
+
+interface SelectedCellEntry {
+  node: PMNode
+  pos: number
+}
+
+/** Cells targeted by cell style commands: every CellSelection cell, or the caret's cell. */
+function selectedCellEntries(current: Editor): SelectedCellEntry[] {
+  const selection = current.state.selection
+  if (selection instanceof CellSelection) {
+    const entries: SelectedCellEntry[] = []
+    selection.forEachCell((node, pos) => entries.push({ node, pos }))
+    return entries
+  }
+  const $pos = selection.$from
+  for (let depth = $pos.depth; depth > 0; depth--) {
+    const role = ($pos.node(depth).type.spec as { tableRole?: string }).tableRole
+    if (role === 'cell' || role === 'header_cell') {
+      return [{ node: $pos.node(depth), pos: $pos.before(depth) }]
+    }
+  }
+  return []
+}
+
+/**
+ * Applies one cell attribute across the selected cells in a single transaction (1 undo
+ * step), also working for a plain text caret/selection inside one cell.
+ */
+function applyCellAttribute(
+  name: 'backgroundColor' | 'textAlign' | 'verticalAlign',
+  value: string | null,
+): boolean {
+  const current = editor.value
+  if (!current || !bodyEditable.value) return false
+  const entries = selectedCellEntries(current)
+  if (entries.length === 0) return false
+  const tr = current.state.tr
+  for (const { node, pos } of entries) {
+    if ((node.attrs as Record<string, unknown>)[name] === value) continue
+    tr.setNodeMarkup(pos, undefined, { ...node.attrs, [name]: value })
+  }
+  if (tr.docChanged) current.view.dispatch(tr)
+  current.commands.focus()
+  return true
+}
+
+function setCellBg(color: string | null): void {
+  const normalized = color == null ? null : normalizeBgColor(color)
+  if (color != null && !normalized) return
+  applyCellAttribute('backgroundColor', normalized)
+}
+
+function setCellAlign(align: string): void {
+  const normalized = normalizeTextAlign(align)
+  if (!normalized) return
+  applyCellAttribute('textAlign', normalized)
+}
+
+function setCellValign(align: string): void {
+  const normalized = normalizeValign(align)
+  if (!normalized) return
+  applyCellAttribute('verticalAlign', normalized)
+}
+
+function selectionInTable(state: EditorState): boolean {
+  const selection = state.selection
+  const $from = selection instanceof CellSelection ? selection.$anchorCell : selection.$from
+  for (let depth = $from.depth; depth > 0; depth--) {
+    if ($from.node(depth).type.name === 'table') return true
+  }
+  return false
+}
+
+/** Generic text bubble visibility (PRD §4.1.2): hidden inside a table, table toolbar takes over. */
+function textBubbleVisible({ editor: ed, state }: { editor: { isActive: (name: string) => boolean }; state: EditorState }): boolean {
+  return !state.selection.empty &&
+    !(state.selection instanceof CellSelection) &&
+    !ed.isActive('image') &&
+    !ed.isActive('codeBlock') &&
+    !ed.isActive('table') &&
+    !selectionInTable(state)
+}
+
+const tableToolbarActive = computed<boolean>(() => {
+  void editorRevision.value
+  const current = editor.value
+  return !!current && bodyEditable.value && (current.isActive('table') || selectionInTable(current.state))
+})
+
+const tableToolbarInfo = computed<TableToolbarInfo>(() => {
+  void editorRevision.value
+  const empty: TableToolbarInfo = {
+    mode: 'text',
+    hasTextSelection: false,
+    canMerge: false,
+    canSplit: false,
+    serialIncluded: false,
+    rowsSelected: false,
+    columnsSelected: false,
+  }
+  const current = editor.value
+  if (!current || !bodyEditable.value) return empty
+  const found = currentTableNode()
+  if (!found) return empty
+  const rows = tableMenuRows(found.node)
+  const serial = !!found.node.attrs.serial
+  const selection = current.state.selection
+  if (selection instanceof CellSelection) {
+    const table = selection.$anchorCell.node(-1)
+    const map = TableMap.get(table)
+    const tableStart = selection.$anchorCell.start(-1)
+    const rect = map.rectBetween(selection.$anchorCell.pos - tableStart, selection.$headCell.pos - tableStart)
+    const description = describeTableSelection(rows, rect, { serial })
+    return {
+      mode: description.mode,
+      hasTextSelection: false,
+      canMerge: description.canMerge,
+      canSplit: description.canSplit,
+      serialIncluded: description.serialIncluded,
+      rowsSelected: description.rowsSelected,
+      columnsSelected: description.columnsSelected,
+    }
+  }
+  const description = describeTableSelection(rows, null, { serial })
+  return {
+    mode: 'text',
+    hasTextSelection: !selection.empty && selection.from !== selection.to,
+    canMerge: description.canMerge,
+    canSplit: description.canSplit,
+    serialIncluded: false,
+    rowsSelected: false,
+    columnsSelected: false,
+  }
+})
+
+const tableToolbarState = computed<TableToolbarState>(() => {
+  void editorRevision.value
+  const current = editor.value
+  const fallback: TableToolbarState = {
+    backgroundColor: null,
+    backgroundColorMixed: false,
+    textAlign: null,
+    textAlignMixed: false,
+    verticalAlign: null,
+    verticalAlignMixed: false,
+    bold: false,
+    italic: false,
+    underline: false,
+    strike: false,
+    code: false,
+    link: false,
+    headerRow: false,
+    headerColumn: false,
+    serial: false,
+    stickyRow: false,
+    stickyColumn: false,
+    stickyActive: false,
+    copyState: tableCopyState.value,
+  }
+  if (!current || !bodyEditable.value) return fallback
+  const entries = selectedCellEntries(current)
+  const bg = summarizeCellAttribute(entries.map(({ node }) => normalizeBgColor(node.attrs.backgroundColor)))
+  const textAlign = summarizeCellAttribute(entries.map(({ node }) => normalizeTextAlign(node.attrs.textAlign)))
+  const verticalAlign = summarizeCellAttribute(entries.map(({ node }) => normalizeValign(node.attrs.verticalAlign)))
+  const header = tableHeaderState.value
+  const sticky = tableStickyState.value
+  return {
+    backgroundColor: bg.mixed ? null : bg.value,
+    backgroundColorMixed: bg.mixed,
+    textAlign: textAlign.mixed ? null : textAlign.value,
+    textAlignMixed: textAlign.mixed,
+    verticalAlign: verticalAlign.mixed ? null : verticalAlign.value,
+    verticalAlignMixed: verticalAlign.mixed,
+    bold: current.isActive('bold'),
+    italic: current.isActive('italic'),
+    underline: current.isActive('underline'),
+    strike: current.isActive('strike'),
+    code: current.isActive('code'),
+    link: current.isActive('link'),
+    headerRow: header.row,
+    headerColumn: header.column,
+    serial: tableSerialState.value,
+    stickyRow: sticky.row,
+    stickyColumn: sticky.column,
+    stickyActive: sticky.active,
+    copyState: tableCopyState.value,
+  }
+})
+
+const tableBlockMenuState = computed<TableBlockMenuState | null>(() => {
+  void editorRevision.value
+  const found = currentTableNode()
+  if (!found) return null
+  return computeTableBlockMenuState(tableMenuRows(found.node), {
+    serial: !!found.node.attrs.serial,
+    legacyStickyHeader: legacyStickyHeaderValue(found.node),
+  })
+})
+
+const tableBlockMenuCanEqualize = computed(() => {
+  void editorRevision.value
+  const found = currentTableNode()
+  if (!found) return false
+  return equalizeColumnWidths(tableMenuRows(found.node), { serial: !!found.node.attrs.serial }) !== null
+})
+
+interface TableBlockMenuAnchor {
+  top: number
+  left: number
+  menuTop: number
+  menuLeft: number
+}
+
+const tableBlockMenuAnchor = shallowRef<TableBlockMenuAnchor | null>(null)
+const tableBlockMenuOpen = ref(false)
+const tableBlockMenuAutofocus = ref(false)
+let tableBlockMenuHoverTimer: ReturnType<typeof setTimeout> | undefined
+let tableBlockMenuFrame = 0
+const TABLE_BLOCK_MENU_WIDTH = 220
+
+function closeTableBlockMenu(restoreFocus = false): void {
+  if (!tableBlockMenuOpen.value) return
+  tableBlockMenuOpen.value = false
+  tableBlockMenuAutofocus.value = false
+  clearTimeout(tableBlockMenuHoverTimer)
+  tableBlockMenuHoverTimer = undefined
+  if (restoreFocus) editor.value?.commands.focus()
+}
+
+function refreshTableBlockMenuAnchor(): void {
+  const current = editor.value
+  const root = editorRoot.value
+  if (!bodyEditable.value || !current || !root) {
+    tableBlockMenuAnchor.value = null
+    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+    return
+  }
+  const found = currentTableNode()
+  if (!found) {
+    tableBlockMenuAnchor.value = null
+    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+    return
+  }
+  const nodeDom = current.view.nodeDOM(found.pos)
+  const table = nodeDom instanceof HTMLTableElement
+    ? nodeDom
+    : nodeDom instanceof HTMLElement
+      ? nodeDom.querySelector<HTMLTableElement>('table')
+      : null
+  const frame = table?.closest<HTMLElement>('.tableWrapper') ?? table
+  if (!frame || !frame.isConnected) {
+    tableBlockMenuAnchor.value = null
+    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+    return
+  }
+  const rootRect = root.getBoundingClientRect()
+  const frameRect = frame.getBoundingClientRect()
+  if (frameRect.width <= 0 || frameRect.height <= 0) {
+    tableBlockMenuAnchor.value = null
+    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+    return
+  }
+  const scroller = root.closest<HTMLElement>('.page-scroll')
+  const viewport = scroller?.getBoundingClientRect()
+  if (viewport && (frameRect.bottom <= viewport.top || frameRect.top >= viewport.bottom)) {
+    tableBlockMenuAnchor.value = null
+    if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+    return
+  }
+  const top = frameRect.top - rootRect.top - TABLE_DRAG_HANDLE_OFFSET
+  const left = frameRect.left - rootRect.left - TABLE_DRAG_HANDLE_RIGHT - TABLE_DRAG_HANDLE_WIDTH - 4 - 24
+  const menuLeft = Math.max(8, Math.min(left, Math.max(8, rootRect.width - TABLE_BLOCK_MENU_WIDTH - 8)))
+  tableBlockMenuAnchor.value = { top, left, menuTop: top + 22, menuLeft }
+}
+
+function scheduleRefreshTableBlockMenuAnchor(): void {
+  if (tableBlockMenuFrame) return
+  tableBlockMenuFrame = requestAnimationFrame(() => {
+    tableBlockMenuFrame = 0
+    refreshTableBlockMenuAnchor()
+  })
+}
+
+function openTableBlockMenu(autofocus: boolean): void {
+  if (!bodyEditable.value || !currentTableNode()) return
+  refreshTableBlockMenuAnchor()
+  if (!tableBlockMenuAnchor.value) return
+  tableBlockMenuAutofocus.value = autofocus
+  tableBlockMenuOpen.value = true
+}
+
+function toggleTableBlockMenuFromClick(): void {
+  if (tableBlockMenuOpen.value) closeTableBlockMenu()
+  else openTableBlockMenu(true)
+}
+
+function scheduleTableBlockMenuHoverOpen(): void {
+  if (!bodyEditable.value || tableBlockMenuOpen.value) return
+  clearTimeout(tableBlockMenuHoverTimer)
+  tableBlockMenuHoverTimer = setTimeout(() => {
+    tableBlockMenuHoverTimer = undefined
+    if (!tableBlockMenuOpen.value) openTableBlockMenu(false)
+  }, 600)
+}
+
+function cancelTableBlockMenuHoverOpen(): void {
+  if (!tableBlockMenuHoverTimer) return
+  clearTimeout(tableBlockMenuHoverTimer)
+  tableBlockMenuHoverTimer = undefined
+}
+
+function onTableBlockMenuOutsidePointerDown(event: PointerEvent): void {
+  if (!tableBlockMenuOpen.value) return
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.table-block-menu, .table-block-menu-trigger')) return
+  closeTableBlockMenu()
+}
+
+function onTableBlockMenuEscape(event: KeyboardEvent): void {
+  if (!tableBlockMenuOpen.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopPropagation()
+  closeTableBlockMenu(true)
+}
+
+watch(tableBlockMenuOpen, (open) => {
+  if (open) {
+    window.addEventListener('pointerdown', onTableBlockMenuOutsidePointerDown, true)
+    window.addEventListener('keydown', onTableBlockMenuEscape, true)
+  } else {
+    window.removeEventListener('pointerdown', onTableBlockMenuOutsidePointerDown, true)
+    window.removeEventListener('keydown', onTableBlockMenuEscape, true)
+  }
+})
+
 let stickyOffsetFrame = 0
+
+function setStickyOffsetProperty(element: HTMLElement, value: string | null): void {
+  const current = element.style.getPropertyValue('--table-sticky-top')
+  if (value == null) {
+    if (current) element.style.removeProperty('--table-sticky-top')
+    return
+  }
+  if (current !== value) element.style.setProperty('--table-sticky-top', value)
+}
 
 /**
  * `position: sticky` on the cells is trapped inside `.tableWrapper`, which is a scroll
- * container. Offset the header by however far the tile has moved above the reading
+ * container. Offset the sticky cells by however far the table has moved above the reading
  * viewport so the same setting also sticks while the article page itself scrolls.
+ *
+ * The offset custom property is written to the table frame (`.tableWrapper`, or the table
+ * when there is no wrapper) instead of to `tr`/`td`: ProseMirror's table view re-renders a
+ * row when an inline style is added to it, which wiped the variable immediately
+ * (BUG-AC15-01). The frame is outside the editable content DOM, so the mutation is ignored
+ * and the inherited custom property reliably reaches the sticky cells. Legacy
+ * `table[data-sticky-header]` keeps its own variable on the table element.
  */
 function updateTableStickyOffsets(): void {
   const root = editorRoot.value
   if (!root) return
   const scroller = root.closest<HTMLElement>('.page-scroll')
   const viewportTop = scroller ? scroller.getBoundingClientRect().top : 0
-  root.querySelectorAll<HTMLTableRowElement>('tr[data-sticky-row="true"]').forEach((row) => {
-    const table = row.closest('table')
-    const wrapper = table?.closest<HTMLElement>('.tableWrapper') ?? table
-    if (!wrapper) return
-    const rect = wrapper.getBoundingClientRect()
-    const maxOffset = Math.max(0, rect.height - row.getBoundingClientRect().height)
-    const offset = Math.min(maxOffset, Math.max(0, viewportTop - rect.top))
-    const value = `${Math.round(offset)}px`
-    if (row.style.getPropertyValue('--table-sticky-top') !== value) {
-      row.style.setProperty('--table-sticky-top', value)
-    }
-  })
-  root.querySelectorAll<HTMLTableElement>('table[data-sticky-header="row"], table[data-sticky-header="both"]').forEach((table) => {
+  root.querySelectorAll<HTMLTableElement>('.doc-body table:not(.table-drag-ghost)').forEach((table) => {
     const wrapper = table.closest<HTMLElement>('.tableWrapper') ?? table
-    const headerCell = table.querySelector<HTMLElement>('tbody > tr:first-child > th')
-    if (!headerCell) {
-      table.style.removeProperty('--table-sticky-top')
+    const stickyRow = Array.from(table.querySelectorAll<HTMLTableRowElement>('tr[data-sticky-row="true"]'))
+      .find((row) => row.closest('table') === table) ?? null
+    const legacyStickyHeader = table.getAttribute('data-sticky-header')
+    const legacyRowSticky = legacyStickyHeader === 'row' || legacyStickyHeader === 'both'
+    const headerCell = legacyRowSticky
+      ? table.querySelector<HTMLElement>('tbody > tr:first-child > th')
+      : null
+    const offsetFor = (stickyHeight: number): string => {
+      const rect = wrapper.getBoundingClientRect()
+      return `${tableStickyOffsetPx({
+        viewportTop,
+        wrapperTop: rect.top,
+        wrapperHeight: rect.height,
+        stickyHeight,
+      })}px`
+    }
+
+    if (wrapper !== table) {
+      setStickyOffsetProperty(
+        wrapper,
+        stickyRow ? offsetFor(stickyRow.getBoundingClientRect().height) : null,
+      )
+      setStickyOffsetProperty(
+        table,
+        legacyRowSticky && headerCell ? offsetFor(headerCell.getBoundingClientRect().height) : null,
+      )
       return
     }
-    const rect = wrapper.getBoundingClientRect()
-    const maxOffset = Math.max(0, rect.height - headerCell.getBoundingClientRect().height)
-    const offset = Math.min(maxOffset, Math.max(0, viewportTop - rect.top))
-    const value = `${Math.round(offset)}px`
-    if (table.style.getPropertyValue('--table-sticky-top') !== value) {
-      table.style.setProperty('--table-sticky-top', value)
+
+    // No wrapper rendered: the table element carries whichever sticky mode is active.
+    if (stickyRow) {
+      setStickyOffsetProperty(table, offsetFor(stickyRow.getBoundingClientRect().height))
+    } else if (legacyRowSticky && headerCell) {
+      setStickyOffsetProperty(table, offsetFor(headerCell.getBoundingClientRect().height))
+    } else {
+      setStickyOffsetProperty(table, null)
     }
   })
 }
@@ -4140,15 +5364,48 @@ function scheduleTableStickyOffsets(): void {
 }
 
 /**
- * Anchor the table toolbar to the whole table (its wrapper), not to the current cell or
- * selection, so it stays put above the table while the caret moves between cells.
+ * Anchor the unified toolbar to the current cell-selection rectangle (PRD §4.1.2); for a
+ * text caret/selection it anchors above the whole table, clear of the first row. The
+ * reference rect is expanded upward so the toolbar sits 30px above the table (above the
+ * edge-insert rail), and flipping puts it below the whole table instead of over the row.
  */
 function tableVirtualElement() {
-  const dom = tableDom()
-  if (!dom) return null
+  const current = editor.value
+  if (!current) return null
+  const selection = current.state.selection
+  let rect: DOMRect | null = null
+  if (selection instanceof CellSelection) {
+    let top = Infinity
+    let left = Infinity
+    let bottom = -Infinity
+    let right = -Infinity
+    let found = false
+    selection.forEachCell((_node, pos) => {
+      const dom = current.view.nodeDOM(pos)
+      if (!(dom instanceof HTMLElement)) return
+      const cellRect = dom.getBoundingClientRect()
+      if (cellRect.width <= 0 || cellRect.height <= 0) return
+      top = Math.min(top, cellRect.top)
+      left = Math.min(left, cellRect.left)
+      bottom = Math.max(bottom, cellRect.bottom)
+      right = Math.max(right, cellRect.right)
+      found = true
+    })
+    if (found) rect = new DOMRect(left, top, right - left, bottom - top)
+  }
+  if (!rect) {
+    const dom = tableDom()
+    if (!dom) return null
+    // `tableDom()` is the table frame (`.tableWrapper` when Tiptap renders one), so a
+    // scrolled tall table still anchors to its visible frame rather than its full height.
+    const frameRect = dom.getBoundingClientRect()
+    rect = new DOMRect(frameRect.left, frameRect.top - 22, frameRect.width, frameRect.height + 22)
+  }
+  if (!rect) return null
+  const reference = rect
   return {
-    getBoundingClientRect: () => dom.getBoundingClientRect(),
-    getClientRects: () => [dom.getBoundingClientRect()],
+    getBoundingClientRect: () => reference,
+    getClientRects: () => [reference],
   }
 }
 
@@ -4156,6 +5413,8 @@ watch(bodyEditable, (value) => {
   // A board that is open keeps the document read-only until it is closed.
   setBodyEditable(value && openBoardId.value == null)
   scheduleRefreshTableCellInsertTarget()
+  scheduleRefreshTableBlockMenuAnchor()
+  if (!tableBlockMenuOpen.value) tableBlockMenuAnchor.value = null
   if (!value) emit('cursor', null)
   else emitCursor()
 })
@@ -4179,6 +5438,7 @@ watch(() => props.content, (html) => {
       markMyMentions()
       scheduleTableStickyOffsets()
       scheduleRefreshTableCellInsertTarget()
+      scheduleRefreshTableBlockMenuAnchor()
     } finally {
       queueMicrotask(() => { suppressCursor = false })
     }
@@ -4188,17 +5448,22 @@ watch(() => props.content, (html) => {
 onBeforeUnmount(() => {
   clearCellRangeMemory()
   endCellRangeDrag()
+  endColumnRailDrag()
   finishBlockDrag(false)
   cancelBlockMoveAnimation()
   finishRowResize(false)
   clearTimeout(insertHideTimer)
   clearTimeout(tableHandleHideTimer)
   clearTimeout(blockHandleHideTimer)
+  clearTimeout(tableBlockMenuHoverTimer)
   if (tableHandleFrame) cancelAnimationFrame(tableHandleFrame)
   if (blockHandleFrame) cancelAnimationFrame(blockHandleFrame)
+  if (tableBlockMenuFrame) cancelAnimationFrame(tableBlockMenuFrame)
   tableHandleResizeObserver?.disconnect()
   if (stickyOffsetFrame) cancelAnimationFrame(stickyOffsetFrame)
   if (tableCellInsertFrame) cancelAnimationFrame(tableCellInsertFrame)
+  window.removeEventListener('pointerdown', onTableBlockMenuOutsidePointerDown, true)
+  window.removeEventListener('keydown', onTableBlockMenuEscape, true)
   window.removeEventListener('pointermove', onWindowPointerMove, true)
   window.removeEventListener('pointerdown', onInsertMenuOutsidePointer, true)
   window.removeEventListener('keydown', onInsertMenuEscape, true)
@@ -4237,6 +5502,7 @@ onMounted(() => {
   window.addEventListener('mousedown', onCellRangeOutsideMouseDown, true)
   scheduleTableStickyOffsets()
   scheduleRefreshTableCellInsertTarget()
+  scheduleRefreshTableBlockMenuAnchor()
 })
 
 function setLink() {
@@ -4277,14 +5543,6 @@ function redoBody(): boolean {
   const changed = current.commands.redo()
   syncHistoryState(current)
   return changed
-}
-
-function setCellBg(color: string | null) {
-  editor.value?.chain().focus().setCellAttribute('backgroundColor', color).run()
-}
-
-function setCellAlign(align: string) {
-  editor.value?.chain().focus().setCellAttribute('textAlign', align).run()
 }
 
 function deleteTableRowKeepingPosition() {
@@ -4333,6 +5591,53 @@ function deleteTableColumnKeepingPosition() {
   if (!transaction) return
   current.view.dispatch(transaction)
   current.view.focus()
+}
+
+function mergeTableSelection(): void {
+  const current = editor.value
+  if (!current || !bodyEditable.value) return
+  if (mergeSelectedTableCells(current.state, current.view.dispatch)) current.view.focus()
+}
+
+function splitTableSelection(): void {
+  const current = editor.value
+  if (!current || !bodyEditable.value) return
+  if (splitSelectedTableCells(current.state, current.view.dispatch)) current.view.focus()
+}
+
+function addTableRowBefore(): void {
+  if (!bodyEditable.value) return
+  editor.value?.chain().focus().addRowBefore().run()
+}
+
+function addTableColumnAfter(): void {
+  if (!bodyEditable.value) return
+  editor.value?.chain().focus().addColumnAfter().run()
+}
+
+function toggleTableBold(): void {
+  if (!bodyEditable.value) return
+  editor.value?.chain().focus().toggleBold().run()
+}
+
+function toggleTableItalic(): void {
+  if (!bodyEditable.value) return
+  editor.value?.chain().focus().toggleItalic().run()
+}
+
+function toggleTableUnderline(): void {
+  if (!bodyEditable.value) return
+  editor.value?.chain().focus().toggleUnderline().run()
+}
+
+function toggleTableStrike(): void {
+  if (!bodyEditable.value) return
+  editor.value?.chain().focus().toggleStrike().run()
+}
+
+function toggleTableCode(): void {
+  if (!bodyEditable.value) return
+  editor.value?.chain().focus().toggleCode().run()
 }
 
 function commentSelection() {
@@ -4479,7 +5784,7 @@ defineExpose({
          @pointerdown.stop @keydown="onInsertMenuKeyDown">
       <SlashMenu ref="insertMenuRef" :items="insertCommands" :command="chooseInsertCommand" />
     </div>
-    <div v-if="tableInsertClipStyle && tableInsertTopShadowStyle" class="table-insert-shadow-clip"
+    <div v-if="bodyEditable && tableInsertClipStyle && tableInsertTopShadowStyle" class="table-insert-shadow-clip"
          :style="{ top: `${tableInsertClipStyle.top}px`, left: `${tableInsertClipStyle.left}px`, width: `${tableInsertClipStyle.width}px`, height: `${tableInsertClipStyle.height}px` }">
       <div v-if="tableInsertRailTrack" class="table-insert-track-band"
            :class="`table-insert-track-band--${tableInsertRailTrack.kind}`"
@@ -4488,16 +5793,38 @@ defineExpose({
            @pointerenter="updateTableInsertRailTrack($event, 'row')"
            @pointermove="updateTableInsertRailTrack($event, 'row')"
            @pointerleave="onTableInsertRailLeave"
-           @pointerdown.prevent.stop @click.stop="selectTableInsertRailTrack" />
+           @pointerdown.prevent.stop="selectTableInsertRailTrack('row', $event)" />
       <div class="table-insert-top-shadow"
            :style="{ top: `${tableInsertTopShadowStyle.top}px`, left: `${tableInsertTopShadowStyle.left}px`, width: `${tableInsertTopShadowStyle.width}px`, height: `${tableInsertTopShadowStyle.height}px` }"
            @pointerenter="updateTableInsertRailTrack($event, 'column')"
            @pointermove="updateTableInsertRailTrack($event, 'column')"
            @pointerleave="onTableInsertRailLeave"
-           @pointerdown.prevent.stop @click.stop="selectTableInsertRailTrack" />
+           @pointerdown.prevent.stop="selectTableInsertRailTrack('column', $event)" />
       <div v-if="tableInsertRailTrack" class="table-insert-rail-highlight"
            :style="{ top: `${tableInsertRailTrack.rail.top}px`, left: `${tableInsertRailTrack.rail.left}px`, width: `${tableInsertRailTrack.rail.width}px`, height: `${tableInsertRailTrack.rail.height}px` }" />
     </div>
+    <button v-if="bodyEditable && tableBlockMenuAnchor" class="table-block-menu-trigger" type="button"
+            :style="{ top: `${tableBlockMenuAnchor.top}px`, left: `${tableBlockMenuAnchor.left}px` }"
+            title="表格菜单" aria-label="表格菜单" aria-haspopup="menu"
+            :aria-expanded="tableBlockMenuOpen"
+            @pointerdown.prevent.stop
+            @pointerenter="scheduleTableBlockMenuHoverOpen"
+            @pointerleave="cancelTableBlockMenuHoverOpen"
+            @click.stop="toggleTableBlockMenuFromClick">
+      <TableToolIcon name="table" :size="14" />
+    </button>
+    <TableBlockMenu v-if="bodyEditable && tableBlockMenuOpen && tableBlockMenuAnchor && tableBlockMenuState"
+                    :state="tableBlockMenuState" :can-equalize="tableBlockMenuCanEqualize"
+                    :top="tableBlockMenuAnchor.menuTop" :left="tableBlockMenuAnchor.menuLeft"
+                    :autofocus="tableBlockMenuAutofocus"
+                    @close="closeTableBlockMenu(true)"
+                    @toggle-title-row="toggleTableTitleRow"
+                    @toggle-title-column="toggleTableTitleColumn"
+                    @equalize="equalizeTableColumns"
+                    @copy="copyWholeTable"
+                    @cut="cutWholeTable"
+                    @remove="deleteWholeTable" />
+
     <button v-if="bodyEditable && activeBlockDragHandle" class="block-drag-handle"
             :class="{ 'is-dragging': tableDragActive }" type="button"
             :style="{ top: `${activeBlockDragHandle.top}px`, left: `${activeBlockDragHandle.left}px`, width: `${TABLE_DRAG_HANDLE_WIDTH}px`, height: `${TABLE_DRAG_HANDLE_HEIGHT}px` }"
@@ -4555,8 +5882,8 @@ defineExpose({
             @pointerleave="onTableInsertDotLeave($event, handle)"
             @focus="activateTableInsertHandle(handle)" @blur="deactivateTableInsertHandle(handle)"
             @mousedown.prevent.stop @click.stop="insertTableRowOrColumn(handle)" />
-    <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="bubble-menu"
-                :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
+    <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="bubble-menu" :update-delay="0"
+                :should-show="textBubbleVisible">
       <button :class="{ on: editor.isActive('heading', { level: 1 }) }" title="一级标题" @click="editor.chain().focus().toggleHeading({ level: 1 }).run()">H1</button>
       <button :class="{ on: editor.isActive('heading', { level: 2 }) }" title="二级标题" @click="editor.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
       <button :class="{ on: editor.isActive('heading', { level: 3 }) }" title="三级标题" @click="editor.chain().focus().toggleHeading({ level: 3 }).run()">H3</button>
@@ -4571,8 +5898,8 @@ defineExpose({
         <AppIcon name="comment" :size="15" />评论
       </button>
     </BubbleMenu>
-    <BubbleMenu v-if="editor && !editable && commentable" :editor="editor" class="bubble-menu"
-                :should-show="({ editor: ed, state }) => !state.selection.empty && !(state.selection instanceof CellSelection) && !ed.isActive('image') && !ed.isActive('codeBlock')">
+    <BubbleMenu v-if="editor && !editable && commentable" :editor="editor" class="bubble-menu" :update-delay="0"
+                :should-show="textBubbleVisible">
       <button class="bubble-comment" title="评论选中内容" @mousedown.prevent="commentSelection">
         <AppIcon name="comment" :size="15" />评论
       </button>
@@ -4585,45 +5912,36 @@ defineExpose({
     </button>
 
     <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="table-tools" plugin-key="tableTools"
-                :should-show="({ editor: ed, state }) => ed.isActive('table') && (state.selection.empty || state.selection instanceof CellSelection)" :options="tableMenuOptions"
-                :get-referenced-virtual-element="tableVirtualElement">
-      <button title="在光标所在行上方添加" @click="editor.chain().focus().addRowBefore().run()">＋行</button>
-      <button @click="editor.chain().focus().addColumnAfter().run()">＋列</button>
-      <button @click="deleteTableRowKeepingPosition">－行</button>
-      <button @click="deleteTableColumnKeepingPosition">－列</button>
-      <span class="sep"></span>
-      <button class="table-copy" :class="{ on: tableCopyState === 'copied' }"
-              title="复制选中单元格；未选择范围时复制整张表格"
-              @mousedown.prevent.stop="copyTableSelection">
-        {{ tableCopyState === 'copied' ? '已复制' : tableCopyState === 'failed' ? '复制失败' : '复制' }}
-      </button>
-      <span class="sep"></span>
-      <button :class="{ on: tableHeaderState.row }" title="把首行设为表头，再点一次取消"
-              @click="toggleTableHeaderRow">表头行</button>
-      <button :class="{ on: tableHeaderState.column }" title="把首列设为表头，再点一次取消"
-              @click="toggleTableHeaderColumn">表头列</button>
-      <button :class="{ on: tableSerialState }" title="在最左侧添加自动序号列，再点一次取消"
-              @click="toggleTableSerial">序号</button>
-      <button :class="{ on: tableStickyState.row }" title="让光标所在行吸顶，再点一次取消"
-              @click="toggleTableStickyRow">行吸顶</button>
-      <button :class="{ on: tableStickyState.column }" title="让光标所在列吸顶，再点一次取消"
-              @click="toggleTableStickyColumn">列吸顶</button>
-      <button v-if="tableStickyState.active" title="取消当前表格的行列吸顶"
-              @click="clearTableSticky">取消吸顶</button>
-      <span class="sep"></span>
-      <button title="合并选中单元格" @click="editor.chain().focus().mergeCells().run()">合并</button>
-      <button title="拆分单元格" @click="editor.chain().focus().splitCell().run()">拆分</button>
-      <span class="sep"></span>
-      <button class="bg-dot" title="背景·黄" @click="setCellBg('#fff2cc')"></button>
-      <button class="bg-dot" title="背景·绿" @click="setCellBg('#d9ead3')"></button>
-      <button class="bg-dot" title="背景·蓝" @click="setCellBg('#cfe2f3')"></button>
-      <button title="清除背景" @click="setCellBg(null)">⬜</button>
-      <span class="sep"></span>
-      <button title="左对齐" @click="setCellAlign('left')">⬅</button>
-      <button title="居中" @click="setCellAlign('center')">⏺</button>
-      <button title="右对齐" @click="setCellAlign('right')">➡</button>
-      <span class="sep"></span>
-      <button @click="editor.chain().focus().deleteTable().run()">删除表格</button>
+                role="toolbar" aria-label="表格工具栏" :update-delay="0"
+                :should-show="({ editor: ed, state }) => bodyEditable && (ed.isActive('table') || selectionInTable(state))"
+                :options="tableMenuOptions" :get-referenced-virtual-element="tableVirtualElement">
+      <TableToolbar
+        :info="tableToolbarInfo" :state="tableToolbarState" :active="tableToolbarActive"
+        @merge="mergeTableSelection"
+        @split="splitTableSelection"
+        @set-bg="setCellBg"
+        @set-text-align="setCellAlign"
+        @set-valign="setCellValign"
+        @toggle-bold="toggleTableBold"
+        @toggle-italic="toggleTableItalic"
+        @toggle-underline="toggleTableUnderline"
+        @toggle-strike="toggleTableStrike"
+        @toggle-code="toggleTableCode"
+        @link="setLink"
+        @comment="commentSelection"
+        @copy="copyTableSelection()"
+        @add-row="addTableRowBefore"
+        @add-column="addTableColumnAfter"
+        @delete-row="deleteTableRowKeepingPosition"
+        @delete-column="deleteTableColumnKeepingPosition"
+        @toggle-header-row="toggleTableHeaderRow"
+        @toggle-header-column="toggleTableHeaderColumn"
+        @toggle-serial="toggleTableSerial"
+        @toggle-sticky-row="toggleTableStickyRow"
+        @toggle-sticky-column="toggleTableStickyColumn"
+        @clear-sticky="clearTableSticky"
+        @equalize="equalizeTableColumns"
+        @delete-table="deleteWholeTable" />
     </BubbleMenu>
 
     <EditorContent :editor="editor" />

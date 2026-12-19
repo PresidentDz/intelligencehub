@@ -1,6 +1,12 @@
 import { generateHTML, generateJSON, type JSONContent } from '@tiptap/core'
 import { MarkdownManager } from '@tiptap/markdown'
 import { schemaExtensions } from '../editor/schema'
+import {
+  isHeaderCell,
+  layoutTableRows,
+  rowsFromTableNode,
+  tableSerialPlan,
+} from '../editor/tableModel'
 
 /**
  * Markdown <-> editor HTML conversion. Both directions go through the editor's own schema
@@ -82,6 +88,66 @@ export function htmlToDoc(html: string): JSONContent {
   return generateJSON(html || '<p></p>', schemaExtensions) as JSONContent
 }
 
+/** Cell attributes for Markdown: styles are dropped (PRD §4.3, Q-7), GFM alignment is not emitted. */
+function markdownCellAttrs(attrs: Record<string, any> | undefined): Record<string, any> {
+  return { ...(attrs ?? {}), align: null, backgroundColor: null, textAlign: null, verticalAlign: null }
+}
+
+/**
+ * Rewrites one table for Markdown export (F-06, Q-7):
+ * - merged cells are expanded into a rectangle: anchor cell keeps its text, covered cells are empty;
+ * - a serial column gets its visible labels (「序号」 on a header row, then 1..n) as text;
+ * - background, alignment, column widths and row heights are ignored (GFM has no cell styles).
+ * The stored HTML is never touched; this runs on the JSON copy being exported.
+ */
+function expandTableForMarkdown(table: JSONContent): void {
+  const rowNodes = table.content ?? []
+  if (!rowNodes.length) return
+  const rowShapes = rowsFromTableNode({ content: rowNodes })
+  const layout = layoutTableRows(rowShapes)
+  if (layout.columns <= 0) return
+  const serial = table.attrs?.serial === true || table.attrs?.serial === 'true'
+  const serialPlan = tableSerialPlan(serial, rowShapes)
+  const firstRowHeader = (rowShapes[0]?.cells.length ?? 0) > 0 && rowShapes[0].cells.every(isHeaderCell)
+  table.content = rowNodes.map((rowNode, rowIndex) => {
+    const sourceCells = rowNode.content ?? []
+    const starts = layout.rows[rowIndex]?.starts ?? []
+    const startToIndex = new Map<number, number>()
+    starts.forEach((start, index) => {
+      if (!startToIndex.has(start)) startToIndex.set(start, index)
+    })
+    const rowSerial = serialPlan?.[rowIndex]
+    const cells: JSONContent[] = []
+    for (let column = 0; column < layout.columns; column++) {
+      const sourceIndex = startToIndex.get(column)
+      if (sourceIndex == null) {
+        cells.push({
+          type: rowIndex === 0 && firstRowHeader ? 'tableHeader' : 'tableCell',
+          attrs: { align: null },
+          content: [{ type: 'paragraph' }],
+        })
+        continue
+      }
+      const source = sourceCells[sourceIndex]
+      if (rowSerial && rowSerial.label != null && column === 0) {
+        cells.push({
+          ...source,
+          attrs: markdownCellAttrs(source.attrs),
+          content: [{ type: 'paragraph', content: [{ type: 'text', text: rowSerial.label }] }],
+        })
+      } else {
+        cells.push({ ...source, attrs: markdownCellAttrs(source.attrs) })
+      }
+    }
+    return { ...rowNode, content: cells }
+  })
+}
+
+function transformTablesForMarkdown(node: JSONContent): void {
+  if (node.type === 'table') expandTableForMarkdown(node)
+  node.content?.forEach(transformTablesForMarkdown)
+}
+
 /** Renders a page as Markdown with its title as the leading H1. */
 export function pageToMarkdown(title: string, doc: JSONContent): string {
   serializer ??= new MarkdownManager({ extensions: schemaExtensions })
@@ -89,6 +155,7 @@ export function pageToMarkdown(title: string, doc: JSONContent): string {
   walk(doc, (n) => {
     if (n.type === 'image' && n.attrs?.alt) n.attrs = { ...n.attrs, alt: String(n.attrs.alt).replace(/[[\]\\]/g, '\\$&') }
   })
+  transformTablesForMarkdown(doc)
   const body = serializer.serialize(doc).trim()
   const heading = `# ${title || '无标题'}`
   return body ? `${heading}\n\n${body}\n` : `${heading}\n`

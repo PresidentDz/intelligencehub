@@ -450,6 +450,13 @@ export const useBoardStore = defineStore('board', () => {
    * the other accessors, which touch the reactive fields.
    */
   const docs = new Map<number, BoardDoc>()
+  /**
+   * Bumped when a board document is created or its objects are replaced. The map itself is
+   * plain (the documents are reactive), so a view that looked a board up before its first
+   * load would cache "no document" without a dependency; reading this ref lets the embedded
+   * board block follow the load (and a reload) as well.
+   */
+  const docsVersion = ref(0)
   /** The board that is currently open in the full screen editor. */
   const activeBoardId = ref<number | null>(null)
   const historyVersion = ref(0)
@@ -525,6 +532,7 @@ export const useBoardStore = defineStore('board', () => {
     // then notified, and the same proxy is answered until `docs` replaces it.
     const current = reactive(doc) as BoardDoc
     docs.set(boardId, current)
+    docsVersion.value += 1
     if (import.meta.env?.DEV && !isReactive(current)) {
       // A document that is not reactive fails silently: the data arrives, but no view
       // that reads it is ever updated. A loud error beats an empty preview.
@@ -542,6 +550,7 @@ export const useBoardStore = defineStore('board', () => {
     // A new map, assigned: the clear and the re-fill are then one change the views can see.
     // R5-N1: a new map starts from the rows the document knows, so the keys of the objects
     // read again (`srv<row>`) find their rows before the first answer (`rememberRow` adds them).
+    docsVersion.value += 1
     const rows = new Map(doc.serverIds)
     // The map is assigned: a view that reads the objects (`nodesOf`, the canvas of a reopened
     // editor) follows this map itself, so it draws the rows the read has and an undo done
@@ -4077,6 +4086,7 @@ export const useBoardStore = defineStore('board', () => {
 
   return {
     docs,
+    docsVersion,
     /** A plain counter of every history change (diagnostics and watchers). */
     historyVersion,
     historyCounts,

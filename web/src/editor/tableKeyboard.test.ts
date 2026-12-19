@@ -1,0 +1,167 @@
+/**
+ * Unit tests for F-20 keyboard routing (PRD editor-table-feishu-parity AC-24 / AC-29):
+ * Tab / Shift+Tab, boundary arrows, Mod-A plan, IME guard, plus F-19 menu filtering.
+ *
+ * Run with `node scripts/run-tests.mjs src/editor/tableKeyboard.test.ts` (or
+ * `npm run test:board`).
+ */
+import assert from 'node:assert/strict'
+import {
+  editableKeyboardCells,
+  isImeCompositionEvent,
+  keyboardTableLayout,
+  planTableArrowMove,
+  planTableModA,
+  planTableTabMove,
+} from './tableKeyboard'
+import { blockCommands, commandsForTableCellContext } from './commands'
+import type { TableRowShape } from './tableModel'
+
+function grid(rows: number, columns: number): TableRowShape[] {
+  return Array.from({ length: rows }, () => ({
+    cells: Array.from({ length: columns }, () => ({ type: 'td' })),
+  }))
+}
+
+// --- layout + Tab / Shift+Tab ---------------------------------------------------------
+
+{
+  const layout = keyboardTableLayout(grid(3, 3))
+  assert.equal(layout.width, 3)
+  assert.equal(layout.height, 3)
+  assert.equal(layout.cells.length, 9)
+  assert.equal(editableKeyboardCells(layout).length, 9)
+
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 0 }, 'forward'), { kind: 'cell', row: 0, column: 1 })
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 2 }, 'forward'), { kind: 'cell', row: 1, column: 0 })
+  assert.deepEqual(planTableTabMove(layout, { row: 1, column: 2 }, 'forward'), { kind: 'cell', row: 2, column: 0 })
+  assert.deepEqual(
+    planTableTabMove(layout, { row: 2, column: 2 }, 'forward'),
+    { kind: 'append-row', row: 3, column: 0 },
+    'Tab on the last cell appends a row and targets its first cell',
+  )
+  assert.deepEqual(planTableTabMove(layout, { row: 1, column: 0 }, 'backward'), { kind: 'cell', row: 0, column: 2 })
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 1 }, 'backward'), { kind: 'cell', row: 0, column: 0 })
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 0 }, 'backward'), { kind: 'noop' })
+}
+
+{
+  // Serial column: column 0 is skipped by Tab / Shift+Tab, including at row boundaries.
+  const layout = keyboardTableLayout(grid(3, 4))
+  const serial = { serial: true }
+  assert.equal(editableKeyboardCells(layout, serial).length, 9)
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 1 }, 'forward', serial), { kind: 'cell', row: 0, column: 2 })
+  assert.deepEqual(
+    planTableTabMove(layout, { row: 0, column: 3 }, 'forward', serial),
+    { kind: 'cell', row: 1, column: 1 },
+    'forward wraps to the next row first data cell, skipping the serial column',
+  )
+  assert.deepEqual(
+    planTableTabMove(layout, { row: 2, column: 3 }, 'forward', serial),
+    { kind: 'append-row', row: 3, column: 1 },
+    'last cell Tab focuses the first data column of the new row',
+  )
+  assert.deepEqual(planTableTabMove(layout, { row: 1, column: 1 }, 'backward', serial), { kind: 'cell', row: 0, column: 3 })
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 1 }, 'backward', serial), { kind: 'noop' })
+  assert.deepEqual(
+    planTableTabMove(layout, { row: 0, column: 0 }, 'forward', serial),
+    { kind: 'cell', row: 0, column: 1 },
+    'starting from a serial cell moves into the first data cell',
+  )
+  assert.deepEqual(
+    planTableTabMove(layout, { row: 1, column: 0 }, 'backward', serial),
+    { kind: 'cell', row: 0, column: 3 },
+  )
+}
+
+{
+  // Merged cells: covered slots are not tab stops; reading order follows anchors.
+  const rows: TableRowShape[] = [
+    { cells: [{ colspan: 2, rowspan: 2 }, { type: 'td' }] },
+    { cells: [{ type: 'td' }] }, // starts at column 2 (columns 0–1 covered by the rowspan)
+    { cells: [{ type: 'td' }, { type: 'td' }, { type: 'td' }] },
+  ]
+  const layout = keyboardTableLayout(rows)
+  assert.equal(layout.width, 3)
+  assert.equal(layout.height, 3)
+  assert.deepEqual(
+    layout.cells.map((cell) => [cell.row, cell.column, cell.rowspan, cell.colspan]),
+    [[0, 0, 2, 2], [0, 2, 1, 1], [1, 2, 1, 1], [2, 0, 1, 1], [2, 1, 1, 1], [2, 2, 1, 1]],
+  )
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 0 }, 'forward'), { kind: 'cell', row: 0, column: 2 })
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 2 }, 'forward'), { kind: 'cell', row: 1, column: 2 })
+  assert.deepEqual(planTableTabMove(layout, { row: 1, column: 2 }, 'forward'), { kind: 'cell', row: 2, column: 0 })
+  assert.deepEqual(planTableTabMove(layout, { row: 2, column: 2 }, 'forward'), { kind: 'append-row', row: 3, column: 0 })
+  assert.deepEqual(planTableTabMove(layout, { row: 0, column: 2 }, 'backward'), { kind: 'cell', row: 0, column: 0 })
+  assert.deepEqual(planTableTabMove(layout, { row: 2, column: 0 }, 'backward'), { kind: 'cell', row: 1, column: 2 })
+}
+
+// --- boundary arrows ------------------------------------------------------------------
+
+{
+  const layout = keyboardTableLayout(grid(3, 3))
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 0 }, 'right'), { row: 0, column: 1 })
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 2 }, 'right'), { row: 1, column: 0 }, '→ wraps to next row start')
+  assert.deepEqual(planTableArrowMove(layout, { row: 1, column: 0 }, 'left'), { row: 0, column: 2 }, '← wraps to previous row end')
+  assert.deepEqual(planTableArrowMove(layout, { row: 1, column: 1 }, 'down'), { row: 2, column: 1 }, '↓ stays in column')
+  assert.deepEqual(planTableArrowMove(layout, { row: 1, column: 1 }, 'up'), { row: 0, column: 1 }, '↑ stays in column')
+  assert.equal(planTableArrowMove(layout, { row: 0, column: 0 }, 'left'), null)
+  assert.equal(planTableArrowMove(layout, { row: 2, column: 2 }, 'right'), null)
+  assert.equal(planTableArrowMove(layout, { row: 0, column: 1 }, 'up'), null)
+  assert.equal(planTableArrowMove(layout, { row: 2, column: 1 }, 'down'), null)
+}
+
+{
+  // Serial column is skipped by left/right; up/down keep the same data column.
+  const layout = keyboardTableLayout(grid(2, 3))
+  const serial = { serial: true }
+  assert.equal(planTableArrowMove(layout, { row: 0, column: 1 }, 'left', serial), null, 'never wraps into the serial cell')
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 2 }, 'left', serial), { row: 0, column: 1 })
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 2 }, 'right', serial), { row: 1, column: 1 })
+  assert.equal(planTableArrowMove(layout, { row: 1, column: 2 }, 'right', serial), null)
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 1 }, 'down', serial), { row: 1, column: 1 })
+  assert.deepEqual(planTableArrowMove(layout, { row: 1, column: 1 }, 'up', serial), { row: 0, column: 1 })
+}
+
+{
+  // Merged cell vertical moves resolve to the cell covering the same column.
+  const rows: TableRowShape[] = [
+    { cells: [{ colspan: 2, rowspan: 2 }, { type: 'td' }] },
+    { cells: [{ type: 'td' }] },
+    { cells: [{ type: 'td' }, { type: 'td' }, { type: 'td' }] },
+  ]
+  const layout = keyboardTableLayout(rows)
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 0 }, 'down'), { row: 2, column: 0 }, '↓ from a 2-row span reaches the 3rd row')
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 0 }, 'right'), { row: 0, column: 2 })
+  assert.deepEqual(planTableArrowMove(layout, { row: 2, column: 0 }, 'up'), { row: 0, column: 0 }, '↑ lands on the merged anchor')
+  assert.deepEqual(planTableArrowMove(layout, { row: 0, column: 2 }, 'down'), { row: 1, column: 2 })
+  assert.deepEqual(planTableArrowMove(layout, { row: 1, column: 2 }, 'down'), { row: 2, column: 2 })
+  assert.equal(planTableArrowMove(layout, { row: 0, column: 2 }, 'up'), null)
+  assert.deepEqual(planTableArrowMove(layout, { row: 2, column: 0 }, 'left'), { row: 1, column: 2 })
+}
+
+// --- Mod-A plan + IME guard -----------------------------------------------------------
+
+assert.equal(planTableModA('text-in-cell'), 'select-cell')
+assert.equal(planTableModA('cell-selection'), 'select-all')
+assert.equal(planTableModA('other'), 'none')
+
+assert.equal(isImeCompositionEvent({ isComposing: true, keyCode: 13, key: 'Enter' }), true)
+assert.equal(isImeCompositionEvent({ keyCode: 229, key: 'Process' }), true)
+assert.equal(isImeCompositionEvent({ key: 'Process' }), true)
+assert.equal(isImeCompositionEvent({ keyCode: 65, key: 'a' }), false)
+
+// --- F-19 menu filtering --------------------------------------------------------------
+
+{
+  const commands = blockCommands(() => {}, () => {})
+  assert.ok(commands.some((command) => command.picker === 'table' && command.icon === 'table'))
+  const topLevel = commandsForTableCellContext(commands, false)
+  assert.equal(topLevel.some((command) => command.title === '表格'), true, 'top-level menus keep the table entry')
+  const inCell = commandsForTableCellContext(commands, true)
+  assert.equal(inCell.some((command) => command.title === '表格'), false, 'inside a cell the table entry is hidden')
+  assert.equal(inCell.length, commands.length - 1)
+  assert.ok(inCell.some((command) => command.title === '正文'))
+}
+
+console.log('ok tableKeyboard tests')

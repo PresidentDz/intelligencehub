@@ -1,4 +1,5 @@
 import type { Editor, Range } from '@tiptap/vue-3'
+import { tableCellContextForSelection } from './tableCommands'
 
 export interface TableSize {
   rows: number
@@ -63,8 +64,11 @@ export function blockCommands(
     { title: '分割线', hint: '---', icon: 'divider', keywords: ['hr', 'divider', 'line', 'fgx'], run: (e, r) => chain(e, r).setHorizontalRule().run() },
     {
       title: '表格', hint: '选择行列', icon: 'table', keywords: ['table', 'bg'], picker: 'table',
-      run: (e, r, size = { rows: 3, cols: 3 }) =>
-        chain(e, r).insertTable({ rows: size.rows, cols: size.cols, withHeaderRow: false }).run(),
+      run: (e, r, size = { rows: 3, cols: 3 }) => {
+        // Nested tables are not allowed inside a cell (PRD F-19).
+        if (tableCellContextForSelection(e.state)) return
+        chain(e, r).insertTable({ rows: size.rows, cols: size.cols, withHeaderRow: false }).run()
+      },
     },
     {
       title: '图片', hint: '上传图片', icon: 'image', keywords: ['image', 'img', 'picture', 'tp'],
@@ -87,4 +91,13 @@ export function filterCommands(commands: BlockCommand[], query: string): BlockCo
   const q = query.trim().toLowerCase()
   if (!q) return commands
   return commands.filter((c) => c.title.includes(q) || c.keywords.some((k) => k.startsWith(q)))
+}
+
+/** Inside a table cell the table command is hidden from the `/` and `+` menus (PRD F-19). */
+export function commandsForTableCellContext(
+  commands: BlockCommand[],
+  inTableCell: boolean,
+): BlockCommand[] {
+  if (!inTableCell) return commands
+  return commands.filter((command) => command.picker !== 'table' && command.icon !== 'table')
 }

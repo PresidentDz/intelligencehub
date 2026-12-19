@@ -27,6 +27,17 @@ import {
 import type { JSONContent } from '@tiptap/core'
 import { htmlToDoc } from './markdown'
 import { loadImage } from './binary'
+import {
+  bgColorToWordFill,
+  layoutTableRows,
+  normalizeTextAlign,
+  normalizeValign,
+  resolveColumnWidthsPx,
+  rowsFromTableNode,
+  scaleWidthsToTotal,
+  tableSerialPlan,
+  TABLE_HEADER_FILL,
+} from '../editor/tableModel'
 
 /**
  * Converts the editor document to a real .docx file (not an HTML wrapper): headings,
@@ -47,6 +58,8 @@ interface Context {
   numbering: NumberingDefinition[]
   newOrdered: () => string
   header?: boolean
+  /** Cell-level horizontal alignment applied to paragraphs inside a table cell. */
+  cellAlign?: string | null
 }
 
 const IMAGE_TYPE: Record<string, 'jpg' | 'png' | 'gif' | 'bmp'> = {
@@ -74,12 +87,24 @@ function orderedLevels(): ILevelsOptions[] {
 function alignmentOf(value: unknown) {
   if (value === 'center') return AlignmentType.CENTER
   if (value === 'right') return AlignmentType.RIGHT
+  if (value === 'left') return AlignmentType.LEFT
   return undefined
 }
 
-function shadingOf(value: unknown) {
-  if (!value) return undefined
-  return { type: ShadingType.CLEAR, fill: String(value).replace(/^#/, ''), color: 'auto' } as const
+/** Word vertical alignment from `data-valign`; unset keeps Word's default (top). */
+function verticalAlignOf(value: unknown) {
+  const valign = normalizeValign(value)
+  if (valign === 'top') return VerticalAlign.TOP
+  if (valign === 'middle') return VerticalAlign.CENTER
+  if (valign === 'bottom') return VerticalAlign.BOTTOM
+  return undefined
+}
+
+/** `w:shd` fill for a palette colour, optionally falling back to the header fill. */
+function shadingOf(value: unknown, fallback?: string) {
+  const fill = bgColorToWordFill(value) ?? fallback
+  if (!fill) return undefined
+  return { type: ShadingType.CLEAR, fill, color: 'auto' } as const
 }
 
 function spanOf(value: unknown): number | undefined {
@@ -158,7 +183,7 @@ async function inlineChildren(nodes: DocNode[] | undefined, boldAll = false): Pr
 async function paragraphOf(node: DocNode, ctx: Context, extra: Partial<IParagraphOptions> = {}): Promise<Paragraph> {
   return new Paragraph({
     children: await inlineChildren(node.content, ctx.header),
-    alignment: alignmentOf(node.attrs?.textAlign),
+    alignment: alignmentOf(normalizeTextAlign(node.attrs?.textAlign) ?? ctx.cellAlign),
     ...extra,
   })
 }
@@ -183,7 +208,7 @@ async function convertLists(node: DocNode, ordered: boolean, level: number, ctx:
         out.push(new Paragraph({
           ...marker,
           children: await inlineChildren(child.content, ctx.header),
-          alignment: alignmentOf(child.attrs?.textAlign),
+          alignment: alignmentOf(normalizeTextAlign(child.attrs?.textAlign) ?? ctx.cellAlign),
         }))
       } else if (child.type === 'bulletList') {
         out.push(...await convertLists(child, false, level + 1, ctx))
@@ -210,6 +235,7 @@ async function convertTaskList(node: DocNode, level: number, ctx: Context): Prom
       if (child.type === 'paragraph') {
         out.push(new Paragraph({
           indent,
+          alignment: alignmentOf(normalizeTextAlign(child.attrs?.textAlign) ?? ctx.cellAlign),
           children: [
             ...(first ? [new TextRun({ text: checked ? '☑ ' : '☐ ' })] : []),
             ...await inlineChildren(child.content, ctx.header),
@@ -232,32 +258,59 @@ async function convertTaskList(node: DocNode, level: number, ctx: Context): Prom
 
 async function convertTable(node: DocNode, ctx: Context): Promise<Table> {
   const sourceRows = node.content ?? []
-  let columns = 1
-  for (const row of sourceRows) {
-    columns = Math.max(columns, (row.content ?? []).reduce((sum, cell) => sum + (spanOf(cell.attrs?.colspan) ?? 1), 0))
-  }
-  const columnWidth = Math.floor(CONTENT_WIDTH_TWIPS / columns)
+  const rowShapes = rowsFromTableNode(node)
+  const layout = layoutTableRows(rowShapes)
+  const columns = Math.max(1, layout.columns)
+  const serial = node.attrs?.serial === true || node.attrs?.serial === 'true'
+  const serialPlan = tableSerialPlan(serial, rowShapes)
+  // Column widths follow `colwidth` proportions across the page content width; tables
+  // without any colwidth fall back to the previous equal distribution (PRD F-05).
+  const resolved = resolveColumnWidthsPx(rowShapes, { serial })
+  const columnWidths = resolved
+    ? scaleWidthsToTotal(resolved.widths, CONTENT_WIDTH_TWIPS)
+    : scaleWidthsToTotal(Array.from({ length: columns }, () => 1), CONTENT_WIDTH_TWIPS)
   const rows: TableRow[] = []
-  for (const row of sourceRows) {
+  for (let rowIndex = 0; rowIndex < sourceRows.length; rowIndex++) {
+    const row = sourceRows[rowIndex]
+    const sourceCells = row.content ?? []
+    const rowLayout = layout.rows[rowIndex]
+    const rowSerial = serialPlan?.[rowIndex]
     const cells: TableCell[] = []
-    for (const cell of row.content ?? []) {
-      const header = cell.type === 'tableHeader' || ctx.header
-      const children = await blocksOf({ ...cell, type: 'cell' }, { ...ctx, header })
+    for (let cellIndex = 0; cellIndex < sourceCells.length; cellIndex++) {
+      const cell = sourceCells[cellIndex]
+      const header = cell.type === 'tableHeader' || ctx.header === true
+      const colspan = spanOf(cell.attrs?.colspan) ?? 1
+      const start = rowLayout?.starts[cellIndex] ?? 0
+      const width = columnWidths.slice(start, start + colspan).reduce((sum, value) => sum + value, 0)
+      const cellAlign = normalizeTextAlign(cell.attrs?.textAlign)
+      const cellCtx: Context = { ...ctx, header, cellAlign }
+      const serialLabel = rowSerial && rowSerial.label != null && cellIndex === rowSerial.columnZeroCellIndex
+        ? rowSerial.label
+        : null
+      let children: Block[]
+      if (serialLabel != null) {
+        children = [new Paragraph({
+          alignment: alignmentOf(cellAlign) ?? AlignmentType.CENTER,
+          children: [new TextRun({ text: serialLabel, bold: header || undefined })],
+        })]
+      } else {
+        const converted = await blocksOf({ ...cell, type: 'cell' }, cellCtx)
+        children = converted.length ? converted : [new Paragraph('')]
+      }
       cells.push(new TableCell({
-        children: children.length ? children : [new Paragraph('')],
+        children,
         columnSpan: spanOf(cell.attrs?.colspan),
         rowSpan: spanOf(cell.attrs?.rowspan),
-        shading: shadingOf(cell.attrs?.backgroundColor),
-        verticalAlign: VerticalAlign.CENTER,
-        width: { size: columnWidth * (spanOf(cell.attrs?.colspan) ?? 1), type: WidthType.DXA },
+        shading: shadingOf(cell.attrs?.backgroundColor, header ? TABLE_HEADER_FILL : undefined),
+        verticalAlign: verticalAlignOf(cell.attrs?.verticalAlign),
+        width: { size: width || 1, type: WidthType.DXA },
       }))
     }
     rows.push(new TableRow({
-      tableHeader: row.content?.every((cell) => cell.type === 'tableHeader'),
+      tableHeader: sourceCells.length > 0 && sourceCells.every((cell) => cell.type === 'tableHeader'),
       children: cells,
     }))
   }
-  const columnWidths = Array.from({ length: columns }, () => columnWidth)
   return new Table({
     rows,
     width: { size: CONTENT_WIDTH_TWIPS, type: WidthType.DXA },
