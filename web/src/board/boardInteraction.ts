@@ -35,6 +35,9 @@ import {
   rotatePoint,
   connectorEndNodeId,
   connectorEnds,
+  connectorObstacles,
+  connectorPath,
+  connectorPathBox,
   connectorStrokePath,
   nearestPortToPoint,
   nodeBounds,
@@ -211,10 +214,11 @@ export function rectsOverlap(a: BoardRect, b: BoardRect): boolean {
  * Whether a world point is on the stroke of a connection line (not on the empty box between
  * its ends): the line answers a press within 8 units of its stroke, as the canvas draws it.
  */
-export function isLineHit(node: Pick<BoardNode, 'type' | 'data'>, world: Point): boolean {
+export function isLineHit(node: Pick<BoardNode, 'type' | 'data' | 'style' | 'x' | 'y' | 'width' | 'height'>, world: Point, nodes?: readonly BoardNode[]): boolean {
   if (node.type !== 'connector') return false
-  // The line is hit on each of its segments, the same line the canvas draws.
-  const path = connectorStrokePath(node as BoardNode)
+  // The line is hit on each of its segments, the same routed line the canvas draws (E12).
+  const obstacles = nodes ? connectorObstacles(nodes) : undefined
+  const path = connectorStrokePath(node as BoardNode, obstacles)
   for (let index = 0; index + 1 < path.length; index++) {
     const a = path[index]
     const b = path[index + 1]
@@ -750,16 +754,8 @@ export function pressHitsNode(nodes: BoardNode[], world: Point): boolean {
     if (node.type === 'group') continue
     if (node.type === 'connector') {
       // The line is only its stroke (`hitStrokeWidth` 16 on the canvas); the empty box
-      // between its ends is not a press on the line.
-      const ends = connectorEnds(node)
-      const length = Math.hypot(ends.to.x - ends.from.x, ends.to.y - ends.from.y)
-      if (length === 0) {
-        if (Math.hypot(world.x - ends.from.x, world.y - ends.from.y) <= 8) return true
-        continue
-      }
-      const t = Math.max(0, Math.min(1, ((world.x - ends.from.x) * (ends.to.x - ends.from.x) + (world.y - ends.from.y) * (ends.to.y - ends.from.y)) / (length * length)))
-      const near = { x: ends.from.x + t * (ends.to.x - ends.from.x), y: ends.from.y + t * (ends.to.y - ends.from.y) }
-      if (Math.hypot(world.x - near.x, world.y - near.y) <= 8) return true
+      // between its ends is not a press on the line. The stroke follows the routed path.
+      if (isLineHit(node, world, nodes)) return true
       continue
     }
   const box = selectionBoxOf(node, nodes)
@@ -1007,13 +1003,16 @@ export function createBoardInteraction(host: BoardInteractionHost) {
     return members.length ? unionBox(members.map(nodeBounds)) : nodeBounds(node)
   }
 
+  /** The box of a routed connector: its actual obstacle-avoiding path, not its stored ends box. */
+  function connectorBoxOf(node: BoardNode, nodes: readonly BoardNode[]): BoardBox {
+    const path = connectorPath(node, connectorObstacles(nodes))
+    return path.length ? connectorPathBox(path) : rectFromPoints(connectorEnds(node).from, connectorEnds(node).to)
+  }
+
   /** The box an object occupies for selection: a group counts by the boxes of its members. */
   function pickBox(node: BoardNode): BoardBox {
     if (node.type === 'group') return groupBoxOf(node)
-    if (node.type === 'connector') {
-      const ends = connectorEnds(node)
-      return rectFromPoints(ends.from, ends.to)
-    }
+    if (node.type === 'connector') return connectorBoxOf(node, host.nodes())
     return selectionBoxOf(node, host.nodes())
   }
 
@@ -1072,9 +1071,9 @@ export function createBoardInteraction(host: BoardInteractionHost) {
       .map((node) => node.localId)
   }
 
-  /** The frame of a line is the box around its ends; its stored box is not used. */
+  /** The frame of a line is the box around its routed path (E12); its stored box is not used. */
   function selectionBoxOfNode(node: BoardNode): BoardBox {
-    return node.type === 'connector' ? rectFromPoints(connectorEnds(node).from, connectorEnds(node).to) : hitBoxOf(node)
+    return node.type === 'connector' ? connectorBoxOf(node, host.nodes()) : hitBoxOf(node)
   }
 
   /** The selection frame around the selection. */

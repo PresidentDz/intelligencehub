@@ -83,7 +83,7 @@ import {
   type TableSelection,
   type TableCellTarget,
 } from './boardTable'
-import { TEXT_LIMIT_MESSAGE, connectorCaps, connectorLabelLayout, connectorLabelText, connectorPath, connectorPathBox, connectorRouteForTool, isConnectorTool, nodeBounds, nodeFontSize, unionBox, textBoxHeightFor, type BoardNode, type ConnectorPort, type ConnectorRoute } from './boardModel'
+import { TEXT_LIMIT_MESSAGE, connectorCaps, connectorLabelLayout, connectorLabelText, connectorObstacles, connectorPath, connectorPathBox, connectorRouteForTool, isConnectorTool, nodeBounds, nodeFontSize, unionBox, textBoxHeightFor, type BoardNode, type ConnectorPort, type ConnectorRoute } from './boardModel'
 import {
   fitAllView, fitSelectionView, objectVisualBox, zoomAtCenter, zoomTo100, clampZoom, type ViewportSize,
 } from './boardNavigation'
@@ -220,6 +220,8 @@ const nodes = computed(() => {
     return move ? { ...node, ...move } : node
   })
 })
+/** Obstacle boxes of the board for connector routing (E12), reactive to moves / resizes. */
+const connectorRoutingObstacles = computed(() => connectorObstacles(nodes.value))
 /** The objects of a drag in progress, by local id: its frame while the pointer is down. */
 const dragPreview = ref<Record<string, { x: number; y: number }> | null>(null)
 
@@ -1454,7 +1456,7 @@ watch(() => selectedConnector.value?.localId ?? '', () => { connectorToolbarOpen
 const connectorAnchor = computed<ToolbarAnchor | null>(() => {
   const node = selectedConnector.value
   if (!node) return null
-  const box = connectorPathBox(connectorPath(node))
+  const box = connectorPathBox(connectorPath(node, connectorRoutingObstacles.value))
   const element = document.querySelector<HTMLElement>(`.board-editor[data-board-id="${props.boardId}"] .board-editor-canvas`)
   const rect = element?.getBoundingClientRect() ?? { left: 0, top: 0 }
   const left = rect.left + box.x * scale.value + pan.value.x
@@ -1792,7 +1794,9 @@ const batchBoundaries = computed(() => {
   return nodes.value
     .filter((node) => node.type !== 'group')
     .map((node) => {
-      const box = nodeBounds(node)
+      const box = node.type === 'connector'
+        ? connectorPathBox(connectorPath(node, connectorRoutingObstacles.value))
+        : nodeBounds(node)
       return {
         localId: node.localId,
         selected: selected.has(node.localId),
@@ -1827,7 +1831,7 @@ const searchHighlights = computed<SearchHighlight[]>(() => {
     const node = byId.get(match.localId)
     if (!node) return
     const box = node.type === 'connector'
-      ? (connectorLabelLayout(node)?.box ?? connectorPathBox(connectorPath(node)))
+      ? (connectorLabelLayout(node, connectorRoutingObstacles.value)?.box ?? connectorPathBox(connectorPath(node, connectorRoutingObstacles.value)))
       : nodeBounds(node)
     const pad = 4
     highlights.push({

@@ -14,11 +14,13 @@ import {
   connectorLabelText,
   connectorMidpoint,
   type BoardNode,
+  type ConnectorObstacle,
   type Point,
 } from './boardModel'
 
 const props = defineProps<{
   node: BoardNode
+  obstacles?: readonly ConnectorObstacle[]
   scale: number
   pan: Point
 }>()
@@ -35,8 +37,8 @@ const composing = ref(false)
 let closed = false
 
 const style = computed(() => connectorLabelStyle(props.node))
-const midpoint = computed(() => connectorMidpoint(props.node))
-const existing = computed(() => connectorLabelLayout(props.node))
+const midpoint = computed(() => connectorMidpoint(props.node, props.obstacles))
+const existing = computed(() => connectorLabelLayout(props.node, props.obstacles))
 const boxStyle = computed(() => {
   const point = midpoint.value
   const layout = existing.value
