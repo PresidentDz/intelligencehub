@@ -23,7 +23,7 @@ import type { Component, CSSProperties } from 'vue'
 import { loadEngine } from './boardEngine'
 import { createBoardInteraction, drawOrder, handleRectAt, insideObjectBox, isLineHit, listenCanvasRelease, nearestHandleAt, orderOf, resizeHandlePoints, setPressPoint, type GeometryPatch } from './boardInteraction'
 import { isShapeTool, shapeGeometry } from './shapes'
-import { hoverConnectableAt, isConnectableTarget } from './boardConnectorSnap'
+import { connectorPortsVisible, hoverConnectableAt, isConnectableTarget } from './boardConnectorSnap'
 import {
   BRUSH_HIT_EXTRA,
   ERASER_RADIUS,
@@ -586,6 +586,10 @@ const hoveredId = ref<string | null>(null)
 /** The four connection points of the hovered / selected objects (PRD F-38). */
 const connectorPortDots = computed(() => {
   if (!interactiveEdit.value || props.editingTextId) return []
+  // Only in a connection-line context (E11): a connection-line tool is armed, or a line is
+  // being drawn / its end dragged. In select mode the resize handles and quick create dots
+  // are shown instead, so the ports never overlap the mid-edge handles.
+  if (!connectorPortsVisible(props.tool, interaction.interaction.value.kind)) return []
   const ids = new Set<string>()
   const targets: BoardNode[] = []
   const add = (node: BoardNode | undefined | null) => {
@@ -930,8 +934,8 @@ function handleConfigAt(point: { handle: ResizeHandle; x: number; y: number }) {
   const target = resizableNode()
   const size = handleSize.value
   return {
-    // The rect is centred on the point `resizeHandles` reports (the object's corner); see
-    // `handleRectAt` for the Konva `x + width / 2 - offsetX` placement (D1).
+    // The rect is centred on the point `resizeHandles` reports (the object's corner) and
+    // turns around that point when the object is rotated; see `handleRectAt` (E11).
     ...handleRectAt(point, size),
     // Konva only lets a filled shape take a press: a shape without a fill is hit by its
     // stroke alone, so a press on the drawn centre of the handle would miss it (D1: only
