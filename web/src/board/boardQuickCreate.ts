@@ -4,8 +4,11 @@
  * Selecting one closed shape (the 25 panel shapes, not the legacy straight line), text or a
  * note shows four light-blue dots just outside the middle of each side of the selection
  * frame. Clicking one creates a same-type, same-shape, same-size, same-style object in that
- * direction (60 world units away) and a polyline connector from the original to the new one,
- * both attached at the facing connection points, in a single undo step.
+ * direction, 120 world units away, and a polyline connector from the original to the new one,
+ * both attached at the facing connection points, in a single undo step. When the main
+ * candidate overlaps an existing object (Feishu parity), the new object is stacked along the
+ * axis perpendicular to the clicked direction in steps of its own size + 40 world units
+ * (offsets 0, -1, +1, -2, +2, ...): first above/left, then below/right, and so on.
  */
 import {
   CONNECTOR_PORTS,
@@ -16,7 +19,9 @@ import {
   createStickyNode,
   createTextNode,
   oppositeConnectorPort,
+  nodeBounds,
   portPointOn,
+  type BoardBox,
   type BoardNode,
   type BoardShapeKind,
   type ConnectorPort,
@@ -47,8 +52,14 @@ export const QUICK_CREATE_ARROW_HEAD_DEPTH = 3.5
 export const QUICK_CREATE_ARROW_STROKE_WIDTH = 1.75
 /** The centre of a dot sits 14.5 CSS px outside the side midpoint of the selection frame. */
 export const QUICK_CREATE_DOT_OFFSET = 14.5
-/** The gap between the original object and the new one, in world units (A-5). */
-export const QUICK_CREATE_GAP = 60
+/** The gap between the original object and the new one, in world units (Feishu: 120). */
+export const QUICK_CREATE_GAP = 120
+/** The gap between stacked quick-created objects, in world units (Feishu: 40). */
+export const QUICK_CREATE_STACK_GAP = 40
+/** The largest perpendicular stack offset tried before falling back to the furthest one. */
+export const QUICK_CREATE_MAX_STACK = 50
+/** Overlap smaller than this many world units counts as touching, not intersecting. */
+export const QUICK_CREATE_OVERLAP_EPS = 0.5
 /** Click tolerance around a dot centre, in CSS px. */
 export const QUICK_CREATE_HIT_RADIUS = 4
 /**
@@ -186,11 +197,50 @@ export function quickCreateArrowGeometry(
   }
 }
 
+/** Whether two axis-aligned boxes strictly intersect (touching edges do not count). */
+export function quickCreateBoxesOverlap(a: BoardBox, b: BoardBox, tolerance = QUICK_CREATE_OVERLAP_EPS): boolean {
+  const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)
+  const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y)
+  return overlapX > tolerance && overlapY > tolerance
+}
+
+/** The perpendicular offsets tried for a colliding position: 0, -1, +1, -2, +2, ... */
+export function quickCreateStackOffsets(limit = QUICK_CREATE_MAX_STACK): number[] {
+  const offsets = [0]
+  for (let step = 1; step <= limit; step += 1) offsets.push(-step, step)
+  return offsets
+}
+
+/**
+ * The AABBs of the objects that block a quick-created object: shapes, text, notes and tables.
+ * The original itself, connection lines and group rows (their members are still objects of
+ * the board) never block.
+ */
+function quickCreateBlockers(original: BoardNode, existingNodes: readonly BoardNode[] = []): BoardBox[] {
+  const boxes: BoardBox[] = []
+  for (const node of existingNodes) {
+    if (!node || node.localId === original.localId) continue
+    if (node.type === 'connector' || node.type === 'group') continue
+    boxes.push(nodeBounds(node))
+  }
+  return boxes
+}
+
 /**
  * The new object placed in `direction` away from `original`: same type, subtype, size,
- * rotation and style; 60 world units between the two boxes along that direction.
+ * rotation and style, with 120 world units between the two boxes along that direction.
+ * When the candidate intersects an existing object (`existingNodes`, AABB with rotation),
+ * the position steps along the perpendicular axis in `node size + 40` units: 0,
+ * -1 (up for left/right, left for top/bottom), +1, -2, +2, ...; the step follows the
+ * object's rotation so stacked rotated objects keep the 40-unit gap. After the stack limit
+ * the furthest candidate is used without looping.
  */
-export function quickCreateNodeOf(original: BoardNode, direction: QuickCreateDirection, zIndex: number): BoardNode {
+export function quickCreateNodeOf(
+  original: BoardNode,
+  direction: QuickCreateDirection,
+  zIndex: number,
+  existingNodes: readonly BoardNode[] = [],
+): BoardNode {
   let node: BoardNode
   if (original.type === 'shape') node = createShapeNode(original.subtype as BoardShapeKind, 0, 0, zIndex)
   else if (original.type === 'text') node = createTextNode(0, 0, zIndex)
@@ -204,9 +254,40 @@ export function quickCreateNodeOf(original: BoardNode, direction: QuickCreateDir
   const horizontal = direction === 'left' || direction === 'right'
   const extent = (horizontal ? original.width / 2 + node.width / 2 : original.height / 2 + node.height / 2) + QUICK_CREATE_GAP
   const center = { x: original.x + original.width / 2, y: original.y + original.height / 2 }
-  const newCenter = { x: center.x + normal.x * extent, y: center.y + normal.y * extent }
-  node.x = newCenter.x - node.width / 2
-  node.y = newCenter.y - node.height / 2
+  const mainCenter = { x: center.x + normal.x * extent, y: center.y + normal.y * extent }
+  const stackAxis = horizontal
+    ? connectorPortDirection('bottom', rotation)
+    : connectorPortDirection('right', rotation)
+  const stackStep = (horizontal ? node.height : node.width) + QUICK_CREATE_STACK_GAP
+  const place = (offset: number): Point => {
+    const cx = mainCenter.x + stackAxis.x * offset * stackStep
+    const cy = mainCenter.y + stackAxis.y * offset * stackStep
+    return { x: cx - node.width / 2, y: cy - node.height / 2 }
+  }
+  const blockers = quickCreateBlockers(original, existingNodes)
+  const fits = (position: Point): boolean => {
+    if (!blockers.length) return true
+    const box = nodeBounds({ x: position.x, y: position.y, width: node.width, height: node.height, rotation })
+    return !blockers.some((blocker) => quickCreateBoxesOverlap(box, blocker))
+  }
+  let position = place(0)
+  if (blockers.length && !fits(position)) {
+    const offsets = quickCreateStackOffsets()
+    for (let index = 1; index < offsets.length; index += 1) {
+      const candidate = place(offsets[index])
+      if (index === offsets.length - 1) {
+        // Every candidate up to the stack limit is occupied: use the furthest one once.
+        position = candidate
+        break
+      }
+      if (fits(candidate)) {
+        position = candidate
+        break
+      }
+    }
+  }
+  node.x = position.x
+  node.y = position.y
   return node
 }
 
@@ -222,6 +303,10 @@ export interface QuickCreateParams {
   zIndex: number
   /** The row (or negative client id) of the original object. */
   originalRow: number | null
+  /** The board's objects, for the AABB collision / stack check. */
+  nodes?: readonly BoardNode[]
+  /** Alias of `nodes`. */
+  existingNodes?: readonly BoardNode[]
 }
 
 /**
@@ -232,7 +317,7 @@ export interface QuickCreateParams {
 export function planQuickCreate(params: QuickCreateParams): QuickCreatePlan | null {
   const { original, direction, zIndex, originalRow } = params
   if (!canQuickCreate(original)) return null
-  const node = quickCreateNodeOf(original, direction, zIndex)
+  const node = quickCreateNodeOf(original, direction, zIndex, params.nodes ?? params.existingNodes ?? [])
   const fromPort = direction
   const toPort = oppositeConnectorPort(direction)
   const fromPoint = portPointOn(original, fromPort)

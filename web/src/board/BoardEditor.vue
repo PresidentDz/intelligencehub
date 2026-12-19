@@ -986,6 +986,7 @@ function onQuickCreate(payload: { localId: string; direction: QuickCreateDirecti
     direction: payload.direction,
     zIndex: nextZIndex(),
     originalRow: bs.rowOf(boardDoc, original.localId),
+    nodes: nodes.value,
   })
   if (!plan) return
   bs.endGesture(props.boardId)

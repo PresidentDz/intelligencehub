@@ -122,10 +122,14 @@ import {
   QUICK_CREATE_GAP,
   QUICK_CREATE_HOVER_FILL,
   QUICK_CREATE_HOVER_RADIUS,
+  QUICK_CREATE_MAX_STACK,
+  QUICK_CREATE_STACK_GAP,
   QUICK_CREATE_TOOLBAR_GAP,
   canQuickCreate,
   planQuickCreate,
   quickCreateArrowGeometry,
+  quickCreateBoxesOverlap,
+  quickCreateStackOffsets,
   quickCreateClickDotAt,
   quickCreateDotAppearance,
   quickCreateDotAt,
@@ -869,8 +873,9 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     canQuickCreate(shape) && canQuickCreate(text) && canQuickCreate(sticky)
     && !canQuickCreate(line) && !canQuickCreate({ ...shape, type: 'connector' }) && !canQuickCreate(locked)
     && !canQuickCreate({ ...shape, parentId: 3 }))
-  check('quick create dot style constants match the PRD (10px diameter, 14.5px offset, 60 gap)',
-    QUICK_CREATE_DOT_RADIUS === 5 && QUICK_CREATE_DOT_OFFSET === 14.5 && QUICK_CREATE_GAP === 60)
+  check('quick create dot style constants match the PRD (10px diameter, 14.5px offset, 120 gap, 40 stack gap)',
+    QUICK_CREATE_DOT_RADIUS === 5 && QUICK_CREATE_DOT_OFFSET === 14.5
+    && QUICK_CREATE_GAP === 120 && QUICK_CREATE_STACK_GAP === 40 && QUICK_CREATE_MAX_STACK === 50)
   const dots = quickCreateDotsFor(shape, 1)
   check('four quick create dots sit outside the four side midpoints', dots.length === 4)
   const right = dots.find((dot) => dot.direction === 'right')!
@@ -888,16 +893,18 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     && quickCreateDotAt(shape, { x: 160, y: 87 }, 1) === 'top'
     && quickCreateDotAt(shape, { x: 160, y: 140 }, 1) === null)
   const rightNode = quickCreateNodeOf(shape, 'right', 10)
-  check('quick create makes the same shape, size and style to the right, 60 units away',
+  check('quick create makes the same shape, size and style 120 units to the right',
     rightNode.type === 'shape' && rightNode.subtype === 'roundRect' && rightNode.width === 120 && rightNode.height === 80
-    && rightNode.x === 280 && rightNode.y === 100 && rightNode.style.fill === '#ffeeaa' && rightNode.style.stroke === '#334455'
+    && rightNode.x === 340 && rightNode.y === 100 && rightNode.style.fill === '#ffeeaa' && rightNode.style.stroke === '#334455'
     && rightNode.zIndex === 10 && rightNode.localId !== shape.localId, rightNode)
   check('quick create copies the text/note type and leaves the new text empty',
     quickCreateNodeOf(text, 'bottom', 5).type === 'text' && quickCreateNodeOf(sticky, 'left', 5).type === 'sticky')
   const downNode = quickCreateNodeOf(shape, 'bottom', 10)
-  check('quick create below leaves the same x and adds height + 60', downNode.x === 100 && downNode.y === 240, downNode)
+  check('quick create below leaves the same x and adds height + 120', downNode.x === 100 && downNode.y === 300, downNode)
   const leftNode = quickCreateNodeOf(shape, 'left', 10)
-  check('quick create to the left is 60 units away on the left', leftNode.x === 100 - 120 - 60 && leftNode.y === 100, leftNode)
+  check('quick create to the left is 120 units away on the left', leftNode.x === 100 - 120 - 120 && leftNode.y === 100, leftNode)
+  const upNode = quickCreateNodeOf(shape, 'top', 10)
+  check('quick create above leaves the same x and adds height + 120 upward', upNode.x === 100 && upNode.y === 100 - 80 - 120, upNode)
   const plan = planQuickCreate({ original: shape, direction: 'right', zIndex: 10, originalRow: 7 })!
   check('quick create plan inserts the new object then the connector in one batch',
     plan.ops.length === 2 && plan.ops[0].type === 'insert' && plan.ops[1].type === 'insert', plan.ops.map((op) => op.type))
@@ -912,12 +919,163 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
     && JSON.stringify(cData.fromAnchor) === JSON.stringify({ u: 1, v: 0.5 })
     && JSON.stringify(cData.toAnchor) === JSON.stringify({ u: 0, v: 0.5 }), cData)
   pointNear(cData.from, { x: 220, y: 140 }, 'quick create connector starts at the original right port')
-  pointNear(cData.to, { x: 280, y: 140 }, 'quick create connector ends at the new object left port')
+  pointNear(cData.to, { x: 340, y: 140 }, 'quick create connector ends at the new object left port')
   // Unsaved original: the link waits for the original's row instead of naming a stray client id.
   const pendingPlan = planQuickCreate({ original: shape, direction: 'right', zIndex: 10, originalRow: -5 })!
   check('an unsaved original links through a waiting updateData', pendingPlan.ops.length === 3
     && pendingPlan.ops[2].type === 'updateData' && (pendingPlan.ops[2].payload.data as { fromNodeId?: number }).fromNodeId === -5
     && (pendingPlan.connector.data as { fromNodeId?: number | null }).fromNodeId === null)
+  pointNear((pendingPlan.connector.data as Record<string, any>).to, { x: 340, y: 140 },
+    'the waiting link ends on the new object left port 120 units away')
+}
+
+// E10 (Feishu parity): main gap 120, symmetric anti-overlap stacking in steps of the new
+// object's perpendicular size + 40, AABB avoidance of every existing object.
+{
+  const shape = createShapeNode('roundRect', 100, 100, 1) // 100..220 x 100..180 (120x80)
+  // The main gap is 120 regardless of the object's size.
+  const small = { ...createShapeNode('rect', 0, 0, 1), width: 80, height: 50 }
+  const smallRight = quickCreateNodeOf(small, 'right', 2)
+  const smallBottom = quickCreateNodeOf(small, 'bottom', 2)
+  check('main gap is 120 for other shapes too (80x50)',
+    smallRight.x === 200 && smallRight.y === 0 && smallBottom.x === 0 && smallBottom.y === 170,
+    { right: [smallRight.x, smallRight.y], bottom: [smallBottom.x, smallBottom.y] })
+  // Right: same y first, then above (negative y), then below (positive y), step 80+40=120.
+  const right1 = quickCreateNodeOf(shape, 'right', 10, [shape])
+  const right2 = quickCreateNodeOf(shape, 'right', 11, [shape, right1])
+  const right3 = quickCreateNodeOf(shape, 'right', 12, [shape, right1, right2])
+  check('stack right: first at main position 120 away', right1.x === 340 && right1.y === 100, [right1.x, right1.y])
+  check('stack right: second above the first at the same x, 40 gap', right2.x === 340 && right2.y === -20, [right2.x, right2.y])
+  check('stack right: third below the first at the same x, 40 gap', right3.x === 340 && right3.y === 220, [right3.x, right3.y])
+  check('stack right: center step is height + 40', right1.y - right2.y === 120 && right3.y - right1.y === 120)
+  const boxesRight = [shape, right1, right2, right3].map((node) => nodeBounds(node))
+  check('stack right: the four boxes do not overlap and keep 40-unit gaps',
+    !quickCreateBoxesOverlap(boxesRight[1], boxesRight[2]) && !quickCreateBoxesOverlap(boxesRight[1], boxesRight[3])
+    && boxesRight[1].y - (boxesRight[2].y + boxesRight[2].height) === 40
+    && boxesRight[3].y - (boxesRight[1].y + boxesRight[1].height) === 40)
+
+  // Left: same vertical stack (y axis), first above then below.
+  const left1 = quickCreateNodeOf(shape, 'left', 10, [shape])
+  const left2 = quickCreateNodeOf(shape, 'left', 11, [shape, left1])
+  const left3 = quickCreateNodeOf(shape, 'left', 12, [shape, left1, left2])
+  check('stack left: main, above, below on the y axis with 40 gaps',
+    left1.x === -140 && left1.y === 100 && left2.x === -140 && left2.y === -20 && left3.x === -140 && left3.y === 220,
+    [[left1.x, left1.y], [left2.x, left2.y], [left3.x, left3.y]])
+
+  // Top: stack on the x axis (left first, then right), step width 120+40=160.
+  const top1 = quickCreateNodeOf(shape, 'top', 10, [shape])
+  const top2 = quickCreateNodeOf(shape, 'top', 11, [shape, top1])
+  const top3 = quickCreateNodeOf(shape, 'top', 12, [shape, top1, top2])
+  check('stack top: main, left, right on the x axis with step width + 40',
+    top1.x === 100 && top1.y === -100 && top2.x === -60 && top2.y === -100 && top3.x === 260 && top3.y === -100,
+    [[top1.x, top1.y], [top2.x, top2.y], [top3.x, top3.y]])
+  const topBoxes = [top1, top2, top3].map((node) => nodeBounds(node))
+  check('stack top: 40-unit gaps between the three boxes',
+    topBoxes[0].x - (topBoxes[1].x + topBoxes[1].width) === 40
+    && topBoxes[2].x - (topBoxes[0].x + topBoxes[0].width) === 40
+    && !quickCreateBoxesOverlap(topBoxes[0], topBoxes[1]) && !quickCreateBoxesOverlap(topBoxes[0], topBoxes[2]))
+
+  // Bottom: stack on the x axis too.
+  const bottom1 = quickCreateNodeOf(shape, 'bottom', 10, [shape])
+  const bottom2 = quickCreateNodeOf(shape, 'bottom', 11, [shape, bottom1])
+  const bottom3 = quickCreateNodeOf(shape, 'bottom', 12, [shape, bottom1, bottom2])
+  check('stack bottom: main, left, right on the x axis with step width + 40',
+    bottom1.x === 100 && bottom1.y === 300 && bottom2.x === -60 && bottom2.y === 300 && bottom3.x === 260 && bottom3.y === 300,
+    [[bottom1.x, bottom1.y], [bottom2.x, bottom2.y], [bottom3.x, bottom3.y]])
+
+  // The main position occupied by an existing object: skip to the next free candidate.
+  const blocker = createShapeNode('rect', 340, 100, 5)
+  const avoid1 = quickCreateNodeOf(shape, 'right', 10, [shape, blocker])
+  check('an existing object at the main position moves the new one to the first stack slot (above)',
+    avoid1.x === 340 && avoid1.y === -20, [avoid1.x, avoid1.y])
+  const blockerUp = createShapeNode('rect', 340, -20, 6)
+  const avoid2 = quickCreateNodeOf(shape, 'right', 10, [shape, blocker, blockerUp])
+  check('main and the first stack slot occupied: the new one goes to the opposite stack slot (below)',
+    avoid2.x === 340 && avoid2.y === 220, [avoid2.x, avoid2.y])
+  const blockerDown = createShapeNode('rect', 340, 220, 7)
+  const avoid3 = quickCreateNodeOf(shape, 'right', 10, [shape, blocker, blockerUp, blockerDown])
+  check('three candidates occupied: the new one continues outward to the second stack slot (-2)',
+    avoid3.x === 340 && avoid3.y === -140, [avoid3.x, avoid3.y])
+
+  // Shapes, text, notes and tables all block; connector lines and group rows do not.
+  for (const kind of ['shape', 'text', 'sticky', 'table'] as const) {
+    const node = kind === 'shape' ? createShapeNode('rect', 340, 100, 5)
+      : kind === 'text' ? { ...createTextNode(340, 100, 5), width: 120, height: 80 }
+        : kind === 'sticky' ? { ...createStickyNode(340, 100, 5), width: 120, height: 80 }
+          : createTableNode(340, 100, 120, 80, 5)
+    const placed = quickCreateNodeOf(shape, 'right', 10, [shape, node])
+    check(`an existing ${kind} at the main position blocks it and the new object stacks`, placed.x === 340 && placed.y === -20, [placed.x, placed.y])
+  }
+  const connectorBlocker = createConnectorNode({ x: 340, y: 100 }, { x: 460, y: 180 }, 5)
+  const groupBlocker = { ...createStickyNode(340, 100, 6), type: 'group' as const, subtype: 'group', width: 120, height: 80 }
+  const notBlocked = quickCreateNodeOf(shape, 'right', 10, [shape, connectorBlocker, groupBlocker])
+  check('connector lines and group rows do not block the main position', notBlocked.x === 340 && notBlocked.y === 100, [notBlocked.x, notBlocked.y])
+  // A blocker touching the candidate edge does not intersect it; a 2-unit overlap does.
+  const touching = createShapeNode('rect', 460, 100, 5)
+  const touchPlaced = quickCreateNodeOf(shape, 'right', 10, [shape, touching])
+  check('a box touching the candidate edge is not an overlap', touchPlaced.x === 340 && touchPlaced.y === 100, [touchPlaced.x, touchPlaced.y])
+  const overlapping = createShapeNode('rect', 458, 100, 6)
+  const overlapPlaced = quickCreateNodeOf(shape, 'right', 10, [shape, overlapping])
+  check('a box overlapping the candidate is avoided', overlapPlaced.x === 340 && overlapPlaced.y === -20, [overlapPlaced.x, overlapPlaced.y])
+
+  // Rotation: the main direction follows the rotated normal; the stack follows the rotated
+  // perpendicular axis so the 40-unit gap holds for rotated boxes too.
+  const rotated = { ...shape, rotation: 90 }
+  const rot1 = quickCreateNodeOf(rotated, 'right', 10, [rotated])
+  const rot2 = quickCreateNodeOf(rotated, 'right', 11, [rotated, rot1])
+  check('rotated 90° shape: right dot puts the new shape 120 below (rotated normal)',
+    near(rot1.x, 100, 1e-6) && near(rot1.y, 340, 1e-6) && rot1.rotation === 90, [rot1.x, rot1.y])
+  check('rotated 90° shape: the second stack slot sits 40 gap along the rotated perpendicular',
+    rot2.x === 220 && rot2.y === 340 && rot2.rotation === 90, [rot2.x, rot2.y])
+  const rotBoxes = [rot1, rot2].map((node) => nodeBounds(node))
+  check('rotated stacked boxes do not overlap and keep a 40-unit gap',
+    !quickCreateBoxesOverlap(rotBoxes[0], rotBoxes[1])
+    && near(rotBoxes[1].x - (rotBoxes[0].x + rotBoxes[0].width), 40, 1e-6), rotBoxes)
+  const rotPlan = planQuickCreate({ original: rotated, direction: 'right', zIndex: 10, originalRow: 1, nodes: [rotated] })!
+  const rotData = rotPlan.connector.data as Record<string, any>
+  pointNear(rotData.from, { x: 160, y: 200 }, 'rotated quick create connector starts at the rotated right port')
+  pointNear(rotData.to, { x: 160, y: 320 }, 'rotated quick create connector ends at the rotated left port 120 away')
+
+  // Chain: extending from the new shape goes straight on at 120 per step.
+  const chain2 = planQuickCreate({
+    original: right1, direction: 'right', zIndex: 20, originalRow: 1, nodes: [shape, right1],
+  })!
+  check('chain quick create extends 120 units right from the new shape (no collision)',
+    chain2.node.x === 580 && chain2.node.y === 100
+    && !quickCreateBoxesOverlap(nodeBounds(right1), nodeBounds(chain2.node))
+    && chain2.node.x - (right1.x + right1.width) === 120,
+    { node: [chain2.node.x, chain2.node.y], from: right1 })
+  const chainDown = planQuickCreate({
+    original: right1, direction: 'bottom', zIndex: 22, originalRow: 1, nodes: [shape, right1],
+  })!
+  check('chain quick create extends 120 units below the new shape',
+    chainDown.node.x === right1.x && chainDown.node.y === right1.y + right1.height + 120,
+    [chainDown.node.x, chainDown.node.y])
+
+  // More than 20 candidates: keep walking outward past the first 20 stack slots.
+  const manyBlockers: BoardNode[] = [shape]
+  for (let slot = 1; slot <= 10; slot += 1) {
+    for (const sign of [-1, 1]) {
+      manyBlockers.push(createShapeNode('rect', 340, 100 + sign * slot * 120, 5))
+    }
+  }
+  manyBlockers.push(createShapeNode('rect', 340, 100, 5)) // main position (offset 0)
+  const beyond20 = quickCreateNodeOf(shape, 'right', 10, manyBlockers)
+  check('blocking 21 candidates keeps stacking outward to offset -11',
+    beyond20.x === 340 && beyond20.y === 100 - 11 * 120, [beyond20.x, beyond20.y])
+
+  // Beyond the stack limit: use the furthest candidate once, no loop.
+  const allBlockers: BoardNode[] = [shape]
+  const offsets = quickCreateStackOffsets()
+  for (const offset of offsets) allBlockers.push(createShapeNode('rect', 340, 100 + offset * 120, 5))
+  check('stack offsets sequence is symmetric 0, -1, +1, -2, +2 ... up to ±50',
+    offsets.slice(0, 5).join(',') === '0,-1,1,-2,2' && offsets.length === 101 && offsets[offsets.length - 1] === 50)
+  const capped = quickCreateNodeOf(shape, 'right', 10, allBlockers)
+  check('past the last stack slot the furthest candidate is used once',
+    capped.x === 340 && capped.y === 100 + 50 * 120, [capped.x, capped.y])
+  check('quickCreateBoxesOverlap is strict: touching edges do not intersect, 2 units does',
+    !quickCreateBoxesOverlap({ x: 0, y: 0, width: 10, height: 10 }, { x: 10, y: 0, width: 10, height: 10 })
+    && quickCreateBoxesOverlap({ x: 0, y: 0, width: 10, height: 10 }, { x: 8, y: 0, width: 10, height: 10 }))
 }
 
 {
