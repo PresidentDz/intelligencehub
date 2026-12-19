@@ -68,11 +68,10 @@ const tone = computed(() => {
       <path d="m4.1 14.8 4.2-4.3 3.1 3.1 2-2 2.6 3.2" />
     </template>
     <template v-else-if="props.name === 'board'">
-      <path d="M7.3 2.7h6.2a3.2 3.2 0 0 1 3.2 3.2v5.5" />
-      <rect x="3.3" y="5.7" width="10.8" height="11.2" rx="2.5" />
-      <circle cx="6.8" cy="9.2" r="1.1" fill="currentColor" stroke="none" />
-      <circle cx="12.1" cy="13.5" r="1.45" />
-      <path d="M7.6 9.65c1.5.05 2.55.85 2.95 2.3" />
+      <rect x="2.4" y="2.9" width="11.8" height="10" rx="2" transform="rotate(-5 8.3 7.9)" />
+      <path d="M17.7 11.9 14.7 14.9" />
+      <path d="M13.4 14.5 15.1 16.2C14.95 16.95 13.75 17.6 11.85 17.8 11.9 16.9 12.35 15.8 13.4 14.5Z"
+            fill="currentColor" stroke="none" />
     </template>
   </svg>
 </template>
