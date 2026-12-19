@@ -32,7 +32,7 @@ import { historyAvailability } from './articleHistory'
 import { cursorSelectionPoints, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
-import { bodyCursorRefreshable, documentEditable, onBoardEnter, onBoardExit, openBoardId } from '../board/boardEvents'
+import { boardEntryCaret, bodyCursorRefreshable, documentEditable, focusoutClearsBodyFocus, onBoardEnter, onBoardExit, openBoardId, shouldRememberBodySelection } from '../board/boardEvents'
 import type { CommentAnchor, TextAnchor } from '../types'
 import {
   cellInlineStyle,
@@ -910,19 +910,36 @@ const bodyEditable = computed(() => props.editable)
  * remembered to be able to restore it when the board is closed (PRD AC-3).
  */
 let lastTextSelection: { from: number; to: number } | null = null
+/**
+ * The caret frozen on the pointerdown/mousedown of a board block, before ProseMirror maps
+ * that press to a text position next to the block. Only a press while the body still owns
+ * the focus captures it, so the second click of a double click cannot overwrite it.
+ */
+let pendingBoardTextSelection: { from: number; to: number } | null = null
+/** A press on a board block is in flight: its selection side effects must not replace the caret. */
+let boardPressActive = false
 
 /**
  * Whether the keyboard focus was in the body text just before a board preview took it.
  * Double clicking a board block focuses its preview canvas; focus moving into a
- * `.board-block` keeps this state, focus moving anywhere else clears it. A board opened
- * while the body had no caret (for example straight from the preview) must not force the
- * caret back into the body on exit (PRD F-21 / AC-20).
+ * `.board-block` keeps this state, focus moving anywhere else (including to nothing, or
+ * blurring the body) clears it. A board opened while the body had no caret (for example
+ * straight from the preview) must not force the caret back into the body on exit (PRD
+ * F-21 / AC-20).
  */
 let bodyFocusReady = false
 /** Whether exitBoard restores the remembered body caret. */
 let restoreBodyCaretOnExit = false
 /** The document scroll offset when the board opened; exiting keeps it (PRD F-17). */
 let boardEntryScrollTop: number | null = null
+
+function selectionInBody(current: { state: { selection: Selection } }): { from: number; to: number } | null {
+  const selection = current.state.selection
+  // Only a place inside a text block is worth remembering. A selection on a block node
+  // has no inline content; the caret has to come back to the text (PRD AC-3).
+  if (!selection.$from.parent.inlineContent) return null
+  return { from: selection.from, to: selection.to }
+}
 
 function onDocumentFocusIn(event: FocusEvent): void {
   const target = event.target
@@ -932,10 +949,71 @@ function onDocumentFocusIn(event: FocusEvent): void {
   if (element.closest('.board-block')) return
   const current = editor.value
   if (current && (current.view.dom === element || current.view.dom.contains(element))) {
-    bodyFocusReady = true
+    // A press on the board can make ProseMirror focus the body while mapping the press;
+    // that is not the user having had a body caret before.
+    if (!boardPressActive) bodyFocusReady = true
     return
   }
   bodyFocusReady = false
+  pendingBoardTextSelection = null
+}
+
+function onDocumentFocusOut(event: FocusEvent): void {
+  const next = event.relatedTarget instanceof Element ? event.relatedTarget : null
+  const current = editor.value
+  const relatedInsideBody = !!next && !!current && (next === current.view.dom || current.view.dom.contains(next))
+  const relatedInsideBoard = !!next && !!next.closest('.board-block')
+  if (!focusoutClearsBodyFocus({ relatedInsideBody, relatedInsideBoard })) return
+  // Focus left the body and its board previews (clicked blank space, another control, or
+  // blur() without a new target): the next board open must not force the caret back.
+  bodyFocusReady = false
+  pendingBoardTextSelection = null
+}
+
+/** Remembers the body caret before a press on a board block changes the editor selection. */
+function captureBoardPressSelection(): void {
+  // The first press of a click / double click freezes the caret; later presses of the same
+  // sequence (the second click, a toolbar press) must not replace it with a position
+  // ProseMirror already mapped next to the block. Only a body that owned the focus before
+  // the press counts: ProseMirror focuses the body itself while mapping a press on the
+  // board, which must not turn a caret-less preview click into a forced body focus.
+  if (pendingBoardTextSelection || !bodyFocusReady) return
+  const current = editor.value
+  if (!current?.view.hasFocus()) return
+  const inline = selectionInBody(current)
+  if (inline) pendingBoardTextSelection = inline
+  else if (lastTextSelection) pendingBoardTextSelection = { ...lastTextSelection }
+}
+
+function onDocumentPointerDownCapture(event: PointerEvent): void {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.board-block')) {
+    boardPressActive = true
+    captureBoardPressSelection()
+    return
+  }
+  boardPressActive = false
+  pendingBoardTextSelection = null
+}
+
+/** Fallback when a browser/synthetic event has no pointerdown phase. */
+function onDocumentMouseDownCapture(event: MouseEvent): void {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.board-block')) {
+    boardPressActive = true
+    captureBoardPressSelection()
+    return
+  }
+  boardPressActive = false
+  pendingBoardTextSelection = null
+}
+
+/** Keyboard interaction in the body ends any board-press selection guard. */
+function onDocumentKeyDownCapture(event: KeyboardEvent): void {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.board-block')) return
+  boardPressActive = false
+  pendingBoardTextSelection = null
 }
 
 function pageScroller(): HTMLElement | null {
@@ -943,28 +1021,33 @@ function pageScroller(): HTMLElement | null {
 }
 
 function rememberTextSelection(current: { state: { selection: Selection } }): void {
-  const selection = current.state.selection
-  // Only a place inside a text block is worth remembering. A double click on the board
-  // block moves the selection onto the block itself, and ProseMirror reports such a
-  // position as a selection without any inline content. The caret has to come back to the
-  // text, so such a position must not overwrite the remembered one (PRD AC-3).
-  if (!selection.$from.parent.inlineContent) return
-  lastTextSelection = { from: selection.from, to: selection.to }
+  if (!shouldRememberBodySelection({ boardOpen: openBoardId.value != null, pressingBoard: boardPressActive })) return
+  const next = selectionInBody(current)
+  if (!next) return
+  lastTextSelection = next
+  pendingBoardTextSelection = null
 }
 
 /**
  * Opens a board in the full screen editor (PRD F-2, PRD §6.8).
  *
  * The document stops being editable while the board is open, so the two never fight over
- * the keyboard. The place of the caret is remembered before, because the double click on
- * the board moved the selection onto the board block.
+ * the keyboard. The caret is the one frozen before the press on the board block: reading
+ * `current.state.selection` here would already see the text position ProseMirror mapped
+ * the double click to next to the block (PRD AC-3 / F-21).
  */
 function enterBoard(boardId: number): void {
   const current = editor.value
   if (!current || !props.editable) return
-  const hadBodyFocus = bodyFocusReady || current.view.hasFocus()
-  if (hadBodyFocus) rememberTextSelection(current)
-  restoreBodyCaretOnExit = hadBodyFocus && lastTextSelection != null
+  const entry = boardEntryCaret({
+    bodyFocused: bodyFocusReady || pendingBoardTextSelection != null,
+    pending: pendingBoardTextSelection,
+    remembered: lastTextSelection,
+  })
+  if (entry) lastTextSelection = { ...entry }
+  restoreBodyCaretOnExit = entry != null
+  pendingBoardTextSelection = null
+  boardPressActive = false
   bodyFocusReady = false
   boardEntryScrollTop = pageScroller()?.scrollTop ?? null
   emit('cursor', null)
@@ -980,6 +1063,8 @@ function enterBoard(boardId: number): void {
  */
 function exitBoard(): void {
   openBoardId.value = null
+  boardPressActive = false
+  pendingBoardTextSelection = null
   const current = editor.value
   const restoreCaret = restoreBodyCaretOnExit && props.editable
   restoreBodyCaretOnExit = false
@@ -5543,6 +5628,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onViewportChange)
   window.removeEventListener('mousedown', onCellRangeOutsideMouseDown, true)
   document.removeEventListener('focusin', onDocumentFocusIn, true)
+  document.removeEventListener('focusout', onDocumentFocusOut, true)
+  document.removeEventListener('pointerdown', onDocumentPointerDownCapture, true)
+  document.removeEventListener('mousedown', onDocumentMouseDownCapture, true)
+  document.removeEventListener('keydown', onDocumentKeyDownCapture, true)
   tableControlScope?.removeEventListener('pointermove', onTableControlScopePointerMove)
   tableControlScope?.removeEventListener('pointerleave', onTableControlScopePointerLeave)
   cancelPendingSelectionComment()
@@ -5574,6 +5663,10 @@ onMounted(() => {
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('mousedown', onCellRangeOutsideMouseDown, true)
   document.addEventListener('focusin', onDocumentFocusIn, true)
+  document.addEventListener('focusout', onDocumentFocusOut, true)
+  document.addEventListener('pointerdown', onDocumentPointerDownCapture, true)
+  document.addEventListener('mousedown', onDocumentMouseDownCapture, true)
+  document.addEventListener('keydown', onDocumentKeyDownCapture, true)
   scheduleTableStickyOffsets()
   scheduleRefreshTableCellInsertTarget()
   scheduleRefreshTableBlockMenuAnchor()
