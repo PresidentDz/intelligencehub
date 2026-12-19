@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import {
   BOARD_EDITOR_AVATAR_LIMIT,
   CURSOR_COLORS,
+  INLINE_EDIT_HOLD_MS,
   PRIMARY_COLOR,
   boardEditors,
   cursorColor,
@@ -16,10 +17,17 @@ import {
   editorTitle,
   effectiveEditingBoardId,
   initialEditingState,
+  initialInlineEditState,
+  inlineActivityReportable,
+  inlineEditingBoardId,
+  mergedEditingBoardId,
   presencePayload,
   presenceStateKey,
   reduceEditingState,
+  reduceInlineEditState,
   type EditingEvent,
+  type InlineEditEvent,
+  type InlineEditState,
 } from './boardPresence'
 import type { PageReader } from '../types'
 
@@ -149,5 +157,140 @@ switched = reduceEditingState(switched, { type: 'editing-change', editing: true 
 switched = reduceEditingState(switched, { type: 'open', boardId: 13 })
 switched = reduceEditingState(switched, { type: 'editing-change', editing: true })
 assert.equal(effectiveEditingBoardId(switched), 13, 'only the currently open board is reported')
+
+
+// F-9 / AC-11: inline preview editing report. A modification keeps the board reported while
+// active, holds ~3s after it ends and clears by <=6s; plain selection/hover never enters it.
+assert.equal(INLINE_EDIT_HOLD_MS, 3000, 'the hold after an inline action is about 3 seconds')
+const runInline = (state: InlineEditState, events: InlineEditEvent[]) =>
+  events.reduce((current, event) => reduceInlineEditState(current, event), state)
+
+let inline = initialInlineEditState()
+assert.equal(inlineEditingBoardId(inline, 1000), null, 'nothing reported before a modification')
+
+// Drag starts on the first actual modification (not on the press/selection) and stays while held.
+inline = runInline(inline, [{ type: 'activity', boardId: 12, now: 1000 }])
+assert.equal(inlineEditingBoardId(inline, 1000), 12, 'a modification reports its board at once')
+assert.equal(inlineEditingBoardId(inline, 1000 + 60_000), 12, 'a long drag stays reported while active')
+assert.deepEqual(inline, { boardId: 12, active: true, holdUntil: null })
+
+// Release: hold 3s, still visible at 2s, cleared after the hold.
+inline = runInline(inline, [{ type: 'end', boardId: 12, now: 2000 }])
+assert.equal(inlineEditingBoardId(inline, 2000), 12, 'reported immediately after release')
+assert.equal(inlineEditingBoardId(inline, 3999), 12, 'still reported at ~2s after release')
+assert.equal(inlineEditingBoardId(inline, 2000 + INLINE_EDIT_HOLD_MS - 1), 12, 'still reported just before 3s')
+assert.equal(inlineEditingBoardId(inline, 2000 + INLINE_EDIT_HOLD_MS), null, 'expired at the 3s hold boundary')
+inline = reduceInlineEditState(inline, { type: 'expire', now: 2000 + INLINE_EDIT_HOLD_MS })
+assert.deepEqual(inline, initialInlineEditState(), 'the expiry clears the state')
+assert.equal(inlineEditingBoardId(inline, 2000 + INLINE_EDIT_HOLD_MS + 1), null, 'cleared well within 6s')
+
+// End of a gesture that never modified anything (plain click) does nothing.
+inline = runInline(initialInlineEditState(), [{ type: 'end', boardId: 12, now: 1000 }])
+assert.deepEqual(inline, initialInlineEditState(), 'a click that changed nothing never reports')
+
+// A stale timer of an old action must not clear a newer hold.
+let fresh = runInline(initialInlineEditState(), [
+  { type: 'flash', boardId: 13, now: 1000 },
+  { type: 'flash', boardId: 13, now: 2000 },
+  { type: 'expire', now: 1000 + INLINE_EDIT_HOLD_MS },
+])
+assert.equal(inlineEditingBoardId(fresh, 1000 + INLINE_EDIT_HOLD_MS), 13, 'stale expiry keeps the newer hold')
+fresh = reduceInlineEditState(fresh, { type: 'expire', now: 2000 + INLINE_EDIT_HOLD_MS })
+assert.equal(inlineEditingBoardId(fresh, 2000 + INLINE_EDIT_HOLD_MS), null, 'the newer hold expires on its own time')
+
+// Discrete modifications (delete / paste / undo / redo) report immediately and hold 3s.
+const flashed = runInline(initialInlineEditState(), [{ type: 'flash', boardId: 12, now: 5000 }])
+assert.equal(inlineEditingBoardId(flashed, 5000), 12, 'a one-off modification reports at once')
+assert.equal(inlineEditingBoardId(flashed, 5000 + 2000), 12, 'a one-off modification holds ~3s')
+assert.equal(inlineEditingBoardId(flashed, 5000 + INLINE_EDIT_HOLD_MS), null, 'a one-off modification clears by 3s')
+
+// Text editing: typing keeps it active; closing the text editor starts the 3s hold.
+let text = runInline(initialInlineEditState(), [
+  { type: 'activity', boardId: 14, now: 1000 },
+  { type: 'activity', boardId: 14, now: 2500 },
+])
+assert.equal(text.active, true, 'typing keeps the report active without a hold timer')
+text = reduceInlineEditState(text, { type: 'end', boardId: 14, now: 3000 })
+assert.equal(text.active, false)
+assert.equal(text.holdUntil, 3000 + INLINE_EDIT_HOLD_MS, 'exiting text edit starts the hold')
+assert.equal(inlineEditingBoardId(text, 3000 + INLINE_EDIT_HOLD_MS - 1), 14)
+
+// Immediate clears (hidden / blur / read-only / fullscreen / leave) remove everything and do
+// not restore by themselves; only a new modification reports again.
+for (const event of [
+  { type: 'visibility', hidden: true },
+  { type: 'editing-change', editing: false },
+] as EditingEvent[]) {
+  assert.equal(effectiveEditingBoardId(reduceEditingState({
+    openBoardId: 12, boardEditing: true, tabHidden: false,
+  }, event)), null, `fullscreen editor cleared by ${event.type}`)
+}
+// Inline editing is stricter than full screen while a modification is in flight: window blur
+// interrupts the pointer action and clears immediately (PRD F-9 / AC-11 step 5); a hold that
+// only remains after the action ended is cleared by the page's window-blur handler as well.
+const activeInline = runInline(initialInlineEditState(), [{ type: 'activity', boardId: 12, now: 1000 }])
+assert.equal(inlineEditingBoardId(activeInline, 1000), 12, 'inline action active before blur')
+assert.equal(inlineEditingBoardId(reduceInlineEditState(activeInline, { type: 'clear' }), 1000), null,
+  'window blur / preview interruption clears an active inline report immediately')
+const heldInline = reduceInlineEditState(activeInline, { type: 'end', boardId: 12, now: 1200 })
+assert.equal(inlineEditingBoardId(reduceInlineEditState(heldInline, { type: 'clear' }), 1300), null,
+  'an immediate clear also drops the post-action hold')
+for (const state of [
+  runInline(initialInlineEditState(), [{ type: 'activity', boardId: 12, now: 1000 }]),
+  runInline(initialInlineEditState(), [{ type: 'flash', boardId: 12, now: 1000 }]),
+]) {
+  const cleared = reduceInlineEditState(state, { type: 'clear' })
+  assert.deepEqual(cleared, initialInlineEditState(), 'an immediate clear drops active and held reports')
+  assert.equal(inlineEditingBoardId(cleared, 1000), null, 'cleared state reports nothing')
+  assert.equal(inlineEditingBoardId(cleared, 1000 + 5000), null, 'cleared state never comes back by itself')
+  // A release/end arriving after the interrupt must not restore the cleared report.
+  const afterEnd = reduceInlineEditState(cleared, { type: 'end', boardId: 12, now: 1050 })
+  assert.deepEqual(afterEnd, initialInlineEditState(), 'an interrupted release cannot hold or restore')
+  assert.equal(inlineEditingBoardId(afterEnd, 1050), null, 'still clear after the interrupted release')
+}
+// Activity gating: only an editable preview with no interrupted gesture may report.
+assert.equal(inlineActivityReportable(12, true, false), true, 'editable, uninterrupted preview reports')
+assert.equal(inlineActivityReportable(12, true, true), false, 'interrupted gesture (hidden/blur) ignores late frames')
+assert.equal(inlineActivityReportable(null, true, false), false, 'no board id reports nothing')
+assert.equal(inlineActivityReportable(12, false, false), false, 'read-only preview never reports')
+// A new modification after returning to the tab reports again.
+const restarted = runInline(initialInlineEditState(), [{ type: 'activity', boardId: 12, now: 2000 }])
+assert.equal(inlineEditingBoardId(restarted, 2000), 12, 'a new modification after returning reports again')
+
+// End from another board does not end the reported board; activity on another board replaces it
+// (one preview is modified at a time; never two boards at once).
+let other = runInline(initialInlineEditState(), [{ type: 'activity', boardId: 12, now: 1000 }])
+other = reduceInlineEditState(other, { type: 'end', boardId: 13, now: 1500 })
+assert.deepEqual(other, { boardId: 12, active: true, holdUntil: null }, 'another board cannot end this report')
+other = reduceInlineEditState(other, { type: 'activity', boardId: 13, now: 2000 })
+assert.equal(inlineEditingBoardId(other, 2000), 13, 'a new modification switches to its own board')
+
+// F-1/F-9 merged editingBoardId: full screen wins; inline only while it counts; never more
+// than one board; read-only article or hidden tab reports nothing; fullscreen exit does not
+// restore an inline report that was cleared on entering fullscreen.
+const base = { fullscreenBoardId: null as number | null, inline: initialInlineEditState(), canEdit: true, tabHidden: false, now: 1000 }
+assert.equal(mergedEditingBoardId(base), null, 'nothing editing')
+assert.equal(mergedEditingBoardId({
+  ...base, inline: runInline(base.inline, [{ type: 'activity', boardId: 12, now: 1000 }]),
+}), 12, 'inline preview edit reports its board')
+assert.equal(mergedEditingBoardId({
+  ...base,
+  fullscreenBoardId: 13,
+  inline: runInline(base.inline, [{ type: 'activity', boardId: 12, now: 1000 }]),
+}), 13, 'full screen editing wins over an inline report (single editingBoardId)')
+assert.equal(mergedEditingBoardId({
+  ...base, fullscreenBoardId: 13, canEdit: false,
+}), null, 'read-only article reports no editing board, full screen or inline')
+assert.equal(mergedEditingBoardId({
+  ...base, inline: runInline(base.inline, [{ type: 'activity', boardId: 12, now: 1000 }]), tabHidden: true,
+}), null, 'hidden tab reports no editing board')
+const held = runInline(base.inline, [
+  { type: 'activity', boardId: 12, now: 1000 },
+  { type: 'end', boardId: 12, now: 1000 },
+])
+assert.equal(mergedEditingBoardId({ ...base, inline: held, now: 2500 }), 12, 'inline hold is visible within 3s')
+assert.equal(mergedEditingBoardId({ ...base, inline: held, now: 4000 }), null, 'inline hold expires after 3s')
+assert.equal(mergedEditingBoardId({ ...base, fullscreenBoardId: 12, inline: initialInlineEditState() }), 12, 'full screen reports')
+assert.equal(mergedEditingBoardId({ ...base, fullscreenBoardId: null, inline: initialInlineEditState() }), null, 'only the full screen report is left after exiting')
 
 console.log('board presence: editors, labels, payload/key, visibility state ok')

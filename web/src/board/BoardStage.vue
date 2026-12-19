@@ -138,12 +138,15 @@ const props = withDefaults(defineProps<{
   /** The brush sub-tool and its pen / highlighter colour and thickness (PRD F-58/F-59). */
   brushSettings?: BrushSettings
   /**
-   * Embedded preview (the board block in the document): the canvas selects and drags
-   * objects but does not own the keyboard, wheel, context menu, resize / rotate handles,
-   * quick create dots, inline text / table / label editors or connector-end editing. The
-   * full screen editor leaves this off.
+   * Embedded preview (the board block in the document): the canvas stays inside the article,
+   * so it never owns the keyboard, wheel or context menu. With {@link inlineEdit} it still
+   * offers the in-place modifications of F-9 (resize / rotate handles, inline text, label
+   * and table-cell editors); without it the preview only selects and drags (read-only or the
+   * older preview behaviour).
    */
   embedded?: boolean
+  /** Allow in-place modifications inside an embedded preview (PRD board-editing-presence F-9). */
+  inlineEdit?: boolean
 }>(), {
   selected: () => [],
   editable: true,
@@ -162,6 +165,7 @@ const props = withDefaults(defineProps<{
   tableSelection: null,
   tableEdit: null,
   embedded: false,
+  inlineEdit: false,
 })
 
 type LayerDirection = 'up' | 'down' | 'top' | 'bottom'
@@ -189,6 +193,8 @@ const emit = defineEmits<{
   (e: 'preview-drag', items: { localId: string; patch: GeometryPatch }[]): void
   /** One user gesture: every change between these two events is one undo step. */
   (e: 'gesture-end'): void
+  /** The in-flight gesture was interrupted by the browser (pointercancel), not released. */
+  (e: 'gesture-cancel'): void
   /** The end of a connection line is attached to an object (optionally a port), or freed. */
   (e: 'attach-connector', payload: {
     connectorId: string
@@ -279,8 +285,8 @@ function rememberStage(instance: any) {
 const width = ref(0)
 const height = ref(0)
 
-/** True when the canvas may change objects (edit mode of an editable board). */
-const interactiveEdit = computed(() => props.editable && !props.readOnly && !props.embedded)
+/** True when the canvas may change objects (edit mode of an editable board or F-9 preview). */
+const interactiveEdit = computed(() => props.editable && !props.readOnly && (!props.embedded || props.inlineEdit))
 /** One press that returns a drawing tool to select reads the new tool synchronously. */
 let toolOverride: BoardTool | null = null
 
@@ -1826,6 +1832,7 @@ function onPointerUp(ev?: Event) {
   if (!ev) return
   // Konva may forward its own end event; it is not a release of the pointer.
   if (ev && ev.type !== 'pointerup' && ev.type !== 'pointercancel') return
+  if (ev.type === 'pointercancel') emit('gesture-cancel')
   if (rightPress) {
     finishRightPress(ev)
     return
@@ -2616,6 +2623,12 @@ const emptyPlaceholders = computed(() => {
 function onNodeDoubleClick(node: BoardNode, event: any) {
   event.cancelBubble = true
   if (!interactiveEdit.value) return
+  // Double-clicking a node edits its text in place (full screen and F-9 preview alike);
+  // the article preview's own double-click handler must not also open the full screen editor.
+  const stopNative = () => {
+    const native = event?.evt
+    if (native && typeof native.stopPropagation === 'function') native.stopPropagation()
+  }
   // A modified click (multi-select / penetration) never opens the text editor, even when the
   // browser counts two rapid clicks on the same object as a double click.
   if (event?.evt?.metaKey || event?.evt?.ctrlKey || event?.evt?.shiftKey || event?.evt?.altKey) return
@@ -2635,6 +2648,7 @@ function onNodeDoubleClick(node: BoardNode, event: any) {
     if (!previous || previous.localId !== live.localId || Date.now() - previous.time > 1200) return
     const firstCell = tableCellAtWorld(live, previous.world)
     if (!firstCell || firstCell.r !== cell.r || firstCell.c !== cell.c) return
+    stopNative()
     emit('table-edit-cell', { localId: live.localId, r: cell.r, c: cell.c })
     return
   }
@@ -2646,12 +2660,14 @@ function onNodeDoubleClick(node: BoardNode, event: any) {
     const layout = connectorLabelFor(node)
     if (layout && world.x >= layout.box.x && world.x <= layout.box.x + layout.box.width
       && world.y >= layout.box.y && world.y <= layout.box.y + layout.box.height) {
+      stopNative()
       emit('edit-label', node.localId)
       return
     }
     emit('insert-shape', { connectorId: node.localId, at: { x: world.x, y: world.y } })
     return
   }
+  stopNative()
   emit('edit-text', node.localId)
 }
 

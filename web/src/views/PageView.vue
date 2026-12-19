@@ -19,7 +19,8 @@ import { isAtomicBlockElement } from '../editor/cursorPosition'
 import BoardEditor from '../board/BoardEditor.vue'
 import { emitBoardExit, openBoardId, titleBlurClearsCursor } from '../board/boardEvents'
 import {
-  cursorColor, effectiveEditingBoardId, presencePayload, presenceReaders, presenceStateKey, selfUserId,
+  clearInlineEdit, cursorColor, effectiveEditingBoardId, inlineEditState, mergedEditingBoardId,
+  presencePayload, presenceReaders, presenceStateKey, selfUserId,
 } from '../board/boardPresence'
 import { mergeArticle, mergeTitle } from '../editor/mergeContent'
 import CommentPanel from '../components/CommentPanel.vue'
@@ -215,11 +216,27 @@ watch(() => auth.user?.id ?? null, (id) => { selfUserId.value = id }, { immediat
  */
 const boardEditing = ref(false)
 const tabHidden = ref(false)
-const editingBoardId = computed(() => effectiveEditingBoardId({
+/** Mirrors `canEdit` (declared later) so the presence computeds can stay above the editor code. */
+const articleEditable = ref(false)
+/** Full screen editor's board while it is open + editable + edit mode. */
+const fullscreenEditingBoardId = computed(() => effectiveEditingBoardId({
   openBoardId: openBoardId.value,
   boardEditing: boardEditing.value,
   tabHidden: tabHidden.value,
 }))
+/**
+ * The single board this tab reports as editing (PRD board-editing-presence F-1/F-2/F-9):
+ * full screen editing wins, otherwise an inline preview modification (active or within its
+ * 3s hold). Opening the full screen editor clears any inline report so the two never linger.
+ */
+const editingBoardId = computed(() => mergedEditingBoardId({
+  fullscreenBoardId: fullscreenEditingBoardId.value,
+  inline: inlineEditState.value,
+  canEdit: articleEditable.value,
+  tabHidden: tabHidden.value,
+  now: Date.now(),
+}))
+watch(openBoardId, (id) => { if (id != null) clearInlineEdit() })
 function onBoardEditingChange(editing: boolean) {
   boardEditing.value = editing
 }
@@ -587,6 +604,7 @@ function onVisibilityChange() {
   if (hasActiveSession(auth) && (status.value === 'dirty' || status.value === 'error')) void save()
   // Leaving the tab means the caret, any open composer and board editing are no longer live.
   tabHidden.value = true
+  clearInlineEdit()
   currentCursor = null
   currentCommentCursor = null
   void sendPresence()
@@ -2427,6 +2445,12 @@ function reportPartialExport(result: PageExportResult): void {
 const canModify = computed(() => !!page.value && page.value.myRole !== 'reader' && status.value !== 'conflict')
 /** Whether the editor is actually in edit mode for this tab (read mode disables autosave). */
 const canEdit = computed(() => canModify.value && !readMode.value)
+// Inline preview editing only counts on an editable article; leaving edit mode clears the
+// report at once and does not restore it when edit mode returns (PRD F-9).
+watch(canEdit, (value) => {
+  articleEditable.value = value
+  if (!value) clearInlineEdit()
+}, { immediate: true })
 
 /**
  * Whether the body editor's local undo/redo stacks can be used (PRD article-undo F-3).
@@ -3542,6 +3566,7 @@ function beforeUnload(e: BeforeUnloadEvent) {
 
 /** Leaves the reader list as soon as the tab closes instead of waiting for the TTL. */
 function onPageHide() {
+  clearInlineEdit()
   if (!hasActiveSession(auth)) return
   if (collabMode.value) void editorRef.value?.flushCollab()
   else if (status.value === 'dirty' || status.value === 'error') void save()

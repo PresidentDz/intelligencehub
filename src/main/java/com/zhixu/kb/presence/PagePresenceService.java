@@ -14,8 +14,14 @@ import java.util.Map;
  */
 @Service
 public class PagePresenceService {
-    /** Clients heartbeat every 10s; allow a few missed beats before dropping them. */
-    private static final int ACTIVE_SECONDS = 35;
+    /**
+     * Clients heartbeat every 10s and observers learn about a removed reader on their own next
+     * 10s heartbeat (the SSE channel does not poll removed rows). AC-7 requires an offline
+     * client's highlight to disappear within 40s at the worst heartbeat phase, so the row
+     * expires at 25s: 25s timeout + at most 10s observer heartbeat refresh = 35s (≤40s).
+     * Still tolerates two missed 10s beats.
+     */
+    private static final int ACTIVE_SECONDS = 25;
     /** Stale rows are useless after they leave the reader list; prune them eventually. */
     private static final int PRUNE_MINUTES = 10;
 

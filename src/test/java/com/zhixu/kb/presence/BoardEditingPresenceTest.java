@@ -24,7 +24,8 @@ import java.util.Set;
  * Checks for the board-editing presence extension (PRD board-editing-presence F-2/F-3):
  * the idempotent migration, the editingBoardId heartbeat semantics (set / explicit null /
  * omitted), permission and board-ownership checks, malformed values, readers() output, leave
- * and the 35s timeout, plus the SSE readers payload.
+ * and the 25s timeout (35s worst-case offline clearance with the 10s observer heartbeat),
+ * plus the SSE readers payload.
  *
  * <p>The project uses Maven Surefire's JUnit3 POJO runner (no JUnit dependency), so the
  * checks are plain {@code test*()} methods with a {@code main} for direct runs. The database
@@ -272,6 +273,7 @@ public final class BoardEditingPresenceTest {
     /** F-3 / AC-8: no write permission, foreign, deleted or missing boards are ignored as null. */
     public void testIgnoredBoardsBecomeNullWith200() {
         Db d = prepare();
+        if (d == null) return;
         Map<String, Object> readerBeat = new HashMap<>();
         readerBeat.put("editingBoardId", BOARD_A);
         Map<String, Object> readerResult = d.controller.heartbeat("pageA", readerBeat, BOB);
@@ -311,7 +313,7 @@ public final class BoardEditingPresenceTest {
                 .filter(r -> Integer.valueOf(CAROL.id()).equals(r.get("id"))).count(), "nothing leaked to page A");
     }
 
-    /** F-3 / AC-7: leave and the 35s heartbeat timeout remove editing naturally. */
+    /** F-3 / AC-7: leave and the 25s heartbeat timeout remove editing naturally. */
     public void testLeaveAndTimeoutClearEditing() throws Exception {
         Db d = prepare();
         Map<String, Object> beat = new HashMap<>();
@@ -322,9 +324,11 @@ public final class BoardEditingPresenceTest {
         d.controller.heartbeat("pageA", beat2, CAROL);
         assertEqual(2, d.presence.readers(PAGE).size(), "both readers are listed");
 
-        // 35s timeout: 34s old is active, 36s old drops out with its editing board.
-        d.jdbc.update("UPDATE page_presence SET last_seen=NOW() - INTERVAL 34 SECOND WHERE user_id=3");
-        d.jdbc.update("UPDATE page_presence SET last_seen=NOW() - INTERVAL 36 SECOND WHERE user_id=1");
+        // 25s timeout: 24s old is active, 26s old drops out with its editing board.
+        // Worst offline phase: 25s expiry + at most 10s until the observer's next heartbeat
+        // refreshes the reader list = 35s, inside AC-7's 40s bound.
+        d.jdbc.update("UPDATE page_presence SET last_seen=NOW() - INTERVAL 24 SECOND WHERE user_id=3");
+        d.jdbc.update("UPDATE page_presence SET last_seen=NOW() - INTERVAL 26 SECOND WHERE user_id=1");
         List<Map<String, Object>> readers = d.presence.readers(PAGE);
         assertEqual(1, readers.size(), "the stale reader is removed by the timeout");
         assertEqual(3, ((Number) readers.get(0).get("id")).intValue(), "the fresh reader remains");
