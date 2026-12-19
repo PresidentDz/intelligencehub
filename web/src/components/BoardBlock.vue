@@ -31,7 +31,12 @@ import {
 import { COPY_OFFSET, makeClipboard, pasteOps, planPaste, type BoardClipboard } from '../board/BoardCopyPaste'
 import { normalizeKeyEvent, routeBoardShortcut } from '../board/boardShortcuts'
 import { updateDataOp } from '../board/boardOps'
-import { connectorLabelText } from '../board/boardModel'
+import { connectorLabelText, type BoardNode } from '../board/boardModel'
+import {
+  PREVIEW_MIN_HEIGHT, PREVIEW_REFRESH_DEBOUNCE_MS,
+  computePreviewLayout, resolvePreviewView, stepPreviewZoom,
+  type PreviewLayout,
+} from '../board/boardPreview'
 import {
   TABLE_LIMIT_MESSAGE, TABLE_MAX_CELL_LENGTH, fitTableRowHeight, setTableCellText, tableDataOf,
   tableDataPatch, tableMergeAt, tableVisibleKey, type TableCellTarget, type TableSelection,
@@ -73,7 +78,8 @@ const selected = ref<string[]>([])
 const dragPreview = ref<Record<string, { x: number; y: number }> | null>(null)
 /** Whether the pointer is over the preview (undo / redo follows focus or pointer). */
 const pointerInside = ref(false)
-const ZERO_PAN = { x: 0, y: 0 }
+/** Whether the keyboard focus is inside the block (the hover toolbar shows on focus too). */
+const focusWithin = ref(false)
 
 const boardId = computed(() => {
   const value = Number((props.node.attrs as Record<string, unknown>).boardId)
@@ -87,14 +93,17 @@ const doc = computed(() => {
   return boardId.value == null ? undefined : store.docs.get(boardId.value)
 })
 const title = computed(() => doc.value?.title || '画板')
-const nodes = computed(() => {
+const docLoaded = computed(() => !!doc.value?.loaded)
+/** The board's objects without the in-flight drag frame (for the debounced preview layout). */
+const settledNodes = computed(() => {
   const id = boardId.value
   if (id == null) return []
   void store.docsVersion
-  // The map's size makes a set / delete (an undo or a redo of a reloaded board) redraw the
-  // preview; see `nodesOf` in the store.
   void store.nodesKeyVersion(id)
-  const list = store.nodesOf(id)
+  return store.nodesOf(id)
+})
+const nodes = computed(() => {
+  const list = settledNodes.value
   const overrides = dragPreview.value
   if (!overrides) return list
   return list.map((node) => {
@@ -104,6 +113,121 @@ const nodes = computed(() => {
 })
 const editable = computed(() => documentEditable.value)
 const failed = computed(() => !!doc.value?.error)
+
+// ---------------------------------------------------------------------------------------
+// Embedded preview fit, zoom and debounced layout (PRD F-18 / F-19)
+// ---------------------------------------------------------------------------------------
+/** The document body content width (`canvasEl.clientWidth`) and viewport height in CSS px. */
+const contentWidth = ref(0)
+const viewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 800)
+/**
+ * The nodes the fit layout was last computed from. Content changes refresh it after a
+ * short debounce; a drag in progress keeps the layout it started with (PRD F-18).
+ */
+const layoutNodes = ref<BoardNode[]>([])
+/** Manual preview zoom; `null` means the fit view (the default and after leaving the editor). */
+const manualScale = ref<number | null>(null)
+let hasLayoutSnapshot = false
+let layoutTimer: ReturnType<typeof setTimeout> | undefined
+/** A preview gesture is in flight (move / resize / rotate): no layout refresh until it ends. */
+let gestureActive = false
+let layoutDirty = false
+
+const previewLayout = computed<PreviewLayout>(() => computePreviewLayout({
+  nodes: layoutNodes.value,
+  width: contentWidth.value,
+  viewportHeight: viewportHeight.value,
+}))
+const previewView = computed(() => resolvePreviewView(previewLayout.value, manualScale.value))
+const previewHeight = computed(() => docLoaded.value ? previewLayout.value.height : PREVIEW_MIN_HEIGHT)
+const previewPercent = computed(() => previewView.value.percent)
+const canPreviewZoomIn = computed(() => previewView.value.canZoomIn)
+const canPreviewZoomOut = computed(() => previewView.value.canZoomOut)
+const toolbarVisible = computed(() => pointerInside.value || focusWithin.value)
+
+/** Copies the geometry a layout reads, so later in-place edits do not leak into it. */
+function snapshotNode(node: BoardNode): BoardNode {
+  const copy: BoardNode = { ...node }
+  if (node.type === 'connector') {
+    copy.data = JSON.parse(JSON.stringify(node.data ?? {})) as Record<string, unknown>
+  }
+  return copy
+}
+
+function clearLayoutTimer() {
+  if (layoutTimer !== undefined) {
+    clearTimeout(layoutTimer)
+    layoutTimer = undefined
+  }
+}
+
+function applyLayoutSnapshot() {
+  if (gestureActive || dragPreview.value) {
+    layoutDirty = true
+    return
+  }
+  layoutNodes.value = settledNodes.value.map(snapshotNode)
+  hasLayoutSnapshot = true
+  layoutDirty = false
+}
+
+/** Recomputes the fit layout now, or after `delay` ms; skipped while a gesture is active. */
+function refreshLayoutNow(delay = 0) {
+  clearLayoutTimer()
+  if (gestureActive || dragPreview.value) {
+    layoutDirty = true
+    return
+  }
+  if (delay > 0) {
+    layoutTimer = setTimeout(() => {
+      layoutTimer = undefined
+      applyLayoutSnapshot()
+    }, delay)
+    return
+  }
+  applyLayoutSnapshot()
+}
+
+function measureContentWidth() {
+  const width = canvasEl.value?.clientWidth ?? 0
+  if (width > 0 && Math.abs(width - contentWidth.value) > 0.5) contentWidth.value = width
+}
+
+function onWindowResize() {
+  measureContentWidth()
+  viewportHeight.value = typeof window !== 'undefined' ? window.innerHeight : viewportHeight.value
+}
+
+function onWrapperFocusOut(event: FocusEvent) {
+  const root = event.currentTarget as Node | null
+  const next = event.relatedTarget as Node | null
+  if (!next || !root || !root.contains(next)) focusWithin.value = false
+}
+
+/** Starts a manual preview zoom from the current view (the fit view on the first click). */
+function zoomPreviewIn() {
+  if (previewLayout.value.empty) return
+  const current = previewView.value.scale
+  const next = stepPreviewZoom(current, 'in')
+  if (next !== current) manualScale.value = next
+}
+
+function zoomPreviewOut() {
+  if (previewLayout.value.empty) return
+  const current = previewView.value.scale
+  const next = stepPreviewZoom(current, 'out')
+  if (next !== current) manualScale.value = next
+}
+
+/** `适应`: drop the manual zoom, back to the fit view. */
+function fitPreview() {
+  manualScale.value = null
+}
+
+/** The toolbar's 编辑 button enters the full screen editor (editable documents only). */
+function onToolbarEdit(event?: MouseEvent) {
+  enter(event)
+}
 /**
  * Other people currently editing this board (PRD board-editing-presence F-4/F-5/F-6).
  * Read-only readers see them too; the current user never highlights their own board.
@@ -203,6 +327,7 @@ function closeInlineEditors() {
 }
 
 let observer: IntersectionObserver | undefined
+let sizeObserver: ResizeObserver | undefined
 
 function enter(event?: MouseEvent) {
   if (editingTextId.value || editingLabelId.value || tableEdit.value) return
@@ -256,16 +381,20 @@ function onGestureStart() {
   const id = boardId.value
   if (id == null || !editable.value) return
   gestureInterrupted = false
+  gestureActive = true
+  clearLayoutTimer()
   store.beginGesture(id)
 }
 
 /** The browser cancelled the pointer (window blur, touch interruption): clear, never hold. */
 function onGestureCancel() {
+  gestureActive = false
   const state = inlineEditState.value
   if (boardId.value != null && state.boardId === boardId.value && state.active) {
     gestureInterrupted = true
     clearThisInline()
   }
+  if (layoutDirty) refreshLayoutNow(PREVIEW_REFRESH_DEBOUNCE_MS)
 }
 
 /** A resize or a rotation: the canvas does not open a move step, so the block does. */
@@ -297,6 +426,7 @@ function onTransform(payload: {
  * write the same history steps.
  */
 async function onGestureEnd() {
+  gestureActive = false
   const id = boardId.value
   if (id == null) return
   const interrupted = gestureInterrupted
@@ -306,6 +436,8 @@ async function onGestureEnd() {
   if (at && origins) store.finishMove(id, at, origins)
   dragPreview.value = null
   store.clearDragPreview(id)
+  // A drag in the preview ends: refresh the fit layout for the new content (PRD F-18).
+  refreshLayoutNow(0)
   // A gesture that changed nothing never entered the inline state, so this is a no-op for
   // a plain click; an interrupted gesture was already cleared and must not hold for 3s.
   if (!interrupted) markInlineEnd()
@@ -677,19 +809,55 @@ watch(editable, (value) => {
   closeInlineEditors()
   selected.value = []
   dragPreview.value = null
+  gestureActive = false
   if (boardId.value != null) store.clearDragPreview(boardId.value)
 })
 // Opening the full screen editor makes the preview read-only a tick later; clear its inline
 // presence at once so the two reports never coexist or linger after the full screen exits.
-watch(openBoardId, (id) => {
-  if (id == null) return
-  clearThisInline()
-  closeInlineEditors()
+// Leaving the editor resets the preview to its fit view (PRD F-18 / U-4).
+watch(openBoardId, (id, previous) => {
+  const mine = boardId.value
+  if (id != null) {
+    clearThisInline()
+    closeInlineEditors()
+    if (id === mine) {
+      manualScale.value = null
+      refreshLayoutNow(0)
+    }
+    return
+  }
+  if (previous != null && previous === mine) {
+    manualScale.value = null
+    refreshLayoutNow(0)
+  }
 })
 watch(boardId, (_next, previous) => {
   if (previous != null && inlineEditState.value.boardId === previous) clearThisInline()
   closeInlineEditors()
   selected.value = []
+  clearLayoutTimer()
+  layoutNodes.value = []
+  hasLayoutSnapshot = false
+  layoutDirty = false
+  gestureActive = false
+  manualScale.value = null
+})
+// Content changes (collaboration, undo / redo, remote edits, inline edits) refresh the fit
+// layout after a short debounce; a drag in progress postpones it until the gesture ends.
+watch([docLoaded, settledNodes], () => {
+  if (!docLoaded.value) return
+  if (!hasLayoutSnapshot) {
+    refreshLayoutNow(0)
+    return
+  }
+  if (gestureActive || dragPreview.value) {
+    layoutDirty = true
+    return
+  }
+  refreshLayoutNow(PREVIEW_REFRESH_DEBOUNCE_MS)
+}, { immediate: true })
+watch(dragPreview, (value) => {
+  if (value == null && !gestureActive && layoutDirty) refreshLayoutNow(0)
 })
 watch(() => nodes.value.map((node) => node.localId).join(','), () => {
   if (!selected.value.length) return
@@ -701,7 +869,14 @@ watch(() => nodes.value.map((node) => node.localId).join(','), () => {
 onMounted(() => {
   window.addEventListener('keydown', onWindowKeyDown, true)
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('resize', onWindowResize)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  measureContentWidth()
+  viewportHeight.value = typeof window !== 'undefined' ? window.innerHeight : viewportHeight.value
+  if (typeof ResizeObserver !== 'undefined' && canvasEl.value) {
+    sizeObserver = new ResizeObserver(() => measureContentWidth())
+    sizeObserver.observe(canvasEl.value)
+  }
   const element = wrapper.value?.$el
   if (!element) return
   observer = new IntersectionObserver((entries) => {
@@ -716,10 +891,13 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearThisInline()
   clearInlineHoldTimer()
+  clearLayoutTimer()
   window.removeEventListener('keydown', onWindowKeyDown, true)
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('resize', onWindowResize)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   observer?.disconnect()
+  sizeObserver?.disconnect()
   if (dragPreview.value && boardId.value != null) store.clearDragPreview(boardId.value)
 })
 </script>
@@ -730,7 +908,8 @@ onBeforeUnmount(() => {
                   data-type="board" :data-board-id="boardId ?? undefined"
                   :data-editing="editingActive ? 'true' : null"
                   :style="editingActive ? { '--board-editing-color': editingColor } : undefined"
-                  @pointerenter="pointerInside = true" @pointerleave="pointerInside = false">
+                  @pointerenter="pointerInside = true" @pointerleave="pointerInside = false"
+                  @focusin="focusWithin = true" @focusout="onWrapperFocusOut">
     <span v-if="editingActive" class="board-block-editing-outline" aria-hidden="true" />
     <div class="board-block-head">
       <span class="board-block-title" :title="title">{{ title }}</span>
@@ -745,24 +924,45 @@ onBeforeUnmount(() => {
       </span>
       <span class="board-block-hint">{{ editable ? '双击进入画板' : '双击阅读画板' }}</span>
     </div>
+    <!-- Hover / focus toolbar (PRD F-19): edit (editable documents only), zoom step, percent, fit. -->
+    <div v-show="toolbarVisible" class="board-preview-toolbar" role="toolbar" aria-label="画板预览工具"
+         data-preview-toolbar @pointerdown.stop @mousedown.stop @dblclick.stop>
+      <button v-if="editable" type="button" class="board-preview-button board-preview-edit"
+              data-action="preview-edit" title="编辑画板" @click.stop="onToolbarEdit">编辑</button>
+      <button type="button" class="board-preview-button" data-action="preview-zoom-out"
+              title="缩小" aria-label="缩小" :disabled="!canPreviewZoomOut"
+              @click.stop="zoomPreviewOut">−</button>
+      <span class="board-preview-percent" data-action="preview-zoom-value" aria-live="polite">{{ previewPercent }}</span>
+      <button type="button" class="board-preview-button" data-action="preview-zoom-in"
+              title="放大" aria-label="放大" :disabled="!canPreviewZoomIn"
+              @click.stop="zoomPreviewIn">＋</button>
+      <button type="button" class="board-preview-button" data-action="preview-fit"
+              title="适应" @click.stop="fitPreview">适应</button>
+    </div>
     <div ref="canvasEl" class="board-block-canvas"
          :class="{ 'is-loading': !visible, 'is-interactive': editable }"
+         :style="{ height: `${previewHeight}px` }"
          :tabindex="editable ? -1 : undefined"
          @dblclick="enter" @pointerdown.capture="focusPreview" @pointerup="focusPreview"
          @click.stop @keydown.stop>
       <p v-if="failed" class="board-block-error">画板加载失败</p>
-      <BoardStage v-else-if="visible && boardId != null" ref="stageView" :nodes="nodes" :selected="selected"
-                  :editable="editable" :embedded="true" :inline-edit="true" tool="select" :scale="1" :pan="ZERO_PAN"
-                  :grid-visible="false" :quick-create-visible="false" :show-size="false"
-                  :editing-text-id="editingTextId" :editing-label-id="editingLabelId"
-                  :table-selection="tableSelection" :table-edit="tableEdit"
-                  @update:selected="onSelection" @preview-drag="onPreviewDrag" @transform="onTransform"
-                  @gesture-start="onGestureStart" @gesture-end="onGestureEnd" @gesture-cancel="onGestureCancel"
-                  @edit-text="onEditText" @close-text="closeText" @text-change="onTextChange"
-                  @resize-text="onResizeText" @edit-label="openLabelEdit" @close-label="closeLabelEdit"
-                  @label-change="onLabelChange" @table-edit-cell="onTableEditCell"
-                  @table-cell-change="onTableCellChange" @close-table-edit="closeTableEdit"
-                  @table-limit="onTableLimit" @composing="composing = $event" />
+      <template v-else-if="visible && boardId != null">
+        <p v-if="!docLoaded" class="board-block-loading">画板加载中…</p>
+        <p v-else-if="previewLayout.empty" class="board-block-empty" data-preview-empty>空画板</p>
+        <BoardStage v-else ref="stageView" :nodes="nodes" :selected="selected"
+                    :editable="editable" :embedded="true" :inline-edit="true" tool="select"
+                    :scale="previewView.scale" :pan="previewView.pan"
+                    :grid-visible="false" :quick-create-visible="false" :show-size="false"
+                    :editing-text-id="editingTextId" :editing-label-id="editingLabelId"
+                    :table-selection="tableSelection" :table-edit="tableEdit"
+                    @update:selected="onSelection" @preview-drag="onPreviewDrag" @transform="onTransform"
+                    @gesture-start="onGestureStart" @gesture-end="onGestureEnd" @gesture-cancel="onGestureCancel"
+                    @edit-text="onEditText" @close-text="closeText" @text-change="onTextChange"
+                    @resize-text="onResizeText" @edit-label="openLabelEdit" @close-label="closeLabelEdit"
+                    @label-change="onLabelChange" @table-edit-cell="onTableEditCell"
+                    @table-cell-change="onTableCellChange" @close-table-edit="closeTableEdit"
+                    @table-limit="onTableLimit" @composing="composing = $event" />
+      </template>
       <p v-else class="board-block-loading">画板加载中…</p>
     </div>
   </NodeViewWrapper>
@@ -842,5 +1042,47 @@ onBeforeUnmount(() => {
 .board-block-editing-text {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Embedded preview toolbar (PRD F-19): above the block card, visible on hover or focus. */
+.board-preview-toolbar {
+  position: absolute;
+  top: -40px;
+  right: 8px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border: 1px solid #dee0e3;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: rgba(31, 35, 41, 0.04) 0 8px 24px 8px, rgba(31, 35, 41, 0.06) 0 4px 8px -8px;
+  color: #1f2329;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.board-preview-button {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 26px;
+  cursor: pointer;
+}
+.board-preview-button:hover:not(:disabled) { background: #eff0f1; }
+.board-preview-button:disabled { opacity: 0.38; cursor: default; }
+.board-preview-edit { font-weight: 500; }
+.board-preview-percent {
+  min-width: 38px;
+  padding: 0 2px;
+  text-align: center;
+  color: #646a73;
+  font-variant-numeric: tabular-nums;
 }
 </style>

@@ -13,6 +13,7 @@
  */
 
 import { ref } from 'vue'
+import { createBoardViewportMemory, type BoardViewport } from './boardPreview'
 
 /**
  * Whether the document may be edited at the moment. The board block reads it to decide if a
@@ -25,6 +26,32 @@ export const documentEditable = ref(true)
  * renders the overlay for it (PRD F-2).
  */
 export const openBoardId = ref<number | null>(null)
+
+/**
+ * The full screen editor's scale/pan per board for this page session (PRD F-20). It lives
+ * in memory only: a full page refresh starts a new module instance and clears it.
+ */
+const boardViewports = createBoardViewportMemory()
+
+/** Remembers the viewport the full screen editor left for a board. */
+export function rememberBoardViewport(boardId: number, view: BoardViewport): void {
+  boardViewports.remember(boardId, view)
+}
+
+/** The viewport to restore when the board is opened again, `null` on a first open. */
+export function recallBoardViewport(boardId: number): BoardViewport | null {
+  return boardViewports.recall(boardId)
+}
+
+/** Drops the remembered viewport of one board. */
+export function forgetBoardViewport(boardId: number): void {
+  boardViewports.forget(boardId)
+}
+
+/** Clears every remembered viewport (tests, or a full session reset). */
+export function clearBoardViewportMemory(): void {
+  boardViewports.clear()
+}
 
 type EnterHandler = (boardId: number) => void
 type ExitHandler = () => void
