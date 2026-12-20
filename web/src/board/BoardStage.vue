@@ -74,6 +74,7 @@ import {
   CONNECTOR_PORTS,
   TEXT_LINE_HEIGHT,
   CONNECTOR_LABEL_LINE_HEIGHT,
+  connectorCapPointsInSpace,
   connectorCaps,
   connectorDashArray,
   connectorEnds,
@@ -105,6 +106,7 @@ import {
   type BoardRect,
   type BoardTool,
   type ConnectorPort,
+  type ConnectorCapCoordinateSpace,
   type Point,
   type ResizeHandle,
 } from './boardModel'
@@ -2303,7 +2305,7 @@ function connectorSelectionLineConfig(n: BoardNode) {
 }
 
 function connectorSelectionHeadConfigs(n: BoardNode) {
-  return connectorCapConfigs(n, '#3370ff')
+  return connectorCapConfigs(n, '#3370ff', 'world')
 }
 
 function connectorSelectionEndConfigs(n: BoardNode) {
@@ -2325,7 +2327,11 @@ function connectorSelectionEndConfigs(n: BoardNode) {
  * list of paths (open V, triangle, diamond, sampled circle); they are drawn after the line
  * so the line never covers them.
  */
-function connectorCapConfigs(n: BoardNode, colorOverride?: string): Record<string, unknown>[] {
+function connectorCapConfigs(
+  n: BoardNode,
+  colorOverride?: string,
+  space: ConnectorCapCoordinateSpace = 'local',
+): Record<string, unknown>[] {
   const geometry = connectorGeometryFor(n)
   const origin = geometry.origin
   const lineColor = colorOverride ?? strokeOf(n)
@@ -2334,7 +2340,7 @@ function connectorCapConfigs(n: BoardNode, colorOverride?: string): Record<strin
     for (let index = 0; index < cap.paths.length; index += 1) {
       const path = cap.paths[index]
       configs.push({
-        points: path.points.flatMap((point) => [point.x - origin.x, point.y - origin.y]),
+        points: connectorCapPointsInSpace(path, origin, space),
         closed: path.closed,
         fill: path.fill === 'color' ? lineColor : path.fill === 'white' ? '#ffffff' : undefined,
         stroke: path.stroke ? lineColor : undefined,
