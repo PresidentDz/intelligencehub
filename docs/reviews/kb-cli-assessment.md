@@ -3,7 +3,7 @@
 > 评估对象：`cli/`（`kb`，`cli/package.json` 版本 1.0.0，工作区 `1f53f61`）
 > 评估日期：2026-12-18
 > 评估角色：产品负责人（张小龙）
-> 依据：T1 技术审查与实测 `docs/reviews/kb-cli-audit.md`、T2 外部基准与 rubric `docs/reviews/kb-cli-agent-benchmark.md`、`docs/PRD/kb-cli.md`、`cli/README.md`、`.claude/skills/kb-maintenance/SKILL.md`，以及对本仓库的只读抽查（未重跑审计，未调用真实后端写接口，未修改 `cli/` 或 `~/.kb/`）。
+> 依据：T1 技术审查与实测 `docs/reviews/kb-cli-audit.md`、T2 外部基准与 rubric `docs/reviews/kb-cli-agent-benchmark.md`、`docs/PRD/kb-cli.md`、`cli/README.md`、`docs/skills/kb-maintenance.md`，以及对本仓库的只读抽查（未重跑审计，未调用真实后端写接口，未修改 `cli/` 或 `~/.kb/`）。
 >
 > 说明：本文中的“事实”均来自上述底稿或可复核文件；推断与判断单独标注。文末“优化点”的 AC-01…AC-36 是**本报告的优化项验收标准**，与 PRD 的 AC-01…AC-34 不是同一编号体系。
 
@@ -98,7 +98,7 @@
 4. **安装/环境一致性**：`cli/package.json` 有 `bin.kb` 声明，但本机 PATH 上的 `kb` 链接到主仓库 `/Users/zhangwenzheng/github/intelligencehub/cli` 而非本 worktree；两边代码当前 `diff` 一致，存在漂移风险（T1 A.4）。worktree 未执行 `npm link`。
 5. **Agent 接入文档未落地**：
    - 根 `README.md` 无 CLI 安装/入口说明（本地 `grep -n -i kb README.md` 仅命中 `KB_*` 环境变量，与 CLI 无关；T1 B.5 第 5 条）。
-   - `.claude/skills/` 下只有 `kb-maintenance`，其 `SKILL.md` 的更新流程全部用 `curl` + 管理员会话 Cookie 调 API（登录、GET 最新、PUT 带 revision、409 重试），**没有使用 `kb`**；仓库没有面向 `kb` 的 `SKILL.md`/`AGENTS.md`/`llms.txt`。是否在知识库页面正文里介绍过 `kb` 本次未核查（不推断）。
+   - `docs/skills/` 下只有 `kb-maintenance`，其 `SKILL.md` 的更新流程全部用 `curl` + 管理员会话 Cookie 调 API（登录、GET 最新、PUT 带 revision、409 重试），**没有使用 `kb`**；仓库没有面向 `kb` 的 `SKILL.md`/`AGENTS.md`/`llms.txt`。是否在知识库页面正文里介绍过 `kb` 本次未核查（不推断）。
    - 文档不一致：`docs/PRD/kb-cli.md:4` 状态行仍写“待确认第 10 节三项”，实际已按“建议 A”落地；`login` 普通文本输出字段顺序与 PRD 示例相反（`auth.js:134` vs PRD `:260`，C-10）；主仓库 `e2e-report.md` 仍称 PRD 预期 revision 0，而 PRD 已更新为实测 1（C-11）。
 6. **未文档化的边界行为**：空字符串 `--server`/`--token` 静默回退（C-02）、多余位置参数静默忽略（C-01）、`-` 开头选项值需 `--opt=value`（C-07）、命令级选项不能前置（C-08），README/帮助均未说明。
 
@@ -127,7 +127,7 @@
 
 | 维度 | 分数 | 判定理由（一句话） | 关键证据（T1 file:line / 实测项） | 未验证项（?） |
 | --- | :---: | --- | --- | --- |
-| **D1 可发现性与自描述** | **1** | 根帮助与部分子帮助有示例和环境变量，但无 kb 的 LLM 入口、无机器 schema，叶级帮助缺示例且根命令摘要不标必填参数。 | `help.js:3-79,112-113`（根/`page`/`comment`/`search` 有示例；`login` 81-89 无示例段，`page get/list/create/update` 116-145、`comment list/add/delete` 147-164 也无示例；根帮助 `page list`/`page create` 未标必填）；T1 D.1；根 README 无 CLI；`.claude/skills` 仅 `kb-maintenance`（curl）。 | ? 无（文件与帮助输出均已核实） |
+| **D1 可发现性与自描述** | **1** | 根帮助与部分子帮助有示例和环境变量，但无 kb 的 LLM 入口、无机器 schema，叶级帮助缺示例且根命令摘要不标必填参数。 | `help.js:3-79,112-113`（根/`page`/`comment`/`search` 有示例；`login` 81-89 无示例段，`page get/list/create/update` 116-145、`comment list/add/delete` 147-164 也无示例；根帮助 `page list`/`page create` 未标必填）；T1 D.1；根 README 无 CLI；`docs/skills` 仅 `kb-maintenance`（curl）。 | ? 无（文件与帮助输出均已核实） |
 | **D2 输出契约与可解析性** | **2** | `--json` 信封、stdout/stderr 严格分离、结构化错误、无 ANSI 已在 stub 与真实只读验证，且有 `--limit`；缺字段契约文档、截断标记、流式/详略。 | `output.js:5-28`；`cli.test.js` 多处断言单行 JSON/空 stdout；T1 D.3、F-16、AC-31 抽样；`search --limit` 实测；README:101-117。 | ? AC-31 未对全部 8 类成功命令做一次完整矩阵（真实写命令响应体未观察） |
 | **D3 错误语义与退出码** | **2** | 0–7 退出码与错误码文档化，400/401/403/404/409/5xx/断网/非 JSON 可区分且不泄露 token；缺 `hint`/下一步命令/可重试标注，EPIPE 会打堆栈。 | `errors.js:1-67`；`http.js:41-61`；`cli.test.js:328-354,430-434`；T1 D.9/D.12；真实 401/404/断网实测一致；README:121-130；C-09。 | ? 真实只读 token 403、真实写入 409、30s 超时未在真实后端复现（stub 覆盖） |
 | **D4 非交互与自动化** | **1** | 除登录密码外全程无提示/不读 stdin、无 TTY 快速失败、无浏览器/分页器/颜色；但没有任何显式非交互确认开关（`--yes`/`--force`/`--no-input`/`--non-interactive`），不满足 T2 2 分条件。 | `auth.js:8-61`；`args.js:3-8,10-38`（全局/命令选项表无任何非交互确认开关）；T1 D.10、F-22；实测 `page update`/`comment delete </dev/null` stub exit 0；`login </dev/null` 无密码 exit 1 USAGE；`cli.test.js:436-462`。 | ? 真实后端登录成功（创建 PAT）与只读 token 未实跑 |
@@ -136,7 +136,7 @@
 | **D7 认证与多环境** | **2** | 优先级（flag > env > 配置）、覆盖不回写、0600/0700 与自动收紧、不打印 token、logout 本地/远端语义清晰，均实测或测试；缺多 profile 与最小权限（read scope）登录。 | `config.js:32-131`；`runtime.js:10-51`；T1 D.11；AC-07/08/10/11/32；真实 `whoami`/`logout`；`cli.test.js:173-195,403-414`；`server.test.js`。 | ? 真实只读 token 403（AC-30）、真实成功 login 创建 write PAT（AC-05）未实跑；真实测试账号为 `zhangwenzheng`（系统管理员），非 PRD 演示账号 `admin` |
 | **D8 组合与批处理** | **1** | JSON 可接 `jq`、`--content-file` 可读文件；无 stdin/`-`（C-07）、无批量/分页（C-16）、命令级选项不能前置且报错误导（C-08）。 | T1 D.6、C-07、C-08、C-16、F-19；`args.js:69-126,173-183`；`search.js:24-25`；`README.md:54`。 | ? `--content-file` 仅 stub 验证，未在真实后端建页 |
 | **D9 可观测性与调试** | **1** | 错误对象含 code/message/status 提供基础定位；无 `--debug`/`--verbose`、请求 ID、耗时、日志级别，管道关闭会出 EPIPE 堆栈；按“有基础定位但缺开关”取 1（偏下限）。 | T1 C-09、C-17、D.7、D.9；`http.js:29,43-56`；实测 `--version`/`doctor`/`schema` 均 USAGE exit 1；EPIPE 实测出现堆栈。 | ? 30s 超时路径未实际等待验证（仅源码） |
-| **D10 文档与 agent 集成** | **1** | `cli/README.md` 示例/认证/退出码完整，但根 README 无 CLI 入口、无 kb 的 SKILL/AGENTS/llms，仓库内唯一技能 `kb-maintenance` 用 curl 而非 kb，且存在 PRD/README/文案不一致。 | T1 B.5、C-10、C-12；本地 `.claude/skills/kb-maintenance/SKILL.md`（curl + `/tmp/kb.cookies` 流程）；根 `README.md` grep；`cli/README.md`。 | ? 知识库页面 12/13 的正文是否介绍 `kb` 本次未读取核查 |
+| **D10 文档与 agent 集成** | **1** | `cli/README.md` 示例/认证/退出码完整，但根 README 无 CLI 入口、无 kb 的 SKILL/AGENTS/llms，仓库内唯一技能 `kb-maintenance` 用 curl 而非 kb，且存在 PRD/README/文案不一致。 | T1 B.5、C-10、C-12；本地 `docs/skills/kb-maintenance.md`（curl + `/tmp/kb.cookies` 流程）；根 `README.md` grep；`cli/README.md`。 | ? 知识库页面 12/13 的正文是否介绍 `kb` 本次未读取核查 |
 | **总分** | **13 / 30** | 读核心可用、写安全与 agent 集成不足 | — | — |
 
 ### 2.2 分维补充说明（为什么不是更高/更低）
@@ -258,17 +258,17 @@
 
 #### O-05 提供 kb 的 agent 入口并对齐文档
 
-- **类型 / 范围**：补 agent 接入文档｜v1 内修补（基本不改命令行为，涉及文档与技能文件；落地时需在后续迭代修改 `README.md`、`docs/PRD/kb-cli.md`、`.claude/skills/`，本文不代改）
-- **问题与对 agent 的影响**：没有 kb 的 SKILL/AGENTS/llms 入口；根 README 不指向 CLI；仓库唯一技能 `kb-maintenance` 用 curl 操作页面 12/13，导致团队 agent 在“维护知识库”场景绕开 `kb`；`login` 文案与 PRD 示例相反、PRD 状态行过期、主仓库 e2e-report 与 PRD 不一致（T1 B.5、C-10/C-11/C-12；本地 `.claude/skills/kb-maintenance/SKILL.md`）。agent 要么不知道 `kb` 存在，要么必须通读 README 甚至源码才能猜对用法。
+- **类型 / 范围**：补 agent 接入文档｜v1 内修补（基本不改命令行为，涉及文档与技能文件；落地时需在后续迭代修改 `README.md`、`docs/PRD/kb-cli.md`、`docs/skills/`，本文不代改）
+- **问题与对 agent 的影响**：没有 kb 的 SKILL/AGENTS/llms 入口；根 README 不指向 CLI；仓库唯一技能 `kb-maintenance` 用 curl 操作页面 12/13，导致团队 agent 在“维护知识库”场景绕开 `kb`；`login` 文案与 PRD 示例相反、PRD 状态行过期、主仓库 e2e-report 与 PRD 不一致（T1 B.5、C-10/C-11/C-12；本地 `docs/skills/kb-maintenance.md`）。agent 要么不知道 `kb` 存在，要么必须通读 README 甚至源码才能猜对用法。
 - **建议方案（可观察行为）**：
-  - 新增一份面向 agent 的 kb 指引（建议路径 `.claude/skills/kb/SKILL.md`，或等价 AGENTS.md 段落），内容包含：何时用 `kb`（终端读写/评论）与何时用网页；认证与目标环境（`KB_TOKEN`/`KB_SERVER`/`--server`/`kb login`，强调优先环境变量、不要用 `--token`/`--password` 以免进程列表暴露）；常用工作流示例（搜索→读页→改标题→评论，全部带 `--json`）；退出码表与错误对象字段；HTML 正文口径；写入前读 revision、409 不重试、按 O-03 执行 `--dry-run`/`--yes`；空间/页面/评论 key 的获取方式；不包含任何真实 token 或密码。
+  - 新增一份面向 agent 的 kb 指引（建议路径 `docs/skills/kb/SKILL.md`，或等价 AGENTS.md 段落），内容包含：何时用 `kb`（终端读写/评论）与何时用网页；认证与目标环境（`KB_TOKEN`/`KB_SERVER`/`--server`/`kb login`，强调优先环境变量、不要用 `--token`/`--password` 以免进程列表暴露）；常用工作流示例（搜索→读页→改标题→评论，全部带 `--json`）；退出码表与错误对象字段；HTML 正文口径；写入前读 revision、409 不重试、按 O-03 执行 `--dry-run`/`--yes`；空间/页面/评论 key 的获取方式；不包含任何真实 token 或密码。
   - 根 `README.md` 增加 CLI 章节：安装（`cd cli && npm link`）、入口 `cli/README.md`、agent 指引路径。
   - 文档一致性修复：`login` 普通文本顺序改为 PRD 示例 `已登录 <username>（<displayName>）`（或同步更新 PRD 示例，二选一但需一致）；`docs/PRD/kb-cli.md:4` 状态行更新为已确认选择；`cli/README.md` 补上 C-01/C-02/C-07/C-08 的真实参数行为；`e2e-report.md` 若保留则与当前 PRD 对齐（revision 初始值已为 1）。
   - 现有 `kb-maintenance` 技能：后续迭代评估改为优先调用 `kb`（需用户确认，不作为本条验收的阻塞项）。
 - **验收标准**：
-  - **AC-11**：仓库存在面向 kb 的 agent 指引文件（如 `.claude/skills/kb/SKILL.md` 或 `AGENTS.md`），可 `grep` 核验包含：`kb --help`、`--json`、`KB_TOKEN`、`KB_SERVER`、退出码说明或 `cli/README.md` 链接、至少 3 条完整可复制命令示例（`search`、`page get`、`page update`）；文件内无 64 位十六进制 token 样式的明文密钥。
+  - **AC-11**：仓库存在面向 kb 的 agent 指引文件（如 `docs/skills/kb/SKILL.md` 或 `AGENTS.md`），可 `grep` 核验包含：`kb --help`、`--json`、`KB_TOKEN`、`KB_SERVER`、退出码说明或 `cli/README.md` 链接、至少 3 条完整可复制命令示例（`search`、`page get`、`page update`）；文件内无 64 位十六进制 token 样式的明文密钥。
   - **AC-12**：一致性核验脚本/人工对照通过：`kb --help` 的命令集合、全局选项、退出码说明与 `cli/README.md` 无矛盾；根 `README.md` 存在 `kb` 安装/入口章节并指向 `cli/README.md` 与 agent 指引路径；`docs/PRD/kb-cli.md` 状态行不再写“待确认第 10 节”；stub 下 `login --json`/普通文本输出的字段顺序与最终确定的 PRD 一致；`cli/README.md` 说明空字符串 flag 报错、多余位置参数报错、`-` 开头值用 `--opt=value` 或 O-10 新行为、命令级选项位置规则。
-- **对应维度 / 证据**：D1、D10；T1 B.5、C-10、C-12、D.1；本地 `.claude/skills/kb-maintenance/SKILL.md`（curl 流程）；根 `README.md`；`docs/PRD/kb-cli.md:4,260`；`cli/README.md`。
+- **对应维度 / 证据**：D1、D10；T1 B.5、C-10、C-12、D.1；本地 `docs/skills/kb-maintenance.md`（curl 流程）；根 `README.md`；`docs/PRD/kb-cli.md:4,260`；`cli/README.md`。
 - **预估工作量**：S
 
 ---
@@ -556,7 +556,7 @@
 
 - **T1 事实底稿**：`docs/reviews/kb-cli-audit.md`（A 现状、B PRD 逐条覆盖、C 缺陷 C-01～C-17、D AI-agent 技术事实 D.1～D.13、E 证据局限）。本文引用的行号、实测结果、覆盖率均来自该底稿；本文未重跑审计、未修改 `cli/`、未调用真实后端写接口、未改 `~/.kb/config.json`。
 - **T2 外部基准**：`docs/reviews/kb-cli-agent-benchmark.md`（D1–D10 rubric、反模式、MCP 专题）；其外部来源均为 2026-12-18 抓取的官方文档，产品版本变化后参数可能过时；Stripe“Agent setup”页面 404 未纳入，仅用 5 个已核实 CLI 案例。
-- **本次只读抽查**：阅读 `cli/README.md`、`cli/src/help.js`、`docs/PRD/kb-cli.md`、`.claude/skills/kb-maintenance/SKILL.md`；`grep` 根 README（无 CLI 入口）；确认 `cli/artifacts` 不存在；`git status --short` 确认工作区改动仅有 T1/T2 底稿与本文。
+- **本次只读抽查**：阅读 `cli/README.md`、`cli/src/help.js`、`docs/PRD/kb-cli.md`、`docs/skills/kb-maintenance.md`；`grep` 根 README（无 CLI 入口）；确认 `cli/artifacts` 不存在；`git status --short` 确认工作区改动仅有 T1/T2 底稿与本文。
 
 ### 尚未验证 / 证据局限（继承 T1 E 部分，并补充本次评估的边界）
 
@@ -576,4 +576,4 @@
 
 ### 工作区改动自查
 
-本文仅新建 `docs/reviews/kb-cli-assessment.md`；写作期间未修改 T1/T2 底稿、`cli/`、`docs/PRD/`、`.claude/`、根 `README.md` 或 `~/.kb/`。交付回报中附 `git status --short` 实测结果。
+本文仅新建 `docs/reviews/kb-cli-assessment.md`；写作期间未修改 T1/T2 底稿、`cli/`、`docs/PRD/`、`docs/skills/`、根 `README.md` 或 `~/.kb/`。交付回报中附 `git status --short` 实测结果。

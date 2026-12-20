@@ -3597,7 +3597,7 @@ function captureStageDataURL(pixelRatio = 2): string | null {
                              @swap="swapConnectorDirection" @edit-label="openLabelEdit(selectedConnector!.localId)"
                              @action="onConnectorAction" />
       <!-- Floating toolbars of a single shape / text box / note (F-23..F-25, F-27) and of a
-           multi-selection (F-28); the right-hand property sidebar is retired (F-29). -->
+           multi-selection (F-28). -->
       <BoardObjectToolbar v-if="canEditMode && objectToolbarNode" :node="objectToolbarNode" :anchor="objectToolbarAnchor"
                           :gap="objectToolbarGap"
                           :open="objectToolbarOpen && tool === 'select' && !editingLabelId" :editable="canEditMode" :dismiss-on-escape="floatingToolbarDismissEscape"

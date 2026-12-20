@@ -1,6 +1,9 @@
 .vite/
 target/
 artifacts/
+.idea/
+.DS_Store
+*.iml
 
 .m2repo/
 *.log
