@@ -8,6 +8,13 @@ export interface TreeRevealMetrics {
   viewportBottom: number
 }
 
+export interface TreeRevealResult {
+  found: boolean
+  changed: boolean
+  scroller: HTMLElement | null
+  scrollTop: number | null
+}
+
 /** Resolve the route's opaque (or legacy numeric) key to the page id used by the tree. */
 export function resolveTreePageId(
   key: unknown,
@@ -38,16 +45,17 @@ export function scrollTopToReveal(metrics: TreeRevealMetrics): number | null {
  * Bring the active page row into the sidebar's own scroll viewport without moving the
  * article or reserving space under the sticky space header.
  */
-export function revealTreeRow(root: HTMLElement | null, pageId: number): boolean {
+export function revealTreeRow(root: HTMLElement | null, pageId: number): TreeRevealResult {
   const row = root?.querySelector<HTMLElement>(`.tree-row[data-page-id="${pageId}"]`)
-  if (!row) return false
+  if (!row) return { found: false, changed: false, scroller: null, scrollTop: null }
   const scroller = row.closest<HTMLElement>('.sidebar-section')
-  if (!scroller) return false
+  if (!scroller) return { found: false, changed: false, scroller: null, scrollTop: null }
   const stickyHeader = row.closest<HTMLElement>('.space-group')?.querySelector<HTMLElement>('.space-entry')
 
   // A browser can clamp the first scrollTop when a long tree replaces a shorter one, which
   // may leave the target under the sticky header. Re-read the geometry and correct it.
   const applied: number[] = [scroller.scrollTop]
+  let changed = false
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const scrollerRect = scroller.getBoundingClientRect()
     const rowRect = row.getBoundingClientRect()
@@ -66,6 +74,12 @@ export function revealTreeRow(root: HTMLElement | null, pageId: number): boolean
     if (applied.some((position) => Math.abs(position - clamped) < 0.01)) break
     scroller.scrollTop = clamped
     applied.push(clamped)
+    changed = true
   }
-  return true
+  return {
+    found: true,
+    changed,
+    scroller,
+    scrollTop: changed ? scroller.scrollTop : null,
+  }
 }
