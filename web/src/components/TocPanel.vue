@@ -31,6 +31,7 @@ const isNarrow = ref(narrowMedia?.matches ?? false)
 const desktopPreferredOpen = ref(storedOpen())
 const spaceConstrained = ref(false)
 const drawerOpen = ref(false)
+const autoCollapsed = ref(false)
 const overlayMode = computed(() => isNarrow.value || spaceConstrained.value)
 const panelOpen = computed(() => overlayMode.value ? drawerOpen.value : desktopPreferredOpen.value)
 const showBackdrop = computed(() => overlayMode.value && drawerOpen.value)
@@ -87,6 +88,7 @@ function toggleGroup(group: TocGroup) {
 }
 
 function openPanel() {
+  autoCollapsed.value = false
   if (overlayMode.value) drawerOpen.value = true
   else desktopPreferredOpen.value = true
 }
@@ -133,6 +135,11 @@ function measureBody() {
   if (!observedBody) return
   const constrained = observedBody.clientWidth < MIN_SPLIT_BODY_WIDTH
   if (spaceConstrained.value !== constrained) {
+    if (constrained) {
+      if (!overlayMode.value && panelOpen.value) autoCollapsed.value = true
+    } else {
+      autoCollapsed.value = false
+    }
     spaceConstrained.value = constrained
     if (constrained) drawerOpen.value = false
   }
@@ -153,6 +160,9 @@ function observeBody() {
 }
 
 function onViewportChange(event: MediaQueryListEvent) {
+  if (event.matches && !overlayMode.value && panelOpen.value) {
+    autoCollapsed.value = true
+  }
   isNarrow.value = event.matches
   if (event.matches) drawerOpen.value = false
   observeBody()
@@ -204,7 +214,7 @@ onBeforeUnmount(() => {
 
 <template>
   <aside v-if="headings.length" id="article-toc-panel" ref="panelRef" class="toc-panel"
-         :class="{ closed: !panelOpen, overlay: overlayMode }"
+         :class="{ closed: !panelOpen, overlay: overlayMode, 'auto-collapsed': autoCollapsed }"
          aria-label="文章目录">
     <Transition name="toc-backdrop">
       <button v-if="showBackdrop" type="button" class="toc-backdrop" aria-label="关闭目录"
@@ -313,6 +323,11 @@ onBeforeUnmount(() => {
   padding: 8px 8px 0;
 }
 .toc-panel.overlay { overflow: visible; }
+.toc-panel.auto-collapsed .toc-surface {
+  display: none;
+  pointer-events: none;
+  transition: none !important;
+}
 
 .toc-head {
   display: flex;
