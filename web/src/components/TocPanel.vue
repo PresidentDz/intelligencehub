@@ -23,26 +23,35 @@ function storedOpen(): boolean {
 }
 
 const NARROW_QUERY = '(max-width: 1100px)'
+const MIN_SPLIT_BODY_WIDTH = 220 + 800
 const narrowMedia = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
   ? window.matchMedia(NARROW_QUERY)
   : null
 const isNarrow = ref(narrowMedia?.matches ?? false)
-const desktopOpen = ref(storedOpen())
+const desktopPreferredOpen = ref(storedOpen())
+const spaceConstrained = ref(false)
 const drawerOpen = ref(false)
-const panelOpen = computed(() => isNarrow.value ? drawerOpen.value : desktopOpen.value)
-const showBackdrop = computed(() => isNarrow.value && drawerOpen.value)
+const overlayMode = computed(() => isNarrow.value || spaceConstrained.value)
+const panelOpen = computed(() => overlayMode.value ? drawerOpen.value : desktopPreferredOpen.value)
+const showBackdrop = computed(() => overlayMode.value && drawerOpen.value)
 const collapsedH1 = ref<Set<number>>(new Set())
 const listRef = ref<HTMLElement | null>(null)
 const surfaceRef = ref<HTMLElement | null>(null)
 const closeButtonRef = ref<HTMLButtonElement | null>(null)
 const railRef = ref<HTMLButtonElement | null>(null)
+const panelRef = ref<HTMLElement | null>(null)
+let bodyResizeObserver: ResizeObserver | null = null
+let observedBody: HTMLElement | null = null
 
-watch(desktopOpen, (open) => {
+watch(desktopPreferredOpen, (open) => {
   try {
     localStorage.setItem('zhixu.toc.open', open ? 'open' : 'closed')
   } catch {
     /* localStorage may be unavailable in private mode */
   }
+})
+watch(overlayMode, (overlay) => {
+  if (!overlay) drawerOpen.value = false
 })
 
 /** H1 starts a section; H2/H3 before the first H1 form an untitled leading section. */
@@ -78,23 +87,23 @@ function toggleGroup(group: TocGroup) {
 }
 
 function openPanel() {
-  if (isNarrow.value) drawerOpen.value = true
-  else desktopOpen.value = true
+  if (overlayMode.value) drawerOpen.value = true
+  else desktopPreferredOpen.value = true
 }
 
 function closePanel(restoreFocus = true) {
-  if (isNarrow.value) {
+  if (overlayMode.value) {
     if (!drawerOpen.value) return
     drawerOpen.value = false
     if (restoreFocus) void nextTick(() => railRef.value?.focus())
   } else {
-    desktopOpen.value = false
+    desktopPreferredOpen.value = false
   }
 }
 
 function jump(index: number) {
   emit('jump', index)
-  if (isNarrow.value) closePanel(false)
+  if (overlayMode.value) closePanel(false)
 }
 
 /** Keeps the active chapter visible without scrolling the article itself. */
@@ -114,19 +123,43 @@ watch(panelOpen, (open) => {
   if (open) void scrollActiveIntoView()
 })
 
-watch([isNarrow, drawerOpen], async ([narrow, open]) => {
-  if (!narrow || !open) return
+watch([overlayMode, drawerOpen], async ([overlay, open]) => {
+  if (!overlay || !open) return
   await nextTick()
   closeButtonRef.value?.focus()
 })
 
+function measureBody() {
+  if (!observedBody) return
+  const constrained = observedBody.clientWidth < MIN_SPLIT_BODY_WIDTH
+  if (spaceConstrained.value !== constrained) {
+    spaceConstrained.value = constrained
+    if (constrained) drawerOpen.value = false
+  }
+}
+
+function observeBody() {
+  const body = panelRef.value?.parentElement ?? null
+  if (body !== observedBody) {
+    bodyResizeObserver?.disconnect()
+    bodyResizeObserver = null
+    observedBody = body
+    if (body && typeof ResizeObserver !== 'undefined') {
+      bodyResizeObserver = new ResizeObserver(() => measureBody())
+      bodyResizeObserver.observe(body)
+    }
+  }
+  measureBody()
+}
+
 function onViewportChange(event: MediaQueryListEvent) {
   isNarrow.value = event.matches
   if (event.matches) drawerOpen.value = false
+  observeBody()
 }
 
 function onTocKeydown(event: KeyboardEvent) {
-  if (!isNarrow.value || !drawerOpen.value) return
+  if (!overlayMode.value || !drawerOpen.value) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -150,20 +183,28 @@ function onTocKeydown(event: KeyboardEvent) {
   }
 }
 
+watch(panelRef, () => observeBody(), { flush: 'post' })
+
 onMounted(() => {
   narrowMedia?.addEventListener('change', onViewportChange)
   window.addEventListener('keydown', onTocKeydown, true)
+  window.addEventListener('resize', observeBody)
+  observeBody()
 })
 
 onBeforeUnmount(() => {
   narrowMedia?.removeEventListener('change', onViewportChange)
   window.removeEventListener('keydown', onTocKeydown, true)
+  window.removeEventListener('resize', observeBody)
+  bodyResizeObserver?.disconnect()
+  bodyResizeObserver = null
+  observedBody = null
 })
 </script>
 
 <template>
-  <aside v-if="headings.length" id="article-toc-panel" class="toc-panel"
-         :class="{ closed: !panelOpen, narrow: isNarrow }"
+  <aside v-if="headings.length" id="article-toc-panel" ref="panelRef" class="toc-panel"
+         :class="{ closed: !panelOpen, overlay: overlayMode }"
          aria-label="文章目录">
     <Transition name="toc-backdrop">
       <button v-if="showBackdrop" type="button" class="toc-backdrop" aria-label="关闭目录"
@@ -171,8 +212,8 @@ onBeforeUnmount(() => {
     </Transition>
     <Transition name="toc-drawer">
       <div v-if="panelOpen" ref="surfaceRef" class="toc-surface"
-           :role="isNarrow ? 'dialog' : undefined" :aria-modal="isNarrow ? 'true' : undefined"
-           :aria-label="isNarrow ? '文章目录' : undefined">
+           :role="overlayMode ? 'dialog' : undefined" :aria-modal="overlayMode ? 'true' : undefined"
+           :aria-label="overlayMode ? '文章目录' : undefined">
         <header class="toc-head">
           <button ref="closeButtonRef" type="button" class="toc-toggle" title="收起目录" aria-label="收起目录"
                   @click="closePanel()">
@@ -235,7 +276,7 @@ onBeforeUnmount(() => {
   width: 220px;
   min-width: 0;
   overflow: hidden;
-  padding: 10px 0 0 10px;
+  padding: 0;
 }
 .toc-surface {
   display: flex;
@@ -244,7 +285,8 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: hidden;
   background: var(--bg);
-  border-right: 1px solid var(--line-soft);
+  border: 0;
+  box-shadow: none;
 }
 .toc-drawer-enter-active,
 .toc-drawer-leave-active {
@@ -263,18 +305,21 @@ onBeforeUnmount(() => {
   .toc-backdrop-enter-active,
   .toc-backdrop-leave-active { transition: none; }
 }
-.toc-panel.closed {
+.toc-panel.closed,
+.toc-panel.overlay,
+.toc-panel.overlay.closed {
   flex-basis: 48px;
   width: 48px;
   padding: 8px 8px 0;
 }
+.toc-panel.overlay { overflow: visible; }
 
 .toc-head {
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 38px;
-  padding: 3px 6px 3px 4px;
+  height: 44px;
+  padding: 8px 10px;
   flex: none;
 }
 .toc-heading { color: var(--text-2); font-size: 13px; font-weight: 600; }
@@ -300,7 +345,7 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px 6px 16px 0;
+  padding: 4px 8px 16px 10px;
   scrollbar-width: thin;
 }
 .toc-group + .toc-group { margin-top: 2px; }
@@ -393,34 +438,23 @@ onBeforeUnmount(() => {
 }
 .toc-rail:hover .toc-rail-icon { color: var(--primary); }
 
-@media (max-width: 1100px) {
-  .toc-panel,
-  .toc-panel.closed {
-    flex-basis: 48px;
-    width: 48px;
-    padding: 8px 8px 0;
-    overflow: visible;
-  }
-  .toc-backdrop {
-    position: absolute;
-    inset: 0;
-    z-index: 130;
-    padding: 0;
-    border: 0;
-    background: rgba(31, 35, 41, 0.22);
-    cursor: pointer;
-  }
-  .toc-surface {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    z-index: 131;
-    width: min(300px, 100%);
-    max-width: 100%;
-    border-right: 1px solid var(--line-soft);
-    box-shadow: 12px 0 32px rgba(31, 35, 41, 0.16);
-  }
+.toc-panel.overlay .toc-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 130;
+  padding: 0;
+  border: 0;
+  background: rgba(31, 35, 41, 0.22);
+  cursor: pointer;
+}
+.toc-panel.overlay .toc-surface {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 131;
+  width: min(300px, 100%);
+  max-width: 100%;
 }
 @media (prefers-reduced-motion: reduce) {
   .toc-caret,
