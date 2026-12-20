@@ -14,6 +14,7 @@ import {
   boxEdgePoint,
   connectorArrow,
   connectorCaps,
+  connectorCapPointsInSpace,
   connectorCapGeometry,
   connectorLabelLayout,
   connectorLabelStyle,
@@ -665,6 +666,37 @@ check('≤3px movement is a click, more is a drag (screen scale applied)',
   }
   const openArrow = connectorGeometry(node({ endCap: 'arrow' }))
   check('open arrow cap does not cut the line', openArrow.stroke.length === connectorPath(node({ endCap: 'arrow' })).length)
+
+  // A selected connector is drawn in an untranslated overlay: its caps must use the same
+  // board-world points as the object group's origin + local points.
+  const selectedGeometry = connectorGeometry(
+    node({ lineShape: 'straight', startCap: 'filledArrow', endCap: 'filledArrow' }, { x: 140, y: 90 }, { x: 380, y: 260 }),
+  )
+  const selectedEnds = selectedGeometry.caps.map((cap) => cap.end)
+  check('regression fixture has filled arrows at both ends and a non-zero origin',
+    selectedGeometry.origin.x !== 0 && selectedGeometry.origin.y !== 0
+    && selectedEnds.includes('from') && selectedEnds.includes('to'),
+    { origin: selectedGeometry.origin, ends: selectedEnds })
+  for (const cap of selectedGeometry.caps) {
+    for (const path of cap.paths) {
+      const world = connectorCapPointsInSpace(path, selectedGeometry.origin, 'world')
+      const local = connectorCapPointsInSpace(path, selectedGeometry.origin, 'local')
+      const expectedWorld = path.points.flatMap((point) => [point.x, point.y])
+      check(`${cap.end} selected filledArrow uses original world coordinates`,
+        JSON.stringify(world) === JSON.stringify(expectedWorld), { world, expectedWorld })
+      check(`${cap.end} object local coordinates become the same world points after origin translation`,
+        local.every((value, index) => near(value + (index % 2 === 0 ? selectedGeometry.origin.x : selectedGeometry.origin.y), world[index])),
+        { origin: selectedGeometry.origin, local, world })
+    }
+  }
+  const stageSource = readFileSync(new URL('./BoardStage.vue', import.meta.url), 'utf8')
+  const selectionHeadsStart = stageSource.indexOf('function connectorSelectionHeadConfigs(')
+  const selectionHeadsEnd = stageSource.indexOf('\nfunction ', selectionHeadsStart + 10)
+  const selectionHeadsBody = stageSource.slice(selectionHeadsStart, selectionHeadsEnd > 0 ? selectionHeadsEnd : undefined)
+  check('selected connector caps render in world coordinates while object caps stay local',
+    stageSource.includes('<VLine v-for="cap in connectorCapConfigs(node)"')
+    && selectionHeadsBody.includes("connectorCapConfigs(n, '#3370ff', 'world')"),
+    selectionHeadsBody)
 
   // Line styles and widths.
   check('line style defaults to solid', connectorLineStyle(node({})) === 'solid')

@@ -787,6 +787,22 @@ export interface ConnectorGeometry {
   caps: ConnectorCapShape[]
 }
 
+export type ConnectorCapCoordinateSpace = 'local' | 'world'
+
+/**
+ * Konva points for one cap path. Object groups are positioned at the connector origin and use
+ * local coordinates; selection overlays are not translated and use board-world coordinates.
+ */
+export function connectorCapPointsInSpace(
+  path: ConnectorCapPath,
+  origin: Point,
+  space: ConnectorCapCoordinateSpace,
+): number[] {
+  return path.points.flatMap((point) => space === 'local'
+    ? [point.x - origin.x, point.y - origin.y]
+    : [point.x, point.y])
+}
+
 function pathLength(path: Point[]): number {
   let total = 0
   for (let index = 1; index < path.length; index += 1) {
