@@ -90,6 +90,14 @@ const fakeRoot = {
   querySelector: (selector: string) => selector.includes('[data-page-id="42"]') ? fakeRow : null,
 } as unknown as HTMLElement
 
-assert.equal(revealTreeRow(fakeRoot, 42), true)
+const revealResult = revealTreeRow(fakeRoot, 42)
+assert.equal(revealResult.found, true)
+assert.equal(revealResult.changed, true)
+assert.equal(revealResult.scrollTop, 6)
 assert.equal(fakeScrollTop, 6, 're-checking fixes a row that the sticky header still covers')
 assert.ok(fakeRow.getBoundingClientRect().top >= 336, 'the corrected row clears the sticky header')
+
+const repeatResult = revealTreeRow(fakeRoot, 42)
+assert.equal(repeatResult.found, true)
+assert.equal(repeatResult.changed, false, 'an already visible row is not scrolled again')
+assert.equal(fakeScrollTop, 6)
