@@ -80,7 +80,7 @@ async function remove() {
 
 <template>
   <div class="tree-item">
-    <div class="tree-row" :class="[{ active }, dropClass]" :style="{ paddingLeft: 8 + depth * 16 + 'px' }"
+    <div class="tree-row" :class="[{ active }, dropClass]" :data-page-id="node.id" :style="{ paddingLeft: 8 + depth * 16 + 'px' }"
          :draggable="canEdit" :title="canEdit ? '拖动以调整层级：拖到页面中间设为子页面，拖到上下边缘调整顺序' : undefined"
          @dragstart="onDragStart" @dragend="onDragEnd"
          @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
