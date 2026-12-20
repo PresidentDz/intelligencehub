@@ -3559,7 +3559,7 @@ function updateScrollState() {
     activeHeading.value = -1
     return
   }
-  const line = scroll.getBoundingClientRect().top + 96
+  const line = scroll.getBoundingClientRect().top + 132
   let current = -1
   container.querySelectorAll('h1, h2, h3').forEach((el, i) => {
     if (!(el as HTMLElement).clientHeight) return // folded away
@@ -3945,12 +3945,22 @@ async function scrollToHeading(index: number) {
   activeHeading.value = index
   editorRef.value?.revealHeading(index)
   await nextTick()
-  const container = scrollRef.value?.querySelector('.doc-body')
-  if (!container) return
+  const scroll = scrollRef.value
+  const container = scroll?.querySelector('.doc-body')
+  if (!scroll || !container) return
   const els = container.querySelectorAll('h1, h2, h3')
   const target = els[index] as HTMLElement | undefined
   if (!target) return
-  target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  const scrollStyle = getComputedStyle(scroll)
+  const targetStyle = getComputedStyle(target)
+  const jumpOffset = (parseFloat(scrollStyle.scrollPaddingTop) || 0)
+    + (parseFloat(targetStyle.scrollMarginTop) || 0)
+  const top = scroll.scrollTop + target.getBoundingClientRect().top
+    - scroll.getBoundingClientRect().top - jumpOffset
+  const behavior: ScrollBehavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ? 'auto'
+    : 'smooth'
+  scroll.scrollTo({ top: Math.max(0, top), behavior })
   flashHeading(target)
 }
 
