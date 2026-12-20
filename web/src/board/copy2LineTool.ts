@@ -4,12 +4,12 @@
  * the ends name the objects the line was drawn on, so the served row keeps both ends as A's
  * and B's rows.
  *
- * The old editor path (`addNode` + two `attachConnector`) is retired (BoardEditor's
- * `onCreateConnector` uses `insertLine`; `attachConnector` is left for dragging an end,
- * AC-17). It is kept below only as the AC-29 root-cause evidence: `addNode` flushes a step
- * of its own, so the line's insert goes out with `fromNodeId = null, toNodeId = null` and
- * the links that follow never name it. The old red log is
- * `artifacts/copy2-endpoints/logs/copy2LineTool-offline.log`.
+ * The former editor path (`addNode` + two `attachConnector`) is kept below as the AC-29
+ * root-cause evidence (BoardEditor's `onCreateConnector` uses `insertLine`;
+ * `attachConnector` is left for dragging an end, AC-17): `addNode` flushes a step of its
+ * own, so the line's insert goes out with `fromNodeId = null, toNodeId = null` and only the
+ * two links that follow name its ends. The acceptance record of that defect is in
+ * `docs/PRD/board.md` (AC-29).
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'

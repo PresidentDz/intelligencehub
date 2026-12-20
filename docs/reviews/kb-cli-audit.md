@@ -529,7 +529,7 @@
 10. **未验证同步 CLI（zhixu-sync）的运行时行为**：worktree 无 `sync/node_modules`，且任务只要求定位；`sync/README.md`、`sync/package.json`、`sync/src/cli.ts` 与关键行 `sync/src/login.ts:106` 为只读源码/文档证据，未运行 `tsx`。
 11. **未验证非 POSIX 平台权限行为**：本机 macOS 支持 POSIX 权限；C-14 中关于 Windows/无权限位平台的结论明确标为「推断」，未实测。
 12. **性能未测量**：未记录命令端到端耗时（除测试框架显示 29 项共约 224ms，仅单测耗时）；未压测大页面/大量评论/搜索 50 条场景。
-13. **本次只新建了本文件**：审查过程未修改 `cli/`、`sync/`、`docs/PRD/`、`.claude/`、`README.md` 或 `~/.kb/`；临时 stub server（端口 18765）与临时 HOME/文件均位于 `/tmp` 系统临时目录，已在结束时停止并删除（含测试时复制到临时 HOME 的配置副本）。
+13. **本次只新建了本文件**：审查过程未修改 `cli/`、`sync/`、`docs/PRD/`、`docs/skills/`、`README.md` 或 `~/.kb/`；临时 stub server（端口 18765）与临时 HOME/文件均位于 `/tmp` 系统临时目录，已在结束时停止并删除（含测试时复制到临时 HOME 的配置副本）。
 
 ---
 
