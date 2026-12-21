@@ -6990,19 +6990,19 @@ defineExpose({
                :aria-describedby="showLinkAddressError ? 'link-editor-error' : undefined"
                @input="linkEditor.addressTouched = true; linkEditor.addressDirty = true" />
       </label>
-      <div v-if="showLinkAddressError" id="link-editor-error" class="link-editor-error" role="alert">
+      <div v-if="showLinkAddressError" id="link-editor-error" class="form-error link-editor-error" role="alert">
         {{ LINK_INVALID_MESSAGE }}
       </div>
       <div class="link-editor-footer">
         <div v-if="linkEditor.mode === 'edit'" class="link-editor-danger">
-          <button v-if="linkEditor.canRemove" type="button" class="link-editor-btn link-editor-btn--danger"
+          <button v-if="linkEditor.canRemove" type="button" class="btn small danger"
                   :disabled="linkEditor.submitting" @click="removeLinkFromEditor">移除链接</button>
-          <button v-if="linkEditor.canDelete" type="button" class="link-editor-btn link-editor-btn--danger"
+          <button v-if="linkEditor.canDelete" type="button" class="btn small danger"
                   :disabled="linkEditor.submitting" @click="deleteTextFromEditor">删除文字</button>
         </div>
         <div class="link-editor-actions">
-          <button type="button" class="link-editor-btn" @click="cancelLinkEditor">取消</button>
-          <button type="button" class="link-editor-btn link-editor-btn--primary"
+          <button type="button" class="btn small" @click="cancelLinkEditor">取消</button>
+          <button type="button" class="btn primary small"
                   :disabled="linkConfirmDisabled" @click="submitLinkEditor">确定</button>
         </div>
       </div>
