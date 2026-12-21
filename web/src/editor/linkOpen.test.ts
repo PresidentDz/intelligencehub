@@ -30,6 +30,18 @@ assert.deepEqual(resolveOpenableLinkAddress('  HTTP://example.com  '), {
   value: 'HTTP://example.com',
   protocol: 'http',
 })
+assert.deepEqual(resolveOpenableLinkAddress('  HTTPS://Example.COM/A?x=1#H  '), {
+  value: 'HTTPS://Example.COM/A?x=1#H',
+  protocol: 'https',
+})
+assert.deepEqual(resolveOpenableLinkAddress('HTTP://intranet'), {
+  value: 'HTTP://intranet',
+  protocol: 'http',
+})
+assert.deepEqual(resolveOpenableLinkAddress('http://127.0.0.1:3000/a'), {
+  value: 'http://127.0.0.1:3000/a',
+  protocol: 'http',
+})
 assert.deepEqual(resolveOpenableLinkAddress('mailto:user@example.com?subject=%E6%B5%8B%E8%AF%95'), {
   value: 'mailto:user@example.com?subject=%E6%B5%8B%E8%AF%95',
   protocol: 'mailto',
@@ -49,11 +61,32 @@ for (const href of [
   'vbscript:msgbox(1)',
   'blob:https://example.com/id',
   'ftp://example.com/file',
+  'sftp://example.com/file',
+  'ftps://example.com/file',
+  'nfs://example.com/file',
+  'vscode://example.com/file',
+  'svn://example.com/file',
+  'git://example.com/file',
+  'tel:+123',
   '/relative/path',
   './relative',
   '//example.com/protocol-relative',
+  '#anchor',
   'example.com',
   'www.example.com',
+  'example.com/a',
+  'example.com:3000/a',
+  'localhost',
+  'localhost:3000',
+  'a@b.com',
+  '  A@B.COM  ',
+  '127.0.0.1',
+  'example.com.',
+  'a..b.com',
+  '-a.com',
+  'example.c',
+  'example.com:0',
+  'example.com:65536',
   'https://',
   'https:example.com',
   'http://example.com/a b',
@@ -308,6 +341,10 @@ assert.equal(openLinkAddress('mailto:user@example.com?subject=hi', actions)?.pro
 assert.equal(openLinkAddress('javascript:alert(1)', actions), null)
 assert.equal(openLinkAddress('data:text/html,hi', actions), null)
 assert.equal(openLinkAddress('file:///tmp/a', actions), null)
+assert.equal(openLinkAddress('ftp://example.com', actions), null)
+assert.equal(openLinkAddress('example.com', actions), null)
+assert.equal(openLinkAddress('a@b.com', actions), null)
+assert.equal(openLinkAddress('localhost:3000', actions), null)
 assert.equal(openLinkAddress('/relative', actions), null)
 assert.deepEqual(openedTabs, ['https://example.com/a', 'http://example.com'])
 assert.deepEqual(openedMail, ['mailto:user@example.com?subject=hi'])

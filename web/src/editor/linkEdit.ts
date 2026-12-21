@@ -3,7 +3,7 @@ import type { EditorState, Transaction } from '@tiptap/pm/state'
 import { TextSelection } from '@tiptap/pm/state'
 import { closeHistory } from '@tiptap/pm/history'
 
-export const LINK_INVALID_MESSAGE = '请输入有效的链接（需包含 http:// 或 https://）'
+export const LINK_INVALID_MESSAGE = '请输入有效的链接（支持域名、邮箱，或 http://、https://、mailto: 地址）'
 export const LINK_CONFLICT_MESSAGE = '链接所在内容已被修改，请重新操作'
 
 export interface LinkRange {
@@ -39,32 +39,118 @@ function invalid(value: string): LinkAddressValidation {
   return { value, valid: false, error: LINK_INVALID_MESSAGE }
 }
 
+function isValidDomainLabel(label: string): boolean {
+  return /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label)
+}
+
+function isValidDomainName(domain: string, minimumTldLength: number): boolean {
+  const labels = domain.split('.')
+  if (labels.length < 2 || !labels.every(isValidDomainLabel)) return false
+  const tld = labels[labels.length - 1]
+  return tld.length >= minimumTldLength && /[A-Za-z]/.test(tld)
+}
+
+function isValidPort(port: string): boolean {
+  if (!/^\d+$/.test(port)) return false
+  const value = Number(port)
+  return Number.isInteger(value) && value >= 1 && value <= 65535
+}
+
+function isValidMailbox(value: string): boolean {
+  const parts = value.split('@')
+  if (parts.length !== 2) return false
+  const [local, domain] = parts
+  if (!local || local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false
+  if (!/^[^\s@]+$/.test(local)) return false
+  return isValidDomainName(domain, 1)
+}
+
+function isValidHttpAddress(value: string): boolean {
+  try {
+    const parsed = new URL(value)
+    const protocol = parsed.protocol.toLowerCase()
+    return (protocol === 'http:' || protocol === 'https:') && parsed.hostname !== ''
+  } catch {
+    return false
+  }
+}
+
+function isValidBareHost(value: string): boolean {
+  const authorityEnd = value.search(/[/?#]/)
+  const authority = authorityEnd === -1 ? value : value.slice(0, authorityEnd)
+  if (!authority) return false
+
+  const firstColon = authority.indexOf(':')
+  if (firstColon !== -1 && authority.indexOf(':', firstColon + 1) !== -1) return false
+  const host = firstColon === -1 ? authority : authority.slice(0, firstColon)
+  const port = firstColon === -1 ? null : authority.slice(firstColon + 1)
+  if (!host || (port !== null && !isValidPort(port))) return false
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false
+  if (host.toLowerCase() === 'localhost') return true
+  return isValidDomainName(host, 2)
+}
+
+function hasExplicitAllowedProtocol(value: string): boolean {
+  return /^(?:https?:\/\/|mailto:)/i.test(value)
+}
+
 /**
- * Validates a link address (PRD F-6). The result value is always trimmed; callers store it
- * verbatim and never add a protocol that was not typed by the user.
+ * Validates a link address (PRD F-6) without rewriting it. The returned value is trimmed
+ * and preserves protocol/host casing; normalization happens only on submission.
  */
 export function validateLinkAddress(raw: string): LinkAddressValidation {
   const value = typeof raw === 'string' ? raw.trim() : ''
   if (!value) return invalid(value)
   if (/\s/.test(value)) return invalid(value)
-  if (!/^(?:https?:\/\/|mailto:)/i.test(value)) return invalid(value)
-  let parsed: URL
-  try {
-    parsed = new URL(value)
-  } catch {
-    return invalid(value)
+  if (/^https?:\/\//i.test(value)) {
+    return isValidHttpAddress(value)
+      ? { value, valid: true, error: null }
+      : invalid(value)
   }
-  const protocol = parsed.protocol.toLowerCase()
-  if (protocol === 'http:' || protocol === 'https:') {
-    if (!parsed.hostname) return invalid(value)
-    return { value, valid: true, error: null }
-  }
-  if (protocol === 'mailto:') {
+  if (/^mailto:/i.test(value)) {
     const address = value.slice(value.indexOf(':') + 1).split('?')[0]
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) return invalid(value)
-    return { value, valid: true, error: null }
+    return isValidMailbox(address)
+      ? { value, valid: true, error: null }
+      : invalid(value)
   }
+  if (isValidMailbox(value)) return { value, valid: true, error: null }
+  if (isValidBareHost(value)) return { value, valid: true, error: null }
   return invalid(value)
+}
+
+/** Adds a protocol only after validation succeeds (PRD F-6 / 5.1). */
+export function normalizeLinkAddress(raw: string): string | null {
+  const validation = validateLinkAddress(raw)
+  if (!validation.valid) return null
+  const value = validation.value
+  if (hasExplicitAllowedProtocol(value)) return value
+  if (isValidMailbox(value)) return `mailto:${value}`
+  return `http://${value}`
+}
+
+export interface LinkSubmissionAddressInput {
+  mode: 'edit' | 'create'
+  addressDirty: boolean
+  originalHref: string | null
+  rawHref: string
+}
+
+export function shouldPreserveExistingLinkAddress(
+  mode: 'edit' | 'create',
+  addressDirty: boolean,
+  originalHref: string | null,
+): boolean {
+  return mode === 'edit' &&
+    !addressDirty &&
+    typeof originalHref === 'string' &&
+    originalHref.trim() !== ''
+}
+
+export function resolveLinkSubmissionAddress(input: LinkSubmissionAddressInput): string | null {
+  if (shouldPreserveExistingLinkAddress(input.mode, input.addressDirty, input.originalHref)) {
+    return input.originalHref
+  }
+  return normalizeLinkAddress(input.rawHref)
 }
 
 /** Shortens a link address for the hover toolbar while keeping the beginning readable. */

@@ -30,13 +30,13 @@ export const LINK_LONG_PRESS_MS = 500
 /**
  * Resolves an address that may be opened by a link click (PRD F-6).
  *
- * The validation rules are the same ones the link editor uses; this only narrows the
- * result to the protocols the click handler is allowed to dispatch.
+ * The editor also accepts bare hosts and email addresses, but opening never adds a
+ * protocol: the stored address must already use an explicit safe protocol.
  */
 export function resolveOpenableLinkAddress(raw: unknown): OpenableLinkAddress | null {
   if (typeof raw !== 'string') return null
   const validation = validateLinkAddress(raw)
-  if (!validation.valid) return null
+  if (!validation.valid || !/^(?:https?:\/\/|mailto:)/i.test(validation.value)) return null
   let parsed: URL
   try {
     parsed = new URL(validation.value)
