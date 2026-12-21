@@ -15,7 +15,7 @@ import {
   selectedRect,
   TableMap,
 } from '@tiptap/pm/tables'
-import type { Node as PMNode } from '@tiptap/pm/model'
+import { DOMSerializer, type Node as PMNode } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { collab, getVersion, receiveTransaction, sendableSteps } from 'prosemirror-collab'
 import { EditorContent, useEditor, type Editor } from '@tiptap/vue-3'
@@ -47,6 +47,23 @@ import {
   type LinkRange,
   type LinkTarget,
 } from './linkEdit'
+import {
+  blockClipboardText,
+  blockConversionState,
+  blockTypeLabel,
+  convertBlockTransaction,
+  deleteBlockTransaction,
+  mapBlockCursorTargetThroughTransaction,
+  moveTopLevelBlockTransaction,
+  normalBlockAtPosition,
+  normalBlockType,
+  placeBlockCursorMenu,
+  resolveBlockCursorTarget,
+  selectionBlockState,
+  type BlockConversionState,
+  type NormalBlockType,
+  type TopLevelNormalBlock,
+} from './blockCursorHint'
 import { cursorSelectionPoints, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
@@ -88,6 +105,8 @@ import {
   type SelectionRectLike,
 } from './tableInteractions'
 import TableBlockMenu from './TableBlockMenu.vue'
+import BlockCursorIcon from './BlockCursorIcon.vue'
+import BlockCursorMenu from './BlockCursorMenu.vue'
 import TableToolbar from './TableToolbar.vue'
 import {
   TableInsertGuard,
@@ -649,6 +668,40 @@ const TableRowResizePreview = Extension.create({
           return DecorationSet.create(state.doc, [
             Decoration.node(preview.rowPos, preview.rowPos + row.nodeSize, {
               style: `height:${preview.height}px`,
+            }),
+          ])
+        },
+      },
+    })]
+  },
+})
+
+const blockCursorHighlightKey = new PluginKey<number | null>('blockCursorHighlight')
+
+/** Highlights the active normal block through a decoration so a redraw cannot drop it. */
+const BlockCursorHighlight = Extension.create({
+  name: 'blockCursorHighlight',
+  addProseMirrorPlugins() {
+    return [new Plugin<number | null>({
+      key: blockCursorHighlightKey,
+      state: {
+        init: () => null,
+        apply(transaction, position) {
+          const meta = transaction.getMeta(blockCursorHighlightKey) as number | null | undefined
+          if (meta !== undefined) return meta
+          if (position == null || !transaction.docChanged) return position
+          return mapBlockCursorTargetThroughTransaction(transaction, position)
+        },
+      },
+      props: {
+        decorations(state) {
+          const position = blockCursorHighlightKey.getState(state)
+          if (position == null) return DecorationSet.empty
+          const block = normalBlockAtPosition(state.doc, position)
+          if (!block) return DecorationSet.empty
+          return DecorationSet.create(state.doc, [
+            Decoration.node(block.pos, block.pos + block.node.nodeSize, {
+              class: 'block-cursor-hint-active',
             }),
           ])
         },
@@ -1397,7 +1450,17 @@ function updateInsertTarget(event: PointerEvent): void {
       foldRect.left - rootRect.left - INSERT_BUTTON_GAP - INSERT_BUTTON_SIZE,
     )
   }
-  const buttonLeft = !foldRect && docRect ? Math.max(insertLeft, -leftGutter) : insertLeft
+  const cursorHint = blockCursorGeometry.value
+  const hintAtBlock = cursorHint?.target.pos === start
+  if (hintAtBlock && cursorHint) {
+    insertLeft = Math.min(
+      insertLeft,
+      cursorHint.capsule.left - INSERT_BUTTON_GAP - INSERT_BUTTON_SIZE,
+    )
+  }
+  const buttonLeft = !foldRect && docRect && !hintAtBlock
+    ? Math.max(insertLeft, -leftGutter)
+    : insertLeft
   insertTarget.value = {
     top: Math.max(0, lineTop + (lineHeight - INSERT_BUTTON_SIZE) / 2),
     left: buttonLeft,
@@ -1408,7 +1471,7 @@ function updateInsertTarget(event: PointerEvent): void {
     empty: node.content.size === 0,
     safeTop: line.top - 12,
     safeBottom: line.bottom + 12,
-    safeLeft: rect.left - 56,
+    safeLeft: Math.min(rect.left - 56, buttonLeft - 12),
     safeRight: rect.left + 4,
     cellRow: null,
     inTableCell: false,
@@ -1747,7 +1810,7 @@ let blockHandleFrame = 0
 
 interface BlockDrag {
   view: Editor['view']
-  kind: BlockDragKind
+  kind: BlockDragKind | 'normal'
   from: number
   to: number
   element: Element
@@ -2567,6 +2630,16 @@ function blockDropTarget(
   }
 }
 
+function normalBlockDropBlocked(
+  view: Editor['view'],
+  clientX: number,
+  clientY: number,
+): boolean {
+  const target = document.elementFromPoint(clientX, clientY)
+  if (!(target instanceof Element) || !view.dom.contains(target)) return false
+  return !!target.closest('td, th, blockquote')
+}
+
 function startBlockDrag(event: PointerEvent): void {
   if (blockDrag || !bodyEditable.value) return
   cancelBlockMoveAnimation()
@@ -2795,7 +2868,8 @@ function onBlockDragMove(event: PointerEvent): void {
   }
   setBlockDragHighlight(drag, true)
   const node = drag.view.state.doc.nodeAt(drag.from)
-  const target = node && drag.from + node.nodeSize === drag.to
+  const target = node && drag.from + node.nodeSize === drag.to &&
+    !(drag.kind === 'normal' && normalBlockDropBlocked(drag.view, event.clientX, event.clientY))
     ? blockDropTarget(drag.view, event.clientX, event.clientY, drag.from, drag.to)
     : null
   if (!target || target.drop.insert === drag.from) {
@@ -2811,6 +2885,10 @@ function onBlockDragEnd(event: PointerEvent): void {
   const drag = blockDrag
   if (!drag || event.pointerId !== drag.pointerId) return
   event.preventDefault()
+  if (drag.kind === 'normal') {
+    finishBlockDrag(true)
+    return
+  }
   const outcome = resolveBlockHandleGesture({
     kind: drag.kind,
     moved: drag.moved,
@@ -2890,6 +2968,7 @@ function animateBlockMove(view: Editor['view'], position: number, from: DOMRect)
 function finishBlockDrag(commit: boolean): void {
   const drag = blockDrag
   blockDrag = null
+  blockCursorDragPos.value = null
   window.removeEventListener('pointermove', onBlockDragMove, true)
   window.removeEventListener('pointerup', onBlockDragEnd, true)
   window.removeEventListener('pointercancel', onBlockDragCancel, true)
@@ -2908,14 +2987,43 @@ function finishBlockDrag(commit: boolean): void {
   tableDragActive.value = false
   tableDragDropLine.value = null
   editorRoot.value?.classList.remove('block-drag-active')
-  if (!drag) return
-  if (!commit || !drag.moved || !drag.drop) return
+  if (!drag) {
+    refreshBlockCursorLayout()
+    return
+  }
+  if (!commit || !drag.moved || !drag.drop) {
+    if (drag.kind === 'normal') restoreBlockCursorHoverAtPoint(drag.view, drag.pointerX, drag.pointerY)
+    refreshBlockCursorLayout()
+    return
+  }
   const { view } = drag
   const node = view.state.doc.nodeAt(drag.from)
-  if (!node || drag.from + node.nodeSize !== drag.to) return
+  if (!node || drag.from + node.nodeSize !== drag.to) {
+    if (drag.kind === 'normal') restoreBlockCursorHoverAtPoint(view, drag.pointerX, drag.pointerY)
+    refreshBlockCursorLayout()
+    return
+  }
   const insert = drag.drop.insert
-  if (insert === drag.from) return
-  view.dispatch(view.state.tr.delete(drag.from, drag.to).insert(insert, node))
+  if (insert === drag.from) {
+    if (drag.kind === 'normal') restoreBlockCursorHoverAtPoint(view, drag.pointerX, drag.pointerY)
+    refreshBlockCursorLayout()
+    return
+  }
+  if (drag.kind === 'normal') {
+    blockCursorHoverPos.value = null
+    blockCursorFocusPos.value = null
+    const transaction = moveTopLevelBlockTransaction(view.state, drag.from, drag.to, insert)
+    if (!transaction) {
+      restoreBlockCursorHoverAtPoint(view, drag.pointerX, drag.pointerY)
+      refreshBlockCursorLayout()
+      return
+    }
+    view.dispatch(transaction)
+    blockCursorHoverPos.value = insert
+    refreshBlockCursorLayout()
+  } else {
+    view.dispatch(view.state.tr.delete(drag.from, drag.to).insert(insert, node))
+  }
   if (from) animateBlockMove(view, insert, from)
   // The block is a new DOM node after the move; re-adopt it so its gutter controls
   // reappear in place instead of staying hidden until the next pointer move. While the
@@ -2935,11 +3043,584 @@ function finishBlockDrag(commit: boolean): void {
       refreshTableInsertHandles()
       return
     }
+    if (drag.kind === 'normal') {
+      refreshBlockCursorLayout()
+      return
+    }
     const block = topLevelBlockFor(view, dom, drag.kind)
     genericBlockDragHandle.value = block ? blockDragHandleFor(block, drag.kind) : null
   }
   if (from) window.setTimeout(adoptMovedBlock, 320)
   else requestAnimationFrame(adoptMovedBlock)
+}
+
+interface BlockCursorGeometry {
+  target: TopLevelNormalBlock
+  dom: HTMLElement
+  capsule: { top: number; left: number; width: number; height: number }
+  block: { top: number; left: number; width: number; height: number }
+}
+
+interface BlockCursorMenuAnchor {
+  top: number
+  left: number
+}
+
+interface BlockClipboardPayload {
+  html: string
+  text: string
+}
+
+const BLOCK_CURSOR_HINT_WIDTH = 42
+const BLOCK_CURSOR_HINT_HEIGHT = 26
+const BLOCK_CURSOR_HINT_GAP = 8
+const BLOCK_CURSOR_MENU_WIDTH = 288
+const BLOCK_CURSOR_MENU_ESTIMATED_HEIGHT = 260
+const BLOCK_CURSOR_MENU_GAP = 6
+const blockCursorHoverPos = ref<number | null>(null)
+const blockCursorFocusPos = ref<number | null>(null)
+const blockCursorDragPos = ref<number | null>(null)
+const blockCursorMenuOpen = ref(false)
+const blockCursorMenuTargetPos = ref<number | null>(null)
+const blockCursorMenuAnchor = shallowRef<BlockCursorMenuAnchor | null>(null)
+const blockCursorMenuAutofocus = ref(false)
+const blockCursorMenuRef = ref<InstanceType<typeof BlockCursorMenu>>()
+const blockCursorGeometry = shallowRef<BlockCursorGeometry | null>(null)
+const blockCursorCopied = ref(false)
+const editorFocused = ref(false)
+let blockCursorHoverClearTimer: ReturnType<typeof setTimeout> | undefined
+let blockCursorCopiedTimer = 0
+let blockCursorResizeObserver: ResizeObserver | undefined
+
+function blockCursorEditingAllowed(current: Editor | null | undefined = editor.value): boolean {
+  return !!current &&
+    !current.isDestroyed &&
+    props.editable &&
+    bodyEditable.value &&
+    documentEditable.value &&
+    current.isEditable &&
+    openBoardId.value == null &&
+    !collabReset &&
+    !collabResetEditingBlocked.value
+}
+
+const canShowBlockCursor = computed(() => blockCursorEditingAllowed())
+
+const blockCursorActiveTarget = computed<TopLevelNormalBlock | null>(() => {
+  void editorRevision.value
+  const current = editor.value
+  if (!current || !canShowBlockCursor.value) return null
+  const selection = current.state.selection
+  const selectionRange = { from: selection.from, to: selection.to }
+  const selectionState = selectionBlockState(current.state.doc, selection.from, selection.to)
+  const lockedPos = blockCursorDragPos.value ??
+    (blockCursorMenuOpen.value ? blockCursorMenuTargetPos.value : null)
+  return resolveBlockCursorTarget(current.state.doc, {
+    lockedPos,
+    hoveredPos: blockCursorHoverPos.value ?? blockCursorFocusPos.value,
+    selection: selectionState.multiBlock || editorFocused.value ? selectionRange : null,
+  })
+})
+
+const blockCursorConversion = computed<BlockConversionState | null>(() => {
+  void editorRevision.value
+  const current = editor.value
+  const position = blockCursorMenuTargetPos.value
+  if (!current || current.isDestroyed || !blockCursorMenuOpen.value || position == null) return null
+  const target = normalBlockAtPosition(current.state.doc, position)
+  return target ? blockConversionState(target.node) : null
+})
+
+const blockCursorDragging = computed(() =>
+  tableDragActive.value && blockCursorDragPos.value != null,
+)
+
+function setBlockCursorHighlight(position: number | null): void {
+  const current = editor.value
+  if (!current || current.isDestroyed || blockCursorHighlightKey.getState(current.state) === position) return
+  current.view.dispatch(
+    current.state.tr
+      .setMeta(blockCursorHighlightKey, position)
+      .setMeta('addToHistory', false),
+  )
+}
+
+function clearBlockCursorGeometry(): void {
+  blockCursorGeometry.value = null
+  setBlockCursorHighlight(null)
+}
+
+function refreshBlockCursorLayout(): void {
+  const current = editor.value
+  const root = editorRoot.value
+  if (!current || !root || !blockCursorEditingAllowed(current)) {
+    clearBlockCursorGeometry()
+    if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
+    return
+  }
+  const target = blockCursorActiveTarget.value
+  if (!target) {
+    clearBlockCursorGeometry()
+    if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
+    return
+  }
+  const dom = current.view.nodeDOM(target.pos)
+  if (!(dom instanceof HTMLElement) || !dom.isConnected) {
+    clearBlockCursorGeometry()
+    if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
+    return
+  }
+  const viewport = tableViewportRect(dom)
+  const rect = untransformedRect(dom)
+  if (
+    !viewport ||
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    rect.bottom <= viewport.top ||
+    rect.top >= viewport.bottom ||
+    rect.right <= viewport.left ||
+    rect.left >= viewport.right
+  ) {
+    clearBlockCursorGeometry()
+    if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
+    return
+  }
+  const rootRect = root.getBoundingClientRect()
+  const block = {
+    top: rect.top - rootRect.top,
+    left: rect.left - rootRect.left,
+    width: rect.width,
+    height: rect.height,
+  }
+  blockCursorGeometry.value = {
+    target,
+    dom,
+    block,
+    capsule: {
+      top: block.top,
+      left: block.left - BLOCK_CURSOR_HINT_GAP - BLOCK_CURSOR_HINT_WIDTH,
+      width: BLOCK_CURSOR_HINT_WIDTH,
+      height: BLOCK_CURSOR_HINT_HEIGHT,
+    },
+  }
+  setBlockCursorHighlight(target.pos)
+  if (blockCursorMenuOpen.value) refreshBlockCursorMenuAnchor()
+}
+
+function blockCursorMenuElementHeight(): number {
+  return blockCursorMenuRef.value?.panel?.offsetHeight ?? BLOCK_CURSOR_MENU_ESTIMATED_HEIGHT
+}
+
+function computeBlockCursorMenuAnchor(menuHeight: number): BlockCursorMenuAnchor | null {
+  const root = editorRoot.value
+  const geometry = blockCursorGeometry.value
+  if (!root || !geometry) return null
+  const viewport = tableViewportRect(geometry.dom)
+  if (!viewport) return null
+  const rootRect = root.getBoundingClientRect()
+  const placement = placeBlockCursorMenu({
+    capsule: geometry.capsule,
+    block: geometry.block,
+    menuWidth: BLOCK_CURSOR_MENU_WIDTH,
+    menuHeight,
+    viewport: {
+      top: viewport.top - rootRect.top,
+      left: viewport.left - rootRect.left,
+      right: viewport.right - rootRect.left,
+      bottom: viewport.bottom - rootRect.top,
+    },
+    edgePadding: 8,
+    gap: BLOCK_CURSOR_MENU_GAP,
+  })
+  return { top: placement.top, left: placement.left }
+}
+
+function refreshBlockCursorMenuAnchor(): void {
+  if (!blockCursorMenuOpen.value) {
+    blockCursorMenuAnchor.value = null
+    return
+  }
+  const anchor = computeBlockCursorMenuAnchor(blockCursorMenuElementHeight())
+  if (!anchor) {
+    closeBlockCursorMenu(false)
+    return
+  }
+  blockCursorMenuAnchor.value = anchor
+}
+
+function onBlockCursorMenuOutsidePointerDown(event: PointerEvent): void {
+  if (!blockCursorMenuOpen.value) return
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.block-cursor-menu, .block-cursor-hint')) return
+  cancelBlockCursorHoverClear()
+  blockCursorHoverPos.value = null
+  blockCursorFocusPos.value = null
+  closeBlockCursorMenu(true)
+  refreshBlockCursorLayout()
+}
+
+function onBlockCursorMenuEscape(event: KeyboardEvent): void {
+  if (!blockCursorMenuOpen.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopPropagation()
+  closeBlockCursorMenu(true)
+}
+
+function attachBlockCursorMenuListeners(): void {
+  window.addEventListener('pointerdown', onBlockCursorMenuOutsidePointerDown, true)
+  window.addEventListener('keydown', onBlockCursorMenuEscape, true)
+}
+
+function detachBlockCursorMenuListeners(): void {
+  window.removeEventListener('pointerdown', onBlockCursorMenuOutsidePointerDown, true)
+  window.removeEventListener('keydown', onBlockCursorMenuEscape, true)
+}
+
+function openBlockCursorMenu(autofocus: boolean): void {
+  const current = editor.value
+  if (!blockCursorEditingAllowed(current) || !current) return
+  if (!blockCursorGeometry.value) refreshBlockCursorLayout()
+  const geometry = blockCursorGeometry.value
+  if (!geometry) return
+  const target = normalBlockAtPosition(current.state.doc, geometry.target.pos)
+  if (!target) return
+  if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+  blockCursorMenuTargetPos.value = target.pos
+  blockCursorMenuAutofocus.value = autofocus
+  const anchor = computeBlockCursorMenuAnchor(BLOCK_CURSOR_MENU_ESTIMATED_HEIGHT)
+  if (!anchor) {
+    blockCursorMenuTargetPos.value = null
+    return
+  }
+  blockCursorMenuAnchor.value = anchor
+  blockCursorMenuOpen.value = true
+  attachBlockCursorMenuListeners()
+  void nextTick(() => {
+    if (!blockCursorMenuOpen.value) return
+    refreshBlockCursorMenuAnchor()
+  })
+}
+
+function closeBlockCursorMenu(restoreFocus = false): void {
+  if (!blockCursorMenuOpen.value) {
+    blockCursorMenuTargetPos.value = null
+    blockCursorMenuAnchor.value = null
+    return
+  }
+  blockCursorMenuOpen.value = false
+  blockCursorMenuTargetPos.value = null
+  blockCursorMenuAnchor.value = null
+  blockCursorMenuAutofocus.value = false
+  blockCursorFocusPos.value = null
+  detachBlockCursorMenuListeners()
+  if (restoreFocus) {
+    const current = editor.value
+    if (current && blockCursorEditingAllowed(current)) {
+      current.view.focus()
+      editorFocused.value = current.view.hasFocus()
+      refreshBlockCursorLayout()
+    }
+  }
+}
+
+function toggleBlockCursorMenu(): void {
+  if (blockCursorMenuOpen.value) {
+    closeBlockCursorMenu(true)
+    return
+  }
+  openBlockCursorMenu(true)
+}
+
+function onBlockCursorControlFocus(): void {
+  const geometry = blockCursorGeometry.value
+  if (!geometry) return
+  blockCursorFocusPos.value = geometry.target.pos
+  refreshBlockCursorLayout()
+}
+
+function onBlockCursorControlBlur(): void {
+  window.setTimeout(() => {
+    if (blockCursorMenuOpen.value) return
+    const active = document.activeElement
+    if (active instanceof Element && active.closest('.block-cursor-hint, .block-cursor-menu')) return
+    blockCursorFocusPos.value = null
+    refreshBlockCursorLayout()
+  }, 0)
+}
+
+function normalBlockTargetForElement(
+  current: Editor,
+  element: Element,
+): TopLevelNormalBlock | null {
+  const doc = current.state.doc
+  let offset = 0
+  for (let index = 0; index < doc.childCount; index++) {
+    const node = doc.child(index)
+    if (normalBlockType(node)) {
+      const dom = current.view.nodeDOM(offset)
+      if (dom instanceof Element && (dom === element || dom.contains(element))) {
+        return normalBlockAtPosition(doc, offset)
+      }
+    }
+    offset += node.nodeSize
+  }
+  return null
+}
+
+function isPointerInBlockCursorBridge(clientX: number, clientY: number): boolean {
+  const geometry = blockCursorGeometry.value
+  const root = editorRoot.value
+  if (!geometry || !root) return false
+  const rootRect = root.getBoundingClientRect()
+  const capsuleLeft = rootRect.left + geometry.capsule.left
+  const capsuleTop = rootRect.top + geometry.capsule.top
+  const blockLeft = rootRect.left + geometry.block.left
+  const blockTop = rootRect.top + geometry.block.top
+  return clientX >= capsuleLeft - 6 &&
+    clientX <= blockLeft + geometry.block.width + 6 &&
+    clientY >= Math.min(capsuleTop, blockTop) - 6 &&
+    clientY <= Math.max(capsuleTop + geometry.capsule.height, blockTop + geometry.block.height) + 6
+}
+
+function cancelBlockCursorHoverClear(): void {
+  clearTimeout(blockCursorHoverClearTimer)
+  blockCursorHoverClearTimer = undefined
+}
+
+function clearBlockCursorHover(): void {
+  cancelBlockCursorHoverClear()
+  if (blockCursorHoverPos.value == null) return
+  blockCursorHoverPos.value = null
+  refreshBlockCursorLayout()
+}
+
+function scheduleBlockCursorHoverClear(): void {
+  cancelBlockCursorHoverClear()
+  blockCursorHoverClearTimer = setTimeout(() => {
+    blockCursorHoverClearTimer = undefined
+    blockCursorHoverPos.value = null
+    refreshBlockCursorLayout()
+  }, 100)
+}
+
+function updateBlockCursorHint(event: PointerEvent | MouseEvent): void {
+  if (!blockCursorEditingAllowed()) {
+    clearBlockCursorHover()
+    return
+  }
+  const targetElement = event.target instanceof Element ? event.target : null
+  if (targetElement?.closest('.block-cursor-menu')) {
+    cancelBlockCursorHoverClear()
+    if (blockCursorHoverPos.value != null) {
+      blockCursorHoverPos.value = null
+      refreshBlockCursorLayout()
+    }
+    return
+  }
+  if (targetElement?.closest('.block-cursor-hint')) {
+    cancelBlockCursorHoverClear()
+    const geometry = blockCursorGeometry.value
+    if (geometry) blockCursorHoverPos.value = geometry.target.pos
+    refreshBlockCursorLayout()
+    return
+  }
+  const current = editor.value
+  if (current && targetElement?.closest('.doc-body')) {
+    const target = normalBlockTargetForElement(current, targetElement)
+    if (target) {
+      cancelBlockCursorHoverClear()
+      blockCursorHoverPos.value = target.pos
+      refreshBlockCursorLayout()
+      return
+    }
+  }
+  if (isPointerInBlockCursorBridge(event.clientX, event.clientY)) {
+    cancelBlockCursorHoverClear()
+    refreshBlockCursorLayout()
+    return
+  }
+  clearBlockCursorHover()
+}
+
+function restoreBlockCursorHoverAtPoint(view: Editor['view'], clientX: number, clientY: number): void {
+  if (!blockCursorEditingAllowed()) {
+    blockCursorHoverPos.value = null
+    return
+  }
+  const element = document.elementFromPoint(clientX, clientY)
+  if (!(element instanceof Element)) {
+    blockCursorHoverPos.value = null
+    return
+  }
+  if (element.closest('.block-cursor-hint')) {
+    blockCursorHoverPos.value = blockCursorGeometry.value?.target.pos ?? null
+    return
+  }
+  const current = editor.value
+  const target = current && view.dom.contains(element)
+    ? normalBlockTargetForElement(current, element)
+    : null
+  blockCursorHoverPos.value = target?.pos ?? null
+}
+
+function startNormalBlockDrag(event: PointerEvent): void {
+  if (blockDrag || !blockCursorEditingAllowed()) return
+  const current = editor.value
+  const geometry = blockCursorGeometry.value
+  if (!current || !geometry) return
+  const target = normalBlockAtPosition(current.state.doc, geometry.target.pos)
+  if (!target) return
+  if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
+  cancelBlockMoveAnimation()
+  const element = current.view.nodeDOM(target.pos)
+  if (!(element instanceof Element)) return
+  cancelHideTableInsertHandles()
+  cancelHideBlockDragHandle()
+  genericBlockDragHandle.value = null
+  cancelBlockCursorHoverClear()
+  blockCursorHoverPos.value = null
+  blockCursorFocusPos.value = null
+  blockCursorDragPos.value = target.pos
+  blockDrag = {
+    view: current.view,
+    kind: 'normal',
+    from: target.pos,
+    to: target.pos + target.node.nodeSize,
+    element,
+    startX: event.clientX,
+    startY: event.clientY,
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    pointerId: event.pointerId,
+    moved: false,
+    drop: null,
+    lift: null,
+  }
+  window.addEventListener('pointermove', onBlockDragMove, true)
+  window.addEventListener('pointerup', onBlockDragEnd, true)
+  window.addEventListener('pointercancel', onBlockDragCancel, true)
+  window.addEventListener('keydown', onBlockDragKey, true)
+  event.preventDefault()
+}
+
+function serializeBlockClipboardHtml(current: Editor, node: PMNode): string {
+  const host = document.createElement('div')
+  host.appendChild(DOMSerializer.fromSchema(current.state.schema).serializeNode(node))
+  return host.innerHTML
+}
+
+async function writeBlockClipboardPayload(payload: BlockClipboardPayload): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard) {
+    if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/plain': new Blob([payload.text], { type: 'text/plain' }),
+          'text/html': new Blob([payload.html], { type: 'text/html' }),
+        })])
+        return true
+      } catch {
+        // Fall through to the plain-text clipboard API.
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(payload.text)
+      return true
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+function showBlockCursorCopied(): void {
+  blockCursorCopied.value = true
+  clearTimeout(blockCursorCopiedTimer)
+  blockCursorCopiedTimer = window.setTimeout(() => {
+    blockCursorCopiedTimer = 0
+    blockCursorCopied.value = false
+  }, 1800)
+}
+
+function chooseBlockCursorConversion(target: NormalBlockType): void {
+  const current = editor.value
+  const position = blockCursorMenuTargetPos.value
+  if (!current || position == null || !blockCursorEditingAllowed(current)) return
+  const transaction = convertBlockTransaction(current.state, position, target)
+  closeBlockCursorMenu(false)
+  if (!transaction) {
+    current.view.focus()
+    editorFocused.value = current.view.hasFocus()
+    refreshBlockCursorLayout()
+    return
+  }
+  current.view.dispatch(transaction)
+  current.view.focus()
+  editorFocused.value = current.view.hasFocus()
+  refreshBlockCursorLayout()
+}
+
+async function copyBlockCursorBlock(): Promise<void> {
+  const current = editor.value
+  const position = blockCursorMenuTargetPos.value
+  if (!current || position == null || !blockCursorEditingAllowed(current)) return
+  const target = normalBlockAtPosition(current.state.doc, position)
+  if (!target) {
+    closeBlockCursorMenu(false)
+    return
+  }
+  let payload: BlockClipboardPayload
+  try {
+    payload = {
+      html: serializeBlockClipboardHtml(current, target.node),
+      text: blockClipboardText(target.node),
+    }
+  } catch {
+    closeBlockCursorMenu(false)
+    toast('复制失败', 'error')
+    return
+  }
+  closeBlockCursorMenu(false)
+  current.view.focus()
+  editorFocused.value = current.view.hasFocus()
+  const copied = await writeBlockClipboardPayload(payload)
+  if (copied) showBlockCursorCopied()
+  else toast('复制失败', 'error')
+}
+
+function removeBlockCursorBlock(): void {
+  const current = editor.value
+  const position = blockCursorMenuTargetPos.value
+  if (!current || position == null || !blockCursorEditingAllowed(current)) return
+  const transaction = deleteBlockTransaction(current.state, position)
+  closeBlockCursorMenu(false)
+  blockCursorHoverPos.value = null
+  blockCursorFocusPos.value = null
+  if (!transaction) {
+    current.view.focus()
+    refreshBlockCursorLayout()
+    return
+  }
+  current.view.dispatch(transaction)
+  current.view.focus()
+  editorFocused.value = current.view.hasFocus()
+  refreshBlockCursorLayout()
+}
+
+function mapBlockCursorStateThroughTransaction(transaction: Transaction): void {
+  if (!transaction.docChanged) return
+  if (blockDrag) finishBlockDrag(false)
+  if (blockCursorMenuOpen.value && blockCursorMenuTargetPos.value != null) {
+    const mapped = mapBlockCursorTargetThroughTransaction(transaction, blockCursorMenuTargetPos.value)
+    if (mapped == null) closeBlockCursorMenu(false)
+    else blockCursorMenuTargetPos.value = mapped
+  }
+  if (blockCursorHoverPos.value != null) {
+    blockCursorHoverPos.value = mapBlockCursorTargetThroughTransaction(transaction, blockCursorHoverPos.value)
+  }
+  if (blockCursorFocusPos.value != null) {
+    blockCursorFocusPos.value = mapBlockCursorTargetThroughTransaction(transaction, blockCursorFocusPos.value)
+  }
+  blockCursorDragPos.value = null
 }
 
 function updateTableInsertHandles(event: PointerEvent): void {
@@ -3132,6 +3813,7 @@ function insertTableRowOrColumn(handle: TableInsertHandle): void {
 }
 
 function onEditorPointerMove(event: PointerEvent): void {
+  if (!blockDrag) updateBlockCursorHint(event)
   updateInsertTarget(event)
   updateTableInsertHandles(event)
   updateBlockDragHandle(event)
@@ -3139,6 +3821,7 @@ function onEditorPointerMove(event: PointerEvent): void {
 }
 
 function onEditorPointerLeave(): void {
+  scheduleBlockCursorHoverClear()
   scheduleHideInsertTarget()
   scheduleHideTableInsertHandles()
   scheduleHideBlockDragHandle()
@@ -3159,6 +3842,7 @@ function onViewportChange(): void {
   scheduleRefreshTableCellInsertTarget()
   scheduleRefreshTableBlockMenuAnchor()
   refreshBlockDragHandle()
+  refreshBlockCursorLayout()
   updateLinkFloatingPositions()
 }
 
@@ -3171,11 +3855,13 @@ let tableControlScope: HTMLElement | null = null
 function onTableControlScopePointerMove(event: PointerEvent): void {
   const target = event.target instanceof Element ? event.target : null
   if (target?.closest('.block-editor')) return
+  updateBlockCursorHint(event)
   updateBlockDragHandle(event)
   updateTableInsertHandles(event)
 }
 
 function onTableControlScopePointerLeave(): void {
+  clearBlockCursorHover()
   scheduleHideTableInsertHandles()
   scheduleHideBlockDragHandle()
 }
@@ -4136,6 +4822,7 @@ const editor = useEditor({
     ...(collabOn() ? [CollabBridge] : []),
     CommentAnchors,
     TableRowResizePreview,
+    BlockCursorHighlight,
     HeadingFold,
     TableSerial,
     TableInsertGuard,
@@ -4243,6 +4930,7 @@ const editor = useEditor({
     },
   },
   onTransaction: ({ editor: current, transaction }) => {
+    if (transaction.docChanged) mapBlockCursorStateThroughTransaction(transaction)
     mapLinkEditorThroughTransaction(transaction)
     // Selection-only changes leave both depths untouched; the equality check keeps the
     // header from re-rendering while typing moves the caret.
@@ -4260,29 +4948,47 @@ const editor = useEditor({
     emit('update', editor.getHTML())
     markMyMentions()
     emitCursor()
+    refreshBlockCursorLayout()
   },
   onSelectionUpdate: ({ editor: current }) => {
     if (!(current.state.selection instanceof CellSelection)) scheduleCellRangeRestore()
     editorRevision.value++
+    const selectionState = selectionBlockState(
+      current.state.doc,
+      current.state.selection.from,
+      current.state.selection.to,
+    )
+    if (blockCursorMenuOpen.value &&
+      (current.state.selection instanceof CellSelection || selectionState.multiBlock)) {
+      closeBlockCursorMenu(false)
+    }
     rememberTextSelection(current)
     scheduleSelectionCommentNotice()
     scheduleRefreshTableCellInsertTarget()
     scheduleRefreshTableBlockMenuAnchor()
     emitCursor()
+    refreshBlockCursorLayout()
   },
   onFocus: () => {
+    editorFocused.value = true
     scheduleSelectionCommentNotice()
     scheduleRefreshTableCellInsertTarget()
     scheduleRefreshTableBlockMenuAnchor()
     emitCursor()
+    refreshBlockCursorLayout()
   },
   onBlur: () => {
+    window.setTimeout(() => {
+      editorFocused.value = editor.value?.view.hasFocus() ?? false
+      if (!blockCursorMenuOpen.value) refreshBlockCursorLayout()
+    }, 0)
     cancelPendingSelectionComment()
     lastSelectionCommentId = null
     if (!insertMenuOpen.value) tableCellInsertTarget.value = null
     emit('cursor', null)
   },
   onCreate: ({ editor }) => {
+    editorFocused.value = editor.view.hasFocus()
     editor.view.dispatch(editor.state.tr.setMeta(commentAnchorsKey, props.commentAnchors ?? []))
     markMyMentions()
     observeMentions(editor.view.dom)
@@ -5709,6 +6415,7 @@ function openTableBlockMenu(autofocus: boolean): void {
   if (!(handle.element instanceof HTMLTableElement)) return
   const pos = tableBlockPosition(current.view, handle.element)
   if (pos == null) return
+  if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
   tableBlockMenuTargetPos.value = pos
   cancelTableBlockMenuHoverOpen()
   refreshTableBlockMenuAnchor()
@@ -5726,11 +6433,11 @@ function toggleTableBlockMenuFromHandle(): void {
 }
 
 function scheduleTableBlockMenuHoverOpen(): void {
-  if (!bodyEditable.value || tableBlockMenuOpen.value) return
+  if (!bodyEditable.value || tableBlockMenuOpen.value || blockCursorMenuOpen.value) return
   clearTimeout(tableBlockMenuHoverTimer)
   tableBlockMenuHoverTimer = setTimeout(() => {
     tableBlockMenuHoverTimer = undefined
-    if (!tableBlockMenuOpen.value) openTableBlockMenu(false)
+    if (!tableBlockMenuOpen.value && !blockCursorMenuOpen.value) openTableBlockMenu(false)
   }, 600)
 }
 
@@ -5906,6 +6613,21 @@ watch(bodyEditable, (value) => {
   if (!value) emit('cursor', null)
   else emitCursor()
 })
+watch(canShowBlockCursor, (allowed) => {
+  if (!allowed) {
+    cancelBlockCursorHoverClear()
+    blockCursorHoverPos.value = null
+    blockCursorFocusPos.value = null
+    blockCursorDragPos.value = null
+    finishBlockDrag(false)
+    closeBlockCursorMenu(false)
+    editorFocused.value = false
+    clearBlockCursorGeometry()
+    return
+  }
+  editorFocused.value = editor.value?.view.hasFocus() ?? false
+  void nextTick(() => refreshBlockCursorLayout())
+})
 watch(() => props.commentAnchors, (anchors) => {
   if (!editor.value) return
   editor.value.view.dispatch(editor.value.state.tr.setMeta(commentAnchorsKey, anchors ?? []))
@@ -5923,10 +6645,15 @@ watch(() => props.content, (html) => {
       editor.value.chain().setMeta('addToHistory', false)
         .setContent(html, { emitUpdate: false }).run()
       editor.value.view.dispatch(editor.value.state.tr.setMeta(headingFoldKey, { reset: true }).setMeta('addToHistory', false))
+      blockCursorHoverPos.value = null
+      blockCursorFocusPos.value = null
+      blockCursorDragPos.value = null
+      closeBlockCursorMenu(false)
       markMyMentions()
       scheduleTableStickyOffsets()
       scheduleRefreshTableCellInsertTarget()
       scheduleRefreshTableBlockMenuAnchor()
+      refreshBlockCursorLayout()
     } finally {
       queueMicrotask(() => { suppressCursor = false })
     }
@@ -5940,6 +6667,12 @@ onBeforeUnmount(() => {
   finishBlockDrag(false)
   cancelBlockMoveAnimation()
   finishRowResize(false)
+  cancelBlockCursorHoverClear()
+  clearTimeout(blockCursorCopiedTimer)
+  closeBlockCursorMenu(false)
+  clearBlockCursorGeometry()
+  blockCursorResizeObserver?.disconnect()
+  blockCursorResizeObserver = undefined
   clearTimeout(insertHideTimer)
   clearTimeout(tableHandleHideTimer)
   clearTimeout(blockHandleHideTimer)
@@ -5994,6 +6727,14 @@ onMounted(() => {
     ?? null
   tableControlScope?.addEventListener('pointermove', onTableControlScopePointerMove)
   tableControlScope?.addEventListener('pointerleave', onTableControlScopePointerLeave)
+  editorFocused.value = editor.value?.view.hasFocus() ?? false
+  if (typeof ResizeObserver !== 'undefined') {
+    blockCursorResizeObserver = new ResizeObserver(() => refreshBlockCursorLayout())
+    if (editorRoot.value) blockCursorResizeObserver.observe(editorRoot.value)
+    if (tableControlScope) blockCursorResizeObserver.observe(tableControlScope)
+    const docContainer = editorRoot.value?.closest<HTMLElement>('.doc')
+    if (docContainer) blockCursorResizeObserver.observe(docContainer)
+  }
   window.addEventListener('scroll', onViewportChange, true)
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('mousedown', onCellRangeOutsideMouseDown, true)
@@ -6007,6 +6748,7 @@ onMounted(() => {
   scheduleTableStickyOffsets()
   scheduleRefreshTableCellInsertTarget()
   scheduleRefreshTableBlockMenuAnchor()
+  refreshBlockCursorLayout()
 })
 
 const canEditLinks = computed<boolean>(() => {
@@ -6847,6 +7589,36 @@ defineExpose({
                     @copy="copyWholeTable"
                     @cut="cutWholeTable"
                     @remove="deleteWholeTable" />
+
+    <div v-if="canShowBlockCursor && blockCursorGeometry" class="block-cursor-hint"
+         :class="{ 'is-dragging': blockCursorDragging }"
+         :style="{ top: `${blockCursorGeometry.capsule.top}px`, left: `${blockCursorGeometry.capsule.left}px` }">
+      <button type="button" class="block-cursor-hint-type"
+              :title="`${blockTypeLabel(blockCursorGeometry.target.type)}，打开块菜单`"
+              :aria-label="`${blockTypeLabel(blockCursorGeometry.target.type)}，打开块菜单`"
+              aria-haspopup="menu" :aria-expanded="blockCursorMenuOpen"
+              @mousedown.prevent.stop @focus="onBlockCursorControlFocus" @blur="onBlockCursorControlBlur"
+              @click.stop="toggleBlockCursorMenu">
+        <BlockCursorIcon :type="blockCursorGeometry.target.type" :size="17" />
+      </button>
+      <button type="button" class="block-cursor-hint-grip"
+              :title="`拖动${blockTypeLabel(blockCursorGeometry.target.type)}`"
+              :aria-label="`拖动${blockTypeLabel(blockCursorGeometry.target.type)}`"
+              @pointerdown.prevent.stop="startNormalBlockDrag"
+              @focus="onBlockCursorControlFocus" @blur="onBlockCursorControlBlur">
+        <span class="block-drag-grip block-cursor-grip" aria-hidden="true" />
+      </button>
+    </div>
+    <BlockCursorMenu v-if="canShowBlockCursor && blockCursorMenuOpen && blockCursorMenuAnchor && blockCursorConversion"
+                     ref="blockCursorMenuRef"
+                     :conversion="blockCursorConversion"
+                     :top="blockCursorMenuAnchor.top" :left="blockCursorMenuAnchor.left"
+                     :autofocus="blockCursorMenuAutofocus"
+                     @close="closeBlockCursorMenu(true)"
+                     @convert="chooseBlockCursorConversion"
+                     @copy="copyBlockCursorBlock"
+                     @remove="removeBlockCursorBlock" />
+    <span v-if="blockCursorCopied" class="block-cursor-copied" role="status" aria-live="polite">已复制</span>
 
     <button v-if="bodyEditable && activeBlockDragHandle" class="block-drag-handle"
             :class="{ 'is-dragging': tableDragActive }" type="button"
