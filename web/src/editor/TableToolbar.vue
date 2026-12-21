@@ -68,6 +68,7 @@ const valignActive = (value: CellVerticalAlign): boolean =>
 
 const showTextTools = computed(() => props.info.hasTextSelection)
 const showRegionTools = computed(() => props.info.mode !== 'text')
+const showLinkTool = computed(() => props.info.hasTextSelection || props.state.link)
 
 function togglePanel(panel: Exclude<Panel, null>): void {
   openPanel.value = openPanel.value === panel ? null : panel
@@ -224,12 +225,12 @@ onBeforeUnmount(() => {
             aria-label="行内代码" title="行内代码" :aria-pressed="state.code"
             @mousedown.prevent @click="emit('toggle-code')"><span class="table-tool-code">&lt;/&gt;</span></button>
 
+    <button v-if="showLinkTool" type="button" class="table-tool-btn" data-link-entry :class="{ on: state.link }"
+            aria-label="链接" :title="state.link ? '编辑链接' : '链接'" :aria-pressed="state.link"
+            @mousedown.prevent @click="emit('link')">
+      <AppIcon name="link" :size="15" />
+    </button>
     <template v-if="showTextTools">
-      <button type="button" class="table-tool-btn" :class="{ on: state.link }"
-              aria-label="链接" title="链接" :aria-pressed="state.link"
-              @mousedown.prevent @click="emit('link')">
-        <AppIcon name="link" :size="15" />
-      </button>
       <button type="button" class="table-tool-btn" aria-label="评论选中内容" title="评论选中内容"
               @mousedown.prevent @click="emit('comment')">
         <AppIcon name="comment" :size="15" />
@@ -309,10 +310,11 @@ onBeforeUnmount(() => {
         <div class="table-tools-menu-sep" role="separator" />
         <button type="button" class="table-tools-menu-item" role="menuitem"
                 title="按当前表格总宽均分数据列" @mousedown.prevent @click="runMenu(() => emit('equalize'))">均分列宽</button>
+        <button v-if="showLinkTool" type="button" class="table-tools-menu-item" data-link-entry
+                :class="{ on: state.link }" role="menuitem"
+                :title="state.link ? '编辑链接' : '为选中文字设置链接'"
+                @mousedown.prevent @click="runMenu(() => emit('link'))">链接</button>
         <template v-if="showTextTools">
-          <button type="button" class="table-tools-menu-item" :class="{ on: state.link }"
-                  role="menuitem" title="为选中文字设置链接"
-                  @mousedown.prevent @click="runMenu(() => emit('link'))">链接</button>
           <button type="button" class="table-tools-menu-item" role="menuitem"
                   title="评论选中内容"
                   @mousedown.prevent @click="runMenu(() => emit('comment'))">评论</button>

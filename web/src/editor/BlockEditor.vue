@@ -29,6 +29,24 @@ import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
 import { historyAvailability } from './articleHistory'
+import {
+  LINK_CONFLICT_MESSAGE,
+  LINK_INVALID_MESSAGE,
+  canInsertAt,
+  deleteLinkTextTransaction,
+  isLinkShortcutEvent,
+  linkRangeAtPos,
+  linkTargetStillMatches,
+  removeLinkTransaction,
+  resolveLinkEntry,
+  selectionStillMatches,
+  summarizeLinkAddress,
+  updateLinkTransaction,
+  validateLinkAddress,
+  type LinkEntry,
+  type LinkRange,
+  type LinkTarget,
+} from './linkEdit'
 import { cursorSelectionPoints, type DomPoint } from './cursorPosition'
 import AppIcon from '../components/AppIcon.vue'
 import ImageViewer from '../components/ImageViewer.vue'
@@ -168,6 +186,7 @@ let collabSending = false
 let collabResend = false
 let collabSnapshotting = false
 let collabReset = false
+const collabResetEditingBlocked = ref(false)
 
 function collabOn(): boolean {
   return props.pageKey != null
@@ -265,6 +284,9 @@ function applyCollabPayload(data: CollabPayload): boolean {
 function requestCollabReset() {
   if (collabReset) return
   collabReset = true
+  collabResetEditingBlocked.value = true
+  hideLinkHoverToolbar()
+  if (linkEditor.value) closeLinkEditor(false)
   clearTimeout(collabSendTimer)
   clearTimeout(collabSnapshotTimer)
   emit('collabReset')
@@ -371,6 +393,46 @@ const editorRoot = ref<HTMLElement>()
 const imageAction = ref<{ anchor: TextAnchor; top: number; left: number } | null>(null)
 const imagePreview = ref<{ src: string; alt: string } | null>(null)
 const editorRevision = ref(0)
+/** Hover toolbar for an existing link (PRD F-1). */
+interface LinkHoverToolbarState {
+  href: string
+  anchor: HTMLAnchorElement
+  top: number
+  left: number
+}
+const linkHoverToolbar = ref<LinkHoverToolbarState | null>(null)
+let linkHoverTimer: ReturnType<typeof setTimeout> | undefined
+let linkHoverHideTimer: ReturnType<typeof setTimeout> | undefined
+let pendingLinkAnchor: HTMLAnchorElement | null = null
+
+/** Non-blocking link editor (PRD F-2/F-9/F-14). */
+interface LinkEditorState {
+  mode: 'edit' | 'create'
+  text: string
+  href: string
+  originalTarget: LinkTarget | null
+  targetRange: LinkRange | null
+  selectionRange: LinkRange
+  selectionWasEmpty: boolean
+  originalSelectionText: string
+  canRemove: boolean
+  canDelete: boolean
+  addressTouched: boolean
+  addressDirty: boolean
+  targetStructureChanged: boolean
+  submitting: boolean
+  top: number
+  left: number
+  anchor: HTMLElement | null
+}
+const linkEditor = ref<LinkEditorState | null>(null)
+const linkTextInput = ref<HTMLInputElement>()
+const linkAddressInput = ref<HTMLInputElement>()
+let linkEditorApplying = false
+const LINK_HOVER_DELAY = 900
+const LINK_HOVER_HIDE_DELAY = 160
+const LINK_EDITOR_WIDTH = 340
+const LINK_EDITOR_HEIGHT = 250
 let selectionCommentFrame = 0
 let pendingSelectionCommentId: number | null = null
 let lastSelectionCommentId: number | null = null
@@ -3073,12 +3135,16 @@ function onEditorPointerMove(event: PointerEvent): void {
   updateInsertTarget(event)
   updateTableInsertHandles(event)
   updateBlockDragHandle(event)
+  onEditorPointerMoveForLinks(event)
 }
 
 function onEditorPointerLeave(): void {
   scheduleHideInsertTarget()
   scheduleHideTableInsertHandles()
   scheduleHideBlockDragHandle()
+  pendingLinkAnchor = null
+  clearLinkHoverTimer()
+  if (linkHoverToolbar.value) scheduleHideLinkHoverToolbar()
 }
 
 function onViewportChange(): void {
@@ -3093,6 +3159,7 @@ function onViewportChange(): void {
   scheduleRefreshTableCellInsertTarget()
   scheduleRefreshTableBlockMenuAnchor()
   refreshBlockDragHandle()
+  updateLinkFloatingPositions()
 }
 
 let tableControlScope: HTMLElement | null = null
@@ -4175,7 +4242,8 @@ const editor = useEditor({
       return true
     },
   },
-  onTransaction: ({ editor: current }) => {
+  onTransaction: ({ editor: current, transaction }) => {
+    mapLinkEditorThroughTransaction(transaction)
     // Selection-only changes leave both depths untouched; the equality check keeps the
     // header from re-rendering while typing moves the caret.
     syncHistoryState(current)
@@ -4624,6 +4692,16 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
   const lower = key.length === 1 ? key.toLowerCase() : key
   const mod = event.metaKey || event.ctrlKey
   const plainMod = mod && !event.altKey && !event.shiftKey
+
+  if (isLinkShortcutEvent(event)) {
+    if (!canEditLinks.value) return false
+    // AppShell listens for Ctrl/⌘+K on window to open global search. Consume the shortcut
+    // here so a focused, editable body gets the link entry instead (PRD F-9/AC-31).
+    event.preventDefault()
+    event.stopPropagation()
+    openLinkEditorFromSelection()
+    return true
+  }
 
   if (!mod && selectionInTable(state) && !insertMenuOpen.value && !tableBlockMenuOpen.value && openBoardId.value == null) {
     const scroller = pageScroller()
@@ -5885,6 +5963,8 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocumentPointerDownCapture, true)
   document.removeEventListener('mousedown', onDocumentMouseDownCapture, true)
   document.removeEventListener('keydown', onDocumentKeyDownCapture, true)
+  window.removeEventListener('pointerdown', onLinkEditorOutsidePointerDown, true)
+  window.removeEventListener('keydown', onLinkEditorEscape, true)
   tableControlScope?.removeEventListener('pointermove', onTableControlScopePointerMove)
   tableControlScope?.removeEventListener('pointerleave', onTableControlScopePointerLeave)
   cancelPendingSelectionComment()
@@ -5893,6 +5973,8 @@ onBeforeUnmount(() => {
   clearTimeout(collabSendTimer)
   clearTimeout(collabSnapshotTimer)
   clearTimeout(tableCopyTimer)
+  clearTimeout(linkHoverTimer)
+  clearTimeout(linkHoverHideTimer)
   mentionObserver?.disconnect()
   if (mentionFrame) cancelAnimationFrame(mentionFrame)
   stopBoardEnter()
@@ -5920,19 +6002,549 @@ onMounted(() => {
   document.addEventListener('pointerdown', onDocumentPointerDownCapture, true)
   document.addEventListener('mousedown', onDocumentMouseDownCapture, true)
   document.addEventListener('keydown', onDocumentKeyDownCapture, true)
+  window.addEventListener('pointerdown', onLinkEditorOutsidePointerDown, true)
+  window.addEventListener('keydown', onLinkEditorEscape, true)
   scheduleTableStickyOffsets()
   scheduleRefreshTableCellInsertTarget()
   scheduleRefreshTableBlockMenuAnchor()
 })
 
-function setLink() {
-  if (!editor.value) return
-  const previous = editor.value.getAttributes('link').href as string | undefined
-  const url = window.prompt('链接地址', previous ?? 'https://')
-  if (url === null) return
-  if (url.trim() === '') editor.value.chain().focus().extendMarkRange('link').unsetLink().run()
-  else editor.value.chain().focus().extendMarkRange('link').setLink({ href: url.trim() }).run()
+const canEditLinks = computed<boolean>(() => {
+  const current = editor.value
+  return !!current &&
+    props.editable &&
+    bodyEditable.value &&
+    documentEditable.value &&
+    current.isEditable &&
+    openBoardId.value == null &&
+    !collabReset &&
+    !collabResetEditingBlocked.value
+})
+
+const linkAddressValidation = computed(() => {
+  const state = linkEditor.value
+  if (!state) return validateLinkAddress('')
+  // Historical links may predate F-6. Editing only their text keeps the stored address
+  // untouched; the stricter validation applies once the address itself is changed.
+  if (
+    state.mode === 'edit' &&
+    state.originalTarget &&
+    !state.addressDirty &&
+    state.originalTarget.href.trim() !== '' &&
+    !validateLinkAddress(state.originalTarget.href).valid
+  ) {
+    return { value: state.originalTarget.href, valid: true, error: null }
+  }
+  return validateLinkAddress(state.href)
+})
+const showLinkAddressError = computed(() =>
+  !!linkEditor.value && linkEditor.value.addressTouched && !linkAddressValidation.value.valid)
+const linkConfirmDisabled = computed(() =>
+  !linkEditor.value || !linkAddressValidation.value.valid || linkEditor.value.submitting)
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
 }
+
+interface ViewportRect {
+  top: number
+  bottom: number
+  left: number
+  right: number
+}
+
+function rectLikeViewport(rect: DOMRect | ViewportRect): ViewportRect {
+  return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right }
+}
+
+function rangeViewportRect(range: LinkRange): ViewportRect | null {
+  const current = editor.value
+  if (!current) return null
+  const size = current.state.doc.content.size
+  const from = clampNumber(range.from, 0, size)
+  const to = clampNumber(range.to, from, size)
+  try {
+    const fromCoords = current.view.coordsAtPos(from)
+    const toPos = to > from ? to - 1 : to
+    const toCoords = current.view.coordsAtPos(toPos)
+    return {
+      top: Math.min(fromCoords.top, toCoords.top),
+      bottom: Math.max(fromCoords.bottom, toCoords.bottom),
+      left: Math.min(fromCoords.left, toCoords.left),
+      right: Math.max(fromCoords.right, toCoords.right),
+    }
+  } catch {
+    try {
+      const fallback = current.view.coordsAtPos(Math.max(0, from - 1))
+      return rectLikeViewport(fallback as unknown as DOMRect)
+    } catch {
+      return null
+    }
+  }
+}
+
+/**
+ * Places a floating link element inside the editor root, keeping it in the viewport and
+ * away from the selection bubble menu and table toolbar (PRD F-1/F-7/AC-18).
+ */
+function floatingLinkPosition(
+  anchorRect: ViewportRect,
+  size: { width: number; height: number },
+  preferred: 'above' | 'below',
+): { top: number; left: number } {
+  const root = editorRoot.value
+  if (!root) return { top: 0, left: 0 }
+  const rootRect = root.getBoundingClientRect()
+  const margin = 8
+  const gap = 8
+  const viewportWidth = window.innerWidth
+  const viewportHeight = window.innerHeight
+  const left = clampNumber(
+    anchorRect.left,
+    margin,
+    Math.max(margin, viewportWidth - size.width - margin),
+  )
+  let top = preferred === 'above' ? anchorRect.top - size.height - gap : anchorRect.bottom + gap
+  if (preferred === 'above' && top < margin) top = anchorRect.bottom + gap
+  if (preferred === 'below' && top + size.height > viewportHeight - margin) {
+    const above = anchorRect.top - size.height - gap
+    top = above >= margin ? above : Math.max(margin, viewportHeight - size.height - margin)
+  }
+  const avoid = Array.from(document.querySelectorAll<HTMLElement>('.table-tools, .bubble-menu'))
+    .map((element) => element.getBoundingClientRect())
+    .filter((rect) => rect.width > 0 && rect.height > 0)
+  for (const obstacle of avoid) {
+    const overlaps = left < obstacle.right &&
+      left + size.width > obstacle.left &&
+      top < obstacle.bottom &&
+      top + size.height > obstacle.top
+    if (!overlaps) continue
+    const below = obstacle.bottom + gap
+    const above = obstacle.top - size.height - gap
+    top = below + size.height <= viewportHeight - margin
+      ? below
+      : Math.max(margin, above)
+  }
+  return { top: top - rootRect.top, left: left - rootRect.left }
+}
+
+function linkHoverPosition(anchor: HTMLAnchorElement): { top: number; left: number } {
+  const rect = rectLikeViewport(anchor.getBoundingClientRect())
+  return floatingLinkPosition(rect, { width: 360, height: 34 }, 'above')
+}
+
+function linkEditorPosition(range: LinkRange, anchor: HTMLElement | null): { top: number; left: number } {
+  const rect = anchor && anchor.isConnected
+    ? rectLikeViewport(anchor.getBoundingClientRect())
+    : rangeViewportRect(range)
+  if (!rect) return { top: 0, left: 0 }
+  return floatingLinkPosition(
+    rect,
+    { width: LINK_EDITOR_WIDTH, height: LINK_EDITOR_HEIGHT },
+    'below',
+  )
+}
+
+function updateLinkFloatingPositions(): void {
+  const hover = linkHoverToolbar.value
+  if (hover) {
+    if (!hover.anchor.isConnected) hideLinkHoverToolbar()
+    else linkHoverToolbar.value = { ...hover, ...linkHoverPosition(hover.anchor) }
+  }
+  const modal = linkEditor.value
+  if (modal) {
+    const range = modal.targetRange ?? modal.selectionRange
+    const position = linkEditorPosition(range, modal.anchor)
+    modal.top = position.top
+    modal.left = position.left
+  }
+}
+
+function clearLinkHoverTimer(): void {
+  if (linkHoverTimer) clearTimeout(linkHoverTimer)
+  linkHoverTimer = undefined
+}
+
+function cancelLinkHoverHide(): void {
+  if (linkHoverHideTimer) clearTimeout(linkHoverHideTimer)
+  linkHoverHideTimer = undefined
+}
+
+function hideLinkHoverToolbar(): void {
+  clearLinkHoverTimer()
+  cancelLinkHoverHide()
+  pendingLinkAnchor = null
+  linkHoverToolbar.value = null
+}
+
+function scheduleHideLinkHoverToolbar(): void {
+  cancelLinkHoverHide()
+  linkHoverHideTimer = setTimeout(() => {
+    linkHoverHideTimer = undefined
+    linkHoverToolbar.value = null
+    pendingLinkAnchor = null
+  }, LINK_HOVER_HIDE_DELAY)
+}
+
+function findEditorLinkAnchor(target: EventTarget | null): HTMLAnchorElement | null {
+  const element = target instanceof Element
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null
+  const anchor = element?.closest<HTMLAnchorElement>('a[href]') ?? null
+  const current = editor.value
+  if (!anchor || !current || !current.view.dom.contains(anchor)) return null
+  return anchor
+}
+
+function showLinkHoverToolbar(anchor: HTMLAnchorElement): void {
+  const href = anchor.getAttribute('href') ?? ''
+  if (!href) return
+  linkHoverToolbar.value = { href, anchor, ...linkHoverPosition(anchor) }
+}
+
+function onEditorPointerMoveForLinks(event: PointerEvent): void {
+  if (!canEditLinks.value || linkEditor.value) {
+    hideLinkHoverToolbar()
+    return
+  }
+  const anchor = findEditorLinkAnchor(event.target)
+  if (anchor) {
+    if (linkHoverToolbar.value?.anchor === anchor) {
+      cancelLinkHoverHide()
+      pendingLinkAnchor = anchor
+      return
+    }
+    if (pendingLinkAnchor !== anchor) {
+      if (linkHoverToolbar.value) {
+        cancelLinkHoverHide()
+        linkHoverToolbar.value = null
+      }
+      pendingLinkAnchor = anchor
+      clearLinkHoverTimer()
+      linkHoverTimer = setTimeout(() => {
+        linkHoverTimer = undefined
+        if (pendingLinkAnchor !== anchor || !anchor.isConnected || !canEditLinks.value) return
+        if (linkEditor.value) return
+        showLinkHoverToolbar(anchor)
+      }, LINK_HOVER_DELAY)
+    }
+    return
+  }
+  const element = event.target instanceof Element ? event.target : null
+  if (element?.closest('.link-hover-toolbar')) {
+    cancelLinkHoverHide()
+    return
+  }
+  pendingLinkAnchor = null
+  clearLinkHoverTimer()
+  if (linkHoverToolbar.value) scheduleHideLinkHoverToolbar()
+}
+
+function onLinkHoverToolbarEnter(): void {
+  cancelLinkHoverHide()
+}
+
+function onLinkHoverToolbarLeave(): void {
+  pendingLinkAnchor = null
+  scheduleHideLinkHoverToolbar()
+}
+
+function editorLinkRangeAtAnchor(anchor: HTMLAnchorElement): LinkRange | null {
+  const current = editor.value
+  if (!current) return null
+  const view = current.view
+  let position: number | null = null
+  try {
+    position = view.posAtDOM(anchor, 0)
+  } catch {
+    position = null
+  }
+  if (position == null) {
+    const rect = anchor.getBoundingClientRect()
+    try {
+      const coords = view.posAtCoords({
+        left: rect.left + Math.min(6, Math.max(1, rect.width / 2)),
+        top: rect.top + rect.height / 2,
+      })
+      if (coords) position = coords.pos
+    } catch {
+      position = null
+    }
+  }
+  if (position == null) return null
+  return linkRangeAtPos(current.state.doc, position) ??
+    linkRangeAtPos(current.state.doc, position + 1)
+}
+
+function focusLinkEditor(select = false): void {
+  const input = linkTextInput.value
+  if (!input) return
+  input.focus()
+  if (select) input.select()
+}
+
+function openLinkEditor(entry: LinkEntry, anchor: HTMLElement | null): void {
+  if (!canEditLinks.value) return
+  const current = editor.value
+  if (!current) return
+  hideLinkHoverToolbar()
+  const target = entry.mode === 'edit' ? entry.target : null
+  const focusRange = target ?? entry.selection
+  const position = linkEditorPosition(focusRange, anchor)
+  linkEditor.value = {
+    mode: entry.mode,
+    text: entry.text,
+    href: entry.href,
+    originalTarget: target ? { ...target } : null,
+    targetRange: target ? { from: target.from, to: target.to } : null,
+    selectionRange: { from: entry.selection.from, to: entry.selection.to },
+    selectionWasEmpty: entry.selection.from === entry.selection.to,
+    originalSelectionText: entry.selectionText,
+    canRemove: entry.canRemove,
+    canDelete: entry.canDelete,
+    addressTouched: false,
+    addressDirty: false,
+    targetStructureChanged: false,
+    submitting: false,
+    top: position.top,
+    left: position.left,
+    anchor,
+  }
+  void nextTick(() => focusLinkEditor(true))
+}
+
+function openLinkEditorFromSelection(): void {
+  const current = editor.value
+  if (!current || !canEditLinks.value) return
+  if (linkEditor.value) {
+    focusLinkEditor()
+    return
+  }
+  const selection = current.state.selection
+  const entry = resolveLinkEntry(
+    current.state.doc,
+    { from: selection.from, to: selection.to },
+    selection.empty,
+  )
+  openLinkEditor(entry, null)
+}
+
+function editHoveredLink(): void {
+  const hover = linkHoverToolbar.value
+  const current = editor.value
+  if (!hover || !current || !canEditLinks.value) return
+  const range = editorLinkRangeAtAnchor(hover.anchor)
+  if (!range) {
+    hideLinkHoverToolbar()
+    return
+  }
+  const entry = resolveLinkEntry(current.state.doc, range, false)
+  if (entry.mode !== 'edit' || !entry.target) {
+    hideLinkHoverToolbar()
+    return
+  }
+  openLinkEditor(entry, hover.anchor)
+}
+
+function focusEditorBody(): void {
+  const current = editor.value
+  if (!current || !canEditLinks.value) return
+  current.view.focus()
+}
+
+function closeLinkEditor(restoreFocus = true): void {
+  if (!linkEditor.value) return
+  linkEditor.value = null
+  if (restoreFocus) void nextTick(focusEditorBody)
+}
+
+function cancelLinkEditor(): void {
+  closeLinkEditor(true)
+}
+
+function closeLinkEditorForConflict(): void {
+  closeLinkEditor(false)
+  toast(LINK_CONFLICT_MESSAGE, 'error')
+  void nextTick(focusEditorBody)
+}
+
+function onLinkEditorEscape(event: KeyboardEvent): void {
+  if (!linkEditor.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopPropagation()
+  cancelLinkEditor()
+}
+
+function onLinkEditorOutsidePointerDown(event: PointerEvent): void {
+  if (!linkEditor.value) return
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.link-editor')) return
+  if (target?.closest('[data-link-entry]')) return
+  cancelLinkEditor()
+}
+
+function onLinkEditorKeydown(event: KeyboardEvent): void {
+  const state = linkEditor.value
+  if (!state) return
+  if (event.key === 'Enter') {
+    if (!(event.target instanceof HTMLInputElement)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (linkAddressValidation.value.valid) void submitLinkEditor()
+    else {
+      state.addressTouched = true
+      linkAddressInput.value?.focus()
+    }
+    return
+  }
+  if (event.key === 'Tab') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.shiftKey) {
+      if (document.activeElement === linkAddressInput.value) linkTextInput.value?.focus()
+      else linkAddressInput.value?.focus()
+    } else if (document.activeElement === linkTextInput.value) linkAddressInput.value?.focus()
+    else linkTextInput.value?.focus()
+  }
+}
+
+function dispatchLinkTransaction(current: Editor, transaction: Transaction): void {
+  linkEditorApplying = true
+  try {
+    current.view.dispatch(transaction)
+  } finally {
+    linkEditorApplying = false
+  }
+}
+
+async function submitLinkEditor(): Promise<void> {
+  const current = editor.value
+  const state = linkEditor.value
+  if (!current || !state || state.submitting || !canEditLinks.value) return
+  const validation = linkAddressValidation.value
+  if (!validation.valid) {
+    state.addressTouched = true
+    linkAddressInput.value?.focus()
+    return
+  }
+  if (state.mode === 'edit') {
+    if (state.targetStructureChanged || !state.targetRange || !state.originalTarget ||
+      !linkTargetStillMatches(current.state.doc, state.targetRange, state.originalTarget)) {
+      closeLinkEditorForConflict()
+      return
+    }
+  } else {
+    if (
+      state.targetStructureChanged ||
+      !selectionStillMatches(current.state.doc, state.selectionRange, state.originalSelectionText)
+    ) {
+      closeLinkEditorForConflict()
+      return
+    }
+    if (state.selectionWasEmpty && !canInsertAt(current.state.doc, state.selectionRange.from)) {
+      closeLinkEditorForConflict()
+      return
+    }
+  }
+  state.submitting = true
+  const transaction = updateLinkTransaction(current.state, {
+    mode: state.mode,
+    range: state.mode === 'edit' ? state.targetRange! : state.selectionRange,
+    originalTarget: state.mode === 'edit' ? state.originalTarget : null,
+    originalSelectionText: state.originalSelectionText,
+    selectionWasEmpty: state.selectionWasEmpty,
+    text: state.text,
+    href: validation.value,
+  })
+  if (!transaction) {
+    state.submitting = false
+    return
+  }
+  dispatchLinkTransaction(current, transaction)
+  closeLinkEditor(true)
+}
+
+function removeLinkFromEditor(): void {
+  const current = editor.value
+  const state = linkEditor.value
+  if (!current || !state || state.mode !== 'edit' || !state.canRemove || !state.targetRange) return
+  if (state.targetStructureChanged || !state.originalTarget ||
+    !linkTargetStillMatches(current.state.doc, state.targetRange, state.originalTarget)) {
+    closeLinkEditorForConflict()
+    return
+  }
+  const transaction = removeLinkTransaction(current.state, state.targetRange)
+  if (!transaction) return
+  dispatchLinkTransaction(current, transaction)
+  closeLinkEditor(true)
+}
+
+function deleteTextFromEditor(): void {
+  const current = editor.value
+  const state = linkEditor.value
+  if (!current || !state || state.mode !== 'edit' || !state.canDelete || !state.targetRange) return
+  if (state.targetStructureChanged || !state.originalTarget ||
+    !linkTargetStillMatches(current.state.doc, state.targetRange, state.originalTarget)) {
+    closeLinkEditorForConflict()
+    return
+  }
+  const transaction = deleteLinkTextTransaction(current.state, state.targetRange)
+  if (!transaction) return
+  dispatchLinkTransaction(current, transaction)
+  closeLinkEditor(true)
+}
+
+function removeHoveredLink(): void {
+  const current = editor.value
+  const hover = linkHoverToolbar.value
+  if (!current || !hover || !canEditLinks.value) return
+  const range = editorLinkRangeAtAnchor(hover.anchor)
+  hideLinkHoverToolbar()
+  if (!range) return
+  const transaction = removeLinkTransaction(current.state, range)
+  if (!transaction) return
+  dispatchLinkTransaction(current, transaction)
+  current.view.focus()
+}
+
+function deleteHoveredLinkText(): void {
+  const current = editor.value
+  const hover = linkHoverToolbar.value
+  if (!current || !hover || !canEditLinks.value) return
+  const range = editorLinkRangeAtAnchor(hover.anchor)
+  hideLinkHoverToolbar()
+  if (!range) return
+  const transaction = deleteLinkTextTransaction(current.state, range)
+  if (!transaction) return
+  dispatchLinkTransaction(current, transaction)
+  current.view.focus()
+}
+
+function mapLinkEditorThroughTransaction(transaction: Transaction): void {
+  const state = linkEditor.value
+  if (!state || linkEditorApplying || !transaction.docChanged) return
+  const mapRange = (range: LinkRange): LinkRange => {
+    if (range.from === range.to) {
+      const pos = transaction.mapping.map(range.from, 1)
+      return { from: pos, to: pos }
+    }
+    const from = transaction.mapping.map(range.from, 1)
+    const to = transaction.mapping.map(range.to, -1)
+    const mapped = { from: Math.min(from, to), to: Math.max(from, to) }
+    if (mapped.to - mapped.from !== range.to - range.from) state.targetStructureChanged = true
+    return mapped
+  }
+  if (state.targetRange) state.targetRange = mapRange(state.targetRange)
+  state.selectionRange = mapRange(state.selectionRange)
+}
+
+watch(canEditLinks, (editable) => {
+  if (editable) return
+  hideLinkHoverToolbar()
+  if (linkEditor.value) closeLinkEditor(false)
+})
 
 function focusEnd() {
   editor.value?.commands.focus('end')
@@ -6300,7 +6912,7 @@ defineExpose({
       <button :class="{ on: editor.isActive('underline') }" title="下划线 Ctrl+U" @click="editor.chain().focus().toggleUnderline().run()"><u>U</u></button>
       <button :class="{ on: editor.isActive('strike') }" title="删除线" @click="editor.chain().focus().toggleStrike().run()"><s>S</s></button>
       <button :class="{ on: editor.isActive('code') }" title="行内代码" @click="editor.chain().focus().toggleCode().run()">&lt;/&gt;</button>
-      <button :class="{ on: editor.isActive('link') }" title="链接" @click="setLink"><AppIcon name="link" :size="15" /></button>
+      <button :class="{ on: editor.isActive('link') }" title="链接" data-link-entry @click="openLinkEditorFromSelection"><AppIcon name="link" :size="15" /></button>
       <button class="bubble-comment" title="评论选中内容" @mousedown.prevent="commentSelection">
         <AppIcon name="comment" :size="15" />评论
       </button>
@@ -6334,7 +6946,7 @@ defineExpose({
         @toggle-underline="toggleTableUnderline"
         @toggle-strike="toggleTableStrike"
         @toggle-code="toggleTableCode"
-        @link="setLink"
+        @link="openLinkEditorFromSelection"
         @comment="commentSelection"
         @copy="copyTableSelection()"
         @add-row="addTableRowBefore"
@@ -6350,6 +6962,51 @@ defineExpose({
         @equalize="equalizeTableColumns"
         @delete-table="deleteWholeTable" />
     </BubbleMenu>
+
+    <div v-if="linkHoverToolbar && canEditLinks" class="link-hover-toolbar" role="toolbar"
+         aria-label="链接工具栏" :style="{ top: `${linkHoverToolbar.top}px`, left: `${linkHoverToolbar.left}px` }"
+         @pointerenter="onLinkHoverToolbarEnter" @pointerleave="onLinkHoverToolbarLeave">
+      <span class="link-hover-url" :title="linkHoverToolbar.href">{{ summarizeLinkAddress(linkHoverToolbar.href) }}</span>
+      <button type="button" class="link-hover-btn" @mousedown.prevent @click="editHoveredLink">编辑链接</button>
+      <button type="button" class="link-hover-btn" @mousedown.prevent @click="removeHoveredLink">移除链接</button>
+      <button type="button" class="link-hover-btn link-hover-btn--danger" @mousedown.prevent @click="deleteHoveredLinkText">删除文字</button>
+    </div>
+
+    <div v-if="linkEditor && canEditLinks" class="link-editor" role="dialog" aria-modal="false"
+         :aria-label="linkEditor.mode === 'edit' ? '编辑链接' : '插入链接'"
+         :style="{ top: `${linkEditor.top}px`, left: `${linkEditor.left}px` }"
+         @keydown="onLinkEditorKeydown">
+      <div class="link-editor-title">{{ linkEditor.mode === 'edit' ? '编辑链接' : '插入链接' }}</div>
+      <label class="link-editor-field">
+        <span class="link-editor-label">链接文字</span>
+        <input ref="linkTextInput" v-model="linkEditor.text" type="text" class="link-editor-input"
+               placeholder="输入文本" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="link-editor-field" :class="{ 'link-editor-field--invalid': showLinkAddressError }">
+        <span class="link-editor-label">链接地址</span>
+        <input ref="linkAddressInput" v-model="linkEditor.href" type="text" class="link-editor-input"
+               placeholder="粘贴或输入链接" autocomplete="off" spellcheck="false"
+               :aria-invalid="showLinkAddressError"
+               :aria-describedby="showLinkAddressError ? 'link-editor-error' : undefined"
+               @input="linkEditor.addressTouched = true; linkEditor.addressDirty = true" />
+      </label>
+      <div v-if="showLinkAddressError" id="link-editor-error" class="link-editor-error" role="alert">
+        {{ LINK_INVALID_MESSAGE }}
+      </div>
+      <div class="link-editor-footer">
+        <div v-if="linkEditor.mode === 'edit'" class="link-editor-danger">
+          <button v-if="linkEditor.canRemove" type="button" class="link-editor-btn link-editor-btn--danger"
+                  :disabled="linkEditor.submitting" @click="removeLinkFromEditor">移除链接</button>
+          <button v-if="linkEditor.canDelete" type="button" class="link-editor-btn link-editor-btn--danger"
+                  :disabled="linkEditor.submitting" @click="deleteTextFromEditor">删除文字</button>
+        </div>
+        <div class="link-editor-actions">
+          <button type="button" class="link-editor-btn" @click="cancelLinkEditor">取消</button>
+          <button type="button" class="link-editor-btn link-editor-btn--primary"
+                  :disabled="linkConfirmDisabled" @click="submitLinkEditor">确定</button>
+        </div>
+      </div>
+    </div>
 
     <EditorContent :editor="editor" />
     <div v-show="tableDragLiftStyle" class="table-drag-lift" inert aria-hidden="true"
