@@ -33,6 +33,7 @@ import {
   LINK_CONFLICT_MESSAGE,
   LINK_INVALID_MESSAGE,
   canInsertAt,
+  collectLinkRuns,
   deleteLinkTextTransaction,
   isLinkShortcutEvent,
   linkRangeAtPos,
@@ -47,6 +48,18 @@ import {
   type LinkRange,
   type LinkTarget,
 } from './linkEdit'
+import {
+  createLinkGesture,
+  isLinkOpenGesture,
+  linkPlatformFromNavigator,
+  markLinkGestureMoved,
+  openLinkAddress,
+  resolveOpenableLinkAddress,
+  selectionBlocksLinkOpen,
+  shouldOpenLinkOnClick,
+  type LinkGesture,
+  type LinkPlatform,
+} from './linkOpen'
 import {
   blockClipboardText,
   blockConversionState,
@@ -449,6 +462,17 @@ const linkEditor = ref<LinkEditorState | null>(null)
 const linkTextInput = ref<HTMLInputElement>()
 const linkAddressInput = ref<HTMLInputElement>()
 let linkEditorApplying = false
+/** Pointer gesture that may become a link-opening click (PRD article-link-open F-3). */
+let linkGesture: LinkGesture | null = null
+let linkGestureAnchor: HTMLAnchorElement | null = null
+let linkGestureMoveListener: ((event: PointerEvent) => void) | null = null
+let linkGestureUpListener: ((event: PointerEvent) => void) | null = null
+let linkGestureCancelListener: ((event: PointerEvent) => void) | null = null
+let linkGestureWheelListener: (() => void) | null = null
+let linkGestureWindow: Window | null = null
+let linkDragSelectionStart: number | null = null
+/** A press that dismisses the link editor must not also open the link (PRD F-9). */
+let linkOpenSuppressedByPopupDismiss = false
 const LINK_HOVER_DELAY = 900
 const LINK_HOVER_HIDE_DELAY = 160
 const LINK_EDITOR_WIDTH = 340
@@ -4914,6 +4938,10 @@ const editor = useEditor({
     attributes: { class: 'doc-body', spellcheck: 'false' },
     handleDOMEvents: {
       ...cellClickHandlers,
+      pointerdown: onEditorLinkPointerDown,
+      contextmenu: onEditorLinkContextMenu,
+      mousedown: onEditorViewMouseDown,
+      click: onEditorLinkClick,
       compositionstart: trackTableComposition,
       compositionupdate: trackTableComposition,
       compositionend: settleTableCompositionSelection,
@@ -6741,6 +6769,7 @@ watch(() => props.content, (html) => {
 })
 
 onBeforeUnmount(() => {
+  clearLinkGesture()
   clearCellRangeMemory()
   endCellRangeDrag()
   endColumnRailDrag()
@@ -7020,6 +7049,292 @@ function findEditorLinkAnchor(target: EventTarget | null): HTMLAnchorElement | n
   return anchor
 }
 
+function currentLinkPlatform(): LinkPlatform {
+  return linkPlatformFromNavigator(typeof navigator === 'undefined' ? undefined : navigator)
+}
+
+function linkAnchorElementInView(view: Editor['view'], target: EventTarget | null): HTMLAnchorElement | null {
+  const element = target instanceof Element
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null
+  const anchor = element?.closest<HTMLAnchorElement>('a[href]') ?? null
+  if (!anchor || !view.dom.contains(anchor)) return null
+  return anchor
+}
+
+/**
+ * Returns the link under an event target unless it belongs to editor UI that sits inside
+ * the ProseMirror DOM (comment anchors, mentions and images).
+ */
+function linkAnchorForOpen(view: Editor['view'], target: EventTarget | null): HTMLAnchorElement | null {
+  const anchor = linkAnchorElementInView(view, target)
+  if (!anchor) return null
+  const element = target instanceof Element
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null
+  if (!element) return anchor
+  if (element.closest('[data-comment-id], [data-mention-id], img')) return null
+  return anchor
+}
+
+function selectionRangeForLinkOpen(view: Editor['view']): LinkRange | null {
+  const domSelection = view.dom.ownerDocument.getSelection?.()
+  if (domSelection && domSelection.rangeCount > 0) {
+    const range = domSelection.getRangeAt(0)
+    if (view.dom.contains(range.startContainer) && view.dom.contains(range.endContainer)) {
+      if (range.collapsed) return null
+      try {
+        const anchor = view.posAtDOM(range.startContainer, range.startOffset)
+        const head = view.posAtDOM(range.endContainer, range.endOffset)
+        const from = Math.min(anchor, head)
+        const to = Math.max(anchor, head)
+        return from < to ? { from, to } : null
+      } catch {
+        // Fall back to the editor selection below.
+      }
+    }
+  }
+  const selection = view.state.selection
+  return selection.empty ? null : { from: selection.from, to: selection.to }
+}
+
+function editorSelectionNonEmpty(view: Editor['view']): boolean {
+  return selectionRangeForLinkOpen(view) != null
+}
+
+function linkAnchorAtPoint(view: Editor['view'], expected: HTMLAnchorElement, x: number, y: number): boolean {
+  const element = view.dom.ownerDocument.elementFromPoint?.(x, y)
+  if (!element || !view.dom.contains(element)) return false
+  return element.closest?.('a[href]') === expected
+}
+
+function linkRangeAtClick(view: Editor['view'], anchor: HTMLAnchorElement, x: number, y: number): LinkRange | null {
+  let position: number | null = null
+  try {
+    position = view.posAtCoords({ left: x, top: y })?.pos ?? null
+  } catch {
+    position = null
+  }
+  if (position == null) {
+    try {
+      position = view.posAtDOM(anchor, 0)
+    } catch {
+      position = null
+    }
+  }
+  if (position == null) return null
+  return linkRangeAtPos(view.state.doc, position) ?? linkRangeAtPos(view.state.doc, position + 1)
+}
+
+function linkTargetInCrossLinkSelection(
+  view: Editor['view'],
+  anchor: HTMLAnchorElement,
+  x: number,
+  y: number,
+  selection: LinkRange,
+): boolean {
+  const target = linkRangeAtClick(view, anchor, x, y)
+  return selectionBlocksLinkOpen(selection, collectLinkRuns(view.state.doc), target)
+}
+
+function extendLinkDragSelection(
+  view: Editor['view'],
+  startPos: number,
+  clientX: number,
+  clientY: number,
+): void {
+  let position: number | null = null
+  try {
+    position = view.posAtCoords({ left: clientX, top: clientY })?.pos ?? null
+  } catch {
+    position = null
+  }
+  if (position == null || position === startPos) return
+  try {
+    const selection = TextSelection.between(
+      view.state.doc.resolve(startPos),
+      view.state.doc.resolve(position),
+      1,
+    )
+    if (selection.eq(view.state.selection)) return
+    if (!view.hasFocus()) view.focus()
+    view.dispatch(view.state.tr.setSelection(selection).setMeta('pointer', true))
+  } catch {
+    // A collaborative update may have replaced the dragged position.
+  }
+}
+
+function stopLinkGestureTracking(): void {
+  const win = linkGestureWindow ?? window
+  if (linkGestureMoveListener) win.removeEventListener('pointermove', linkGestureMoveListener, true)
+  if (linkGestureUpListener) win.removeEventListener('pointerup', linkGestureUpListener, true)
+  if (linkGestureCancelListener) win.removeEventListener('pointercancel', linkGestureCancelListener, true)
+  if (linkGestureWheelListener) win.removeEventListener('wheel', linkGestureWheelListener, true)
+  linkGestureWindow = null
+  linkGestureMoveListener = null
+  linkGestureUpListener = null
+  linkGestureCancelListener = null
+  linkGestureWheelListener = null
+}
+
+function clearLinkGesture(): void {
+  stopLinkGestureTracking()
+  linkGesture = null
+  linkGestureAnchor = null
+  linkDragSelectionStart = null
+}
+
+function onEditorLinkPointerDown(view: Editor['view'], event: PointerEvent): boolean {
+  clearLinkGesture()
+  if (event.button !== 0) return false
+  const anchor = linkAnchorForOpen(view, event.target)
+  if (!anchor) return false
+  const platform = currentLinkPlatform()
+  const selection = selectionRangeForLinkOpen(view)
+  linkGestureAnchor = anchor
+  linkGesture = createLinkGesture({
+    pointerId: event.pointerId,
+    pointerType: event.pointerType || 'mouse',
+    button: event.button,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp,
+    selectionNonEmpty: selection != null,
+    crossLinkSelectionBlocked: selection != null &&
+      linkTargetInCrossLinkSelection(view, anchor, event.clientX, event.clientY, selection),
+    popupOpen: linkOpenSuppressedByPopupDismiss || linkEditor.value != null,
+    onLink: true,
+    platform,
+  })
+  const win = view.dom.ownerDocument.defaultView ?? window
+  linkGestureMoveListener = (moveEvent: PointerEvent) => {
+    if (!linkGesture || moveEvent.pointerId !== linkGesture.pointerId) return
+    linkGesture = markLinkGestureMoved(linkGesture, moveEvent.clientX, moveEvent.clientY)
+    if (moveEvent.buttons === 0) {
+      linkGesture = { ...linkGesture, cancelled: true }
+      return
+    }
+    if (linkGesture.moved && linkDragSelectionStart != null) {
+      extendLinkDragSelection(view, linkDragSelectionStart, moveEvent.clientX, moveEvent.clientY)
+    }
+    if (
+      !linkGesture.leftLink &&
+      (!linkGestureAnchor?.isConnected ||
+        !linkAnchorAtPoint(view, linkGestureAnchor, moveEvent.clientX, moveEvent.clientY))
+    ) {
+      linkGesture = { ...linkGesture, leftLink: true }
+    }
+  }
+  linkGestureUpListener = (upEvent: PointerEvent) => {
+    if (!linkGesture || upEvent.pointerId !== linkGesture.pointerId) return
+    const gesture = markLinkGestureMoved(linkGesture, upEvent.clientX, upEvent.clientY)
+    if (gesture.moved && linkDragSelectionStart != null) {
+      extendLinkDragSelection(view, linkDragSelectionStart, upEvent.clientX, upEvent.clientY)
+    }
+    const onLink = !!linkGestureAnchor &&
+      linkAnchorAtPoint(view, linkGestureAnchor, upEvent.clientX, upEvent.clientY)
+    linkGesture = {
+      ...gesture,
+      endedOnLink: onLink && upEvent.button === 0,
+      leftLink: gesture.leftLink || !onLink,
+    }
+    stopLinkGestureTracking()
+  }
+  linkGestureCancelListener = (cancelEvent: PointerEvent) => {
+    if (!linkGesture || cancelEvent.pointerId !== linkGesture.pointerId) return
+    linkGesture = { ...linkGesture, cancelled: true }
+    stopLinkGestureTracking()
+  }
+  linkGestureWheelListener = () => {
+    if (linkGesture) linkGesture = { ...linkGesture, cancelled: true }
+  }
+  linkGestureWindow = win
+  win.addEventListener('pointermove', linkGestureMoveListener, true)
+  win.addEventListener('pointerup', linkGestureUpListener, true)
+  win.addEventListener('pointercancel', linkGestureCancelListener, true)
+  win.addEventListener('wheel', linkGestureWheelListener, { capture: true, passive: true })
+  return false
+}
+
+function onEditorLinkContextMenu(): boolean {
+  if (linkGesture) linkGesture = { ...linkGesture, cancelled: true }
+  return false
+}
+
+function onEditorViewMouseDown(view: Editor['view'], event: Event): boolean {
+  const mouseEvent = event as MouseEvent
+  if (mouseEvent.button === 0 && linkGesture && canEditLinks.value) {
+    const anchor = linkAnchorForOpen(view, mouseEvent.target)
+    if (anchor && anchor === linkGestureAnchor && linkGesture.popupOpen) {
+      // The click that dismisses the link editor only closes it (PRD F-9); it must not
+      // also leave a ProseMirror node selection that would block the next open gesture.
+      mouseEvent.preventDefault()
+      return true
+    }
+    if (anchor && anchor === linkGestureAnchor && !linkGesture.popupOpen &&
+      !linkGesture.moved && !linkGesture.leftLink &&
+      resolveOpenableLinkAddress(anchor.getAttribute('href')) &&
+      isLinkOpenGesture(mouseEvent, true, currentLinkPlatform())) {
+      // Opening a link in edit mode must keep the previous selection/caret untouched.
+      linkDragSelectionStart =
+        view.posAtCoords({ left: mouseEvent.clientX, top: mouseEvent.clientY })?.pos ?? null
+      mouseEvent.preventDefault()
+      return true
+    }
+  }
+  return cellClickHandlers.mousedown(view, event)
+}
+
+function delegateMailtoLink(url: string): void {
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.rel = 'noopener'
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+}
+
+function onEditorLinkClick(view: Editor['view'], event: MouseEvent): boolean {
+  const rawAnchor = linkAnchorElementInView(view, event.target)
+  if (!rawAnchor) {
+    clearLinkGesture()
+    return false
+  }
+  // Suppress the native anchor action for every editor link, including unsupported
+  // protocols, so a stored javascript:/data: address can never execute or navigate.
+  event.preventDefault()
+  const gesture = linkGesture
+  const anchor = linkAnchorForOpen(view, event.target)
+  if (!anchor || anchor !== rawAnchor || !gesture || linkGestureAnchor !== anchor) {
+    clearLinkGesture()
+    return false
+  }
+  const resolved = resolveOpenableLinkAddress(anchor.getAttribute('href'))
+  if (resolved && shouldOpenLinkOnClick(gesture, {
+    button: event.button,
+    detail: event.detail,
+    time: event.timeStamp,
+    ctrlKey: event.ctrlKey,
+    metaKey: event.metaKey,
+    altKey: event.altKey,
+    shiftKey: event.shiftKey,
+    editable: canEditLinks.value,
+    selectionNonEmpty: editorSelectionNonEmpty(view),
+  })) {
+    openLinkAddress(resolved.value, {
+      openNewTab: (url) => { window.open(url, '_blank', 'noopener') },
+      openMailto: delegateMailtoLink,
+    })
+  }
+  clearLinkGesture()
+  return false
+}
+
 function showLinkHoverToolbar(anchor: HTMLAnchorElement): void {
   const href = anchor.getAttribute('href') ?? ''
   if (!href) return
@@ -7200,10 +7515,12 @@ function onLinkEditorEscape(event: KeyboardEvent): void {
 }
 
 function onLinkEditorOutsidePointerDown(event: PointerEvent): void {
+  linkOpenSuppressedByPopupDismiss = false
   if (!linkEditor.value) return
   const target = event.target instanceof Element ? event.target : null
   if (target?.closest('.link-editor')) return
   if (target?.closest('[data-link-entry]')) return
+  linkOpenSuppressedByPopupDismiss = true
   cancelLinkEditor()
 }
 

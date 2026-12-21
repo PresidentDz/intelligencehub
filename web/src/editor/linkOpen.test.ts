@@ -1,0 +1,314 @@
+/**
+ * Unit tests for opening article links (PRD article-link-open F-1～F-10).
+ *
+ * Run with `node scripts/run-tests.mjs src/editor/linkOpen.test.ts` (or `npm run test:board`).
+ */
+import assert from 'node:assert/strict'
+import {
+  LINK_CLICK_SLOP_PX,
+  LINK_LONG_PRESS_MS,
+  createLinkGesture,
+  isLinkDragBeyondSlop,
+  isLinkOpenGesture,
+  linkPlatformFromNavigator,
+  markLinkGestureMoved,
+  openLinkAddress,
+  resolveOpenableLinkAddress,
+  selectionBlocksLinkOpen,
+  shouldOpenLinkOnClick,
+  type LinkClickInput,
+  type LinkGesture,
+} from './linkOpen'
+
+// --- protocol validation (F-6/F-7) -----------------------------------------------------
+
+assert.deepEqual(resolveOpenableLinkAddress('https://example.com/a?b=1#c'), {
+  value: 'https://example.com/a?b=1#c',
+  protocol: 'https',
+})
+assert.deepEqual(resolveOpenableLinkAddress('  HTTP://example.com  '), {
+  value: 'HTTP://example.com',
+  protocol: 'http',
+})
+assert.deepEqual(resolveOpenableLinkAddress('mailto:user@example.com?subject=%E6%B5%8B%E8%AF%95'), {
+  value: 'mailto:user@example.com?subject=%E6%B5%8B%E8%AF%95',
+  protocol: 'mailto',
+})
+assert.deepEqual(resolveOpenableLinkAddress('MAILTO:user@example.com'), {
+  value: 'MAILTO:user@example.com',
+  protocol: 'mailto',
+})
+
+for (const href of [
+  '',
+  '   ',
+  'javascript:alert(1)',
+  'JavaScript:alert(1)',
+  'data:text/html,<script>alert(1)</script>',
+  'file:///tmp/a',
+  'vbscript:msgbox(1)',
+  'blob:https://example.com/id',
+  'ftp://example.com/file',
+  '/relative/path',
+  './relative',
+  '//example.com/protocol-relative',
+  'example.com',
+  'www.example.com',
+  'https://',
+  'https:example.com',
+  'http://example.com/a b',
+  'https://exa\tmple.com',
+  'mailto:',
+  'mailto:not-an-email',
+  'mailto:user@example.com?subject=a b',
+  null,
+  undefined,
+  42,
+]) {
+  assert.equal(resolveOpenableLinkAddress(href), null, `blocked address: ${JSON.stringify(href)}`)
+}
+
+// --- platform modifier (F-2) -----------------------------------------------------------
+
+assert.equal(linkPlatformFromNavigator({
+  platform: 'MacIntel',
+  userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+}), 'mac')
+assert.equal(linkPlatformFromNavigator({ userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)' }), 'mac')
+assert.equal(linkPlatformFromNavigator({ platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0)' }), 'other')
+assert.equal(linkPlatformFromNavigator({ platform: 'Linux x86_64' }), 'other')
+assert.equal(linkPlatformFromNavigator({ userAgentData: { platform: 'macOS' } }), 'mac')
+assert.equal(linkPlatformFromNavigator(undefined), 'other')
+
+// Reading mode: a plain primary click opens.
+assert.equal(isLinkOpenGesture({ button: 0 }, false, 'mac'), true)
+assert.equal(isLinkOpenGesture({ button: 0 }, false, 'other'), true)
+// Editing mode requires the platform modifier.
+assert.equal(isLinkOpenGesture({ button: 0 }, true, 'mac'), false)
+assert.equal(isLinkOpenGesture({ button: 0, metaKey: true }, true, 'mac'), true)
+assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true }, true, 'mac'), false, 'macOS Ctrl+click is a context menu')
+assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true, metaKey: true }, true, 'mac'), false)
+assert.equal(isLinkOpenGesture({ button: 0 }, true, 'other'), false)
+assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true }, true, 'other'), true)
+assert.equal(isLinkOpenGesture({ button: 0, metaKey: true }, true, 'other'), false)
+// Non-opening modifiers and buttons never open.
+assert.equal(isLinkOpenGesture({ button: 2 }, false, 'other'), false)
+assert.equal(isLinkOpenGesture({ button: 1 }, false, 'other'), false)
+assert.equal(isLinkOpenGesture({ button: 0, shiftKey: true }, false, 'other'), false)
+assert.equal(isLinkOpenGesture({ button: 0, altKey: true }, false, 'other'), false)
+assert.equal(isLinkOpenGesture({ button: 0, shiftKey: true, ctrlKey: true }, true, 'other'), false)
+
+// --- real click gestures (F-3/F-4/F-9) -------------------------------------------------
+
+function gesture(overrides: Partial<LinkGesture> = {}): LinkGesture {
+  return {
+    ...createLinkGesture({
+      pointerId: 1,
+      pointerType: 'mouse',
+      button: 0,
+      x: 100,
+      y: 100,
+      time: 1000,
+      selectionNonEmpty: false,
+      crossLinkSelectionBlocked: false,
+      popupOpen: false,
+      onLink: true,
+      platform: 'other',
+    }),
+    endedOnLink: true,
+    ...overrides,
+  }
+}
+
+const baseClick: LinkClickInput = {
+  button: 0,
+  detail: 1,
+  time: 1100,
+  editable: false,
+  selectionNonEmpty: false,
+}
+
+assert.equal(shouldOpenLinkOnClick(gesture(), baseClick), true, 'reading-mode single click')
+assert.equal(shouldOpenLinkOnClick(null, baseClick), false, 'keyboard/programmatic click has no gesture')
+assert.equal(shouldOpenLinkOnClick(gesture({ moved: true }), baseClick), false, 'drag beyond slop')
+assert.equal(shouldOpenLinkOnClick(gesture({ leftLink: true }), baseClick), false, 'pointer left the link')
+assert.equal(shouldOpenLinkOnClick(gesture({ cancelled: true }), baseClick), false, 'cancelled/long-press menu')
+assert.equal(shouldOpenLinkOnClick(gesture({ startedOnLink: false }), baseClick), false, 'press started outside link')
+assert.equal(shouldOpenLinkOnClick(gesture({ endedOnLink: false }), baseClick), false, 'release outside link')
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ selectionNonEmpty: true }), baseClick),
+  true,
+  'a pre-existing selection inside one link or unrelated text does not block opening',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ selectionNonEmpty: true, crossLinkSelectionBlocked: true }), baseClick),
+  false,
+  'a pre-existing selection covering two or more links and containing the target blocks opening',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ crossLinkSelectionBlocked: true }), baseClick),
+  false,
+  'a cross-link selection always blocks opening',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, selectionNonEmpty: true }),
+  false,
+  'a new selection created after the press (drag) blocks opening',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ selectionNonEmpty: true }), { ...baseClick, selectionNonEmpty: true }),
+  true,
+  'a pre-existing non-cross-link selection may remain while opening',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ popupOpen: true }), baseClick),
+  false,
+  'the click that dismisses the link editor never opens',
+)
+assert.equal(shouldOpenLinkOnClick(gesture(), { ...baseClick, detail: 2 }), false, 'second click of a double click')
+assert.equal(shouldOpenLinkOnClick(gesture(), { ...baseClick, detail: 3 }), false, 'third click')
+assert.equal(shouldOpenLinkOnClick(gesture(), { ...baseClick, button: 2 }), false, 'right click')
+assert.equal(shouldOpenLinkOnClick(gesture({ button: 2 }), baseClick), false, 'press with non-primary button')
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, time: 1000 + LINK_LONG_PRESS_MS + 1 }),
+  false,
+  'long press',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, time: 1000 + LINK_LONG_PRESS_MS }),
+  true,
+  'long-press threshold boundary',
+)
+assert.equal(shouldOpenLinkOnClick(gesture(), { ...baseClick, time: 900 }), false, 'non-monotonic time')
+
+// Editing mode at click time (actual state wins if it changed after press).
+assert.equal(shouldOpenLinkOnClick(gesture(), { ...baseClick, editable: true }), false)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, editable: true, ctrlKey: true }),
+  true,
+)
+assert.equal(
+  shouldOpenLinkOnClick(
+    gesture({ platform: 'other', selectionNonEmpty: true }),
+    { ...baseClick, editable: true, ctrlKey: true, selectionNonEmpty: true },
+  ),
+  true,
+  'editing Ctrl+click opens and may keep a non-cross-link selection',
+)
+assert.equal(
+  shouldOpenLinkOnClick(
+    gesture({ platform: 'other', selectionNonEmpty: true, crossLinkSelectionBlocked: true }),
+    { ...baseClick, editable: true, ctrlKey: true, selectionNonEmpty: true },
+  ),
+  false,
+  'editing Ctrl+click is blocked by a cross-link selection containing the target',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, editable: true, metaKey: true }),
+  true,
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, editable: true, ctrlKey: true }),
+  false,
+  'macOS Ctrl+click in editing mode stays a context menu',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, editable: false, ctrlKey: true }),
+  false,
+  'macOS Ctrl+click never opens, even in reading mode',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), {
+    ...baseClick,
+    editable: true,
+    ctrlKey: true,
+    shiftKey: true,
+  }),
+  false,
+  'Shift+Ctrl+click extends selection instead of opening',
+)
+
+// Slop is a pure distance threshold; leaving the link is tracked separately.
+assert.equal(isLinkDragBeyondSlop(10, 10, 10 + LINK_CLICK_SLOP_PX, 10), false)
+assert.equal(isLinkDragBeyondSlop(10, 10, 10 + LINK_CLICK_SLOP_PX + 1, 10), true)
+const movedOnce = markLinkGestureMoved(gesture(), 200, 200)
+assert.equal(movedOnce.moved, true)
+assert.equal(markLinkGestureMoved(movedOnce, 100, 100).moved, true, 'movement never resets')
+
+// --- cross-link selection blocking (v2 F-4 / AC-6 / AC-9) -----------------------------
+
+const linkA = { from: 4, to: 8 }
+const linkB = { from: 12, to: 16 }
+const linkC = { from: 24, to: 28 }
+const twoLinks = [linkA, linkB]
+
+assert.equal(
+  selectionBlocksLinkOpen({ from: 5, to: 14 }, twoLinks, linkA),
+  true,
+  'cross-link selection containing the clicked target blocks opening',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 5, to: 14 }, twoLinks, linkB),
+  true,
+  'cross-link selection blocks either covered link',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 5, to: 14 }, twoLinks, linkC),
+  false,
+  'a link outside the cross-link selection is not blocked',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 5, to: 8 }, [linkA], linkA),
+  false,
+  'selection covering only one link does not block',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 5, to: 14 }, [linkA], linkA),
+  false,
+  'one link plus plain text does not block',
+)
+assert.equal(
+  selectionBlocksLinkOpen(null, twoLinks, linkA),
+  false,
+  'no selection does not block',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 5, to: 14 }, twoLinks, null),
+  false,
+  'a non-link target is not blocked by a cross-link selection',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 6, to: 6 }, twoLinks, linkA),
+  false,
+  'a collapsed selection does not block',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 12, to: 16 }, [linkA, linkB], linkA),
+  false,
+  'a selection starting at the target end does not overlap the target',
+)
+assert.equal(
+  selectionBlocksLinkOpen({ from: 8, to: 12 }, [linkA, linkB], linkA),
+  false,
+  'touching link boundaries do not count as covered links',
+)
+
+// --- dispatch (F-5/F-6/F-7) ------------------------------------------------------------
+
+const openedTabs: string[] = []
+const openedMail: string[] = []
+const actions = {
+  openNewTab: (url: string) => openedTabs.push(url),
+  openMailto: (url: string) => openedMail.push(url),
+}
+
+assert.equal(openLinkAddress('  https://example.com/a  ', actions)?.protocol, 'https')
+assert.equal(openLinkAddress('http://example.com', actions)?.protocol, 'http')
+assert.equal(openLinkAddress('mailto:user@example.com?subject=hi', actions)?.protocol, 'mailto')
+assert.equal(openLinkAddress('javascript:alert(1)', actions), null)
+assert.equal(openLinkAddress('data:text/html,hi', actions), null)
+assert.equal(openLinkAddress('file:///tmp/a', actions), null)
+assert.equal(openLinkAddress('/relative', actions), null)
+assert.deepEqual(openedTabs, ['https://example.com/a', 'http://example.com'])
+assert.deepEqual(openedMail, ['mailto:user@example.com?subject=hi'])
+assert.equal(openedTabs.length + openedMail.length, 3, 'unsupported addresses dispatch nothing')
