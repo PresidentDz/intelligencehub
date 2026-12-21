@@ -16,9 +16,12 @@ import {
   isLinkShortcutEvent,
   linkRangeAtPos,
   linkTargetStillMatches,
+  normalizeLinkAddress,
   removeLinkTransaction,
   resolveLinkEntry,
+  resolveLinkSubmissionAddress,
   selectionStillMatches,
+  shouldPreserveExistingLinkAddress,
   summarizeLinkAddress,
   updateLinkTransaction,
   validateLinkAddress,
@@ -115,43 +118,181 @@ function redoOnce(state: EditorState): EditorState {
   return next
 }
 
-// --- address validation (F-6) ---------------------------------------------------------
+// --- address validation and normalization (F-6 / AC-10～AC-12 / AC-33～AC-37) ---------
 
-for (const href of [
-  'https://example.com',
-  'http://example.com/a?b=1#c',
-  'https://sub.example.org/path',
-  'mailto:user@example.com',
-  'mailto:user@example.com?subject=hi',
-]) {
-  const result = validateLinkAddress(href)
-  assert.equal(result.valid, true, `valid link: ${href}`)
-  assert.equal(result.value, href)
+const validAddresses: Array<[string, string, string]> = [
+  ['https://example.com', 'https://example.com', 'https://example.com'],
+  ['http://example.com/a?b=1#c', 'http://example.com/a?b=1#c', 'http://example.com/a?b=1#c'],
+  ['  HTTP://Example.COM  ', 'HTTP://Example.COM', 'HTTP://Example.COM'],
+  ['  HTTPS://Example.COM/A?x=1#H  ', 'HTTPS://Example.COM/A?x=1#H', 'HTTPS://Example.COM/A?x=1#H'],
+  ['https://sub.example.org/path', 'https://sub.example.org/path', 'https://sub.example.org/path'],
+  ['http://intranet', 'http://intranet', 'http://intranet'],
+  ['http://localhost:3000/a', 'http://localhost:3000/a', 'http://localhost:3000/a'],
+  ['https://127.0.0.1', 'https://127.0.0.1', 'https://127.0.0.1'],
+  ['mailto:user@example.com', 'mailto:user@example.com', 'mailto:user@example.com'],
+  ['MAILTO:User@Example.COM?subject=Hi', 'MAILTO:User@Example.COM?subject=Hi', 'MAILTO:User@Example.COM?subject=Hi'],
+  ['  A@B.COM  ', 'A@B.COM', 'mailto:A@B.COM'],
+  ['example.com', 'example.com', 'http://example.com'],
+  ['  www.example.com  ', 'www.example.com', 'http://www.example.com'],
+  ['example.com/a', 'example.com/a', 'http://example.com/a'],
+  ['example.com:3000/a', 'example.com:3000/a', 'http://example.com:3000/a'],
+  ['www.example.com:1?x=1#h', 'www.example.com:1?x=1#h', 'http://www.example.com:1?x=1#h'],
+  ['www.example.com:65535', 'www.example.com:65535', 'http://www.example.com:65535'],
+  ['LOCALHOST', 'LOCALHOST', 'http://LOCALHOST'],
+  ['localhost:3000', 'localhost:3000', 'http://localhost:3000'],
+  ['localhost:65535/a', 'localhost:65535/a', 'http://localhost:65535/a'],
+]
+for (const [raw, trimmed, normalized] of validAddresses) {
+  const result = validateLinkAddress(raw)
+  assert.equal(result.valid, true, `valid link: ${raw}`)
+  assert.equal(result.value, trimmed, `validation trims but does not rewrite: ${raw}`)
   assert.equal(result.error, null)
+  assert.equal(normalizeLinkAddress(raw), normalized, `normalized link: ${raw}`)
 }
-for (const href of [
+
+const invalidAddresses = [
   '',
   '   ',
-  'example.com',
-  'www.example.com',
-  'ftp://example.com',
-  'javascript:alert(1)',
-  'file:///tmp/a',
+  '\t\n',
+  'abc',
   'https://',
+  'http://',
+  'https:example.com',
+  'http:/example.com',
   'http://example.com/a b',
+  'https://exa\tmple.com',
   'mailto:',
   'mailto:not-an-email',
-  'https:example.com',
-]) {
+  'mailto:a@b',
+  'mailto:a@b..com',
+  'mailto:a@b.com.',
+  'mailto:a@-b.com',
+  'mailto:user@example.com?subject=a b',
+  'a@b',
+  '@b.com',
+  'a@',
+  'a@b..com',
+  'a@b.com.',
+  'a@-b.com',
+  'a@b-.com',
+  'a@@b.com',
+  'example.com.',
+  'a..b.com',
+  '-a.com',
+  'example-.com',
+  'example.c',
+  'example.com:0',
+  'example.com:65536',
+  'example.com:abc',
+  'example.com:',
+  '127.0.0.1',
+  '127.0.0.1:3000',
+  'localhost:0',
+  'localhost:65536',
+  'localhost:abc',
+  '/foo',
+  './foo',
+  '//example.com',
+  '#bar',
+  'javascript:alert(1)',
+  'JavaScript:alert(1)',
+  'data:text/html,x',
+  'vbscript:msgbox(1)',
+  'file:///tmp/a',
+  'blob:https://example.com/id',
+  'ftp://example.com',
+  'sftp://example.com',
+  'ftps://example.com',
+  'nfs://example.com',
+  'vscode://example.com',
+  'svn://example.com',
+  'git://example.com',
+  'tel:+123',
+] as const
+for (const href of invalidAddresses) {
   const result = validateLinkAddress(href)
   assert.equal(result.valid, false, `invalid link: ${JSON.stringify(href)}`)
+  assert.equal(result.value, href.trim(), `invalid result keeps trimmed input: ${JSON.stringify(href)}`)
   assert.equal(result.error, LINK_INVALID_MESSAGE)
+  assert.equal(normalizeLinkAddress(href), null, `invalid link is never normalized: ${JSON.stringify(href)}`)
 }
+
 assert.deepEqual(validateLinkAddress('  https://example.org  '), {
   value: 'https://example.org',
   valid: true,
   error: null,
 })
+assert.equal(validateLinkAddress('example.com').value, 'example.com', 'validation does not add http://')
+assert.equal(validateLinkAddress('a@b.com').value, 'a@b.com', 'validation does not add mailto:')
+
+assert.equal(shouldPreserveExistingLinkAddress('edit', false, 'example.com'), true)
+assert.equal(shouldPreserveExistingLinkAddress('edit', false, '/legacy'), true)
+assert.equal(shouldPreserveExistingLinkAddress('edit', true, 'example.com'), false)
+assert.equal(shouldPreserveExistingLinkAddress('edit', false, ''), false)
+assert.equal(shouldPreserveExistingLinkAddress('edit', false, '   '), false)
+assert.equal(shouldPreserveExistingLinkAddress('edit', false, null), false)
+assert.equal(shouldPreserveExistingLinkAddress('create', false, 'example.com'), false)
+
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'create',
+  addressDirty: false,
+  originalHref: null,
+  rawHref: 'example.com',
+}), 'http://example.com')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'create',
+  addressDirty: false,
+  originalHref: null,
+  rawHref: 'A@B.COM',
+}), 'mailto:A@B.COM')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'create',
+  addressDirty: false,
+  originalHref: null,
+  rawHref: ' HTTPS://Example.COM/A ',
+}), 'HTTPS://Example.COM/A')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: false,
+  originalHref: 'example.com',
+  rawHref: 'example.com',
+}), 'example.com', 'AC-37: untouched existing address is preserved verbatim')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: false,
+  originalHref: '/legacy',
+  rawHref: '/legacy',
+}), '/legacy', 'AC-37: invalid historical address survives a text-only edit')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: false,
+  originalHref: 'ftp://legacy.example/file',
+  rawHref: 'ftp://legacy.example/file',
+}), 'ftp://legacy.example/file')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: false,
+  originalHref: '',
+  rawHref: '',
+}), null, 'empty historical address is not preserved')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: true,
+  originalHref: '/legacy',
+  rawHref: '/legacy',
+}), null, 'editing the address forces validation')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: true,
+  originalHref: '/legacy',
+  rawHref: 'example.com',
+}), 'http://example.com')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: true,
+  originalHref: 'example.com',
+  rawHref: 'example.com',
+}), 'http://example.com', 'AC-36: edited address uses the creation normalization rules')
 
 assert.equal(summarizeLinkAddress('https://example.com/very/long/path', 20), 'https://example.com…')
 assert.equal(summarizeLinkAddress('https://example.com'), 'https://example.com')
@@ -329,6 +470,36 @@ assert.deepEqual(collectLinkRuns(state.doc)[0], {
   href: 'https://example.org',
   text: '新文字',
 })
+
+const legacyLinkDoc = doc(paragraph(
+  '前文 ',
+  linkSchema.text('示例', [linkMark('/legacy')]),
+  ' 后文',
+))
+const legacyEntry = resolveLinkEntry(legacyLinkDoc, { from: 4, to: 6 }, false)
+const legacyHref = resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: false,
+  originalHref: legacyEntry.target?.href ?? null,
+  rawHref: legacyEntry.href,
+})
+assert.equal(legacyHref, '/legacy')
+const legacyState = stateFor(legacyLinkDoc, 4, 6)
+const legacyUpdated = apply(legacyState, updateLinkTransaction(legacyState, {
+  mode: 'edit',
+  range: legacyEntry.target!,
+  originalTarget: legacyEntry.target,
+  originalSelectionText: legacyEntry.selectionText,
+  selectionWasEmpty: false,
+  text: '新示例',
+  href: legacyHref!,
+})!)
+assert.deepEqual(collectLinkRuns(legacyUpdated.doc)[0], {
+  from: 4,
+  to: 7,
+  href: '/legacy',
+  text: '新示例',
+}, 'AC-37: text-only edit preserves the historical href without normalization')
 
 // Empty (or whitespace-only) link text falls back to the submitted address (F-2).
 const fallback = updateLinkTransaction(state, {

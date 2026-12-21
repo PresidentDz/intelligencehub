@@ -40,7 +40,9 @@ import {
   linkTargetStillMatches,
   removeLinkTransaction,
   resolveLinkEntry,
+  resolveLinkSubmissionAddress,
   selectionStillMatches,
+  shouldPreserveExistingLinkAddress,
   summarizeLinkAddress,
   updateLinkTransaction,
   validateLinkAddress,
@@ -6875,18 +6877,25 @@ const canEditLinks = computed<boolean>(() => {
 const linkAddressValidation = computed(() => {
   const state = linkEditor.value
   if (!state) return validateLinkAddress('')
-  // Historical links may predate F-6. Editing only their text keeps the stored address
-  // untouched; the stricter validation applies once the address itself is changed.
+  const originalHref = state.originalTarget?.href ?? null
   if (
-    state.mode === 'edit' &&
-    state.originalTarget &&
-    !state.addressDirty &&
-    state.originalTarget.href.trim() !== '' &&
-    !validateLinkAddress(state.originalTarget.href).valid
+    shouldPreserveExistingLinkAddress(state.mode, state.addressDirty, originalHref) &&
+    originalHref !== null &&
+    !validateLinkAddress(originalHref).valid
   ) {
-    return { value: state.originalTarget.href, valid: true, error: null }
+    return { value: originalHref, valid: true, error: null }
   }
   return validateLinkAddress(state.href)
+})
+const linkSubmitHref = computed(() => {
+  const state = linkEditor.value
+  if (!state) return null
+  return resolveLinkSubmissionAddress({
+    mode: state.mode,
+    addressDirty: state.addressDirty,
+    originalHref: state.originalTarget?.href ?? null,
+    rawHref: state.href,
+  })
 })
 const showLinkAddressError = computed(() =>
   !!linkEditor.value && linkEditor.value.addressTouched && !linkAddressValidation.value.valid)
@@ -7563,7 +7572,8 @@ async function submitLinkEditor(): Promise<void> {
   const state = linkEditor.value
   if (!current || !state || state.submitting || !canEditLinks.value) return
   const validation = linkAddressValidation.value
-  if (!validation.valid) {
+  const href = linkSubmitHref.value
+  if (!validation.valid || !href) {
     state.addressTouched = true
     linkAddressInput.value?.focus()
     return
@@ -7595,7 +7605,7 @@ async function submitLinkEditor(): Promise<void> {
     originalSelectionText: state.originalSelectionText,
     selectionWasEmpty: state.selectionWasEmpty,
     text: state.text,
-    href: validation.value,
+    href,
   })
   if (!transaction) {
     state.submitting = false
