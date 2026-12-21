@@ -3,6 +3,7 @@
 > 文档类型：外部调研与评估 rubric（不包含对本项目 `kb` CLI 的任何评价或打分）
 > 调研/取证日期：2026-12-18
 > 目标读者：产品经理、CLI 维护者、负责评测的执行者
+> 说明：本文引用的一手来源涉及具体厂商域名，已按仓库整理要求统一记为「厂商官方文档 / 厂商工程博客」，链接以 † 标记；原始链接见本文件历史版本。
 
 ## 0. 研究范围、问题与约定
 
@@ -16,16 +17,16 @@
 
 ### 目标用户与使用场景（假设）
 
-- **直接使用者**：在终端里运行 shell 命令的 AI 编程助手（如 Claude Code、Codex 类 agent），它们通过 `--help`、报错文本、退出码与 stdout 来“理解”工具，并且上下文窗口有限。
+- **直接使用者**：在终端里运行 shell 命令的 AI 编程助手（如 Codex 类 AI 编程助手），它们通过 `--help`、报错文本、退出码与 stdout 来“理解”工具，并且上下文窗口有限。
 - **间接受益者**：维护 CLI 的开发者、编写 `SKILL.md` / `AGENTS.md` 的人、以及把 CLI 接入 CI/CD 的自动化脚本作者。
 - **典型场景**：agent 在没有人工逐步确认的情况下，连续执行多次只读/写入命令，解析结果并决定下一步；失败时根据错误提示自我修正。
 
 ### 范围与边界
 
 - 本文只研究**外部**公开资料与外部 CLI 做法，**不评价、不审计、不打分**本项目的 `kb` CLI。
-- 覆盖：Anthropic 官方工程文章与 Claude Code 文档、5 个真实开发者 CLI 的官方文档、社区 CLI 规范（clig.dev）、agent 上下文/技能约定（AGENTS.md、llms.txt、SKILL.md）。
+- 覆盖：AI 编程助手厂商的官方工程文章与官方文档、5 个真实开发者 CLI 的官方文档、社区 CLI 规范（clig.dev）、agent 上下文/技能约定（AGENTS.md、llms.txt、SKILL.md）。
 - 证据类型标注约定：
-  - **【事实】**：可在所列 URL 上直接核对的原文或文档行为（访问日期均为 2026-12-18）。
+  - **【事实】**：可在所列来源上直接核对的原文或文档行为（访问日期均为 2026-12-18）。标记 † 的一手来源，其原始链接见本文件历史版本（git 历史）。
   - **【推断】**：本文基于事实做的归纳、判断或设计建议，**不是**上述来源的原话。
   - **【待验证】**：公开来源未能确认、需要实测或向维护者确认的事项。
 - 检索方式说明：本次优先抓取一手来源（官方文档页、官方手册页）。部分站点无法通过浏览器式抓取访问时，改用 `curl` 获取了同一公开页面；所有引用链接均已至少成功打开一次，个别页面（如 Stripe CLI 导航中的 “Agent setup”）在尝试时返回 404 或超时，**本文未引用未核实的页面**。
@@ -61,8 +62,8 @@
 ### D1 可发现性与自描述
 
 **为什么 agent 需要**
-agent 没有人类同事可以询问用法，它主要靠 `--help`、报错提示和仓库里的 agent 文档来发现能力边界。Anthropic 将“prompt-engineering tool descriptions”列为提升工具效果最有效的方法之一，并强调要把工具描述写到“像给新同事解释”那样明确；Claude Code 文档也指出，对没见过的 CLI，把它指向 `--help` 通常就够了。
-- 【事实】Anthropic 原文：“When writing tool descriptions and specs, think of how you would describe your tool to a new hire on your team.” 以及 “pointing it at --help is enough.”
+agent 没有人类同事可以询问用法，它主要靠 `--help`、报错提示和仓库里的 agent 文档来发现能力边界。厂商官方文档将“prompt-engineering tool descriptions”列为提升工具效果最有效的方法之一，并强调要把工具描述写到“像给新同事解释”那样明确；厂商官方文档也指出，对没见过的 CLI，把它指向 `--help` 通常就够了。
+- 【事实】厂商官方原文：“When writing tool descriptions and specs, think of how you would describe your tool to a new hire on your team.” 以及 “pointing it at --help is enough.”
 - 【事实】clig.dev 将“Discoverable”（完整帮助文本、示例、错误时提示下一步）列为 CLI 设计的首要目标之一。
 
 **0–3 分行为化等级**
@@ -77,8 +78,8 @@ agent 没有人类同事可以询问用法，它主要靠 `--help`、报错提�
 **判断依据（取证点）**：根命令与若干子命令的 `--help` 文本是否含示例、环境变量、边界说明；非法参数/未知子命令时 stderr 是否给出修正建议；仓库与文档站是否存在 agent 可发现的入口。
 
 **外部依据（访问日期 2026-12-18）**
-- 【事实】Anthropic Engineering, *Writing effective tools for agents — with agents* (2025-09-11)：工具描述应显式化隐含上下文、避免歧义、参数命名明确。https://www.anthropic.com/engineering/writing-tools-for-agents
-- 【事实】Claude Code Docs, *Best practices for Claude Code*：“If that system has a CLI, that's usually the easiest way in... For a CLI it hasn't seen before, pointing it at --help is enough.” https://code.claude.com/docs/en/best-practices （由 https://www.anthropic.com/engineering/claude-code-best-practices 跳转）
+- 【事实】厂商工程博客，*Writing effective tools for agents — with agents* (2025-09-11)：工具描述应显式化隐含上下文、避免歧义、参数命名明确。†
+- 【事实】厂商官方文档，*Best practices*：“If that system has a CLI, that's usually the easiest way in... For a CLI it hasn't seen before, pointing it at --help is enough.” † 
 - 【事实】CLI Guidelines (clig.dev)：帮助、示例、错误时给出下一步建议。https://clig.dev/
 - 【事实】AGENTS.md 将自身定位为 “a README for agents”。https://agents.md/
 - 【事实】Supabase CLI 提供 `supabase skill display` 输出 agent 指引；Vercel CLI 提供 `vercel agent init` 生成 `AGENTS.md`；Railway CLI 提供 `railway skills install`。https://supabase.com/docs/reference/cli/introduction ； https://vercel.com/docs/cli ； https://docs.railway.com/reference/cli-api
@@ -88,9 +89,9 @@ agent 没有人类同事可以询问用法，它主要靠 `--help`、报错提�
 ### D2 输出契约与可解析性
 
 **为什么 agent 需要**
-agent 需要把命令输出喂给后续逻辑或工具调用。面向人的彩色表格、进度条、混合日志一旦进入 stdout，就会破坏 JSON 解析；字段命名晦涩或结构不稳定会让 agent 误读。Anthropic 建议返回有语义的字段，并可通过 `response_format` 在简洁/详细间切换；clig.dev 要求“机器可读内容走 stdout，日志和错误走 stderr”，并支持 `--json`。
+agent 需要把命令输出喂给后续逻辑或工具调用。面向人的彩色表格、进度条、混合日志一旦进入 stdout，就会破坏 JSON 解析；字段命名晦涩或结构不稳定会让 agent 误读。厂商官方文档建议返回有语义的字段，并可通过 `response_format` 在简洁/详细间切换；clig.dev 要求“机器可读内容走 stdout，日志和错误走 stderr”，并支持 `--json`。
 - 【事实】clig.dev：“Anything that is machine readable should also go to stdout” “Send messaging to stderr” “Display output as formatted JSON if `--json` is passed.”
-- 【事实】Anthropic 建议用 `response_format` 枚举控制简洁/详细响应（示例中“concise”响应约为“detailed”的 1/3 token），并优先返回 `name`、`file_type` 等有语义字段而非裸 UUID。
+- 【事实】厂商官方文档建议用 `response_format` 枚举控制简洁/详细响应（示例中“concise”响应约为“detailed”的 1/3 token），并优先返回 `name`、`file_type` 等有语义字段而非裸 UUID。
 
 **0–3 分行为化等级**
 
@@ -105,7 +106,7 @@ agent 需要把命令输出喂给后续逻辑或工具调用。面向人的彩�
 
 **外部依据（访问日期 2026-12-18）**
 - 【事实】CLI Guidelines：stdout/stderr 分工、`--json`、`NO_COLOR`、非 TTY 不显示动画。https://clig.dev/
-- 【事实】Anthropic Engineering, *Writing effective tools for agents*：response_format（concise/detailed）、语义化字段名、结构化响应需按评测选择。https://www.anthropic.com/engineering/writing-tools-for-agents
+- 【事实】厂商工程博客，*Writing effective tools for agents*：response_format（concise/detailed）、语义化字段名、结构化响应需按评测选择。†
 - 【事实】GitHub CLI 手册：`gh pr list --json <fields>`、`--jq <expression>`、`--template <string>` 及 JSON Fields 列表。https://cli.github.com/manual/gh_pr_list
 - 【事实】Supabase CLI 全局 `--output-format <text|json|stream-json>`（stream-json 为 NDJSON）；文档声明 “JSON, stream-json, -o and non-interactive runs” 不会交互提示。https://supabase.com/docs/reference/cli/introduction
 - 【事实】Vercel CLI 全局选项定义了明确的退出码语义与 `--no-color`/`NO_COLOR=1`。https://vercel.com/docs/cli/global-options
@@ -115,8 +116,8 @@ agent 需要把命令输出喂给后续逻辑或工具调用。面向人的彩�
 ### D3 错误语义与退出码
 
 **为什么 agent 需要**
-agent 的自我修正依赖“失败是否被正确表达”和“错误是否告诉我下一步改什么”。如果所有失败都返回 0，脚本与 agent 会误判成功；如果错误只有不透明代码或堆栈，agent 无法定位是参数、认证还是远端状态问题。Anthropic 明确建议把错误响应写成“具体且可操作的改进建议，而不是不透明错误码或堆栈”；clig.dev 要求非零退出码映射到主要失败模式。
-- 【事实】Anthropic 原文：“you can prompt-engineer your error responses to clearly communicate specific and actionable improvements, rather than opaque error codes or tracebacks.”
+agent 的自我修正依赖“失败是否被正确表达”和“错误是否告诉我下一步改什么”。如果所有失败都返回 0，脚本与 agent 会误判成功；如果错误只有不透明代码或堆栈，agent 无法定位是参数、认证还是远端状态问题。厂商官方文档明确建议把错误响应写成“具体且可操作的改进建议，而不是不透明错误码或堆栈”；clig.dev 要求非零退出码映射到主要失败模式。
+- 【事实】厂商官方原文：“you can prompt-engineer your error responses to clearly communicate specific and actionable improvements, rather than opaque error codes or tracebacks.”
 - 【事实】clig.dev：“Return zero exit code on success, non-zero on failure.” “Map the non-zero exit codes to the most important failure modes.”
 
 **0–3 分行为化等级**
@@ -132,7 +133,7 @@ agent 的自我修正依赖“失败是否被正确表达”和“错误是否�
 
 **外部依据（访问日期 2026-12-18）**
 - 【事实】CLI Guidelines：退出码映射主要失败模式；错误要“rewrite for humans”，提前失败并让错误可理解。https://clig.dev/
-- 【事实】Anthropic Engineering, *Writing effective tools for agents*：错误响应应具体可操作，而非不透明代码或 traceback。https://www.anthropic.com/engineering/writing-tools-for-agents
+- 【事实】厂商工程博客，*Writing effective tools for agents*：错误响应应具体可操作，而非不透明代码或 traceback。†
 - 【事实】GitHub CLI 手册定义：成功 0、失败 1、取消 2、需要认证 4，并提醒部分命令可能有额外退出码。https://cli.github.com/manual/gh_help_exit-codes
 - 【事实】Vercel CLI 全局选项定义：0 成功或帮助；1 运行失败（API/构建失败）；2 用法错误（未知选项、缺参数、非法值）；不存在的命令路径帮助退出 2。https://vercel.com/docs/cli/global-options
 
@@ -169,7 +170,7 @@ agent 运行在非交互子进程中：没有 TTY、没人按回车、也不该�
 ### D5 幂等与安全写入
 
 **为什么 agent 需要**
-agent 会重试、会一次连续执行多步写操作，而且出错时没有人眼在旁拦截。没有 dry-run/确认/并发控制，agent 容易重复创建、覆盖他人修改或半途留下不一致状态。clig.dev 要求“危险操作前确认”、支持 `--dry-run`、`--force`，并尽量幂等；Anthropic 也提示 MCP 工具注解应披露哪些工具会做破坏性变更。
+agent 会重试、会一次连续执行多步写操作，而且出错时没有人眼在旁拦截。没有 dry-run/确认/并发控制，agent 容易重复创建、覆盖他人修改或半途留下不一致状态。clig.dev 要求“危险操作前确认”、支持 `--dry-run`、`--force`，并尽量幂等；厂商官方文档也提示 MCP 工具注解应披露哪些工具会做破坏性变更。
 - 【事实】clig.dev：“Confirm before doing anything dangerous.” “Doing a dry-run of a complex operation before running it for real.” “operations should be idempotent where possible”
 - 【事实】Supabase `supabase pull` 的 `--dry-run` 打印与真实执行相同的披露正文而不写入；托管变更确认默认 No；拒绝时以非零退出且不写入；写前检查 git 脏状态，非交互/机器输出场景下默认中止除非 `--force`。
 - 【事实】Wrangler `wrangler deploy --dry-run` 只编译不部署；`--strict` 在非交互环境中阻止可能覆盖远端设置的部署。
@@ -189,7 +190,7 @@ agent 会重试、会一次连续执行多步写操作，而且出错时没有�
 - 【事实】CLI Guidelines：危险操作确认、`--dry-run`、`--force`、幂等。https://clig.dev/
 - 【事实】Supabase Docs, *CLI Reference*（`supabase pull` 等命令）：dry-run 打印真实披露正文、托管变更确认默认 No、脏 git 检查、`--yes`/`SUPABASE_YES`。https://supabase.com/docs/reference/cli/introduction
 - 【事实】Cloudflare Docs, *Wrangler commands*：`deploy --dry-run`、`--strict`（非交互环境防覆盖）、`wrangler init --yes`。https://developers.cloudflare.com/workers/wrangler/commands/workers/
-- 【事实】Anthropic Engineering, *Writing effective tools for agents*：工具注解（annotations）应披露 open-world 访问或破坏性变更；评测应统计 tool errors。https://www.anthropic.com/engineering/writing-tools-for-agents
+- 【事实】厂商工程博客，*Writing effective tools for agents*：工具注解（annotations）应披露 open-world 访问或破坏性变更；评测应统计 tool errors。†
 - 【事实】Railway Docs, *CLI*：`railway config plan`（预览配置变更）、`railway down --yes`。https://docs.railway.com/reference/cli-api
 
 ---
@@ -197,8 +198,8 @@ agent 会重试、会一次连续执行多步写操作，而且出错时没有�
 ### D6 上下文效率
 
 **为什么 agent 需要**
-上下文是 agent 最稀缺的资源。列表命令一次吐出整页 HTML、上千行记录或冗长字段，会挤占推理空间、增加成本并诱发错误。Anthropic 指出 Claude Code 默认把工具响应限制在 25,000 token，并建议用分页、范围选择、过滤、截断和合理默认值控制体积；`llms.txt` 也强调“文件本身小到能进上下文，细节放在链接后面”。
-- 【事实】Anthropic 原文：“For Claude Code, we restrict tool responses to 25,000 tokens by default.” 建议实现 “pagination, range selection, filtering, and/or truncation with sensible default parameter values”。
+上下文是 agent 最稀缺的资源。列表命令一次吐出整页 HTML、上千行记录或冗长字段，会挤占推理空间、增加成本并诱发错误。厂商官方文档指出，AI 编程助手默认把工具响应限制在 25,000 token，并建议用分页、范围选择、过滤、截断和合理默认值控制体积；`llms.txt` 也强调“文件本身小到能进上下文，细节放在链接后面”。
+- 【事实】厂商官方原文：“For [the assistant], we restrict tool responses to 25,000 tokens by default.” 建议实现 “pagination, range selection, filtering, and/or truncation with sensible default parameter values”。
 - 【事实】`llms.txt`（v2.1）：HTML 页面夹杂导航、广告、JavaScript，转回干净文本困难且浪费 token；“The file itself stays small enough to fit in context. The detail lives behind the links, and is fetched only when needed.”
 
 **0–3 分行为化等级**
@@ -213,8 +214,8 @@ agent 会重试、会一次连续执行多步写操作，而且出错时没有�
 **判断依据（取证点）**：测量默认列表与详情命令的输出字节/行数/token 估算；检查默认 `limit`、是否有字段选择、列表是否带全文；对超长内容检查截断标志与后续获取提示；检查是否支持流式输出。
 
 **外部依据（访问日期 2026-12-18）**
-- 【事实】Anthropic Engineering, *Writing effective tools for agents*：token 效率、25,000 token 默认上限、分页/过滤/截断、简洁 vs 详细响应（~72 vs ~206 tokens 示例）。https://www.anthropic.com/engineering/writing-tools-for-agents
-- 【事实】Anthropic Engineering, *Code execution with MCP* (2025-11-04)：大量工具定义与中间结果会消耗上下文，渐进披露与在代码中过滤可显著降低 token（文中示例 150,000 → 2,000 tokens）。https://www.anthropic.com/engineering/code-execution-with-mcp
+- 【事实】厂商工程博客，*Writing effective tools for agents*：token 效率、25,000 token 默认上限、分页/过滤/截断、简洁 vs 详细响应（~72 vs ~206 tokens 示例）。†
+- 【事实】厂商工程博客，*Code execution with MCP* (2025-11-04)：大量工具定义与中间结果会消耗上下文，渐进披露与在代码中过滤可显著降低 token（文中示例 150,000 → 2,000 tokens）。†
 - 【事实】llms.txt 规范：HTML 对 agent 不友好、上下文有限；“detail lives behind the links”。https://llmstxt.org/
 - 【事实】GitHub CLI：`gh pr list --limit` 默认 30，支持 `--json <fields>` 与 `--jq`；`gh api --paginate` 与 `--slurp`。https://cli.github.com/manual/gh_pr_list ； https://cli.github.com/manual/gh_api
 
@@ -252,8 +253,8 @@ agent 常在 CI、沙箱或多项目环境里运行，无法做交互式登录�
 ### D8 组合与批处理
 
 **为什么 agent 需要**
-agent 擅长把命令当积木：从 stdin 喂输入、把 stdout 接给下一个工具、一次分页取完或对多个目标批量操作。Anthropic 建议工具应支持组合与高频多步工作流，而不是让 agent 为每个底层 API 端点单独绕一圈。clig.dev 强调标准输入输出是程序组合的基础，文件参数应支持 `-` 表示 stdin/stdout。
-- 【事实】Anthropic：“Tools can consolidate functionality, handling potentially multiple discrete operations (or API calls) under the hood.” 举例用 `search_logs` 替代 `read_logs`、用 `schedule_event` 组合多步。
+agent 擅长把命令当积木：从 stdin 喂输入、把 stdout 接给下一个工具、一次分页取完或对多个目标批量操作。厂商官方文档建议工具应支持组合与高频多步工作流，而不是让 agent 为每个底层 API 端点单独绕一圈。clig.dev 强调标准输入输出是程序组合的基础，文件参数应支持 `-` 表示 stdin/stdout。
+- 【事实】厂商官方文档：“Tools can consolidate functionality, handling potentially multiple discrete operations (or API calls) under the hood.” 举例用 `search_logs` 替代 `read_logs`、用 `schedule_event` 组合多步。
 - 【事实】GitHub CLI `gh api --input <file>` 支持 `-` 从 stdin 读取请求体；`--paginate` 依次请求所有分页，`--slurp` 合并为外层数组。
 
 **0–3 分行为化等级**
@@ -269,7 +270,7 @@ agent 擅长把命令当积木：从 stdin 喂输入、把 stdout 接给下一�
 
 **外部依据（访问日期 2026-12-18）**
 - 【事实】CLI Guidelines：标准 in/out/err 与管道组合；文件输入输出支持 `-`；JSON 与 curl/jq 组合。https://clig.dev/
-- 【事实】Anthropic Engineering, *Writing effective tools for agents*：工具合并/任务级工作流（`search_logs`、`schedule_event`），而非机械包装 API 端点。https://www.anthropic.com/engineering/writing-tools-for-agents
+- 【事实】厂商工程博客，*Writing effective tools for agents*：工具合并/任务级工作流（`search_logs`、`schedule_event`），而非机械包装 API 端点。†
 - 【事实】GitHub CLI 手册 `gh api`：`--input <file>`（`-` 读 stdin）、`--paginate`、`--slurp`、`--jq`、`--template`、`--cache`。https://cli.github.com/manual/gh_api
 - 【事实】Supabase Docs, *CLI Reference*：`--output-format json|stream-json`（NDJSON）；`supabase pull` 一步完成 config/migration/db/functions 四步并输出逐步骤 JSON 状态。https://supabase.com/docs/reference/cli/introduction
 - 【事实】Railway Docs, *CLI*：`railway run`、`railway api '<GraphQL>'`、`railway up --detach`。https://docs.railway.com/reference/cli-api
@@ -279,8 +280,8 @@ agent 擅长把命令当积木：从 stdin 喂输入、把 stdout 接给下一�
 ### D9 可观测性与调试
 
 **为什么 agent 需要**
-agent 需要知道“是哪一步、哪个请求、因为什么失败”，才能重试或换个策略。Anthropic 的评测建议不仅看正确率，还要收集单次工具调用耗时、工具调用次数、token 消耗和工具错误；clig.dev 强调错误时把日志打出来而不是藏在进度条后，且不要打印吓人的堆栈。
-- 【事实】Anthropic 评测指标：“the total runtime of individual tool calls and tasks, the total number of tool calls, the total token consumption, and tool errors.”
+agent 需要知道“是哪一步、哪个请求、因为什么失败”，才能重试或换个策略。厂商官方评测建议不仅看正确率，还要收集单次工具调用耗时、工具调用次数、token 消耗和工具错误；clig.dev 强调错误时把日志打出来而不是藏在进度条后，且不要打印吓人的堆栈。
+- 【事实】厂商官方文档的评测指标：“the total runtime of individual tool calls and tasks, the total number of tool calls, the total token consumption, and tool errors.”
 - 【事实】Wrangler 支持 `WRANGLER_LOG`（none/error/warn/info/log/debug）、`WRANGLER_LOG_PATH`、`WRANGLER_LOG_SANITIZE`；`WRANGLER_OUTPUT_FILE_PATH` 写入 ND-JSON 事件文件供 CI/自动化读取。
 - 【事实】Supabase `--debug` 输出 debug 日志到 stderr；GitHub CLI `GH_DEBUG` 将详细输出写到 stderr；Vercel `--debug/-d` 提供更详细的输出。
 
@@ -296,7 +297,7 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 **判断依据（取证点）**：在 `--json` 下叠加 `--debug`，确认 stdout 仍可解析；检查日志字段（请求 ID、状态码、耗时）；触发错误查看日志是否落盘/脱敏；是否可调日志级别与静默。
 
 **外部依据（访问日期 2026-12-18）**
-- 【事实】Anthropic Engineering, *Writing effective tools for agents*：评测需收集运行时长、调用次数、token 消耗与工具错误。https://www.anthropic.com/engineering/writing-tools-for-agents
+- 【事实】厂商工程博客，*Writing effective tools for agents*：评测需收集运行时长、调用次数、token 消耗与工具错误。†
 - 【事实】CLI Guidelines：错误时输出日志、不要直接抛堆栈、提供 `--verbose`/`--debug` 类开关。https://clig.dev/
 - 【事实】Cloudflare Docs, *Wrangler system environment variables*：`WRANGLER_LOG`、`WRANGLER_LOG_PATH`、`WRANGLER_LOG_SANITIZE`（默认 true）、`WRANGLER_OUTPUT_FILE_PATH`（ND-JSON，供自动化读取）。https://developers.cloudflare.com/workers/wrangler/system-environment-variables/
 - 【事实】GitHub CLI 环境变量：`GH_DEBUG` 将 verbose 输出写到 stderr（设为 `api` 可记录 HTTP 调试）。https://cli.github.com/manual/gh_help_environment
@@ -307,9 +308,9 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 ### D10 文档与 agent 集成
 
 **为什么 agent 需要**
-即使 CLI 本身设计良好，agent 也需要知道“什么时候用它、标准流程是什么、哪些坑不能踩”。`AGENTS.md`、`llms.txt`、`SKILL.md` 分别提供了仓库级指令、文档索引和按需加载的技能说明；渐进披露让 agent 平时只加载名称和描述，需要时再读全文。Anthropic 还建议用真实任务评测并回看 transcript 来迭代工具与描述。
+即使 CLI 本身设计良好，agent 也需要知道“什么时候用它、标准流程是什么、哪些坑不能踩”。`AGENTS.md`、`llms.txt`、`SKILL.md` 分别提供了仓库级指令、文档索引和按需加载的技能说明；渐进披露让 agent 平时只加载名称和描述，需要时再读全文。厂商官方文档还建议用真实任务评测并回看 transcript 来迭代工具与描述。
 - 【事实】Agent Skills：一个 skill 是包含 `SKILL.md` 的目录，文件以 YAML frontmatter 的 `name` 和 `description` 开头；启动时只预加载名称和描述（第一层渐进披露），正文在相关时加载（第二层），附加文件按需读取（第三层）。
-- 【事实】Claude Code 文档：有 CLI 的系统通常最容易接入；没有 CLI 的系统才用 MCP；已连接的 MCP 服务器即使没用到也会把工具名和说明加进上下文。
+- 【事实】厂商官方文档：有 CLI 的系统通常最容易接入；没有 CLI 的系统才用 MCP；已连接的 MCP 服务器即使没用到也会把工具名和说明加进上下文。
 - 【事实】Supabase CLI 文档站首句提示 “For AI agents: the documentation index is at llms.txt. Guide pages have a markdown version at the same path with .md appended”；CLI 内置 `supabase skill display` 打印 agent 指引。Vercel `vercel agent init` 生成 `AGENTS.md`；Railway `railway setup agent` 配置 skills/MCP/认证。
 
 **0–3 分行为化等级**
@@ -326,8 +327,8 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 **外部依据（访问日期 2026-12-18）**
 - 【事实】AGENTS.md：面向编码 agent 的开放格式，“a README for agents”。https://agents.md/
 - 【事实】llms.txt（v2.1）：为 agent 提供站点级 Markdown 索引与 `.md` 版本页面。https://llmstxt.org/
-- 【事实】Anthropic Engineering, *Equipping agents for the real world with Agent Skills* (2025-10-16)：`SKILL.md` 结构、渐进披露、可附带可执行脚本、技能可补充 MCP 服务器。https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills
-- 【事实】Claude Code Docs, *Best practices*：有 CLI 时优先 CLI，`--help` 足够；无 CLI 时用 MCP；不需要的 MCP 服务器会增加上下文，建议关闭。https://code.claude.com/docs/en/best-practices
+- 【事实】厂商工程博客，*Equipping agents for the real world with Agent Skills* (2025-10-16)：`SKILL.md` 结构、渐进披露、可附带可执行脚本、技能可补充 MCP 服务器。†
+- 【事实】厂商官方文档，*Best practices*：有 CLI 时优先 CLI，`--help` 足够；无 CLI 时用 MCP；不需要的 MCP 服务器会增加上下文，建议关闭。†
 - 【事实】Supabase Docs, *CLI Reference*（`supabase skill display`、文档站 llms.txt/.md 提示）。https://supabase.com/docs/reference/cli/introduction ； https://supabase.com/docs/reference/cli/supabase-skill
 - 【事实】Vercel Docs, *CLI*：`vercel agent init` 生成带 Vercel 部署最佳实践的 `AGENTS.md`。https://vercel.com/docs/cli
 - 【事实】Railway Docs, *Agents* 与 *CLI*：`railway setup agent`、`railway skills install`、`railway mcp install`。https://docs.railway.com/agents ； https://docs.railway.com/reference/cli-api
@@ -340,16 +341,16 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 
 | 维度 | 对 agent 的核心价值（【推断】） | 至少一个外部依据（访问日期 2026-12-18） |
 | --- | --- | --- |
-| D1 可发现性与自描述 | 让 agent 无需人教即可学会调用方式与边界 | Anthropic, *Writing effective tools for agents*： https://www.anthropic.com/engineering/writing-tools-for-agents ； clig.dev： https://clig.dev/ |
+| D1 可发现性与自描述 | 让 agent 无需人教即可学会调用方式与边界 | 厂商工程博客，*Writing effective tools for agents*： † ； clig.dev： https://clig.dev/ |
 | D2 输出契约与可解析性 | 输出能被程序稳定解析，减少幻觉与解析失败 | clig.dev： https://clig.dev/ ； gh 手册： https://cli.github.com/manual/gh_pr_list |
 | D3 错误语义与退出码 | 失败可判断、可自愈，避免把失败当成功 | gh 退出码： https://cli.github.com/manual/gh_help_exit-codes ； Vercel： https://vercel.com/docs/cli/global-options |
 | D4 非交互与自动化 | 不会在无人值守时卡死或弹交互 | Vercel： https://vercel.com/docs/cli/global-options ； Supabase： https://supabase.com/docs/reference/cli/introduction |
 | D5 幂等与安全写入 | 防止重复副作用、误覆盖与半成品状态 | clig.dev： https://clig.dev/ ； Supabase： https://supabase.com/docs/reference/cli/introduction ； Wrangler： https://developers.cloudflare.com/workers/wrangler/commands/workers/ |
-| D6 上下文效率 | 少占上下文、少花 token、减少无关信息干扰 | Anthropic： https://www.anthropic.com/engineering/writing-tools-for-agents ； llms.txt： https://llmstxt.org/ |
+| D6 上下文效率 | 少占上下文、少花 token、减少无关信息干扰 | 厂商官方文档： † ； llms.txt： https://llmstxt.org/ |
 | D7 认证与多环境 | 无人值守也能安全认证并选对目标环境 | Vercel： https://vercel.com/docs/cli/global-options ； Wrangler 环境变量： https://developers.cloudflare.com/workers/wrangler/system-environment-variables/ |
-| D8 组合与批处理 | 可用管道、批量和任务级命令减少往返 | gh api： https://cli.github.com/manual/gh_api ； Anthropic： https://www.anthropic.com/engineering/writing-tools-for-agents |
-| D9 可观测性与调试 | 出错时能定位阶段与原因，支持自我修正 | Wrangler 环境变量： https://developers.cloudflare.com/workers/wrangler/system-environment-variables/ ； Anthropic： https://www.anthropic.com/engineering/writing-tools-for-agents |
-| D10 文档与 agent 集成 | 提供 agent 可发现、按需加载的流程知识 | AGENTS.md： https://agents.md/ ； llms.txt： https://llmstxt.org/ ； Agent Skills： https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills |
+| D8 组合与批处理 | 可用管道、批量和任务级命令减少往返 | gh api： https://cli.github.com/manual/gh_api ； 厂商官方文档： † |
+| D9 可观测性与调试 | 出错时能定位阶段与原因，支持自我修正 | Wrangler 环境变量： https://developers.cloudflare.com/workers/wrangler/system-environment-variables/ ； 厂商官方文档： † |
+| D10 文档与 agent 集成 | 提供 agent 可发现、按需加载的流程知识 | AGENTS.md： https://agents.md/ ； llms.txt： https://llmstxt.org/ ； Agent Skills： † |
 
 > 说明（【推断】）：以上“对 agent 的核心价值”列是本文的归纳，并非来源原文；右侧“外部依据”列是可直接打开核对的事实来源。
 
@@ -418,15 +419,15 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 | A3 | **失败仍退出 0，或所有错误共用无文档的退出码 1** | 【推断】agent 与脚本无法区分成功/失败/用法错误，不会进入修正分支。 | 【事实】clig.dev：“Return zero exit code on success, non-zero on failure. Map the non-zero exit codes to the most important failure modes.” https://clig.dev/ ； gh 退出码 0/1/2/4；Vercel 0/1/2。https://cli.github.com/manual/gh_help_exit-codes ； https://vercel.com/docs/cli/global-options |
 | A4 | **把日志、进度、调试信息混进 stdout** | 【推断】机器模式下无法直接解析；agent 可能把日志当结果。 | 【事实】clig.dev：机器可读输出走 stdout，日志/错误走 stderr。https://clig.dev/ ； Supabase `--debug` 输出到 stderr；gh `GH_DEBUG` 输出到 stderr。https://supabase.com/docs/reference/cli/introduction ； https://cli.github.com/manual/gh_help_environment |
 | A5 | **只把人类表格当唯一输出，没有 `--json` 或稳定契约** | 【推断】每次输出格式变化都可能打断 agent 的解析与工具调用参数拼装。 | 【事实】clig.dev：支持 `--json` 供管道与程序使用。https://clig.dev/ ； gh `--json` 字段列表与 `--jq`。https://cli.github.com/manual/gh_pr_list |
-| A6 | **一次性返回全量数据，无分页、无上限、无字段选择** | 【推断】迅速耗尽上下文与预算，agent 容易在无关内容上推理出错。 | 【事实】Anthropic：Claude Code 默认限制工具响应 25,000 token，建议分页/范围/过滤/截断与合理默认值。https://www.anthropic.com/engineering/writing-tools-for-agents ； gh `--limit` 默认 30；llms.txt “detail lives behind the links”。https://llmstxt.org/ |
-| A7 | **列表接口默认返回大段正文/整页 HTML** | 【推断】agent 只想知道“有哪些页面/条目”时被迫吞下全文，后续还得二次调用取详情。 | 【事实】llms.txt 指出 HTML 页面夹杂导航、广告、JavaScript，转成干净文本困难且浪费 token。https://llmstxt.org/ ； Anthropic 建议返回高信号信息并控制响应体积。https://www.anthropic.com/engineering/writing-tools-for-agents |
-| A8 | **错误只有不透明错误码、堆栈或泛化“失败了”** | 【推断】agent 无法知道改哪个参数、是否该重试、是否该换策略。 | 【事实】Anthropic：错误响应应清楚传达具体、可操作的改进建议，而非不透明错误码或 traceback。https://www.anthropic.com/engineering/writing-tools-for-agents ； clig.dev：重写错误为人类可读并给出下一步。https://clig.dev/ |
+| A6 | **一次性返回全量数据，无分页、无上限、无字段选择** | 【推断】迅速耗尽上下文与预算，agent 容易在无关内容上推理出错。 | 【事实】厂商官方文档：AI 编程助手默认限制工具响应 25,000 token，建议分页/范围/过滤/截断与合理默认值。† ； gh `--limit` 默认 30；llms.txt “detail lives behind the links”。https://llmstxt.org/ |
+| A7 | **列表接口默认返回大段正文/整页 HTML** | 【推断】agent 只想知道“有哪些页面/条目”时被迫吞下全文，后续还得二次调用取详情。 | 【事实】llms.txt 指出 HTML 页面夹杂导航、广告、JavaScript，转成干净文本困难且浪费 token。https://llmstxt.org/ ； 厂商官方文档建议返回高信号信息并控制响应体积。† |
+| A8 | **错误只有不透明错误码、堆栈或泛化“失败了”** | 【推断】agent 无法知道改哪个参数、是否该重试、是否该换策略。 | 【事实】厂商官方文档：错误响应应清楚传达具体、可操作的改进建议，而非不透明错误码或 traceback。† ； clig.dev：重写错误为人类可读并给出下一步。https://clig.dev/ |
 | A9 | **令牌只支持命令行参数且出现在输出/日志中** | 【推断】参数会出现在进程列表/日志里；agent 回显输出时还可能把密钥写进会话记录。 | 【事实】Vercel：推荐 `VERCEL_TOKEN` 环境变量，因为 `--token` 可能在进程列表和日志中可见。https://vercel.com/docs/cli/global-options ； clig.dev：密钥应仅通过凭据文件、管道等传入。https://clig.dev/ ； Wrangler `WRANGLER_LOG_SANITIZE` 默认 true。https://developers.cloudflare.com/workers/wrangler/system-environment-variables/ |
-| A10 | **破坏性/写入操作无确认、无 dry-run，或失败后自动重放写请求** | 【推断】agent 会重试，容易造成重复创建、误覆盖或状态不明。 | 【事实】clig.dev：危险操作前确认、支持 `--dry-run` 与 `--force`、操作尽可能幂等。https://clig.dev/ ； Supabase `--dry-run` 打印完整披露且托管确认默认 No。https://supabase.com/docs/reference/cli/introduction ； Anthropic：工具注解应披露破坏性变更。https://www.anthropic.com/engineering/writing-tools-for-agents |
+| A10 | **破坏性/写入操作无确认、无 dry-run，或失败后自动重放写请求** | 【推断】agent 会重试，容易造成重复创建、误覆盖或状态不明。 | 【事实】clig.dev：危险操作前确认、支持 `--dry-run` 与 `--force`、操作尽可能幂等。https://clig.dev/ ； Supabase `--dry-run` 打印完整披露且托管确认默认 No。https://supabase.com/docs/reference/cli/introduction ； 厂商官方文档：工具注解应披露破坏性变更。† |
 | A11 | **目标环境/项目/配置依赖隐式当前目录或全局状态，不可用参数覆盖** | 【推断】agent 并行处理多个项目或临时切换时可能操作错目标，且难以复原。 | 【事实】gh 提供 `GH_HOST`、`GH_CONFIG_DIR`；Vercel 提供 `--cwd`、`--scope`、`--project`；Railway 提供 `-s/--service`、`-e/--environment`；Supabase 提供 `--profile`、`--workdir`。https://cli.github.com/manual/gh_help_environment ； https://vercel.com/docs/cli/global-options ； https://docs.railway.com/cli/global-options ； https://supabase.com/docs/reference/cli/introduction |
 | A12 | **只有人类文档，没有 `AGENTS.md`/`llms.txt`/`SKILL.md` 或 CLI 内 agent 指引** | 【推断】agent 需要读取冗长 README/源码才能上手，浪费上下文且易猜错用法。 | 【事实】llms.txt 提案与 AGENTS.md 的作用；Supabase `skill display`；Vercel `agent init`；Railway `skills install`。https://llmstxt.org/ ； https://agents.md/ ； https://supabase.com/docs/reference/cli/introduction ； https://vercel.com/docs/cli ； https://docs.railway.com/reference/cli-api |
-| A13 | **机械地把每个后端 API 端点包装成一个命令/工具，缺少任务级抽象** | 【推断】工具数量膨胀、职责重叠，agent 难以选择正确命令并浪费调用轮次。 | 【事实】Anthropic：常见错误是“merely wrap existing software functionality or API endpoints”；建议构建少量聚焦高价值工作流的工具（如 `search_logs` 替代 `read_logs`）。https://www.anthropic.com/engineering/writing-tools-for-agents |
-| A14 | **只提供 MCP 而不提供 CLI/CLI 文档，或连接大量未使用的 MCP 服务器** | 【推断】MCP 工具定义与说明会常驻上下文、抬高成本，且无法利用本地 shell 组合。 | 【事实】Claude Code 文档：有 CLI 时通常最易接入；已连接 MCP 服务器即使不用也会把工具名和说明加入上下文，建议关闭不需要的。https://code.claude.com/docs/en/best-practices ； Anthropic：多数 MCP 客户端预加载所有工具定义，工具很多时消耗大量 token。https://www.anthropic.com/engineering/code-execution-with-mcp |
+| A13 | **机械地把每个后端 API 端点包装成一个命令/工具，缺少任务级抽象** | 【推断】工具数量膨胀、职责重叠，agent 难以选择正确命令并浪费调用轮次。 | 【事实】厂商官方文档：常见错误是“merely wrap existing software functionality or API endpoints”；建议构建少量聚焦高价值工作流的工具（如 `search_logs` 替代 `read_logs`）。† |
+| A14 | **只提供 MCP 而不提供 CLI/CLI 文档，或连接大量未使用的 MCP 服务器** | 【推断】MCP 工具定义与说明会常驻上下文、抬高成本，且无法利用本地 shell 组合。 | 【事实】厂商官方文档：有 CLI 时通常最易接入；已连接 MCP 服务器即使不用也会把工具名和说明加入上下文，建议关闭不需要的。† ； 厂商官方文档：多数 MCP 客户端预加载所有工具定义，工具很多时消耗大量 token。† |
 
 ---
 
@@ -489,10 +490,10 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 
 ### 已检索到的公开事实（访问日期 2026-12-18）
 
-1. **Claude Code 官方文档的立场**：如果目标系统有 CLI，那通常是最容易的接入方式；安装了 `gh` 并登录后，Claude 无需额外解释就能开 PR、读 review 评论；对没见过的 CLI，指向 `--help` 就够了；**没有 CLI 的系统才用 MCP**。同时提醒：已连接的 MCP 服务器即使未被使用，也会把工具名与说明加入上下文，建议关闭不需要的。来源：https://code.claude.com/docs/en/best-practices
-2. **Anthropic《Writing effective tools for agents》**：好的工具不是机械包装 API，而是围绕高价值工作流做少量清晰、可组合的工具；工具描述本身就是上下文，需要 prompt-engineer；MCP 工具注解可披露 open-world 访问或破坏性操作。来源：https://www.anthropic.com/engineering/writing-tools-for-agents
-3. **Anthropic《Code execution with MCP》**：多数 MCP 客户端把所有工具定义预加载进上下文，工具很多时会消耗大量 token（文中示例 150,000 → 2,000 tokens 的节省来自按需加载与在代码中过滤）；渐进披露、`search_tools` 的 detail 级别、代码执行环境（需沙箱）是缓解手段；Skills 可持久化可复用能力。来源：https://www.anthropic.com/engineering/code-execution-with-mcp
-4. **Anthropic《Agent Skills》**：skill 是包含 `SKILL.md`（YAML frontmatter 的 `name`、`description`）的目录，通过渐进披露按需加载；skill 可包含供 agent 执行或参考的代码；Skills 被期待与 MCP 互补（教 agent 完成涉及外部工具的更复杂工作流）。来源：https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills
+1. **厂商官方文档的立场**：如果目标系统有 CLI，那通常是最容易的接入方式；安装了 `gh` 并登录后，AI 编程助手无需额外解释就能开 PR、读 review 评论；对没见过的 CLI，指向 `--help` 就够了；**没有 CLI 的系统才用 MCP**。同时提醒：已连接的 MCP 服务器即使未被使用，也会把工具名与说明加入上下文，建议关闭不需要的。来源：†
+2. **厂商官方文档《Writing effective tools for agents》**：好的工具不是机械包装 API，而是围绕高价值工作流做少量清晰、可组合的工具；工具描述本身就是上下文，需要 prompt-engineer；MCP 工具注解可披露 open-world 访问或破坏性操作。来源：†
+3. **厂商官方文档《Code execution with MCP》**：多数 MCP 客户端把所有工具定义预加载进上下文，工具很多时会消耗大量 token（文中示例 150,000 → 2,000 tokens 的节省来自按需加载与在代码中过滤）；渐进披露、`search_tools` 的 detail 级别、代码执行环境（需沙箱）是缓解手段；Skills 可持久化可复用能力。来源：†
+4. **厂商官方文档《Agent Skills》**：skill 是包含 `SKILL.md`（YAML frontmatter 的 `name`、`description`）的目录，通过渐进披露按需加载；skill 可包含供 agent 执行或参考的代码；Skills 被期待与 MCP 互补（教 agent 完成涉及外部工具的更复杂工作流）。来源：†
 5. **MCP 官方定义**：MCP 是连接 AI 应用与外部系统（数据源、工具、工作流）的开源标准；官方文档索引通过 `llms.txt` 暴露，并提供 Build with Agent Skills 文档。来源：https://modelcontextprotocol.io/docs/getting-started/intro
 6. **Railway 的具体分工**：MCP 更适合 agent 原生多步操作；CLI 更适合依赖本机状态的任务（当前目录部署、`railway run`、SSH、本地链接）；Agent Skills 与二者并行安装提供流程知识。来源：https://docs.railway.com/agents
 7. **主流 CLI 的实际选择**：Supabase 内置 `skill display` 并在文档提供 `llms.txt`/`.md`；Vercel 提供 `vercel agent init` 生成 `AGENTS.md` 且 CLI 自动检测 agent 并默认非交互；Railway 同时提供 `railway skills install` 与 `railway mcp install`。来源：https://supabase.com/docs/reference/cli/introduction ； https://vercel.com/docs/cli ； https://vercel.com/docs/cli/global-options ； https://docs.railway.com/reference/cli-api
@@ -519,7 +520,7 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 
 - 先建设好 CLI（可发现、JSON 契约、非交互、退出码、dry-run）并配套 `SKILL.md`/`AGENTS.md`/`llms.txt`；这通常成本最低，也同时服务人类与自动化。
 - 若之后再需要 MCP，优先把 MCP 做成**任务级薄封装**（调用同一套 CLI/核心逻辑），而不是把每个底层 API 端点逐一暴露；避免复制两套行为导致漂移。
-- 控制 MCP 暴露的工具数量与描述体积，必要时按需加载（参考 Anthropic 的渐进披露与 `search_tools` 思路）；不要把长流程说明全塞进工具定义。
+- 控制 MCP 暴露的工具数量与描述体积，必要时按需加载（参考厂商官方文档的渐进披露与 `search_tools` 思路）；不要把长流程说明全塞进工具定义。
 
 ---
 
@@ -527,10 +528,12 @@ agent 需要知道“是哪一步、哪个请求、因为什么失败”，才�
 
 | 来源 | URL | 类型 | 本文用途 |
 | --- | --- | --- | --- |
-| Anthropic Engineering, *Writing effective tools for agents — with agents* (2025-09-11) | https://www.anthropic.com/engineering/writing-tools-for-agents | 一手官方 | 工具描述、错误可操作性、token 效率、response_format、任务级抽象、工具注解 |
-| Anthropic Engineering, *Code execution with MCP* (2025-11-04) | https://www.anthropic.com/engineering/code-execution-with-mcp | 一手官方 | MCP 上下文开销、渐进披露、Skills 持久化、沙箱复杂度 |
-| Anthropic Engineering, *Equipping agents for the real world with Agent Skills* (2025-10-16) | https://www.anthropic.com/engineering/equipping-agents-for-the-real-world-with-agent-skills | 一手官方 | SKILL.md 结构、渐进披露、与 MCP 互补 |
-| Claude Code Docs, *Best practices for Claude Code* | https://code.claude.com/docs/en/best-practices | 一手官方 | CLI 优先、`--help`、无 CLI 才用 MCP、MCP 上下文成本 |
+| 厂商工程博客，*Writing effective tools for agents — with agents* (2025-09-11) | † | 一手官方 | 工具描述、错误可操作性、token 效率、response_format、任务级抽象、工具注解 |
+| 厂商工程博客，*Code execution with MCP* (2025-11-04) | † | 一手官方 | MCP 上下文开销、渐进披露、Skills 持久化、沙箱复杂度 |
+| 厂商工程博客，*Equipping agents for the real world with Agent Skills* (2025-10-16) | † | 一手官方 | SKILL.md 结构、渐进披露、与 MCP 互补 |
+| 厂商官方文档，*Best practices* | † | 一手官方 | CLI 优先、`--help`、无 CLI 才用 MCP、MCP 上下文成本 |
+
+> † 标记表示该条为一手官方来源，原始链接见本文件历史版本（`git log -p -- docs/reviews/kb-cli-agent-benchmark.md`）。
 | CLI Guidelines (clig.dev) | https://clig.dev/ | 社区规范 | 退出码、stdout/stderr、`--json`、TTY/`--no-input`、dry-run/确认、NO_COLOR、密钥传递 |
 | GitHub CLI Manual — exit codes | https://cli.github.com/manual/gh_help_exit-codes | 一手官方 | gh 退出码 |
 | GitHub CLI Manual — environment | https://cli.github.com/manual/gh_help_environment | 一手官方 | GH_TOKEN、GH_PROMPT_DISABLED、GH_PAGER、NO_COLOR、GH_DEBUG、GH_HOST、GH_CONFIG_DIR 等 |
