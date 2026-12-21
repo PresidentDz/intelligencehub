@@ -50,6 +50,7 @@ import {
 import {
   blockClipboardText,
   blockConversionState,
+  blockHasContent,
   blockTypeLabel,
   convertBlockTransaction,
   deleteBlockTransaction,
@@ -1291,17 +1292,27 @@ interface BlockInsertTarget {
   cellRow: number | null
   /** True when the target block lives inside a table cell (hides the nested table item). */
   inTableCell: boolean
+  /** True when this target belongs to an ordinary top-level block. */
+  isNormalBlock: boolean
 }
 
 const baseInsertCommands = blockCommands(chooseImage, insertBoard)
+/** Pointer-driven insert target; ordinary blocks use normalInsertTarget instead. */
 const insertTarget = ref<BlockInsertTarget | null>(null)
+const normalInsertTarget = shallowRef<BlockInsertTarget | null>(null)
 const tableCellInsertTarget = shallowRef<BlockInsertTarget | null>(null)
-const insertCommands = computed(() =>
-  commandsForTableCellContext(baseInsertCommands, insertTarget.value?.inTableCell === true),
-)
 const insertMenuOpen = ref(false)
+const insertMenuTarget = shallowRef<BlockInsertTarget | null>(null)
 const insertMenuPanel = ref<HTMLElement>()
 const insertMenuRef = ref<InstanceType<typeof SlashMenu>>()
+const visibleInsertTarget = computed(() =>
+  insertMenuOpen.value && insertMenuTarget.value
+    ? insertMenuTarget.value
+    : insertTarget.value ?? normalInsertTarget.value,
+)
+const insertCommands = computed(() =>
+  commandsForTableCellContext(baseInsertCommands, visibleInsertTarget.value?.inTableCell === true),
+)
 const INSERT_BUTTON_SIZE = 24
 const INSERT_BUTTON_GAP = 8
 const INSERT_MENU_WIDTH = 260
@@ -1390,6 +1401,64 @@ function nearTableResizeEdge(event: PointerEvent): boolean {
   )
 }
 
+function buildInsertTargetForBlock(
+  current: Editor,
+  root: HTMLElement,
+  block: InsertBlockTarget,
+): BlockInsertTarget | null {
+  const { start, node } = block
+  const dom = current.view.nodeDOM(start)
+  if (!(dom instanceof HTMLElement)) return null
+  const rootRect = root.getBoundingClientRect()
+  const rect = dom.getBoundingClientRect()
+  if (rect.height <= 0) return null
+  const viewport = tableViewportRect(dom)
+  if (
+    !viewport ||
+    rect.bottom <= viewport.top ||
+    rect.top >= viewport.bottom ||
+    rect.right <= viewport.left ||
+    rect.left >= viewport.right
+  ) return null
+  const docRect = root.closest('.doc')?.getBoundingClientRect()
+  // Normal blocks get their gutter from the article's horizontal padding; keeping the
+  // button there leaves the text column completely free for selection and editing.
+  const leftGutter = docRect ? Math.max(0, rootRect.left - docRect.left) : 0
+  const line = current.view.coordsAtPos(start + 1)
+  const lineTop = line.top - rootRect.top
+  const lineHeight = Math.max(INSERT_BUTTON_SIZE, line.bottom - line.top)
+  let insertLeft = rect.left - rootRect.left - INSERT_BUTTON_SIZE - INSERT_BUTTON_GAP
+  const foldToggle = dom.querySelector<HTMLElement>(':scope > .fold-toggle')
+  const foldRect = foldToggle?.getBoundingClientRect()
+  if (foldRect && foldRect.width > 0) {
+    // The fold triangle owns the first 18px of the heading gutter. Place the
+    // insert button completely before it instead of stacking two hit targets.
+    insertLeft = Math.min(
+      insertLeft,
+      foldRect.left - rootRect.left - INSERT_BUTTON_GAP - INSERT_BUTTON_SIZE,
+    )
+  }
+  const buttonLeft = !foldRect && docRect
+    ? Math.max(insertLeft, -leftGutter)
+    : insertLeft
+  return {
+    top: Math.max(0, lineTop + (lineHeight - INSERT_BUTTON_SIZE) / 2),
+    left: buttonLeft,
+    menuTop: Math.max(0, line.bottom - rootRect.top + 4),
+    menuLeft: Math.max(0, Math.min(rect.left - rootRect.left, rootRect.width - INSERT_MENU_WIDTH - 8)),
+    start,
+    end: start + node.nodeSize,
+    empty: node.content.size === 0,
+    safeTop: line.top - 12,
+    safeBottom: line.bottom + 12,
+    safeLeft: Math.min(rect.left - 56, buttonLeft - 12),
+    safeRight: rect.left + 4,
+    cellRow: null,
+    inTableCell: false,
+    isNormalBlock: normalBlockType(node) != null,
+  }
+}
+
 function updateInsertTarget(event: PointerEvent): void {
   cancelHideInsertTarget()
   const current = editor.value
@@ -1426,56 +1495,14 @@ function updateInsertTarget(event: PointerEvent): void {
     insertTarget.value = null
     return
   }
-  const { start, node } = block
-  const dom = current.view.nodeDOM(start)
-  if (!(dom instanceof HTMLElement)) return
-  const rootRect = root.getBoundingClientRect()
-  const rect = dom.getBoundingClientRect()
-  if (rect.height <= 0) return
-  const docRect = root.closest('.doc')?.getBoundingClientRect()
-  // Normal blocks get their gutter from the article's horizontal padding; keeping the
-  // button there leaves the text column completely free for selection and editing.
-  const leftGutter = docRect ? Math.max(0, rootRect.left - docRect.left) : 0
-  const line = current.view.coordsAtPos(start + 1)
-  const lineTop = line.top - rootRect.top
-  const lineHeight = Math.max(INSERT_BUTTON_SIZE, line.bottom - line.top)
-  let insertLeft = rect.left - rootRect.left - INSERT_BUTTON_SIZE - INSERT_BUTTON_GAP
-  const foldToggle = dom.querySelector<HTMLElement>(':scope > .fold-toggle')
-  const foldRect = foldToggle?.getBoundingClientRect()
-  if (foldRect && foldRect.width > 0) {
-    // The fold triangle owns the first 18px of the heading gutter. Place the
-    // insert button completely before it instead of stacking two hit targets.
-    insertLeft = Math.min(
-      insertLeft,
-      foldRect.left - rootRect.left - INSERT_BUTTON_GAP - INSERT_BUTTON_SIZE,
-    )
+  // Ordinary blocks are reconciled from the single active block in
+  // refreshBlockCursorLayout(), so a hovered block never adds a second side entry.
+  if (normalBlockType(block.node)) {
+    if (insertTarget.value) insertTarget.value = null
+    return
   }
-  const cursorHint = blockCursorGeometry.value
-  const hintAtBlock = cursorHint?.target.pos === start
-  if (hintAtBlock && cursorHint) {
-    insertLeft = Math.min(
-      insertLeft,
-      cursorHint.capsule.left - INSERT_BUTTON_GAP - INSERT_BUTTON_SIZE,
-    )
-  }
-  const buttonLeft = !foldRect && docRect && !hintAtBlock
-    ? Math.max(insertLeft, -leftGutter)
-    : insertLeft
-  insertTarget.value = {
-    top: Math.max(0, lineTop + (lineHeight - INSERT_BUTTON_SIZE) / 2),
-    left: buttonLeft,
-    menuTop: Math.max(0, line.bottom - rootRect.top + 4),
-    menuLeft: Math.max(0, Math.min(rect.left - rootRect.left, rootRect.width - INSERT_MENU_WIDTH - 8)),
-    start,
-    end: start + node.nodeSize,
-    empty: node.content.size === 0,
-    safeTop: line.top - 12,
-    safeBottom: line.bottom + 12,
-    safeLeft: Math.min(rect.left - 56, buttonLeft - 12),
-    safeRight: rect.left + 4,
-    cellRow: null,
-    inTableCell: false,
-  }
+  const next = buildInsertTargetForBlock(current, root, block)
+  if (next) insertTarget.value = next
 }
 
 interface SelectedTableCell {
@@ -1649,6 +1676,7 @@ function refreshTableCellInsertTarget(): void {
     safeRight: safeLeft + INSERT_BUTTON_SIZE + 12,
     cellRow,
     inTableCell: true,
+    isNormalBlock: false,
   }
 }
 
@@ -1675,7 +1703,10 @@ function scheduleHideInsertTarget(): void {
   cancelHideInsertTarget()
   insertHideTimer = setTimeout(() => {
     insertHideTimer = undefined
-    if (!insertMenuOpen.value) insertTarget.value = null
+    if (!insertMenuOpen.value) {
+      insertTarget.value = null
+      refreshBlockCursorLayout()
+    }
   }, 320)
 }
 
@@ -3113,8 +3144,12 @@ const blockCursorActiveTarget = computed<TopLevelNormalBlock | null>(() => {
   const selection = current.state.selection
   const selectionRange = { from: selection.from, to: selection.to }
   const selectionState = selectionBlockState(current.state.doc, selection.from, selection.to)
+  const insertMenuPos = insertMenuOpen.value && insertMenuTarget.value?.isNormalBlock
+    ? normalBlockAtPosition(current.state.doc, insertMenuTarget.value.start)?.pos ?? null
+    : null
   const lockedPos = blockCursorDragPos.value ??
-    (blockCursorMenuOpen.value ? blockCursorMenuTargetPos.value : null)
+    (blockCursorMenuOpen.value ? blockCursorMenuTargetPos.value : null) ??
+    insertMenuPos
   return resolveBlockCursorTarget(current.state.doc, {
     lockedPos,
     hoveredPos: blockCursorHoverPos.value ?? blockCursorFocusPos.value,
@@ -3150,20 +3185,51 @@ function clearBlockCursorGeometry(): void {
   setBlockCursorHighlight(null)
 }
 
+function clearNormalInsertTarget(): void {
+  if (normalInsertTarget.value) normalInsertTarget.value = null
+}
+
+function closeNormalInsertMenu(): void {
+  if (insertMenuOpen.value && insertMenuTarget.value?.isNormalBlock) closeInsertMenu()
+}
+
 function refreshBlockCursorLayout(): void {
   const current = editor.value
   const root = editorRoot.value
   if (!current || !root || !blockCursorEditingAllowed(current)) {
+    clearNormalInsertTarget()
+    if (insertMenuOpen.value) closeInsertMenu()
     clearBlockCursorGeometry()
     if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
     return
   }
   const target = blockCursorActiveTarget.value
   if (!target) {
+    clearNormalInsertTarget()
+    closeNormalInsertMenu()
     clearBlockCursorGeometry()
     if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
     return
   }
+  if (!blockHasContent(target.node)) {
+    clearBlockCursorGeometry()
+    if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
+    const next = buildInsertTargetForBlock(current, root, {
+      start: target.pos,
+      node: target.node,
+      cellStart: null,
+    })
+    normalInsertTarget.value = next
+    if (!next) {
+      closeNormalInsertMenu()
+    } else if (insertMenuOpen.value && insertMenuTarget.value?.isNormalBlock) {
+      if (insertMenuTarget.value.start === target.pos) insertMenuTarget.value = next
+      else closeInsertMenu()
+    }
+    return
+  }
+  clearNormalInsertTarget()
+  closeNormalInsertMenu()
   const dom = current.view.nodeDOM(target.pos)
   if (!(dom instanceof HTMLElement) || !dom.isConnected) {
     clearBlockCursorGeometry()
@@ -3424,6 +3490,10 @@ function updateBlockCursorHint(event: PointerEvent | MouseEvent): void {
     refreshBlockCursorLayout()
     return
   }
+  if (targetElement?.closest('.block-insert-trigger')) {
+    cancelBlockCursorHoverClear()
+    return
+  }
   const current = editor.value
   if (current && targetElement?.closest('.doc-body')) {
     const target = normalBlockTargetForElement(current, targetElement)
@@ -3609,6 +3679,11 @@ function removeBlockCursorBlock(): void {
 function mapBlockCursorStateThroughTransaction(transaction: Transaction): void {
   if (!transaction.docChanged) return
   if (blockDrag) finishBlockDrag(false)
+  if (insertMenuOpen.value && insertMenuTarget.value?.isNormalBlock) {
+    const mapped = mapBlockCursorTargetThroughTransaction(transaction, insertMenuTarget.value.start)
+    if (mapped == null) closeInsertMenu()
+    else insertMenuTarget.value = { ...insertMenuTarget.value, start: mapped }
+  }
   if (blockCursorMenuOpen.value && blockCursorMenuTargetPos.value != null) {
     const mapped = mapBlockCursorTargetThroughTransaction(transaction, blockCursorMenuTargetPos.value)
     if (mapped == null) closeBlockCursorMenu(false)
@@ -3867,13 +3942,16 @@ function onTableControlScopePointerLeave(): void {
 }
 
 function openInsertMenu(): void {
-  if (!insertTarget.value) return
+  const target = visibleInsertTarget.value
+  if (!target) return
+  insertMenuTarget.value = target
   insertMenuOpen.value = true
   void nextTick(() => insertMenuPanel.value?.focus())
 }
 
 function closeInsertMenu(): void {
   insertMenuOpen.value = false
+  insertMenuTarget.value = null
   insertTarget.value = null
   if (!editor.value?.view.hasFocus()) tableCellInsertTarget.value = null
   scheduleRefreshTableCellInsertTarget()
@@ -3881,7 +3959,7 @@ function closeInsertMenu(): void {
 
 function chooseInsertCommand(item: BlockCommand): void {
   const current = editor.value
-  const target = insertTarget.value
+  const target = visibleInsertTarget.value
   if (!current || !target) return
   if (target.inTableCell && (item.picker === 'table' || item.icon === 'table')) {
     closeInsertMenu()
@@ -6621,6 +6699,8 @@ watch(canShowBlockCursor, (allowed) => {
     blockCursorDragPos.value = null
     finishBlockDrag(false)
     closeBlockCursorMenu(false)
+    clearNormalInsertTarget()
+    if (insertMenuOpen.value) closeInsertMenu()
     editorFocused.value = false
     clearBlockCursorGeometry()
     return
@@ -7546,16 +7626,16 @@ defineExpose({
             @click.stop="openTableCellInsertMenu">
       <AppIcon name="plus" :size="15" />
     </button>
-    <button v-if="bodyEditable && insertTarget" class="block-insert-trigger" type="button"
-            :style="{ top: `${insertTarget.top}px`, left: `${insertTarget.left}px` }"
+    <button v-if="bodyEditable && visibleInsertTarget" class="block-insert-trigger" type="button"
+            :style="{ top: `${visibleInsertTarget.top}px`, left: `${visibleInsertTarget.left}px` }"
             title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
             :aria-expanded="insertMenuOpen" @pointerenter="cancelHideInsertTarget"
             @pointerleave="scheduleHideInsertTarget" @pointerdown.prevent.stop @click.stop="openInsertMenu">
       <AppIcon name="plus" :size="15" />
     </button>
-    <div v-if="bodyEditable && insertTarget && insertMenuOpen" ref="insertMenuPanel"
+    <div v-if="bodyEditable && visibleInsertTarget && insertMenuOpen" ref="insertMenuPanel"
          class="block-insert-panel" tabindex="-1"
-         :style="{ top: `${insertTarget.menuTop}px`, left: `${insertTarget.menuLeft}px` }"
+         :style="{ top: `${visibleInsertTarget.menuTop}px`, left: `${visibleInsertTarget.menuLeft}px` }"
          @pointerdown.stop @keydown="onInsertMenuKeyDown">
       <SlashMenu ref="insertMenuRef" :items="insertCommands" :command="chooseInsertCommand" />
     </div>

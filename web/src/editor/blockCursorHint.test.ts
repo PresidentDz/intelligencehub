@@ -14,6 +14,7 @@ import {
   NORMAL_BLOCK_TARGETS,
   blockClipboardText,
   blockConversionState,
+  blockHasContent,
   convertBlockTransaction,
   deleteBlockTransaction,
   mapBlockCursorTargetThroughTransaction,
@@ -98,6 +99,30 @@ const schema = new Schema({
       toDOM: () => ['div', { 'data-type': 'board' }],
     },
     text: { group: 'inline' },
+    hardBreak: {
+      group: 'inline',
+      inline: true,
+      atom: true,
+      selectable: false,
+      parseDOM: [{ tag: 'br' }],
+      toDOM: () => ['br'],
+    },
+    image: {
+      group: 'inline',
+      inline: true,
+      atom: true,
+      attrs: { src: { default: null } },
+      parseDOM: [{ tag: 'img[src]' }],
+      toDOM: (node) => ['img', { src: node.attrs.src }],
+    },
+    mention: {
+      group: 'inline',
+      inline: true,
+      atom: true,
+      attrs: { id: { default: null }, label: { default: '' } },
+      parseDOM: [{ tag: 'span[data-mention-id]' }],
+      toDOM: (node) => ['span', { 'data-mention-id': node.attrs.id }, `@${node.attrs.label}`],
+    },
   },
   marks: {
     bold: {
@@ -114,6 +139,10 @@ const schema = new Schema({
 
 function paragraph(text = ''): PMNode {
   return schema.nodes.paragraph.create(null, text ? schema.text(text) : null)
+}
+
+function inlineParagraph(...content: PMNode[]): PMNode {
+  return schema.nodes.paragraph.create(null, content)
 }
 
 function heading(level: number, text = ''): PMNode {
@@ -260,6 +289,65 @@ assert.deepEqual(
 const specialCaret = selectionBlockState(mixedDoc, codePos + 1, codePos + 1)
 assert.equal(specialCaret.multiBlock, false)
 assert.equal(specialCaret.block, null)
+
+// --- F-17 / PRD 7.3: recursive visible-content classification --------------------------
+
+assert.equal(blockHasContent(null), false)
+assert.equal(blockHasContent(paragraph()), false)
+assert.equal(blockHasContent(paragraph(' \t\n\u00a0\u3000')), false, 'Unicode whitespace is not content')
+assert.equal(
+  blockHasContent(inlineParagraph(schema.nodes.hardBreak.create())),
+  false,
+  'a hard break by itself is not content',
+)
+assert.equal(
+  blockHasContent(inlineParagraph(schema.text(' \t'), schema.nodes.hardBreak.create())),
+  false,
+  'whitespace plus a hard break is still empty',
+)
+assert.equal(
+  blockHasContent(inlineParagraph(schema.text('a'), schema.nodes.hardBreak.create())),
+  true,
+)
+assert.equal(blockHasContent(heading(1)), false)
+assert.equal(blockHasContent(heading(1, '标题')), true)
+assert.equal(blockHasContent(richParagraph()), true)
+
+const imageParagraph = inlineParagraph(schema.nodes.image.create({ src: 'https://example.com/a.png' }))
+const mentionParagraph = inlineParagraph(schema.nodes.mention.create({ id: 7, label: '成员' }))
+assert.equal(blockHasContent(imageParagraph), true, 'an image counts even if it fails to load')
+assert.equal(blockHasContent(mentionParagraph), true)
+assert.equal(blockHasContent(list('bulletList', [imageParagraph])), true)
+
+const emptyNestedList = schema.nodes.bulletList.create(null, [
+  schema.nodes.listItem.create(null, [
+    paragraph(),
+    list('bulletList', [paragraph(), paragraph('   ')]),
+  ]),
+])
+assert.equal(blockHasContent(emptyNestedList), false)
+const textNestedList = schema.nodes.bulletList.create(null, [
+  schema.nodes.listItem.create(null, [
+    paragraph(),
+    list('bulletList', [paragraph('深层文字')]),
+  ]),
+])
+assert.equal(blockHasContent(textNestedList), true)
+
+const emptyTaskList = schema.nodes.taskList.create(null, [
+  schema.nodes.taskItem.create({ checked: false }, [paragraph()]),
+  schema.nodes.taskItem.create({ checked: true }, [paragraph(' ')]),
+])
+assert.equal(blockHasContent(emptyTaskList), false, 'empty checked and unchecked tasks are not content')
+const textTaskList = schema.nodes.taskList.create(null, [
+  schema.nodes.taskItem.create({ checked: false }, [paragraph()]),
+  schema.nodes.taskItem.create({ checked: true }, [paragraph('任务')]),
+])
+assert.equal(blockHasContent(textTaskList), true)
+
+assert.equal(blockHasContent(blockquote(paragraph(), paragraph())), false)
+assert.equal(blockHasContent(blockquote(list('bulletList', [paragraph()]))), false)
+assert.equal(blockHasContent(blockquote(paragraph(), paragraph('引用文字'))), true)
 
 // --- F-2: unique active target priority -------------------------------------------------
 
