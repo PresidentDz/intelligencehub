@@ -39,6 +39,7 @@ export const NORMAL_BLOCK_TARGETS: readonly NormalBlockTargetMeta[] = [
 export const BLOCK_CONVERSION_UNAVAILABLE_REASON = '包含多个子块，暂不支持转换'
 
 const SPECIAL_BLOCK_TYPES = new Set(['table', 'codeBlock', 'board', 'horizontalRule'])
+const VISIBLE_INLINE_NODE_TYPES = new Set(['image', 'mention'])
 
 export interface TopLevelBlock {
   index: number
@@ -111,6 +112,21 @@ export function normalBlockType(node: PMNode | null | undefined): NormalBlockTyp
 
 export function isNormalBlockNode(node: PMNode | null | undefined): boolean {
   return normalBlockType(node) != null
+}
+
+/**
+ * Whether a normal block contains anything visible to the user (F-17 / PRD 7.3).
+ * Structure such as list items, quotes, bullets, task checkboxes and hard breaks does
+ * not count on its own; non-whitespace text, images and mentions do, recursively.
+ */
+export function blockHasContent(node: PMNode | null | undefined): boolean {
+  if (!node) return false
+  if (node.isText) return /\S/u.test(node.text ?? '')
+  if (VISIBLE_INLINE_NODE_TYPES.has(node.type.name)) return true
+  for (let index = 0; index < node.childCount; index++) {
+    if (blockHasContent(node.child(index))) return true
+  }
+  return false
 }
 
 export function isSpecialBlockNode(node: PMNode | null | undefined): boolean {
