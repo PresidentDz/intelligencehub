@@ -1,0 +1,374 @@
+import type { Mark, Node as PMNode } from '@tiptap/pm/model'
+import type { EditorState, Transaction } from '@tiptap/pm/state'
+import { TextSelection } from '@tiptap/pm/state'
+import { closeHistory } from '@tiptap/pm/history'
+
+export const LINK_INVALID_MESSAGE = '请输入有效的链接（需包含 http:// 或 https://）'
+export const LINK_CONFLICT_MESSAGE = '链接所在内容已被修改，请重新操作'
+
+export interface LinkRange {
+  from: number
+  to: number
+}
+
+export interface LinkTarget extends LinkRange {
+  text: string
+  href: string
+}
+
+export interface LinkEntry {
+  mode: 'edit' | 'create'
+  text: string
+  href: string
+  /** The whole link range when editing an existing link. */
+  target: LinkTarget | null
+  /** Current selection range. For existing links the target is the whole mark range. */
+  selection: LinkRange
+  selectionText: string
+  canRemove: boolean
+  canDelete: boolean
+}
+
+export interface LinkAddressValidation {
+  value: string
+  valid: boolean
+  error: string | null
+}
+
+function invalid(value: string): LinkAddressValidation {
+  return { value, valid: false, error: LINK_INVALID_MESSAGE }
+}
+
+/**
+ * Validates a link address (PRD F-6). The result value is always trimmed; callers store it
+ * verbatim and never add a protocol that was not typed by the user.
+ */
+export function validateLinkAddress(raw: string): LinkAddressValidation {
+  const value = typeof raw === 'string' ? raw.trim() : ''
+  if (!value) return invalid(value)
+  if (/\s/.test(value)) return invalid(value)
+  if (!/^(?:https?:\/\/|mailto:)/i.test(value)) return invalid(value)
+  let parsed: URL
+  try {
+    parsed = new URL(value)
+  } catch {
+    return invalid(value)
+  }
+  const protocol = parsed.protocol.toLowerCase()
+  if (protocol === 'http:' || protocol === 'https:') {
+    if (!parsed.hostname) return invalid(value)
+    return { value, valid: true, error: null }
+  }
+  if (protocol === 'mailto:') {
+    const address = value.slice(value.indexOf(':') + 1).split('?')[0]
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) return invalid(value)
+    return { value, valid: true, error: null }
+  }
+  return invalid(value)
+}
+
+/** Shortens a link address for the hover toolbar while keeping the beginning readable. */
+export function summarizeLinkAddress(href: string, maxLength = 44): string {
+  const value = (href ?? '').trim()
+  if (maxLength <= 1 || value.length <= maxLength) return value
+  return `${value.slice(0, maxLength - 1)}…`
+}
+
+/** `Ctrl+K` (Windows/Linux) or `⌘+K` (macOS), without other modifiers (PRD F-9/F-10). */
+export function isLinkShortcutEvent(event: {
+  key: string
+  ctrlKey?: boolean
+  metaKey?: boolean
+  altKey?: boolean
+  shiftKey?: boolean
+}): boolean {
+  return (event.ctrlKey === true || event.metaKey === true) &&
+    event.altKey !== true &&
+    event.shiftKey !== true &&
+    event.key.toLowerCase() === 'k'
+}
+
+function linkMarkAt(doc: PMNode, pos: number): Mark | null {
+  const safe = Math.max(0, Math.min(pos, doc.content.size))
+  const resolved = doc.resolve(safe)
+  const after = resolved.marks().find((mark) => mark.type.name === 'link') ?? null
+  if (after) return after
+  if (safe > 0) {
+    const before = doc.resolve(safe - 1).marks().find((mark) => mark.type.name === 'link') ?? null
+    if (before) return before
+  }
+  return null
+}
+
+function hrefOfMark(mark: Mark | null): string {
+  const href = mark?.attrs?.href
+  return typeof href === 'string' ? href : ''
+}
+
+interface LinkRun extends LinkRange {
+  href: string
+  text: string
+}
+
+/** Collects contiguous text runs sharing a link mark, merging adjacent text nodes. */
+export function collectLinkRuns(doc: PMNode): LinkRun[] {
+  const runs: LinkRun[] = []
+  doc.descendants((node, pos) => {
+    if (!node.isText) return
+    const mark = node.marks.find((item) => item.type.name === 'link')
+    if (!mark) return
+    const href = hrefOfMark(mark)
+    const from = pos
+    const to = pos + node.nodeSize
+    const last = runs[runs.length - 1]
+    if (last && last.to === from && last.href === href) {
+      last.to = to
+      last.text += node.text ?? ''
+      return
+    }
+    runs.push({ from, to, href, text: node.text ?? '' })
+  })
+  return runs
+}
+
+export function linkRangeAtPos(doc: PMNode, pos: number): LinkRange | null {
+  const safe = Math.max(0, Math.min(pos, doc.content.size))
+  const runs = collectLinkRuns(doc)
+  const candidates = runs.filter((run) => run.from <= safe && safe <= run.to)
+  if (!candidates.length) return null
+  const mark = linkMarkAt(doc, safe)
+  const href = hrefOfMark(mark)
+  const preferred = href
+    ? candidates.find((run) => run.href === href)
+    : undefined
+  const run = preferred ?? candidates[0]
+  return { from: run.from, to: run.to }
+}
+
+function linkRunAtPos(doc: PMNode, pos: number): LinkRun | null {
+  const range = linkRangeAtPos(doc, pos)
+  if (!range) return null
+  return collectLinkRuns(doc).find((run) => run.from === range.from && run.to === range.to) ?? null
+}
+
+function linkHrefsInRange(doc: PMNode, from: number, to: number): string[] {
+  if (from >= to) return []
+  const hrefs = new Set<string>()
+  doc.nodesBetween(from, to, (node) => {
+    if (!node.isText) return
+    const mark = node.marks.find((item) => item.type.name === 'link')
+    if (mark) hrefs.add(hrefOfMark(mark))
+  })
+  return [...hrefs]
+}
+
+/**
+ * Resolves what the link entry should edit (PRD F-7/F-8). A caret or selection inside one
+ * link edits that whole link; a selection spanning multiple links or no link creates a new
+ * unified link and hides the single-link remove/delete actions.
+ */
+export function resolveLinkEntry(
+  doc: PMNode,
+  selection: LinkRange,
+  empty: boolean,
+): LinkEntry {
+  const from = Math.max(0, Math.min(selection.from, doc.content.size))
+  const to = Math.max(from, Math.min(selection.to, doc.content.size))
+  if (empty) {
+    const run = linkRunAtPos(doc, from)
+    if (run) {
+      return {
+        mode: 'edit',
+        text: run.text,
+        href: run.href,
+        target: { from: run.from, to: run.to, text: run.text, href: run.href },
+        selection: { from, to: to },
+        selectionText: '',
+        canRemove: true,
+        canDelete: true,
+      }
+    }
+    return {
+      mode: 'create',
+      text: '',
+      href: '',
+      target: null,
+      selection: { from, to: to },
+      selectionText: '',
+      canRemove: false,
+      canDelete: false,
+    }
+  }
+
+  const selectionText = doc.textBetween(from, to, '\n', '')
+  const runs = collectLinkRuns(doc)
+  const intersecting = runs.filter((run) => run.from < to && run.to > from)
+  if (intersecting.length === 1) {
+    const run = intersecting[0]
+    return {
+      mode: 'edit',
+      text: run.text,
+      href: run.href,
+      target: { from: run.from, to: run.to, text: run.text, href: run.href },
+      selection: { from, to },
+      selectionText,
+      canRemove: true,
+      canDelete: true,
+    }
+  }
+  return {
+    mode: 'create',
+    text: selectionText,
+    href: '',
+    target: null,
+    selection: { from, to },
+    selectionText,
+    canRemove: false,
+    canDelete: false,
+  }
+}
+
+/** True when an existing link target still has the same text and the same unique href. */
+export function linkTargetStillMatches(
+  doc: PMNode,
+  range: LinkRange,
+  original: LinkTarget,
+): boolean {
+  if (!range || range.from < 0 || range.to > doc.content.size || range.from > range.to) return false
+  if (doc.textBetween(range.from, range.to, '\n', '') !== original.text) return false
+  const hrefs = linkHrefsInRange(doc, range.from, range.to)
+  return hrefs.length === 1 && hrefs[0] === original.href
+}
+
+/** True when selected text awaiting a new link is still the same text. */
+export function selectionStillMatches(doc: PMNode, range: LinkRange, originalText: string): boolean {
+  if (!range || range.from < 0 || range.to > doc.content.size || range.from > range.to) return false
+  return doc.textBetween(range.from, range.to, '\n', '') === originalText
+}
+
+export function canInsertAt(doc: PMNode, pos: number): boolean {
+  if (pos < 0 || pos > doc.content.size) return false
+  try {
+    return doc.resolve(pos).parent.inlineContent
+  } catch {
+    return false
+  }
+}
+
+function commonNonLinkMarks(doc: PMNode, from: number, to: number, linkType: Mark['type']): Mark[] {
+  let common: Mark[] | null = null
+  doc.nodesBetween(from, to, (node) => {
+    if (!node.isText) return
+    const marks = node.marks.filter((mark) => mark.type !== linkType)
+    if (common === null) {
+      common = marks
+      return
+    }
+    common = common.filter((mark) => marks.some((other) => other.eq(mark)))
+  })
+  return common ?? []
+}
+
+function linkMarkFor(
+  doc: PMNode,
+  range: LinkRange,
+  linkType: Mark['type'],
+  href: string,
+): Mark {
+  const existing = linkMarkAt(doc, range.from)
+  return existing ? existing.type.create({ ...existing.attrs, href }) : linkType.create({ href })
+}
+
+export interface LinkUpdateRequest {
+  mode: 'edit' | 'create'
+  /** Whole link range for edit, current selection range for create. */
+  range: LinkRange
+  originalTarget: LinkTarget | null
+  originalSelectionText: string
+  selectionWasEmpty: boolean
+  /** Raw link text input. */
+  text: string
+  /** Validated, trimmed address. */
+  href: string
+}
+
+function setCaret(tr: Transaction, pos: number): Transaction {
+  return tr.setSelection(TextSelection.create(tr.doc, pos))
+}
+
+/**
+ * Builds one ProseMirror transaction for "确定" (PRD F-3/F-4/F-9). The transaction closes
+ * the previous history group so undo/redo treats the whole operation as one step.
+ */
+export function updateLinkTransaction(state: EditorState, request: LinkUpdateRequest): Transaction | null {
+  const linkType = state.schema.marks.link
+  const doc = state.doc
+  const { from, to } = request.range
+  if (!linkType || from < 0 || to > doc.content.size || from > to) return null
+
+  const textTrimmed = request.text.trim()
+  const displayText = textTrimmed === '' ? request.href : request.text
+  const newMark = linkMarkFor(doc, request.range, linkType, request.href)
+
+  if (request.mode === 'edit' && request.originalTarget) {
+    const original = request.originalTarget
+    const tr = state.tr
+    if (displayText === original.text) {
+      tr.removeMark(from, to, linkType)
+      tr.addMark(from, to, newMark)
+      setCaret(tr, to)
+    } else {
+      const marks = [...commonNonLinkMarks(doc, from, to, linkType), newMark]
+      const node = state.schema.text(displayText, marks)
+      tr.replaceWith(from, to, node)
+      setCaret(tr, from + displayText.length)
+    }
+    return closeHistory(tr)
+  }
+
+  if (request.selectionWasEmpty && from === to) {
+    const marksAtCaret = state.storedMarks ?? doc.resolve(from).marks()
+    const nonLink = marksAtCaret.filter((mark) => mark.type !== linkType)
+    if (textTrimmed === '') {
+      const tr = state.tr.setStoredMarks([...nonLink, newMark])
+      return tr
+    }
+    const tr = state.tr
+    const node = state.schema.text(request.text, [...nonLink, newMark])
+    tr.replaceWith(from, to, node)
+    setCaret(tr, from + request.text.length)
+    return closeHistory(tr)
+  }
+
+  const tr = state.tr
+  if (displayText === request.originalSelectionText) {
+    tr.removeMark(from, to, linkType)
+    tr.addMark(from, to, newMark)
+  } else {
+    const marks = [...commonNonLinkMarks(doc, from, to, linkType), newMark]
+    const node = state.schema.text(displayText, marks)
+    tr.replaceWith(from, to, node)
+    setCaret(tr, from + displayText.length)
+  }
+  return closeHistory(tr)
+}
+
+/** Removes only the link mark, keeping text and all other marks (PRD F-5). */
+export function removeLinkTransaction(state: EditorState, range: LinkRange): Transaction | null {
+  const linkType = state.schema.marks.link
+  if (!linkType) return null
+  const { from, to } = range
+  if (from < 0 || to > state.doc.content.size || from > to) return null
+  const tr = state.tr.removeMark(from, to, linkType)
+  setCaret(tr, to)
+  return closeHistory(tr)
+}
+
+/** Deletes the whole linked text range, keeping surrounding content intact (PRD F-14). */
+export function deleteLinkTextTransaction(state: EditorState, range: LinkRange): Transaction | null {
+  const { from, to } = range
+  if (from < 0 || to > state.doc.content.size || from > to) return null
+  const tr = state.tr.delete(from, to)
+  setCaret(tr, from)
+  return closeHistory(tr)
+}
