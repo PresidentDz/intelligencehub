@@ -9,7 +9,12 @@ import { EditorState, TextSelection, type Transaction } from '@tiptap/pm/state'
 import { history, redo, undo } from '@tiptap/pm/history'
 import {
   LINK_CONFLICT_MESSAGE,
+  LINK_COPY_FAILURE_MESSAGE,
+  LINK_COPY_SUCCESS_MESSAGE,
   LINK_INVALID_MESSAGE,
+  LINK_PREVIEW_PREFIX,
+  LINK_TITLE_CLICK_MISSING_MESSAGE,
+  LINK_TITLE_NOT_FOUND_MESSAGE,
   canInsertAt,
   collectLinkRuns,
   deleteLinkTextTransaction,
@@ -18,6 +23,7 @@ import {
   linkTargetStillMatches,
   normalizeLinkAddress,
   removeLinkTransaction,
+  resolveLinkAddressFeedback,
   resolveLinkEntry,
   resolveLinkSubmissionAddress,
   selectionStillMatches,
@@ -26,6 +32,7 @@ import {
   updateLinkTransaction,
   validateLinkAddress,
 } from './linkEdit'
+import type { TitleLinkContext } from './linkHeadings'
 
 const linkSchema = new Schema({
   nodes: {
@@ -193,7 +200,10 @@ const invalidAddresses = [
   '/foo',
   './foo',
   '//example.com',
-  '#bar',
+  '#',
+  '# a',
+  '#%E0%A4%A',
+  '#%',
   'javascript:alert(1)',
   'JavaScript:alert(1)',
   'data:text/html,x',
@@ -703,3 +713,462 @@ const mapped = insertTr.mapping.map(4, 1)
 assert.equal(linkTargetStillMatches(insertedBefore.doc, { from: mapped, to: mapped + 2 }, originalTarget), true)
 
 assert.match(LINK_CONFLICT_MESSAGE, /链接所在内容已被修改/)
+
+// --- PRD v2 messages, title targets, feedback and preview (AC-6～AC-9, AC-15～AC-18) ---
+
+assert.equal(
+  LINK_INVALID_MESSAGE,
+  '请输入有效的链接（支持域名、邮箱、#标题，或 http://、https://、mailto: 地址）',
+)
+assert.equal(LINK_TITLE_NOT_FOUND_MESSAGE, '当前文档中未找到该标题')
+assert.equal(LINK_PREVIEW_PREFIX, '将保存为 ')
+assert.equal(LINK_TITLE_CLICK_MISSING_MESSAGE, '未找到该标题')
+assert.equal(LINK_COPY_SUCCESS_MESSAGE, '链接已复制')
+assert.equal(LINK_COPY_FAILURE_MESSAGE, '复制失败，请检查浏览器剪贴板权限')
+
+const titleContext: TitleLinkContext = {
+  origin: 'http://localhost:5173',
+  pageKey: 'abc123',
+  headingSlugs: new Set([
+    '流程图',
+    '流程图-2',
+    '流程图-2-2',
+    'flow-chart',
+    '发生的发',
+    'bar',
+  ]),
+}
+const titleKey = 'abc123'
+
+// Form A: `#<slug>` matched case-sensitively after a single percent-decoding.
+for (const [raw, saved] of [
+  ['#流程图', '#流程图'],
+  ['  #%E6%B5%81%E7%A8%8B%E5%9B%BE  ', '#流程图'],
+  ['#%66low-chart', '#flow-chart'],
+  ['#流程图-2', '#流程图-2'],
+  ['#流程图-2-2', '#流程图-2-2'],
+  ['#flow-chart', '#flow-chart'],
+  ['#bar', '#bar'],
+  ['#发生的发', '#发生的发'],
+] as const) {
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, true, `title target is valid: ${raw}`)
+  assert.equal(result.error, null)
+  assert.equal(result.value, raw.trim(), 'validation preserves trimmed input')
+  assert.equal(normalizeLinkAddress(raw, titleContext), saved, `canonical saved value: ${raw}`)
+}
+assert.equal(
+  normalizeLinkAddress('#%E6%B5%81%E7%A8%8B%E5%9B%BE', titleContext),
+  '#流程图',
+  'encoded slug saves as the canonical unencoded #<slug>',
+)
+
+for (const [raw, expected] of [
+  ['#不存在', LINK_TITLE_NOT_FOUND_MESSAGE],
+  ['#bar', LINK_TITLE_NOT_FOUND_MESSAGE], // no context: no live heading slugs at all
+  ['#%E4%B8%8D%E5%AD%98%E5%9C%A8', LINK_TITLE_NOT_FOUND_MESSAGE],
+  ['#Flow-Chart', LINK_TITLE_NOT_FOUND_MESSAGE], // slugs are case-sensitive
+  ['#%25E6%B5%81%E7%A8%8B%E5%9B%BE', LINK_TITLE_NOT_FOUND_MESSAGE], // decoded only once
+  ['#%20', LINK_TITLE_NOT_FOUND_MESSAGE], // decoded whitespace cannot match a slug
+] as const) {
+  const context = raw === '#bar' ? undefined : titleContext
+  const result = validateLinkAddress(raw, context)
+  assert.equal(result.valid, false, `title miss is invalid: ${raw}`)
+  assert.equal(result.error, expected, `title-not-found message: ${raw}`)
+  assert.equal(normalizeLinkAddress(raw, context), null)
+}
+
+for (const raw of ['#', '# a', '#%E0%A4%A', '#%', '  #   ']) {
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, false, `general invalid title-like input: ${raw}`)
+  assert.equal(result.error, LINK_INVALID_MESSAGE, `general invalid message: ${raw}`)
+  assert.equal(normalizeLinkAddress(raw, titleContext), null)
+}
+
+// Form B: same-document canonical URL + `#<slug>` (PRD 5.1 / AC-6).
+const sameDocumentHits = [
+  `http://localhost:5173/wiki/pages/${titleKey}#发生的发`,
+  `http://localhost:5173/wiki/pages/${titleKey}/other-slug#发生的发`,
+  `http://localhost:5173/wiki/pages/${titleKey}/发生的发/#%E5%8F%91%E7%94%9F%E7%9A%84%E5%8F%91`,
+  `HTTP://LOCALHOST:5173/wiki/pages/${titleKey}#%E5%8F%91%E7%94%9F%E7%9A%84%E5%8F%91`,
+  `http://localhost:5173/wiki/pages/${titleKey}/#发生的发`,
+]
+for (const raw of sameDocumentHits) {
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, true, `same-document URL valid: ${raw}`)
+  assert.equal(result.error, null)
+  assert.equal(result.value, raw.trim())
+  assert.equal(normalizeLinkAddress(raw, titleContext), '#发生的发', `saved as #<slug>: ${raw}`)
+}
+{
+  const raw = `  http://localhost:5173/wiki/pages/${titleKey}#发生%20的发  `
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, false)
+  assert.equal(result.error, LINK_TITLE_NOT_FOUND_MESSAGE, 'decoded whitespace misses a heading')
+}
+for (const raw of [
+  `http://localhost:5173/wiki/pages/${titleKey}#不存在`,
+  `http://localhost:5173/wiki/pages/${titleKey}/old-title#%E4%B8%8D%E5%AD%98%E5%9C%A8`,
+  `http://localhost:5173/wiki/pages/${titleKey}#%25E6%B5%81%E7%A8%8B%E5%9B%BE`,
+  `HTTP://LOCALHOST:5173/wiki/pages/${titleKey}#Flow-Chart`,
+]) {
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, false, `same-document title miss: ${raw}`)
+  assert.equal(result.error, LINK_TITLE_NOT_FOUND_MESSAGE)
+  assert.equal(normalizeLinkAddress(raw, titleContext), null)
+}
+for (const raw of [
+  `http://localhost:5173/wiki/pages/${titleKey}#%E0%A4%A`,
+  `http://localhost:5173/wiki/pages/${titleKey}/slug#%`,
+]) {
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, false, `undecodable title fragment: ${raw}`)
+  assert.equal(result.error, LINK_INVALID_MESSAGE)
+  assert.equal(normalizeLinkAddress(raw, titleContext), null)
+}
+
+// Default ports normalize through URL.origin just like window.location.origin.
+assert.equal(
+  normalizeLinkAddress('http://localhost:80/wiki/pages/abc123#流程图', {
+    origin: 'http://localhost',
+    pageKey: 'abc123',
+    headingSlugs: titleContext.headingSlugs,
+  }),
+  '#流程图',
+)
+
+// AC-9: these same-origin / cross-page HTTP(S) URLs are NOT title targets; they stay
+// ordinary external links: valid, saved trimmed verbatim, no preview, no title check.
+const ordinaryHttpUrls = [
+  `http://localhost:5173/wiki/pages/${titleKey}?reveal=1#流程图`,
+  `http://localhost:5173/wiki/pages/${titleKey}?#流程图`,
+  'http://localhost:5173/wiki/spaces/4#流程图',
+  `http://localhost:5173/pages/${titleKey}#流程图`,
+  `http://localhost:5173/wiki/pages/${titleKey}/slug/extra#流程图`,
+  `http://localhost:5173/wiki/pages/${titleKey}`,
+  `http://localhost:5999/wiki/pages/${titleKey}#流程图`,
+  `https://localhost:5173/wiki/pages/${titleKey}#流程图`,
+  'http://localhost:5173/wiki/pages/other-key#流程图',
+  'http://localhost:5173/wiki/pages/ABC123#流程图',
+  `http://u:p@localhost:5173/wiki/pages/${titleKey}#流程图`,
+  `http://localhost:5173/wiki/pages/${titleKey}//#流程图`,
+  `http://localhost:5173/wiki/pages/${titleKey}/#`,
+  `http://localhost/wiki/pages/${titleKey}#流程图`,
+  `http://localhost:5173/wiki/pages/${titleKey}?x=1`,
+  `http://localhost:5173/wiki/pages/${titleKey}#`,
+]
+for (const raw of ordinaryHttpUrls) {
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, true, `ordinary address remains valid: ${raw}`)
+  assert.equal(result.error, null)
+  assert.equal(result.value, raw.trim())
+  assert.equal(normalizeLinkAddress(raw, titleContext), raw.trim(), `saved verbatim: ${raw}`)
+  assert.equal(resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: false,
+    originalHref: null,
+    rawHref: raw,
+    titleContext,
+  }).preview, null, `no preview for explicit HTTP(S): ${raw}`)
+}
+
+// Bare hosts/localhost never become same-document title targets even with matching path
+// and `#slug`; they stay ordinary inputs that receive `http://` on submission.
+assert.equal(
+  normalizeLinkAddress('example.com#流程图', titleContext),
+  'http://example.com#流程图',
+)
+assert.equal(
+  normalizeLinkAddress(`localhost:5173/wiki/pages/${titleKey}#流程图`, titleContext),
+  `http://localhost:5173/wiki/pages/${titleKey}#流程图`,
+)
+
+// Existing v4 baseline rules must not regress when the title context is present.
+assert.equal(normalizeLinkAddress('example.com', titleContext), 'http://example.com')
+assert.equal(normalizeLinkAddress('www.example.com/a?b=1#part', titleContext), 'http://www.example.com/a?b=1#part')
+assert.equal(normalizeLinkAddress('localhost', titleContext), 'http://localhost')
+assert.equal(normalizeLinkAddress('LOCALHOST', titleContext), 'http://LOCALHOST')
+assert.equal(normalizeLinkAddress('localhost:3000/a', titleContext), 'http://localhost:3000/a')
+assert.equal(normalizeLinkAddress('example.com:65535', titleContext), 'http://example.com:65535')
+assert.equal(normalizeLinkAddress('A@B.COM', titleContext), 'mailto:A@B.COM')
+assert.equal(normalizeLinkAddress('  MAILTO:A@B.COM  ', titleContext), 'MAILTO:A@B.COM')
+assert.equal(normalizeLinkAddress('  HTTPS://Example.COM/A?x=1#H  ', titleContext), 'HTTPS://Example.COM/A?x=1#H')
+assert.equal(normalizeLinkAddress('  HTTP://Example.com  ', titleContext), 'HTTP://Example.com')
+for (const raw of ['abc', '/foo', './foo', '//example.com', '127.0.0.1', '127.0.0.1:3000',
+  'javascript:alert(1)', 'JavaScript:alert(1)', 'data:text/html,x', 'vbscript:msgbox(1)',
+  'file:///tmp/a', 'blob:https://example.com/id', 'ftp://example.com', 'sftp://example.com',
+  'ftps://example.com', 'nfs://example.com', 'vscode://example.com', 'svn://example.com',
+  'git://example.com', 'tel:+123']) {
+  const result = validateLinkAddress(raw, titleContext)
+  assert.equal(result.valid, false, `v4 rejection preserved: ${raw}`)
+  assert.equal(result.error, LINK_INVALID_MESSAGE)
+  assert.equal(normalizeLinkAddress(raw, titleContext), null)
+}
+
+// Feedback (PRD 5.2): non-error preview appears only when the saved value differs from
+// the trimmed input, and never alongside an error.
+{
+  const createBare = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: false,
+    originalHref: null,
+    rawHref: 'example.com',
+    titleContext,
+  })
+  assert.equal(createBare.validation.valid, true)
+  assert.equal(createBare.error, null)
+  assert.equal(createBare.savedValue, 'http://example.com')
+  assert.equal(createBare.preview, '将保存为 http://example.com')
+
+  const createEmail = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: '  A@B.COM  ',
+    titleContext,
+  })
+  assert.equal(createEmail.savedValue, 'mailto:A@B.COM')
+  assert.equal(createEmail.preview, '将保存为 mailto:A@B.COM')
+
+  const createLocalhost = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: 'LOCALHOST',
+    titleContext,
+  })
+  assert.equal(createLocalhost.savedValue, 'http://LOCALHOST')
+  assert.equal(createLocalhost.preview, '将保存为 http://LOCALHOST')
+
+  const explicitHttp = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: '  HTTP://Example.com  ',
+    titleContext,
+  })
+  assert.equal(explicitHttp.savedValue, 'HTTP://Example.com')
+  assert.equal(explicitHttp.preview, null, 'trim-only inputs show no preview')
+
+  const explicitMailto = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: '  MAILTO:A@B.COM  ',
+    titleContext,
+  })
+  assert.equal(explicitMailto.savedValue, 'MAILTO:A@B.COM')
+  assert.equal(explicitMailto.preview, null)
+
+  const directTitle = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: '#流程图',
+    titleContext,
+  })
+  assert.equal(directTitle.savedValue, '#流程图')
+  assert.equal(directTitle.error, null)
+  assert.equal(directTitle.preview, null, 'input already equals the saved value')
+
+  const encodedTitle = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: '#%E6%B5%81%E7%A8%8B%E5%9B%BE',
+    titleContext,
+  })
+  assert.equal(encodedTitle.validation.valid, true)
+  assert.equal(encodedTitle.savedValue, '#流程图')
+  assert.equal(encodedTitle.preview, '将保存为 #流程图')
+
+  const urlTitle = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: `HTTP://LOCALHOST:5173/wiki/pages/${titleKey}/other-slug/#%E5%8F%91%E7%94%9F%E7%9A%84%E5%8F%91`,
+    titleContext,
+  })
+  assert.equal(urlTitle.validation.valid, true)
+  assert.equal(urlTitle.savedValue, '#发生的发')
+  assert.equal(urlTitle.preview, '将保存为 #发生的发')
+
+  const miss = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: '#不存在',
+    titleContext,
+  })
+  assert.equal(miss.validation.valid, false)
+  assert.equal(miss.error, LINK_TITLE_NOT_FOUND_MESSAGE)
+  assert.equal(miss.savedValue, null)
+  assert.equal(miss.preview, null, 'errors and previews are mutually exclusive')
+
+  const invalid = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: true,
+    originalHref: null,
+    rawHref: 'abc',
+    titleContext,
+  })
+  assert.equal(invalid.error, LINK_INVALID_MESSAGE)
+  assert.equal(invalid.savedValue, null)
+  assert.equal(invalid.preview, null)
+
+  const initialBlank = resolveLinkAddressFeedback({
+    mode: 'create',
+    addressDirty: false,
+    originalHref: null,
+    rawHref: '',
+    titleContext,
+  })
+  assert.equal(initialBlank.validation.valid, false)
+  assert.equal(initialBlank.error, LINK_INVALID_MESSAGE)
+  assert.equal(initialBlank.preview, null)
+}
+
+// Untouched historical addresses are preserved verbatim even when they fail the new rules
+// or their title is gone; editing the address re-validates everything (AC-18).
+for (const originalHref of ['/legacy', '#旧标题', `http://localhost:5173/wiki/pages/${titleKey}/old#不存在`, 'example.com']) {
+  const preserved = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: false,
+    originalHref,
+    rawHref: originalHref,
+    titleContext,
+  })
+  assert.equal(preserved.validation.valid, true, `preserved valid: ${originalHref}`)
+  assert.equal(preserved.error, null, `no error for untouched history: ${originalHref}`)
+  assert.equal(preserved.savedValue, originalHref, `saved verbatim: ${originalHref}`)
+  assert.equal(preserved.preview, null, `no preview for untouched history: ${originalHref}`)
+}
+{
+  const dirtyLegacy = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: true,
+    originalHref: '/legacy',
+    rawHref: '/legacy',
+    titleContext,
+  })
+  assert.equal(dirtyLegacy.validation.valid, false)
+  assert.equal(dirtyLegacy.error, LINK_INVALID_MESSAGE)
+  assert.equal(dirtyLegacy.savedValue, null)
+  assert.equal(dirtyLegacy.preview, null)
+
+  const dirtyStaleTitle = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: true,
+    originalHref: '#旧标题',
+    rawHref: '#旧标题',
+    titleContext,
+  })
+  assert.equal(dirtyStaleTitle.validation.valid, false)
+  assert.equal(dirtyStaleTitle.error, LINK_TITLE_NOT_FOUND_MESSAGE)
+  assert.equal(dirtyStaleTitle.savedValue, null)
+  assert.equal(dirtyStaleTitle.preview, null)
+
+  const dirtyToTitle = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: true,
+    originalHref: '#旧标题',
+    rawHref: '#流程图',
+    titleContext,
+  })
+  assert.equal(dirtyToTitle.validation.valid, true)
+  assert.equal(dirtyToTitle.error, null)
+  assert.equal(dirtyToTitle.savedValue, '#流程图')
+  assert.equal(dirtyToTitle.preview, null, 'input equals canonical saved value')
+
+  const dirtyToTitleUrl = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: true,
+    originalHref: '#旧标题',
+    rawHref: `http://localhost:5173/wiki/pages/${titleKey}#流程图`,
+    titleContext,
+  })
+  assert.equal(dirtyToTitleUrl.savedValue, '#流程图')
+  assert.equal(dirtyToTitleUrl.preview, '将保存为 #流程图')
+
+  const dirtyBare = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: true,
+    originalHref: '/legacy',
+    rawHref: 'example.com',
+    titleContext,
+  })
+  assert.equal(dirtyBare.savedValue, 'http://example.com')
+  assert.equal(dirtyBare.preview, '将保存为 http://example.com')
+
+  const dirtyExplicit = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: true,
+    originalHref: '#旧标题',
+    rawHref: 'https://example.com',
+    titleContext,
+  })
+  assert.equal(dirtyExplicit.savedValue, 'https://example.com')
+  assert.equal(dirtyExplicit.preview, null)
+
+  const emptyOriginal = resolveLinkAddressFeedback({
+    mode: 'edit',
+    addressDirty: false,
+    originalHref: '',
+    rawHref: '',
+    titleContext,
+  })
+  assert.equal(emptyOriginal.validation.valid, false)
+  assert.equal(emptyOriginal.savedValue, null)
+  assert.equal(emptyOriginal.preview, null)
+}
+
+// Submission resolves through the same feedback (title targets canonicalize to `#<slug>`).
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'create',
+  addressDirty: true,
+  originalHref: null,
+  rawHref: '#%E6%B5%81%E7%A8%8B%E5%9B%BE',
+  titleContext,
+}), '#流程图')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'create',
+  addressDirty: true,
+  originalHref: null,
+  rawHref: `http://localhost:5173/wiki/pages/${titleKey}#发生的发`,
+  titleContext,
+}), '#发生的发')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'create',
+  addressDirty: true,
+  originalHref: null,
+  rawHref: '#不存在',
+  titleContext,
+}), null)
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: false,
+  originalHref: '#旧标题',
+  rawHref: '#旧标题',
+  titleContext,
+}), '#旧标题', 'text-only edit keeps a stale title link address')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: true,
+  originalHref: '#旧标题',
+  rawHref: '#旧标题',
+  titleContext,
+}), null)
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: true,
+  originalHref: 'https://example.com',
+  rawHref: '#流程图',
+  titleContext,
+}), '#流程图', 'editing an external link into a title target saves #<slug>')
+assert.equal(resolveLinkSubmissionAddress({
+  mode: 'edit',
+  addressDirty: true,
+  originalHref: '#旧标题',
+  rawHref: 'https://example.com',
+  titleContext,
+}), 'https://example.com')

@@ -3,7 +3,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, apiPath, ApiError, errorMessage } from '../api'
 import { anchorScope, commentThreadCount, sameTextAnchor } from '../commentAnchors'
-import { pageLocation, pageSlug, slugify } from '../pageLinks'
+import { pageLocation, pageSlug } from '../pageLinks'
+import { LINK_TITLE_CLICK_MISSING_MESSAGE } from '../editor/linkEdit'
+import { buildHeadingSlugs } from '../editor/linkHeadings'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { hasActiveSession, shouldSaveBeforeLeave, useAuth } from '../stores/auth'
@@ -66,19 +68,7 @@ const icon = ref('')
 const content = ref('')
 const headings = ref<TocHeading[]>([])
 /** Stable, shareable fragment for each heading (duplicates get -2, -3, …). */
-const headingSlugsByIndex = computed<Map<number, string>>(() => {
-  const used = new Set<string>()
-  const result = new Map<number, string>()
-  for (const heading of headings.value) {
-    const base = slugify(heading.text) || `section-${heading.index + 1}`
-    let slug = base
-    let suffix = 2
-    while (used.has(slug)) slug = `${base}-${suffix++}`
-    used.add(slug)
-    result.set(heading.index, slug)
-  }
-  return result
-})
+const headingSlugsByIndex = computed<Map<number, string>>(() => buildHeadingSlugs(headings.value))
 const activeHeading = ref(-1)
 const scrollRef = ref<HTMLElement | null>(null)
 const commentRailRef = ref<InstanceType<typeof CommentPanel> | null>(null)
@@ -3974,6 +3964,20 @@ function jumpToHeading(index: number) {
   void router.push({ name: 'page', params: pageRouteParams(), query: route.query, hash: `#${slug}` })
 }
 
+/**
+ * Clicking an in-document title link (`#<slug>`, PRD F-3) behaves like a TOC jump: the
+ * current tab scrolls, expands folds and flashes the heading, and the article's hash is
+ * updated (without a duplicate history entry when it already points at the slug).
+ */
+function jumpToLinkHeading(slug: string) {
+  const index = headingIndexForSlug(slug)
+  if (index < 0) {
+    toast(LINK_TITLE_CLICK_MISSING_MESSAGE, 'error')
+    return
+  }
+  jumpToHeading(index)
+}
+
 function revealHeadingFromRoute() {
   const index = headingIndexForSlug(currentHashSlug())
   if (index >= 0) void scrollToHeading(index)
@@ -4592,7 +4596,7 @@ onBeforeRouteLeave(async () => {
                        @update="onContent" @cursor="onCursor" @mention-click="onMentionClick" @comment-selection="onCommentSelection"
                        @image-comment="onImageComment" @comment-click="onCommentClick"
                        @collab-saved="onCollabSaved" @collab-reset="resetCollab"
-                       @history-change="onEditorHistory" />
+                       @history-change="onEditorHistory" @link-heading="jumpToLinkHeading" />
           <div class="article-like-row" :class="{ 'is-liking': articleLikeAnimation === 'like' }">
             <div class="article-like-circle-wrap">
               <span v-for="burst in articleLikeBursts" :key="burst.id"

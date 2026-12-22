@@ -31,7 +31,9 @@ import { schemaExtensions } from './schema'
 import { historyAvailability } from './articleHistory'
 import {
   LINK_CONFLICT_MESSAGE,
-  LINK_INVALID_MESSAGE,
+  LINK_COPY_FAILURE_MESSAGE,
+  LINK_COPY_SUCCESS_MESSAGE,
+  LINK_TITLE_CLICK_MISSING_MESSAGE,
   canInsertAt,
   collectLinkRuns,
   deleteLinkTextTransaction,
@@ -39,17 +41,21 @@ import {
   linkRangeAtPos,
   linkTargetStillMatches,
   removeLinkTransaction,
+  resolveLinkAddressFeedback,
   resolveLinkEntry,
-  resolveLinkSubmissionAddress,
   selectionStillMatches,
-  shouldPreserveExistingLinkAddress,
   summarizeLinkAddress,
   updateLinkTransaction,
-  validateLinkAddress,
   type LinkEntry,
   type LinkRange,
   type LinkTarget,
 } from './linkEdit'
+import {
+  headingSlugSetFromDoc,
+  resolveCopyLinkValue,
+  resolveTitleLinkTarget,
+  type TitleLinkContext,
+} from './linkHeadings'
 import {
   createLinkGesture,
   isLinkOpenGesture,
@@ -196,6 +202,8 @@ const emit = defineEmits<{
   collabReset: []
   /** Whether the body editor's local undo/redo stacks have an entry (PRD article-undo F-3). */
   historyChange: [state: { canUndo: boolean; canRedo: boolean }]
+  /** A valid click on an in-document `#<slug>` link; the page scrolls in the current tab. */
+  linkHeading: [slug: string]
 }>()
 
 interface CollabPayload {
@@ -476,9 +484,10 @@ let linkDragSelectionStart: number | null = null
 /** A press that dismisses the link editor must not also open the link (PRD F-9). */
 let linkOpenSuppressedByPopupDismiss = false
 const LINK_HOVER_DELAY = 900
-const LINK_HOVER_HIDE_DELAY = 160
+const LINK_HOVER_HIDE_DELAY = 600
 const LINK_EDITOR_WIDTH = 340
-const LINK_EDITOR_HEIGHT = 250
+/** Room for the title/preview feedback line keeps the popup inside the viewport. */
+const LINK_EDITOR_HEIGHT = 300
 let selectionCommentFrame = 0
 let pendingSelectionCommentId: number | null = null
 let lastSelectionCommentId: number | null = null
@@ -6874,31 +6883,54 @@ const canEditLinks = computed<boolean>(() => {
     !collabResetEditingBlocked.value
 })
 
-const linkAddressValidation = computed(() => {
-  const state = linkEditor.value
-  if (!state) return validateLinkAddress('')
-  const originalHref = state.originalTarget?.href ?? null
-  if (
-    shouldPreserveExistingLinkAddress(state.mode, state.addressDirty, originalHref) &&
-    originalHref !== null &&
-    !validateLinkAddress(originalHref).valid
-  ) {
-    return { value: originalHref, valid: true, error: null }
+const EMPTY_HEADING_SLUGS: ReadonlySet<string> = new Set()
+
+/**
+ * Title-target context built from the live editor document (local edits and remote collab
+ * steps alike). Reading `editorRevision` makes computed validation re-run after updates.
+ */
+function liveLinkTitleContext(): TitleLinkContext {
+  void editorRevision.value
+  const current = editor.value
+  return {
+    origin: typeof window === 'undefined' ? '' : window.location.origin,
+    pageKey: props.pageKey ?? null,
+    headingSlugs: current ? headingSlugSetFromDoc(current.state.doc) : EMPTY_HEADING_SLUGS,
   }
-  return validateLinkAddress(state.href)
-})
-const linkSubmitHref = computed(() => {
+}
+
+const linkAddressFeedback = computed(() => {
   const state = linkEditor.value
-  if (!state) return null
-  return resolveLinkSubmissionAddress({
+  const titleContext = liveLinkTitleContext()
+  if (!state) {
+    return resolveLinkAddressFeedback({
+      mode: 'create',
+      addressDirty: false,
+      originalHref: null,
+      rawHref: '',
+      titleContext,
+    })
+  }
+  return resolveLinkAddressFeedback({
     mode: state.mode,
     addressDirty: state.addressDirty,
     originalHref: state.originalTarget?.href ?? null,
     rawHref: state.href,
+    titleContext,
   })
 })
+const linkAddressValidation = computed(() => linkAddressFeedback.value.validation)
+const linkSubmitHref = computed(() => linkAddressFeedback.value.savedValue)
+const linkAddressError = computed(() => linkAddressFeedback.value.error ?? '')
+const linkAddressPreview = computed(() => linkAddressFeedback.value.preview ?? '')
 const showLinkAddressError = computed(() =>
-  !!linkEditor.value && linkEditor.value.addressTouched && !linkAddressValidation.value.valid)
+  !!linkEditor.value && linkEditor.value.addressTouched && linkAddressFeedback.value.error != null)
+const linkAddressDescribedBy = computed(() => {
+  const ids: string[] = []
+  if (showLinkAddressError.value) ids.push('link-editor-error')
+  if (linkAddressPreview.value) ids.push('link-editor-preview')
+  return ids.length ? ids.join(' ') : undefined
+})
 const linkConfirmDisabled = computed(() =>
   !linkEditor.value || !linkAddressValidation.value.valid || linkEditor.value.submitting)
 
@@ -6990,7 +7022,8 @@ function floatingLinkPosition(
 
 function linkHoverPosition(anchor: HTMLAnchorElement): { top: number; left: number } {
   const rect = rectLikeViewport(anchor.getBoundingClientRect())
-  return floatingLinkPosition(rect, { width: 360, height: 34 }, 'above')
+  // Matches the toolbar's CSS max-width so the extra "复制链接" button stays on screen.
+  return floatingLinkPosition(rect, { width: 440, height: 34 }, 'above')
 }
 
 function linkEditorPosition(range: LinkRange, anchor: HTMLElement | null): { top: number; left: number } {
@@ -7284,9 +7317,14 @@ function onEditorViewMouseDown(view: Editor['view'], event: Event): boolean {
       mouseEvent.preventDefault()
       return true
     }
+    const href = anchor?.getAttribute('href') ?? null
+    // Title-form links must also suppress the default mousedown action (and keep the prior
+    // selection/caret), even when their target heading has disappeared.
+    const activatesLink = resolveOpenableLinkAddress(href) != null ||
+      resolveTitleLinkTarget(href ?? '', liveLinkTitleContext()).kind !== 'none'
     if (anchor && anchor === linkGestureAnchor && !linkGesture.popupOpen &&
       !linkGesture.moved && !linkGesture.leftLink &&
-      resolveOpenableLinkAddress(anchor.getAttribute('href')) &&
+      activatesLink &&
       isLinkOpenGesture(mouseEvent, true, currentLinkPlatform())) {
       // Opening a link in edit mode must keep the previous selection/caret untouched.
       linkDragSelectionStart =
@@ -7323,8 +7361,7 @@ function onEditorLinkClick(view: Editor['view'], event: MouseEvent): boolean {
     clearLinkGesture()
     return false
   }
-  const resolved = resolveOpenableLinkAddress(anchor.getAttribute('href'))
-  if (resolved && shouldOpenLinkOnClick(gesture, {
+  const opens = shouldOpenLinkOnClick(gesture, {
     button: event.button,
     detail: event.detail,
     time: event.timeStamp,
@@ -7334,11 +7371,30 @@ function onEditorLinkClick(view: Editor['view'], event: MouseEvent): boolean {
     shiftKey: event.shiftKey,
     editable: canEditLinks.value,
     selectionNonEmpty: editorSelectionNonEmpty(view),
-  })) {
-    openLinkAddress(resolved.value, {
-      openNewTab: (url) => { window.open(url, '_blank', 'noopener') },
-      openMailto: delegateMailtoLink,
-    })
+  })
+  const href = anchor.getAttribute('href') ?? ''
+  if (opens) {
+    // In-document title targets branch before the external link whitelist (PRD F-3):
+    // a hit asks the page to scroll/highlight in this tab; a stale or undecodable title
+    // target only reports "未找到该标题" and never opens a new tab or changes the hash.
+    const titleTarget = resolveTitleLinkTarget(href, liveLinkTitleContext())
+    if (titleTarget.kind === 'hit') {
+      emit('linkHeading', titleTarget.slug)
+      clearLinkGesture()
+      return false
+    }
+    if (titleTarget.kind === 'miss' || titleTarget.kind === 'invalid-fragment') {
+      toast(LINK_TITLE_CLICK_MISSING_MESSAGE, 'error')
+      clearLinkGesture()
+      return false
+    }
+    const resolved = resolveOpenableLinkAddress(href)
+    if (resolved) {
+      openLinkAddress(resolved.value, {
+        openNewTab: (url) => { window.open(url, '_blank', 'noopener') },
+        openMailto: delegateMailtoLink,
+      })
+    }
   }
   clearLinkGesture()
   return false
@@ -7424,17 +7480,37 @@ function editorLinkRangeAtAnchor(anchor: HTMLAnchorElement): LinkRange | null {
     linkRangeAtPos(current.state.doc, position + 1)
 }
 
-function focusLinkEditor(select = false): void {
-  const input = linkTextInput.value
-  if (!input) return
-  input.focus()
-  if (select) input.select()
+/**
+ * Default focus for the link editor (PRD F-1 / D-1 and 6.1):
+ * - create from a non-empty selection -> the (empty) address input (text is never overwritten);
+ * - create from an empty caret -> the text input;
+ * - edit an existing link -> the address input with the current address selected.
+ */
+function focusLinkEditor(state: LinkEditorState | null = linkEditor.value): void {
+  if (!state) return
+  if (state.mode === 'edit') {
+    const input = linkAddressInput.value
+    if (!input) return
+    input.focus()
+    input.select()
+    return
+  }
+  if (state.selectionWasEmpty) {
+    linkTextInput.value?.focus()
+    return
+  }
+  linkAddressInput.value?.focus()
 }
 
 function openLinkEditor(entry: LinkEntry, anchor: HTMLElement | null): void {
   if (!canEditLinks.value) return
   const current = editor.value
   if (!current) return
+  if (linkEditor.value) {
+    // Already open: never stack a second popup; just move focus into the existing one.
+    focusLinkEditor()
+    return
+  }
   hideLinkHoverToolbar()
   const target = entry.mode === 'edit' ? entry.target : null
   const focusRange = target ?? entry.selection
@@ -7458,7 +7534,7 @@ function openLinkEditor(entry: LinkEntry, anchor: HTMLElement | null): void {
     left: position.left,
     anchor,
   }
-  void nextTick(() => focusLinkEditor(true))
+  void nextTick(() => focusLinkEditor())
 }
 
 function openLinkEditorFromSelection(): void {
@@ -7536,6 +7612,14 @@ function onLinkEditorOutsidePointerDown(event: PointerEvent): void {
 function onLinkEditorKeydown(event: KeyboardEvent): void {
   const state = linkEditor.value
   if (!state) return
+  if (isLinkShortcutEvent(event)) {
+    // Re-triggering the link shortcut while the popup is already open only moves focus
+    // into the existing popup; it never stacks a second popup or opens global search.
+    event.preventDefault()
+    event.stopPropagation()
+    focusLinkEditor()
+    return
+  }
   if (event.key === 'Enter') {
     if (!(event.target instanceof HTMLInputElement)) return
     event.preventDefault()
@@ -7669,6 +7753,43 @@ function deleteHoveredLinkText(): void {
   if (!transaction) return
   dispatchLinkTransaction(current, transaction)
   current.view.focus()
+}
+
+/** Saved href of the hovered link, read from the live document when the anchor resolves. */
+function hoveredLinkSavedHref(anchor: HTMLAnchorElement, fallback: string): string {
+  const current = editor.value
+  if (!current) return fallback
+  const range = editorLinkRangeAtAnchor(anchor)
+  if (!range) return fallback
+  const run = collectLinkRuns(current.state.doc)
+    .find((item) => item.from === range.from && item.to === range.to)
+  return run?.href ?? fallback
+}
+
+/**
+ * Copies the hovered link without opening it or touching the document, route, undo stack
+ * or collaboration state (PRD F-6). Plain addresses copy the saved value trimmed; title
+ * links copy the current article's canonical URL + `#<encoded slug>`.
+ */
+async function copyHoveredLink(): Promise<void> {
+  const current = editor.value
+  const hover = linkHoverToolbar.value
+  if (!current || !hover || !canEditLinks.value) return
+  const href = hoveredLinkSavedHref(hover.anchor, hover.href)
+  const value = resolveCopyLinkValue(href, {
+    ...liveLinkTitleContext(),
+    pathname: typeof window === 'undefined' ? '' : window.location.pathname,
+  })
+  try {
+    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+    if (!clipboard || typeof clipboard.writeText !== 'function') {
+      throw new Error('clipboard unavailable')
+    }
+    await clipboard.writeText(value)
+    toast(LINK_COPY_SUCCESS_MESSAGE)
+  } catch {
+    toast(LINK_COPY_FAILURE_MESSAGE, 'error')
+  }
 }
 
 function mapLinkEditorThroughTransaction(transaction: Transaction): void {
@@ -8149,6 +8270,7 @@ defineExpose({
       <button type="button" class="link-hover-btn" @mousedown.prevent @click="editHoveredLink">编辑链接</button>
       <button type="button" class="link-hover-btn" @mousedown.prevent @click="removeHoveredLink">移除链接</button>
       <button type="button" class="link-hover-btn link-hover-btn--danger" @mousedown.prevent @click="deleteHoveredLinkText">删除文字</button>
+      <button type="button" class="link-hover-btn" aria-label="复制链接" @mousedown.prevent @click="copyHoveredLink">复制链接</button>
     </div>
 
     <div v-if="linkEditor && canEditLinks" class="link-editor" role="dialog" aria-modal="false"
@@ -8166,12 +8288,13 @@ defineExpose({
         <input ref="linkAddressInput" v-model="linkEditor.href" type="text" class="link-editor-input"
                placeholder="粘贴或输入链接" autocomplete="off" spellcheck="false"
                :aria-invalid="showLinkAddressError"
-               :aria-describedby="showLinkAddressError ? 'link-editor-error' : undefined"
+               :aria-describedby="linkAddressDescribedBy"
                @input="linkEditor.addressTouched = true; linkEditor.addressDirty = true" />
       </label>
       <div v-if="showLinkAddressError" id="link-editor-error" class="form-error link-editor-error" role="alert">
-        {{ LINK_INVALID_MESSAGE }}
+        {{ linkAddressError }}
       </div>
+      <div v-if="linkAddressPreview" id="link-editor-preview" class="link-editor-preview">{{ linkAddressPreview }}</div>
       <div class="link-editor-footer">
         <div v-if="linkEditor.mode === 'edit'" class="link-editor-danger">
           <button v-if="linkEditor.canRemove" type="button" class="btn small danger"
