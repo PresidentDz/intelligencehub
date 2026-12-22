@@ -1109,7 +1109,14 @@
   border-color: var(--danger);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 12%, transparent);
 }
-.link-editor-error { margin: 0; line-height: 1.5; }
+.link-editor-error { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.link-editor-preview {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
 .link-editor-footer { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
 .link-editor-danger { display: flex; align-items: center; gap: 6px; }
 .link-editor-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }

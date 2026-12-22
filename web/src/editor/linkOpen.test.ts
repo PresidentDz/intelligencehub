@@ -349,3 +349,19 @@ assert.equal(openLinkAddress('/relative', actions), null)
 assert.deepEqual(openedTabs, ['https://example.com/a', 'http://example.com'])
 assert.deepEqual(openedMail, ['mailto:user@example.com?subject=hi'])
 assert.equal(openedTabs.length + openedMail.length, 3, 'unsupported addresses dispatch nothing')
+
+// --- title links stay a separate branch (PRD v2 F-3/F-6, AC-38) ------------------------
+// `linkOpen` itself is unchanged: `#<slug>` is never an external address, while a full
+// same-document URL is still a valid explicit HTTP(S) address (the editor intercepts it
+// as a title target before reaching this whitelist). Title links never take the
+// `example.com` / `a@b.com` / `localhost` routes.
+assert.equal(resolveOpenableLinkAddress('#流程图'), null)
+assert.equal(resolveOpenableLinkAddress('#bar'), null)
+assert.deepEqual(resolveOpenableLinkAddress('  http://localhost:5173/wiki/pages/abc123#流程图  '), {
+  value: 'http://localhost:5173/wiki/pages/abc123#流程图',
+  protocol: 'http',
+})
+assert.deepEqual(resolveOpenableLinkAddress('https://example.com/article#section'), {
+  value: 'https://example.com/article#section',
+  protocol: 'https',
+})

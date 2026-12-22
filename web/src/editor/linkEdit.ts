@@ -2,8 +2,18 @@ import type { Mark, Node as PMNode } from '@tiptap/pm/model'
 import type { EditorState, Transaction } from '@tiptap/pm/state'
 import { TextSelection } from '@tiptap/pm/state'
 import { closeHistory } from '@tiptap/pm/history'
+import { resolveTitleLinkTarget, type TitleLinkContext } from './linkHeadings'
 
-export const LINK_INVALID_MESSAGE = '请输入有效的链接（支持域名、邮箱，或 http://、https://、mailto: 地址）'
+/** General invalid address (PRD article-link-jump-optimization D-8 / 5.2). */
+export const LINK_INVALID_MESSAGE = '请输入有效的链接（支持域名、邮箱、#标题，或 http://、https://、mailto: 地址）'
+/** Recognised title target whose slug matches no live heading (PRD 5.2). */
+export const LINK_TITLE_NOT_FOUND_MESSAGE = '当前文档中未找到该标题'
+/** Non-error preview prefix shown when submission will rewrite the address (PRD 5.2). */
+export const LINK_PREVIEW_PREFIX = '将保存为 '
+/** Toast when clicking a title link whose target no longer exists (PRD F-3). */
+export const LINK_TITLE_CLICK_MISSING_MESSAGE = '未找到该标题'
+export const LINK_COPY_SUCCESS_MESSAGE = '链接已复制'
+export const LINK_COPY_FAILURE_MESSAGE = '复制失败，请检查浏览器剪贴板权限'
 export const LINK_CONFLICT_MESSAGE = '链接所在内容已被修改，请重新操作'
 
 export interface LinkRange {
@@ -95,13 +105,26 @@ function hasExplicitAllowedProtocol(value: string): boolean {
 }
 
 /**
- * Validates a link address (PRD F-6) without rewriting it. The returned value is trimmed
- * and preserves protocol/host casing; normalization happens only on submission.
+ * Validates a link address (PRD F-2/F-4) without rewriting it. The returned value is
+ * trimmed and preserves protocol/host casing; normalization happens only on submission.
+ *
+ * In-document title targets (`#<slug>` or same-document canonical URL + `#<slug>`, 5.1)
+ * are checked first against the live heading slugs in `titleContext`; every other input
+ * keeps the v4 baseline rules. A malformed percent escape in a title fragment is a general
+ * invalid address, while a decodable fragment with no matching heading reports the
+ * title-not-found error.
  */
-export function validateLinkAddress(raw: string): LinkAddressValidation {
+export function validateLinkAddress(
+  raw: string,
+  titleContext?: TitleLinkContext | null,
+): LinkAddressValidation {
   const value = typeof raw === 'string' ? raw.trim() : ''
   if (!value) return invalid(value)
   if (/\s/.test(value)) return invalid(value)
+  const title = resolveTitleLinkTarget(value, titleContext)
+  if (title.kind === 'hit') return { value, valid: true, error: null }
+  if (title.kind === 'miss') return { value, valid: false, error: LINK_TITLE_NOT_FOUND_MESSAGE }
+  if (title.kind === 'invalid-fragment') return invalid(value)
   if (/^https?:\/\//i.test(value)) {
     return isValidHttpAddress(value)
       ? { value, valid: true, error: null }
@@ -118,21 +141,43 @@ export function validateLinkAddress(raw: string): LinkAddressValidation {
   return invalid(value)
 }
 
-/** Adds a protocol only after validation succeeds (PRD F-6 / 5.1). */
-export function normalizeLinkAddress(raw: string): string | null {
-  const validation = validateLinkAddress(raw)
-  if (!validation.valid) return null
-  const value = validation.value
+/** Normalizes an address that already passed {@link validateLinkAddress}. */
+function normalizeValidatedAddress(value: string, titleContext?: TitleLinkContext | null): string {
+  const title = resolveTitleLinkTarget(value, titleContext)
+  if (title.kind === 'hit') return title.savedValue
   if (hasExplicitAllowedProtocol(value)) return value
   if (isValidMailbox(value)) return `mailto:${value}`
   return `http://${value}`
 }
 
-export interface LinkSubmissionAddressInput {
+/** Adds a protocol only after validation succeeds (PRD F-4 / 5.2). */
+export function normalizeLinkAddress(
+  raw: string,
+  titleContext?: TitleLinkContext | null,
+): string | null {
+  const validation = validateLinkAddress(raw, titleContext)
+  if (!validation.valid) return null
+  return normalizeValidatedAddress(validation.value, titleContext)
+}
+
+export interface LinkAddressFeedbackInput {
   mode: 'edit' | 'create'
   addressDirty: boolean
   originalHref: string | null
   rawHref: string
+  titleContext?: TitleLinkContext | null
+}
+
+export type LinkSubmissionAddressInput = LinkAddressFeedbackInput
+
+export interface LinkAddressFeedback {
+  validation: LinkAddressValidation
+  /** Address that "确定" will write, or null while the input is invalid. */
+  savedValue: string | null
+  /** Inline validation error (general invalid or title not found), or null when valid. */
+  error: string | null
+  /** Non-error "将保存为 <值>" preview, or null when not shown. */
+  preview: string | null
 }
 
 export function shouldPreserveExistingLinkAddress(
@@ -146,11 +191,38 @@ export function shouldPreserveExistingLinkAddress(
     originalHref.trim() !== ''
 }
 
-export function resolveLinkSubmissionAddress(input: LinkSubmissionAddressInput): string | null {
-  if (shouldPreserveExistingLinkAddress(input.mode, input.addressDirty, input.originalHref)) {
-    return input.originalHref
+/**
+ * Resolves the address-box feedback for the link editor (PRD 5.2): validation, the value
+ * that will be saved, the inline error, and the non-error "将保存为 …" preview.
+ *
+ * An untouched non-empty existing address is preserved verbatim for text-only edits (even
+ * when it no longer passes the rules or its title disappeared), without error or preview.
+ */
+export function resolveLinkAddressFeedback(input: LinkAddressFeedbackInput): LinkAddressFeedback {
+  const originalHref = typeof input.originalHref === 'string' ? input.originalHref : null
+  if (shouldPreserveExistingLinkAddress(input.mode, input.addressDirty, originalHref)) {
+    const preserved = originalHref as string
+    return {
+      validation: { value: preserved.trim(), valid: true, error: null },
+      savedValue: preserved,
+      error: null,
+      preview: null,
+    }
   }
-  return normalizeLinkAddress(input.rawHref)
+  const validation = validateLinkAddress(input.rawHref, input.titleContext)
+  if (!validation.valid) {
+    return { validation, savedValue: null, error: validation.error, preview: null }
+  }
+  const savedValue = normalizeValidatedAddress(validation.value, input.titleContext)
+  const previewAllowed = input.mode === 'create' || input.addressDirty
+  const preview = previewAllowed && savedValue !== validation.value
+    ? `${LINK_PREVIEW_PREFIX}${savedValue}`
+    : null
+  return { validation, savedValue, error: null, preview }
+}
+
+export function resolveLinkSubmissionAddress(input: LinkSubmissionAddressInput): string | null {
+  return resolveLinkAddressFeedback(input).savedValue
 }
 
 /** Shortens a link address for the hover toolbar while keeping the beginning readable. */
