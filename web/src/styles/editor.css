@@ -95,7 +95,8 @@
   .remote-cursor { transition: none; }
   .remote-comment-flag, .remote-comment-pulse { animation: none; }
 }
-.doc-body a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
+.doc-body a { color: var(--primary); text-decoration: none; }
+.doc-body a:hover { cursor: pointer; text-decoration-line: underline; }
 .doc-body code { background: #f2f3f5; border-radius: 4px; padding: 1px 5px; font: 0.88em ui-monospace, 'Cascadia Code', Consolas, monospace; color: #d83931; }
 .doc-body pre { background: #f5f6f7; border-radius: 8px; padding: 14px 18px; overflow-x: auto; }
 .doc-body pre code { background: none; color: var(--text); padding: 0; font-size: 14px; line-height: 1.6; }
