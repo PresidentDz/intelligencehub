@@ -58,7 +58,7 @@ import {
 } from './linkHeadings'
 import {
   createLinkGesture,
-  isLinkOpenGesture,
+  isLinkModifierOpenGesture,
   linkPlatformFromNavigator,
   markLinkGestureMoved,
   openLinkAddress,
@@ -472,7 +472,7 @@ const linkEditor = ref<LinkEditorState | null>(null)
 const linkTextInput = ref<HTMLInputElement>()
 const linkAddressInput = ref<HTMLInputElement>()
 let linkEditorApplying = false
-/** Pointer gesture that may become a link-opening click (PRD article-link-open F-3). */
+/** Pointer gesture that may become a link-opening click (PRD article-link-jump-optimization v3 F-3). */
 let linkGesture: LinkGesture | null = null
 let linkGestureAnchor: HTMLAnchorElement | null = null
 let linkGestureMoveListener: ((event: PointerEvent) => void) | null = null
@@ -7312,7 +7312,7 @@ function onEditorViewMouseDown(view: Editor['view'], event: Event): boolean {
   if (mouseEvent.button === 0 && linkGesture && canEditLinks.value) {
     const anchor = linkAnchorForOpen(view, mouseEvent.target)
     if (anchor && anchor === linkGestureAnchor && linkGesture.popupOpen) {
-      // The click that dismisses the link editor only closes it (PRD F-9); it must not
+      // The click that dismisses the link editor only closes it (PRD v3 F-3/F-9); it must not
       // also leave a ProseMirror node selection that would block the next open gesture.
       mouseEvent.preventDefault()
       return true
@@ -7322,11 +7322,16 @@ function onEditorViewMouseDown(view: Editor['view'], event: Event): boolean {
     // selection/caret), even when their target heading has disappeared.
     const activatesLink = resolveOpenableLinkAddress(href) != null ||
       resolveTitleLinkTarget(href ?? '', liveLinkTitleContext()).kind !== 'none'
+    // PRD v3 F-3/D-9: a plain primary click opens links in every interactive state. In
+    // editing mode it must keep ProseMirror's default mousedown handling so the caret lands
+    // at the click position, a non-cross-link selection collapses there, and dragging still
+    // selects text. Only the platform modifier click (⌘ on macOS, Ctrl elsewhere) suppresses
+    // the default action to keep the previous selection/caret untouched.
+    const keepsSelection = isLinkModifierOpenGesture(mouseEvent, currentLinkPlatform())
     if (anchor && anchor === linkGestureAnchor && !linkGesture.popupOpen &&
       !linkGesture.moved && !linkGesture.leftLink &&
       activatesLink &&
-      isLinkOpenGesture(mouseEvent, true, currentLinkPlatform())) {
-      // Opening a link in edit mode must keep the previous selection/caret untouched.
+      keepsSelection) {
       linkDragSelectionStart =
         view.posAtCoords({ left: mouseEvent.clientX, top: mouseEvent.clientY })?.pos ?? null
       mouseEvent.preventDefault()
