@@ -1,5 +1,6 @@
 /**
- * Unit tests for opening article links (PRD article-link-open F-1～F-10).
+ * Unit tests for opening article links (PRD article-link-jump-optimization v3 F-3/5.3,
+ * article-link-open F-1～F-10).
  *
  * Run with `node scripts/run-tests.mjs src/editor/linkOpen.test.ts` (or `npm run test:board`).
  */
@@ -9,6 +10,7 @@ import {
   LINK_LONG_PRESS_MS,
   createLinkGesture,
   isLinkDragBeyondSlop,
+  isLinkModifierOpenGesture,
   isLinkOpenGesture,
   linkPlatformFromNavigator,
   markLinkGestureMoved,
@@ -113,23 +115,80 @@ assert.equal(linkPlatformFromNavigator({ platform: 'Linux x86_64' }), 'other')
 assert.equal(linkPlatformFromNavigator({ userAgentData: { platform: 'macOS' } }), 'mac')
 assert.equal(linkPlatformFromNavigator(undefined), 'other')
 
-// Reading mode: a plain primary click opens.
-assert.equal(isLinkOpenGesture({ button: 0 }, false, 'mac'), true)
-assert.equal(isLinkOpenGesture({ button: 0 }, false, 'other'), true)
-// Editing mode requires the platform modifier.
-assert.equal(isLinkOpenGesture({ button: 0 }, true, 'mac'), false)
-assert.equal(isLinkOpenGesture({ button: 0, metaKey: true }, true, 'mac'), true)
-assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true }, true, 'mac'), false, 'macOS Ctrl+click is a context menu')
-assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true, metaKey: true }, true, 'mac'), false)
-assert.equal(isLinkOpenGesture({ button: 0 }, true, 'other'), false)
-assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true }, true, 'other'), true)
-assert.equal(isLinkOpenGesture({ button: 0, metaKey: true }, true, 'other'), false)
-// Non-opening modifiers and buttons never open.
-assert.equal(isLinkOpenGesture({ button: 2 }, false, 'other'), false)
-assert.equal(isLinkOpenGesture({ button: 1 }, false, 'other'), false)
-assert.equal(isLinkOpenGesture({ button: 0, shiftKey: true }, false, 'other'), false)
-assert.equal(isLinkOpenGesture({ button: 0, altKey: true }, false, 'other'), false)
-assert.equal(isLinkOpenGesture({ button: 0, shiftKey: true, ctrlKey: true }, true, 'other'), false)
+// --- opening gesture matrix (v3 F-3 / 5.3) ---------------------------------------------
+
+// v3: a plain primary click opens in every interactive state (editing, reading, read-only...).
+// The editable parameter is kept for callers but no longer changes the result.
+for (const editable of [false, true]) {
+  const state = editable ? 'editing' : 'non-editing'
+  assert.equal(isLinkOpenGesture({ button: 0 }, editable, 'mac'), true, `macOS plain click (${state})`)
+  assert.equal(isLinkOpenGesture({ button: 0 }, editable, 'other'), true, `non-macOS plain click (${state})`)
+  // Platform modifier click also opens: ⌘ on macOS, Ctrl elsewhere.
+  assert.equal(isLinkOpenGesture({ button: 0, metaKey: true }, editable, 'mac'), true, `macOS Cmd+click (${state})`)
+  assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true }, editable, 'other'), true, `non-macOS Ctrl+click (${state})`)
+  // macOS Ctrl+click is the native context menu; Windows/Linux Meta (Win) never opens.
+  assert.equal(isLinkOpenGesture({ button: 0, ctrlKey: true }, editable, 'mac'), false, `macOS Ctrl+click (${state})`)
+  assert.equal(
+    isLinkOpenGesture({ button: 0, ctrlKey: true, metaKey: true }, editable, 'mac'),
+    false,
+    `macOS Ctrl+Cmd+click (${state})`,
+  )
+  assert.equal(isLinkOpenGesture({ button: 0, metaKey: true }, editable, 'other'), false, `non-macOS Meta+click (${state})`)
+  assert.equal(
+    isLinkOpenGesture({ button: 0, ctrlKey: true, metaKey: true }, editable, 'other'),
+    false,
+    `non-macOS Ctrl+Meta+click (${state})`,
+  )
+  // Alt/Shift and non-primary buttons never open.
+  assert.equal(isLinkOpenGesture({ button: 0, altKey: true }, editable, 'other'), false, `Alt+click (${state})`)
+  assert.equal(isLinkOpenGesture({ button: 0, shiftKey: true }, editable, 'other'), false, `Shift+click (${state})`)
+  assert.equal(isLinkOpenGesture({ button: 0, altKey: true }, editable, 'mac'), false, `macOS Alt+click (${state})`)
+  assert.equal(
+    isLinkOpenGesture({ button: 0, shiftKey: true, ctrlKey: true }, editable, 'other'),
+    false,
+    `Ctrl+Shift+click (${state})`,
+  )
+  assert.equal(
+    isLinkOpenGesture({ button: 0, altKey: true, metaKey: true }, editable, 'mac'),
+    false,
+    `Cmd+Alt+click (${state})`,
+  )
+  assert.equal(
+    isLinkOpenGesture({ button: 0, shiftKey: true, metaKey: true }, editable, 'mac'),
+    false,
+    `Cmd+Shift+click (${state})`,
+  )
+  assert.equal(isLinkOpenGesture({ button: 2 }, editable, 'other'), false, `right click (${state})`)
+  assert.equal(isLinkOpenGesture({ button: 1 }, editable, 'other'), false, `middle click (${state})`)
+  assert.equal(isLinkOpenGesture({ button: 2 }, editable, 'mac'), false, `macOS right click (${state})`)
+}
+
+// Editing mode suppresses the default mousedown action only for the platform modifier
+// click (⌘ on macOS, Ctrl elsewhere), so only that gesture preserves the old selection/caret.
+for (const platform of ['mac', 'other'] as const) {
+  const isMac = platform === 'mac'
+  assert.equal(isLinkModifierOpenGesture({ button: 0 }, platform), false, `plain click is not the modifier gesture (${platform})`)
+  assert.equal(isLinkModifierOpenGesture({ button: 0, metaKey: true }, platform), isMac, `Cmd+click (${platform})`)
+  assert.equal(isLinkModifierOpenGesture({ button: 0, ctrlKey: true }, platform), !isMac, `Ctrl+click (${platform})`)
+  assert.equal(
+    isLinkModifierOpenGesture({ button: 0, ctrlKey: true, metaKey: true }, platform),
+    false,
+    `Ctrl+Cmd+click (${platform})`,
+  )
+  assert.equal(
+    isLinkModifierOpenGesture({ button: 0, altKey: true, metaKey: true }, platform),
+    false,
+    `Alt+Cmd+click (${platform})`,
+  )
+  assert.equal(
+    isLinkModifierOpenGesture({ button: 0, shiftKey: true, ctrlKey: true }, platform),
+    false,
+    `Shift+Ctrl+click (${platform})`,
+  )
+  assert.equal(isLinkModifierOpenGesture({ button: 2 }, platform), false, `right button (${platform})`)
+}
+assert.equal(isLinkModifierOpenGesture({ button: 1, metaKey: true }, 'mac'), false, 'macOS middle button with Cmd')
+assert.equal(isLinkModifierOpenGesture({ button: 1, ctrlKey: true }, 'other'), false, 'non-macOS middle button with Ctrl')
 
 // --- real click gestures (F-3/F-4/F-9) -------------------------------------------------
 
@@ -161,7 +220,12 @@ const baseClick: LinkClickInput = {
   selectionNonEmpty: false,
 }
 
-assert.equal(shouldOpenLinkOnClick(gesture(), baseClick), true, 'reading-mode single click')
+assert.equal(shouldOpenLinkOnClick(gesture(), baseClick), true, 'non-editing single click')
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), baseClick),
+  true,
+  'non-editing plain single click on macOS',
+)
 assert.equal(shouldOpenLinkOnClick(null, baseClick), false, 'keyboard/programmatic click has no gesture')
 assert.equal(shouldOpenLinkOnClick(gesture({ moved: true }), baseClick), false, 'drag beyond slop')
 assert.equal(shouldOpenLinkOnClick(gesture({ leftLink: true }), baseClick), false, 'pointer left the link')
@@ -215,7 +279,110 @@ assert.equal(
 assert.equal(shouldOpenLinkOnClick(gesture(), { ...baseClick, time: 900 }), false, 'non-monotonic time')
 
 // Editing mode at click time (actual state wins if it changed after press).
-assert.equal(shouldOpenLinkOnClick(gesture(), { ...baseClick, editable: true }), false)
+// v3: a plain primary click opens in editing mode just like every other state.
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, editable: true }),
+  true,
+  'editing plain single click',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, editable: true }),
+  true,
+  'editing plain single click on macOS',
+)
+assert.equal(
+  shouldOpenLinkOnClick(
+    gesture({ selectionNonEmpty: true }),
+    { ...baseClick, editable: true, selectionNonEmpty: false },
+  ),
+  true,
+  'editing plain click collapses a non-cross-link selection to the click point and opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(
+    gesture({ selectionNonEmpty: false }),
+    { ...baseClick, editable: true, selectionNonEmpty: true },
+  ),
+  false,
+  'editing plain drag that creates a new selection never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(
+    gesture({ selectionNonEmpty: true, crossLinkSelectionBlocked: true }),
+    { ...baseClick, editable: true, selectionNonEmpty: false },
+  ),
+  false,
+  'editing plain click stays blocked by a press-time cross-link selection after it collapses',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ moved: true }), { ...baseClick, editable: true }),
+  false,
+  'editing drag beyond slop',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ leftLink: true }), { ...baseClick, editable: true }),
+  false,
+  'editing press left the link or returned after leaving',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ cancelled: true }), { ...baseClick, editable: true }),
+  false,
+  'editing cancelled gesture (wheel/pointercancel)',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ popupOpen: true }), { ...baseClick, editable: true }),
+  false,
+  'editing click that dismisses the link editor only closes it',
+)
+assert.equal(
+  shouldOpenLinkOnClick(
+    gesture({ platform: 'other', popupOpen: true }),
+    { ...baseClick, editable: true, ctrlKey: true },
+  ),
+  false,
+  'editing Ctrl+click that dismisses the link editor never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ startedOnLink: false }), { ...baseClick, editable: true }),
+  false,
+  'editing press started outside the link',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ endedOnLink: false }), { ...baseClick, editable: true }),
+  false,
+  'editing release outside the link',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, editable: true, detail: 2 }),
+  false,
+  'editing second click of a double click',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, editable: true, detail: 3 }),
+  false,
+  'editing third click',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, editable: true, time: 1000 + LINK_LONG_PRESS_MS + 1 }),
+  false,
+  'editing long press',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, editable: true, time: 1000 + LINK_LONG_PRESS_MS }),
+  true,
+  'editing long-press threshold boundary',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, editable: true, altKey: true }),
+  false,
+  'editing Alt+click never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, editable: true, shiftKey: true }),
+  false,
+  'editing Shift+click never opens',
+)
+// Editing platform modifier click still opens and may keep the selection/caret.
 assert.equal(
   shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, editable: true, ctrlKey: true }),
   true,
@@ -241,6 +408,11 @@ assert.equal(
   true,
 )
 assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, editable: true, metaKey: true }),
+  false,
+  'Windows/Linux Meta (Win) click never opens',
+)
+assert.equal(
   shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, editable: true, ctrlKey: true }),
   false,
   'macOS Ctrl+click in editing mode stays a context menu',
@@ -260,15 +432,36 @@ assert.equal(
   false,
   'Shift+Ctrl+click extends selection instead of opening',
 )
+// Non-editing states keep their existing modifier handling alongside the plain click.
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, editable: false, metaKey: true }),
+  true,
+  'macOS Cmd+click in a non-editing state still opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, editable: false, ctrlKey: true }),
+  true,
+  'non-macOS Ctrl+click in a non-editing state still opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, editable: false, metaKey: true }),
+  false,
+  'non-macOS Meta+click never opens',
+)
 
 // Slop is a pure distance threshold; leaving the link is tracked separately.
 assert.equal(isLinkDragBeyondSlop(10, 10, 10 + LINK_CLICK_SLOP_PX, 10), false)
 assert.equal(isLinkDragBeyondSlop(10, 10, 10 + LINK_CLICK_SLOP_PX + 1, 10), true)
+const movedWithinSlop = markLinkGestureMoved(gesture(), 100 + LINK_CLICK_SLOP_PX, 100)
+assert.equal(movedWithinSlop.moved, false, 'movement within slop is not a drag')
+assert.equal(shouldOpenLinkOnClick(movedWithinSlop, baseClick), true, 'click within slop opens')
+const movedPastSlop = markLinkGestureMoved(gesture(), 100 + LINK_CLICK_SLOP_PX + 1, 100)
+assert.equal(shouldOpenLinkOnClick(movedPastSlop, baseClick), false, 'movement past slop blocks opening')
 const movedOnce = markLinkGestureMoved(gesture(), 200, 200)
 assert.equal(movedOnce.moved, true)
 assert.equal(markLinkGestureMoved(movedOnce, 100, 100).moved, true, 'movement never resets')
 
-// --- cross-link selection blocking (v2 F-4 / AC-6 / AC-9) -----------------------------
+// --- cross-link selection blocking (v3 F-3/5.3, AC-6 / AC-9 / AC-30) ------------------
 
 const linkA = { from: 4, to: 8 }
 const linkB = { from: 12, to: 16 }

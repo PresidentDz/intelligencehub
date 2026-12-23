@@ -50,7 +50,7 @@ export function resolveOpenableLinkAddress(raw: unknown): OpenableLinkAddress | 
   return null
 }
 
-/** Maps the running browser to the platform modifier from PRD F-2. */
+/** Maps the running browser to the platform modifier (PRD v3 F-3). */
 export function linkPlatformFromNavigator(navigatorLike?: NavigatorLike | null): LinkPlatform {
   const hints = [
     navigatorLike?.userAgentData?.platform,
@@ -61,25 +61,46 @@ export function linkPlatformFromNavigator(navigatorLike?: NavigatorLike | null):
 }
 
 /**
- * Whether a primary click should open a link.
+ * Whether a primary click should open a link (PRD v3 F-3 / 5.3).
  *
- * Reading mode opens on a plain primary click. Editing mode requires the platform
- * modifier (⌘ on macOS, Ctrl elsewhere). macOS Ctrl+click belongs to the native context
- * menu and never opens a link.
+ * A plain primary click (no Alt/Shift) opens links in every interactive state: editing,
+ * reading, read-only, history preview, full-screen boards and so on. Editing mode also
+ * keeps the platform modifier click (⌘ on macOS, Ctrl elsewhere). macOS Ctrl+click belongs
+ * to the native context menu and never opens a link; Windows/Linux Meta (Win) alone never
+ * opens one either. `editable` is kept for callers but no longer changes the result.
  */
 export function isLinkOpenGesture(
   input: LinkModifierInput,
   editable: boolean,
   platform: LinkPlatform,
 ): boolean {
+  void editable
   if ((input.button ?? 0) !== 0) return false
   if (input.altKey === true || input.shiftKey === true) return false
   if (platform === 'mac') {
     if (input.ctrlKey === true) return false
-    return editable ? input.metaKey === true : true
+    return true
   }
-  if (editable) return input.ctrlKey === true && input.metaKey !== true
-  return input.metaKey !== true
+  if (input.metaKey === true) return false
+  return true
+}
+
+/**
+ * Whether a click uses the platform modifier that opens a link while preserving the
+ * previous selection/caret in editing mode (⌘ on macOS, Ctrl elsewhere; PRD v3 F-3).
+ *
+ * Editing mode suppresses the default mousedown action only for this gesture. A plain
+ * click also opens links under v3, but keeps ProseMirror's default behaviour so the caret
+ * lands at the click position and a drag still selects text.
+ */
+export function isLinkModifierOpenGesture(
+  input: LinkModifierInput,
+  platform: LinkPlatform,
+): boolean {
+  if ((input.button ?? 0) !== 0) return false
+  if (input.altKey === true || input.shiftKey === true) return false
+  if (platform === 'mac') return input.metaKey === true && input.ctrlKey !== true
+  return input.ctrlKey === true && input.metaKey !== true
 }
 
 export interface LinkGestureStart {
@@ -149,7 +170,7 @@ export interface LinkTextRange {
 }
 
 /**
- * Whether a pre-existing selection must block opening (PRD v2 F-4).
+ * Whether a pre-existing selection must block opening (PRD v3 F-3 / 5.3).
  *
  * Only a non-empty selection that overlaps the clicked target and covers at least two
  * link ranges is a block. A selection inside one link, one link plus plain text, an
@@ -180,20 +201,25 @@ export interface LinkClickInput {
   metaKey?: boolean
   altKey?: boolean
   shiftKey?: boolean
-  /** Actual editable state at the time the click is handled. */
+  /** Actual editable state at the time the click is handled (reported, not a gate in v3). */
   editable: boolean
   /** Whether the editor has a non-empty selection when the click is handled. */
   selectionNonEmpty: boolean
 }
 
 /**
- * Decides whether a completed pointer gesture is a real link-opening click (PRD F-3/F-4).
- * The gesture is only valid when the press and release both happened on the same link
+ * Decides whether a completed pointer gesture is a real link-opening click (PRD v3 F-3 /
+ * 5.3). The gesture is only valid when the press and release both happened on the same link
  * without dragging, leaving the link, holding, or clicking while the link editor is open.
  *
- * A pre-existing selection does not block opening (v2 F-4). Only a selection covering two
- * or more links that contains the clicked target blocks it, and a new non-empty selection
- * created after the press (a drag) always blocks it.
+ * Opening does not depend on the editable state: a plain primary click opens in editing,
+ * reading, read-only and every other interactive state. Editing mode additionally accepts
+ * the platform modifier click. A pre-existing selection does not block opening; only a
+ * selection covering two or more links that contains the clicked target blocks it, and a
+ * new non-empty selection created after the press (a drag) always blocks it. In editing
+ * mode a plain click collapses a non-cross-link selection before the click is handled, so
+ * `click.selectionNonEmpty` is false while `gesture.selectionNonEmpty` still records the
+ * press-time selection.
  */
 export function shouldOpenLinkOnClick(
   gesture: LinkGesture | null,
