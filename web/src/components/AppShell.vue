@@ -16,6 +16,7 @@ import Modal from './Modal.vue'
 import TokenDialog from './TokenDialog.vue'
 import TrashDialog from './TrashDialog.vue'
 import NotificationDialog from './NotificationDialog.vue'
+import FeedbackDialog from './FeedbackDialog.vue'
 import AppIcon from './AppIcon.vue'
 
 const auth = useAuth()
@@ -29,6 +30,7 @@ const createOpen = ref(false)
 const tokensOpen = ref(false)
 const trashOpen = ref(false)
 const notificationsOpen = ref(false)
+const feedbackOpen = ref(false)
 const sidebarOpen = ref(storedSidebarOpen())
 const expandedSpaceId = ref<number | null>(null)
 const spaceDropOverId = ref<number | null>(null)
@@ -231,6 +233,9 @@ async function pinSpace(space: { id: number }) {
         <RouterLink :to="{ name: 'profile' }" class="nav-item" active-class="active">
           <AppIcon name="user" /><span>个人中心</span>
         </RouterLink>
+        <button class="nav-item" @click="feedbackOpen = true">
+          <AppIcon name="comment" /><span>问题反馈</span>
+        </button>
         <button class="nav-item" @click="trashOpen = true">
           <AppIcon name="trash" /><span>回收站</span>
         </button>
@@ -305,6 +310,7 @@ async function pinSpace(space: { id: number }) {
     <TokenDialog v-if="tokensOpen" @close="tokensOpen = false" />
     <TrashDialog v-if="trashOpen" @close="trashOpen = false" />
     <NotificationDialog v-if="notificationsOpen" @close="notificationsOpen = false" />
+    <FeedbackDialog v-if="feedbackOpen" @close="feedbackOpen = false" />
     <Modal v-if="pendingMove" title="确认跨空间移动" @close="pendingMove = null">
       <div class="modal-body">
         <p>确定将「{{ spaces.pages.find((page) => page.id === pendingMove?.pageId)?.title || '无标题' }}」及其所有子页面移动到「{{ spaces.list.find((space) => space.id === pendingMove?.targetSpaceId)?.name }}」吗？</p>

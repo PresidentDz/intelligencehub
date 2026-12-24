@@ -1,5 +1,7 @@
 package com.zhixu.kb.common;
 
+import com.zhixu.kb.aidp.AidpReporter;
+import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -22,6 +24,11 @@ import java.util.Map;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+    private final AidpReporter reporter;
+
+    public GlobalExceptionHandler(AidpReporter reporter) {
+        this.reporter = reporter;
+    }
 
     @ExceptionHandler(ApiException.class)
     ResponseEntity<Map<String, Object>> api(ApiException ex) {
@@ -64,8 +71,9 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(Exception.class)
-    ResponseEntity<Map<String, String>> unexpected(Exception ex) {
+    ResponseEntity<Map<String, String>> unexpected(Exception ex, HttpServletRequest request) {
         log.error("Unhandled error", ex);
+        reporter.reportUnhandled(ex, request);
         return error(HttpStatus.INTERNAL_SERVER_ERROR, "服务器内部错误");
     }
 

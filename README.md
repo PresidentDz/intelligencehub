@@ -64,6 +64,40 @@ cd web; npm ci; npm run build                  # 生成 web/dist/
 | `KB_UPLOAD_DIR` | `data/uploads` | 上传图片目录 |
 | `KB_CORS_ORIGINS` | 空 | 允许跨域访问的前端地址，逗号分隔，同源部署时留空 |
 
+## 接入企业级 AI 诊断平台（运行监控）
+
+知识库作为第一个被监控系统接入企业级 AI 诊断平台（`D://work//git//ai-diagnosis-platform`，默认 `http://localhost:8088`），由 `com.zhixu.kb.aidp` 包实现，**默认关闭**，配置后生效：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `AIDP_ENABLED` | `false` | 是否开启接入；需同时配置 `AIDP_APP_ID` 与 `AIDP_APP_SECRET` |
+| `AIDP_BASE_URL` | `http://localhost:8088` | 诊断平台地址 |
+| `AIDP_APP_ID` | 空 | 诊断平台「接入方」页创建的 appId（本项目为 `intelligencehub`） |
+| `AIDP_APP_SECRET` | 空 | 接入方密钥（只在平台创建/轮换时展示一次） |
+| `AIDP_APP_VERSION` | `2.0.0` | 上报的版本号 |
+| `AIDP_ENVIRONMENT` | `local` | 环境标识（`local / test / prod`） |
+| `AIDP_HEARTBEAT_INTERVAL_MS` | `30000` | 心跳间隔（毫秒） |
+| `AIDP_REPORT_ENABLED` | `true` | 是否上报后端异常与用户反馈（心跳不受此开关影响） |
+
+本地开发可直接写在 `config/application.properties`（该目录已 gitignore，不要提交），例如：
+
+```properties
+aidp.enabled=true
+aidp.base-url=http://localhost:8088
+aidp.app-id=intelligencehub
+aidp.app-secret=<在诊断平台创建接入方时获得的密钥>
+aidp.app-version=2.0.0
+aidp.environment=local
+```
+
+接入后自动获得三项能力：
+
+- **心跳与健康状态**：每 30 秒向 `POST /api/open/v1/heartbeat` 上报一次；数据库可访问为 `OK`，数据库检查失败为 `DEGRADED`（应用整体停止后平台超过 300 秒显示「离线」）。诊断平台「接入方」页可看到健康状态、版本与实例信息。
+- **后端异常自动上报**：`GlobalExceptionHandler` 捕获的未处理异常（HTTP 500）会异步上报为 `HIGH` 问题单，渠道 `auto-exception`，附带完整堆栈附件 `stacktrace-*.txt`。同一指纹（异常类型 + 顶层堆栈 + 归一化消息）10 分钟内只上报一次，每分钟最多 20 条，平台侧以 `sourceKey` 幂等。
+- **用户问题反馈**：知识库侧边栏「问题反馈」打开表单（标题、描述、期望结果、实际结果、报错文案、频率、严重程度），提交到 `POST /api/feedback` 后同步创建为诊断平台问题单（渠道 `web-feedback`），返回问题单号。`GET /api/feedback/status` 可查看接入状态与最近一次心跳 / 上报结果。
+
+所有上报都不会阻塞业务请求，也不会抛出异常影响知识库主流程；诊断平台不可达时只记录警告日志。签名算法与开放接口说明见诊断平台 `docs/open-api.md`。
+
 本机开发用的数据库账号密码写在 `config/application.properties`。从项目根目录启动时，Spring Boot 会自动加载这个文件；它已加入 `.gitignore`，不要提交。生产环境请用环境变量传入，并为知识库单独建一个 MySQL 账号，不要用 root：
 
 ```sql
