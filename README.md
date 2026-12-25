@@ -64,9 +64,9 @@ cd web; npm ci; npm run build                  # 生成 web/dist/
 | `KB_UPLOAD_DIR` | `data/uploads` | 上传图片目录 |
 | `KB_CORS_ORIGINS` | 空 | 允许跨域访问的前端地址，逗号分隔，同源部署时留空 |
 
-## 接入企业级 AI 诊断平台（运行监控）
+## 接入 Raptor（企业级 AI 诊断平台）运行监控
 
-知识库作为第一个被监控系统接入企业级 AI 诊断平台（`D:\work\git\ai-diagnosis-platform`，默认 `http://localhost:18089`），由 `com.zhixu.kb.aidp` 包实现，**默认关闭**，配置后生效：
+知识库作为第一个被监控系统接入 Raptor（企业级 AI 诊断平台，`D:\work\git\ai-diagnosis-platform`，默认 `http://localhost:18089`），由 `com.zhixu.kb.aidp` 包实现，**默认关闭**，配置后生效：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
