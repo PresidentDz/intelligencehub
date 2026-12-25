@@ -66,12 +66,12 @@ cd web; npm ci; npm run build                  # 生成 web/dist/
 
 ## 接入企业级 AI 诊断平台（运行监控）
 
-知识库作为第一个被监控系统接入企业级 AI 诊断平台（`D://work//git//ai-diagnosis-platform`，默认 `http://localhost:8088`），由 `com.zhixu.kb.aidp` 包实现，**默认关闭**，配置后生效：
+知识库作为第一个被监控系统接入企业级 AI 诊断平台（`D:\work\git\ai-diagnosis-platform`，默认 `http://localhost:18089`），由 `com.zhixu.kb.aidp` 包实现，**默认关闭**，配置后生效：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `AIDP_ENABLED` | `false` | 是否开启接入；需同时配置 `AIDP_APP_ID` 与 `AIDP_APP_SECRET` |
-| `AIDP_BASE_URL` | `http://localhost:8088` | 诊断平台地址 |
+| `AIDP_BASE_URL` | `http://localhost:18089` | 诊断平台地址 |
 | `AIDP_APP_ID` | 空 | 诊断平台「接入方」页创建的 appId（本项目为 `intelligencehub`） |
 | `AIDP_APP_SECRET` | 空 | 接入方密钥（只在平台创建/轮换时展示一次） |
 | `AIDP_APP_VERSION` | `2.0.0` | 上报的版本号 |
@@ -83,7 +83,7 @@ cd web; npm ci; npm run build                  # 生成 web/dist/
 
 ```properties
 aidp.enabled=true
-aidp.base-url=http://localhost:8088
+aidp.base-url=http://localhost:18089
 aidp.app-id=intelligencehub
 aidp.app-secret=<在诊断平台创建接入方时获得的密钥>
 aidp.app-version=2.0.0
