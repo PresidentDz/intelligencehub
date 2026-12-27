@@ -143,12 +143,14 @@ public class PagePresenceService {
     /** Everyone still viewing the page. Read-only; does not refresh the caller's last_seen. */
     public List<Map<String, Object>> readers(int pageId) {
         return jdbc.queryForList(
-                "SELECT u.id,u.name,u.department,p.cursor_block cursorBlock,p.cursor_offset cursorOffset," +
+                "SELECT u.id,u.name,COALESCE(d.name,u.department,'') department,"
+                        + "p.cursor_block cursorBlock,p.cursor_offset cursorOffset," +
                         " p.cursor_end_block cursorEndBlock,p.cursor_end_offset cursorEndOffset," +
                         " p.comment_block commentBlock,p.comment_offset commentOffset," +
                         " p.comment_end_block commentEndBlock,p.comment_end_offset commentEndOffset," +
                         " p.editing_board_id editingBoardId" +
-                        " FROM page_presence p JOIN users u ON u.id=p.user_id" +
+                        " FROM page_presence p JOIN users u ON u.id=p.user_id"
+                        + " LEFT JOIN departments d ON d.id=u.department_id" +
                         " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
                         " ORDER BY p.last_seen DESC, u.name",
                 pageId);

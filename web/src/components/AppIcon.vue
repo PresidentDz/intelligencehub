@@ -3,6 +3,7 @@ type IconName =
   | 'home'
   | 'bell'
   | 'users'
+  | 'departments'
   | 'user'
   | 'trash'
   | 'search'
@@ -39,6 +40,14 @@ const paths: Record<IconName, string[]> = {
     'M2 17a5.5 5.5 0 0 1 11 0',
     'M13.2 4.4a2.5 2.5 0 0 1 0 4.8',
     'M12.3 11.6A4.5 4.5 0 0 1 18 16',
+  ],
+  departments: [
+    'M4 17V5.5h8V17',
+    'M12 9.5h4V17',
+    'M2.5 17h15',
+    'M7 8.5h2',
+    'M7 12h2',
+    'M14 12h.1',
   ],
   user: [
     'M10 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z',

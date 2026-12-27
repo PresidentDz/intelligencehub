@@ -87,11 +87,15 @@ public class AuthController {
         List<Map<String, Object>> users;
         if (spacePk == null) {
             users = jdbc.queryForList(
-                    "SELECT u.id,u.username,u.name,u.department FROM users u WHERE u.active=1" + match + " ORDER BY u.name LIMIT 20",
+                    "SELECT u.id,u.username,u.name,COALESCE(d.name,u.department,'') department"
+                            + " FROM users u LEFT JOIN departments d ON d.id=u.department_id"
+                            + " WHERE u.active=1" + match + " ORDER BY u.name LIMIT 20",
                     like, like);
         } else {
             users = jdbc.queryForList(
-                    "SELECT DISTINCT u.id,u.username,u.name,u.department FROM users u JOIN spaces s ON s.id=?" +
+                    "SELECT DISTINCT u.id,u.username,u.name,COALESCE(d.name,u.department,'') department"
+                            + " FROM users u JOIN spaces s ON s.id=?"
+                            + " LEFT JOIN departments d ON d.id=u.department_id" +
                             " LEFT JOIN space_members m ON m.space_id=s.id AND m.user_id=u.id WHERE u.active=1" +
                             " AND (u.role='admin' OR s.visibility='public' OR m.user_id IS NOT NULL)" + match +
                             " ORDER BY u.name LIMIT 20",
@@ -104,7 +108,9 @@ public class AuthController {
     @GetMapping("/users/{id}")
     Map<String, Object> directoryUser(@PathVariable int id) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT u.id,u.username,u.name,u.department FROM users u WHERE u.id=? AND u.active=1", id);
+                "SELECT u.id,u.username,u.name,COALESCE(d.name,u.department,'') department"
+                        + " FROM users u LEFT JOIN departments d ON d.id=u.department_id"
+                        + " WHERE u.id=? AND u.active=1", id);
         if (rows.isEmpty()) throw ApiException.notFound("用户不存在或已停用");
         return Map.of("user", rows.get(0));
     }

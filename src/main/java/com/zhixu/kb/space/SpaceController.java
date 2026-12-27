@@ -92,7 +92,9 @@ public class SpaceController {
         int spaceId = access.idByKey(id);
         access.require(spaceId, user, Role.reader);
         return Map.of("members", jdbc.queryForList(
-                "SELECT u.id,u.username,u.name,u.department,m.role FROM space_members m JOIN users u ON u.id=m.user_id" +
+                "SELECT u.id,u.username,u.name,COALESCE(d.name,u.department,'') department,m.role"
+                        + " FROM space_members m JOIN users u ON u.id=m.user_id"
+                        + " LEFT JOIN departments d ON d.id=u.department_id" +
                         " WHERE m.space_id=? ORDER BY CASE m.role WHEN 'admin' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, u.name", spaceId));
     }
 

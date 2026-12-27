@@ -43,6 +43,7 @@ const router = createRouter({
         },
         { path: `spaces/:spaceId(${KEY})/settings`, name: 'space-settings', component: () => import('./views/SpaceSettings.vue'), props: true },
         { path: 'admin', name: 'admin', component: () => import('./views/AdminView.vue'), meta: { admin: true } },
+        { path: 'departments', name: 'departments', component: () => import('./views/DepartmentManagementView.vue'), meta: { admin: true } },
       ],
     },
     // Legacy root URLs are redirected into the canonical /wiki tree so old links keep working.
@@ -50,6 +51,7 @@ const router = createRouter({
     { path: '/login', redirect: (to) => ({ name: 'login', query: to.query, hash: to.hash }) },
     { path: '/profile', redirect: { name: 'profile' } },
     { path: '/admin', redirect: { name: 'admin' } },
+    { path: '/departments', redirect: { name: 'departments' } },
     {
       path: `/pages/:key(${KEY})/:slug?`,
       redirect: (to) => ({ name: 'page', params: pageParams(to.params.key, to.params.slug), query: to.query, hash: to.hash }),

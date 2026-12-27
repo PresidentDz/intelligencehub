@@ -472,8 +472,10 @@ public class PageController {
             List<Integer> commentIds = result.stream().map(row -> ((Number) row.get("id")).intValue()).toList();
             String placeholders = String.join(",", java.util.Collections.nCopies(commentIds.size(), "?"));
             List<Map<String, Object>> mentionRows = jdbc.queryForList(
-                    "SELECT m.comment_id commentId,u.id,u.username,u.name,u.department FROM comment_mentions m" +
-                            " JOIN users u ON u.id=m.user_id WHERE m.comment_id IN (" + placeholders + ") ORDER BY u.name",
+                    "SELECT m.comment_id commentId,u.id,u.username,u.name,"
+                            + "COALESCE(d.name,u.department,'') department FROM comment_mentions m" +
+                            " JOIN users u ON u.id=m.user_id LEFT JOIN departments d ON d.id=u.department_id"
+                            + " WHERE m.comment_id IN (" + placeholders + ") ORDER BY u.name",
                     commentIds.toArray());
             Map<Integer, List<Map<String, Object>>> mentionsByComment = new HashMap<>();
             for (Map<String, Object> mention : mentionRows) {

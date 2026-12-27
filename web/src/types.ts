@@ -11,6 +11,17 @@ export interface User {
   active: boolean
 }
 
+export interface AdminUser extends User {
+  departmentId: number | null
+}
+
+export interface Department {
+  id: number
+  name: string
+  active: boolean
+  memberCount: number
+}
+
 export interface Space {
   id: number
   /** Opaque token used in space URLs and space-scoped APIs. */

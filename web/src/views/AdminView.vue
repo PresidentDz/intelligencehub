@@ -1,28 +1,60 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { api, errorMessage } from '../api'
+import { resolveMemberDepartmentWrite } from '../departmentRules'
 import { useAuth } from '../stores/auth'
-import type { SystemRole, User } from '../types'
+import type { AdminUser, SystemRole } from '../types'
 import { toast } from '../utils'
+import DepartmentSelect from '../components/DepartmentSelect.vue'
 import Modal from '../components/Modal.vue'
 
 const auth = useAuth()
-const users = ref<User[]>([])
-const editing = ref<(User & { password: string }) | null>(null)
+const users = ref<AdminUser[]>([])
+const editing = ref<(AdminUser & { password: string; departmentSearchText: string }) | null>(null)
 const creating = ref(false)
-const form = reactive({ username: '', name: '', password: '', role: 'member' as SystemRole, department: '' })
+const form = reactive({
+  username: '',
+  name: '',
+  password: '',
+  role: 'member' as SystemRole,
+  departmentId: null as number | null,
+  departmentName: '',
+  departmentSearchText: '',
+})
 const error = ref('')
+let loadSequence = 0
 
 async function load() {
-  users.value = (await api.get<{ users: User[] }>('/admin/users')).users
+  const current = ++loadSequence
+  const result = await api.get<{ users: AdminUser[] }>('/admin/users')
+  if (current === loadSequence) users.value = result.users
 }
 onMounted(() => load().catch((e) => toast(errorMessage(e), 'error')))
 
 async function create() {
   error.value = ''
+  const department = resolveMemberDepartmentWrite(form.departmentId, form.departmentSearchText)
+  if (!department.ok) {
+    error.value = department.error
+    return
+  }
   try {
-    await api.post('/admin/users', form)
-    Object.assign(form, { username: '', name: '', password: '', role: 'member', department: '' })
+    await api.post('/admin/users', {
+      username: form.username,
+      name: form.name,
+      password: form.password,
+      role: form.role,
+      departmentId: department.departmentId,
+    })
+    Object.assign(form, {
+      username: '',
+      name: '',
+      password: '',
+      role: 'member',
+      departmentId: null,
+      departmentName: '',
+      departmentSearchText: '',
+    })
     creating.value = false
     await load()
     toast('已添加成员')
@@ -35,14 +67,30 @@ async function saveEdit() {
   if (!editing.value) return
   error.value = ''
   const u = editing.value
+  const department = resolveMemberDepartmentWrite(u.departmentId, u.departmentSearchText)
+  if (!department.ok) {
+    error.value = department.error
+    return
+  }
   try {
-    await api.put(`/admin/users/${u.id}`, { name: u.name, role: u.role, department: u.department, active: u.active, password: u.password })
+    await api.put(`/admin/users/${u.id}`, {
+      name: u.name,
+      role: u.role,
+      departmentId: department.departmentId,
+      active: u.active,
+      password: u.password,
+    })
     editing.value = null
     await load()
     toast('已保存')
   } catch (e) {
     error.value = errorMessage(e)
   }
+}
+
+function openEdit(user: AdminUser) {
+  editing.value = { ...user, password: '', departmentSearchText: '' }
+  error.value = ''
 }
 </script>
 
@@ -64,7 +112,7 @@ async function saveEdit() {
               <td>{{ u.department || '—' }}</td>
               <td>{{ u.role === 'admin' ? '系统管理员' : '成员' }}</td>
               <td>{{ u.active ? '正常' : '已停用' }}</td>
-              <td class="right"><button class="link-btn" @click="editing = { ...u, password: '' }; error = ''">编辑</button></td>
+              <td class="right"><button class="link-btn" @click="openEdit(u)">编辑</button></td>
             </tr>
           </tbody>
         </table>
@@ -76,7 +124,15 @@ async function saveEdit() {
         <label class="field"><span>账号</span><input v-model="form.username" required autofocus placeholder="字母、数字、_ . -" /></label>
         <label class="field"><span>姓名</span><input v-model="form.name" required /></label>
         <label class="field"><span>初始密码</span><input v-model="form.password" type="password" required minlength="8" autocomplete="new-password" placeholder="至少 8 位" /></label>
-        <label class="field"><span>部门</span><input v-model="form.department" /></label>
+        <div class="field">
+          <span>部门</span>
+          <DepartmentSelect
+            v-model="form.departmentId"
+            v-model:selected-name="form.departmentName"
+            v-model:search-text="form.departmentSearchText"
+            input-id="create-member-department"
+          />
+        </div>
         <label class="field"><span>系统角色</span>
           <select v-model="form.role"><option value="member">成员</option><option value="admin">系统管理员</option></select>
         </label>
@@ -88,7 +144,15 @@ async function saveEdit() {
     <Modal v-if="editing" :title="`编辑 ${editing.username}`" @close="editing = null">
       <form class="modal-body" @submit.prevent="saveEdit">
         <label class="field"><span>姓名</span><input v-model="editing.name" required /></label>
-        <label class="field"><span>部门</span><input v-model="editing.department" /></label>
+        <div class="field">
+          <span>部门</span>
+          <DepartmentSelect
+            v-model="editing.departmentId"
+            v-model:selected-name="editing.department"
+            v-model:search-text="editing.departmentSearchText"
+            input-id="edit-member-department"
+          />
+        </div>
         <label class="field"><span>系统角色</span>
           <select v-model="editing.role" :disabled="editing.id === auth.user?.id">
             <option value="member">成员</option><option value="admin">系统管理员</option>

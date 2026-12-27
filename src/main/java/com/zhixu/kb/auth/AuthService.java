@@ -27,7 +27,11 @@ public class AuthService {
 
     public User resolve(String token) {
         if (token == null || !token.matches(TOKEN_PATTERN)) return null;
-        List<User> rows = jdbc.query("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>? AND u.active=1",
+        List<User> rows = jdbc.query(
+                "SELECT u.id,u.username,u.name,u.role,COALESCE(d.name,u.department,'') department,u.active"
+                        + " FROM sessions s JOIN users u ON u.id=s.user_id"
+                        + " LEFT JOIN departments d ON d.id=u.department_id"
+                        + " WHERE s.token=? AND s.expires_at>? AND u.active=1",
                 (rs, n) -> User.from(rs), token, Instant.now().getEpochSecond());
         return rows.isEmpty() ? null : rows.get(0);
     }
@@ -39,7 +43,9 @@ public class AuthService {
     public TokenAuth resolveApiToken(String token) {
         if (token == null || !token.matches(TOKEN_PATTERN)) return null;
         List<TokenUser> rows = jdbc.query(
-                "SELECT t.id token_id,t.scope token_scope,u.* FROM api_tokens t JOIN users u ON u.id=t.user_id" +
+                "SELECT t.id token_id,t.scope token_scope,u.id,u.username,u.name,u.role," +
+                        "COALESCE(d.name,u.department,'') department,u.active" +
+                        " FROM api_tokens t JOIN users u ON u.id=t.user_id LEFT JOIN departments d ON d.id=u.department_id" +
                         " WHERE t.token_hash=? AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>?) AND u.active=1",
                 (rs, n) -> new TokenUser(rs.getInt("token_id"), rs.getString("token_scope"), User.from(rs)),
                 hashToken(token), Instant.now().getEpochSecond());
@@ -114,10 +120,12 @@ public class AuthService {
         if (token != null) jdbc.update("DELETE FROM sessions WHERE token=?", token);
     }
 
-    public int createUser(String username, String name, String password, String role, String department) {
+    public int createUser(String username, String name, String password, String role,
+                          String department, Integer departmentId) {
         String salt = PasswordHasher.randomHex(16);
-        jdbc.update("INSERT INTO users(username,name,password_salt,password_hash,role,department) VALUES(?,?,?,?,?,?)",
-                username, name, salt, PasswordHasher.hash(password, salt), role, department);
+        jdbc.update("INSERT INTO users(username,name,password_salt,password_hash,role,department,department_id)"
+                        + " VALUES(?,?,?,?,?,?,?)",
+                username, name, salt, PasswordHasher.hash(password, salt), role, department, departmentId);
         return jdbc.queryForObject("SELECT id FROM users WHERE username=?", Integer.class, username);
     }
 

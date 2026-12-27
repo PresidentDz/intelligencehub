@@ -230,6 +230,9 @@ async function pinSpace(space: { id: number }) {
         <RouterLink v-if="auth.isAdmin" :to="{ name: 'admin' }" class="nav-item" active-class="active">
           <AppIcon name="users" /><span>成员管理</span>
         </RouterLink>
+        <RouterLink v-if="auth.isAdmin" :to="{ name: 'departments' }" class="nav-item" active-class="active">
+          <AppIcon name="departments" /><span>部门管理</span>
+        </RouterLink>
         <RouterLink :to="{ name: 'profile' }" class="nav-item" active-class="active">
           <AppIcon name="user" /><span>个人中心</span>
         </RouterLink>

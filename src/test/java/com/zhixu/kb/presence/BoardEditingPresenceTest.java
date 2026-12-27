@@ -113,7 +113,8 @@ public final class BoardEditingPresenceTest {
     private static final User ADMIN = new User(4, "admin", "Admin", "admin", "", true);
 
     private static void createSchema(JdbcTemplate jdbc) {
-        jdbc.execute("CREATE TABLE users(id INT PRIMARY KEY, username VARCHAR(40), name VARCHAR(120), role VARCHAR(16), department VARCHAR(100), active TINYINT)");
+        jdbc.execute("CREATE TABLE departments(id INT PRIMARY KEY, name VARCHAR(100) NOT NULL)");
+        jdbc.execute("CREATE TABLE users(id INT PRIMARY KEY, username VARCHAR(40), name VARCHAR(120), role VARCHAR(16), department VARCHAR(100), department_id INT NULL, active TINYINT)");
         jdbc.execute("CREATE TABLE spaces(id INT PRIMARY KEY, public_id VARCHAR(24), visibility VARCHAR(16))");
         jdbc.execute("CREATE TABLE space_members(space_id INT, user_id INT, role VARCHAR(16), PRIMARY KEY(space_id, user_id))");
         jdbc.execute("CREATE TABLE pages(id INT PRIMARY KEY, public_id VARCHAR(24), space_id INT, parent_id INT NULL, deleted_at DATETIME NULL)");
@@ -127,7 +128,7 @@ public final class BoardEditingPresenceTest {
     }
 
     private static void seed(JdbcTemplate jdbc) {
-        jdbc.update("INSERT INTO users VALUES" +
+        jdbc.update("INSERT INTO users(id,username,name,role,department,active) VALUES" +
                 " (1,'alice','Alice','member','',1),(2,'bob','Bob','member','',1)," +
                 " (3,'carol','Carol','member','',1),(4,'admin','Admin','admin','',1),(5,'eve','Eve','member','',1)");
         jdbc.update("INSERT INTO spaces VALUES (1,'sp1','private'),(2,'sp2','private')");

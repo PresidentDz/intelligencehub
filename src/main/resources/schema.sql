@@ -1,6 +1,25 @@
 -- MySQL 8+ schema. Runs on every start; CREATE TABLE IF NOT EXISTS leaves existing tables alone.
 -- All timestamps are UTC (the JDBC URL forces the session time zone to UTC).
 
+CREATE TABLE IF NOT EXISTS departments(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
+  active TINYINT NOT NULL DEFAULT 1,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY departments_name (name),
+  CONSTRAINT departments_active CHECK (active IN (0, 1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- The row is locked while legacy users.department text is mapped. completed=1 is written in
+-- the same transaction as the mapping, so retries never expose or repeat a partial backfill.
+CREATE TABLE IF NOT EXISTS department_migration_state(
+  id TINYINT PRIMARY KEY,
+  completed TINYINT NOT NULL DEFAULT 0,
+  completed_at DATETIME NULL,
+  CONSTRAINT department_migration_singleton CHECK (id = 1)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS users(
   id INT AUTO_INCREMENT PRIMARY KEY,
   username VARCHAR(40) NOT NULL UNIQUE,
@@ -9,9 +28,12 @@ CREATE TABLE IF NOT EXISTS users(
   password_hash CHAR(64) NOT NULL,
   role VARCHAR(16) NOT NULL DEFAULT 'member',
   department VARCHAR(100) NOT NULL DEFAULT '',
+  department_id INT NULL,
   active TINYINT NOT NULL DEFAULT 1,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  CONSTRAINT users_role CHECK (role IN ('admin', 'member'))
+  KEY users_department_id (department_id),
+  CONSTRAINT users_role CHECK (role IN ('admin', 'member')),
+  CONSTRAINT users_department FOREIGN KEY (department_id) REFERENCES departments(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS sessions(
