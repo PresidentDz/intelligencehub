@@ -5,7 +5,7 @@ import { api, apiPath, ApiError, errorMessage } from '../api'
 import { anchorScope, commentThreadCount, sameTextAnchor } from '../commentAnchors'
 import { pageLocation, pageSlug } from '../pageLinks'
 import { LINK_TITLE_CLICK_MISSING_MESSAGE } from '../editor/linkEdit'
-import { buildHeadingSlugs } from '../editor/linkHeadings'
+import { buildHeadingSlugs, type TitleLinkContext } from '../editor/linkHeadings'
 import { listCommentDrafts } from '../commentDrafts'
 import { useSpaces } from '../stores/spaces'
 import { hasActiveSession, shouldSaveBeforeLeave, useAuth } from '../stores/auth'
@@ -69,6 +69,15 @@ const content = ref('')
 const headings = ref<TocHeading[]>([])
 /** Stable, shareable fragment for each heading (duplicates get -2, -3, …). */
 const headingSlugsByIndex = computed<Map<number, string>>(() => buildHeadingSlugs(headings.value))
+/**
+ * Live title-link context handed to history previews (PRD v3.2 D-11/5.5/AC-44): the
+ * current article's origin, key and real-time heading slugs, never the snapshot's.
+ */
+const previewTitleLinkContext = computed<TitleLinkContext>(() => ({
+  origin: typeof window === 'undefined' ? '' : window.location.origin,
+  pageKey: pageKey.value,
+  headingSlugs: new Set(headingSlugsByIndex.value.values()),
+}))
 const activeHeading = ref(-1)
 const scrollRef = ref<HTMLElement | null>(null)
 const commentRailRef = ref<InstanceType<typeof CommentPanel> | null>(null)
@@ -4658,7 +4667,8 @@ onBeforeRouteLeave(async () => {
       </div>
     </div>
     <HistoryPanel v-if="panel === 'history'" :page-key="page.publicId" :can-restore="canEdit" :save-pending="savePendingVersion"
-                  @close="panel = null" @restored="onRestored" @conflict="onVersionConflict" />
+                  :title-link-context="previewTitleLinkContext"
+                  @close="panel = null" @restored="onRestored" @conflict="onVersionConflict" @link-heading="jumpToLinkHeading" />
     <div v-show="pageScrollMetrics.visible" ref="pageScrollbar" class="page-scrollbar" :class="{ active: pageScrollbarActive }" aria-hidden="true"
          @pointerdown="onPageScrollbarPointerDown" @wheel="onPageScrollbarWheel">
       <div class="page-scrollbar-thumb" :style="{ top: `${pageScrollbarTop}px`, height: `${pageScrollMetrics.height}px` }" />

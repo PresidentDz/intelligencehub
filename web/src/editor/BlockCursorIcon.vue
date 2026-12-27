@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import type { NormalBlockType } from './blockCursorHint'
+import type { CellBlockType } from './tableTextBlocks'
 
 withDefaults(defineProps<{
-  type: NormalBlockType
+  type: CellBlockType
   size?: number
 }>(), { size: 16 })
 
-function headingLabel(type: NormalBlockType): string {
+function headingLabel(type: CellBlockType): string {
   if (type === 'heading1') return 'H1'
   if (type === 'heading2') return 'H2'
   if (type === 'heading3') return 'H3'
@@ -34,6 +34,13 @@ function headingLabel(type: NormalBlockType): string {
       <path d="m2.1 3.5.7.7 1.2-1.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
       <rect x="1.2" y="8.5" width="4" height="4" rx="1" stroke="currentColor" stroke-width="1.2" />
       <path d="M7.2 3.5h7.1M7.2 10.5h7.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+    </svg>
+    <svg v-else-if="type === 'codeBlock'" viewBox="0 0 16 16" fill="none">
+      <path d="M5.6 4.4 2.8 8l2.8 3.6M10.4 4.4 13.2 8l-2.8 3.6M8.9 3.7 7.1 12.3"
+            stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+    <svg v-else-if="type === 'horizontalRule'" viewBox="0 0 16 16" fill="none">
+      <path d="M2.4 8h11.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
     </svg>
     <svg v-else viewBox="0 0 16 16" fill="none">
       <path d="M2 2.5v10.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />

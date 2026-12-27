@@ -4,6 +4,7 @@ import { Extension } from '@tiptap/core'
 import { NodeSelection, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import type { EditorState, Selection, Transaction } from '@tiptap/pm/state'
 import { Step } from '@tiptap/pm/transform'
+import { closeHistory } from '@tiptap/pm/history'
 import {
   addColumnAfter,
   addColumnBefore,
@@ -24,7 +25,7 @@ import { Placeholder } from '@tiptap/extensions'
 import { ApiError, api, uploadImage, errorMessage } from '../api'
 import { toast } from '../utils'
 import { blockCommands, commandsForTableCellContext, pickImage, type BlockCommand } from './commands'
-import { SlashCommands } from './slashCommands'
+import { SLASH_COMMANDS_KEY, SlashCommands } from './slashCommands'
 import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
@@ -65,6 +66,7 @@ import {
   resolveOpenableLinkAddress,
   selectionBlocksLinkOpen,
   shouldOpenLinkOnClick,
+  shouldPreserveLinkModifierSelection,
   type LinkGesture,
   type LinkPlatform,
 } from './linkOpen'
@@ -83,7 +85,6 @@ import {
   resolveBlockCursorTarget,
   selectionBlockState,
   type BlockConversionState,
-  type NormalBlockType,
   type TopLevelNormalBlock,
 } from './blockCursorHint'
 import { cursorSelectionPoints, type DomPoint } from './cursorPosition'
@@ -126,6 +127,17 @@ import {
   type TableToolbarState,
   type SelectionRectLike,
 } from './tableInteractions'
+import {
+  CELL_BLOCK_TARGETS,
+  cellBlockConversionState,
+  cellBlockForSelection,
+  cellBlockLocationAt,
+  cellBlockTypeLabel,
+  cellTextBlockStyleForSelection,
+  convertCellBlockTransaction,
+  type CellBlockConversionState,
+  type CellBlockType,
+} from './tableTextBlocks'
 import TableBlockMenu from './TableBlockMenu.vue'
 import BlockCursorIcon from './BlockCursorIcon.vue'
 import BlockCursorMenu from './BlockCursorMenu.vue'
@@ -176,6 +188,11 @@ const props = withDefaults(defineProps<{
   /** Sent with snapshots; title/icon stay outside the document step stream. */
   title?: string
   icon?: string
+  /**
+   * Title-link context of the live article for read-only previews (history version
+   * "原文"). Does not enable collaboration: `pageKey` remains the only collab switch.
+   */
+  titleLinkContext?: TitleLinkContext | null
 }>(), { commentable: true })
 const emit = defineEmits<{
   update: [html: string]
@@ -481,6 +498,17 @@ let linkGestureCancelListener: ((event: PointerEvent) => void) | null = null
 let linkGestureWheelListener: (() => void) | null = null
 let linkGestureWindow: Window | null = null
 let linkDragSelectionStart: number | null = null
+/** Selection/caret snapshot taken before a modifier link click (PRD AC-5/AC-30, D-2). */
+interface LinkModifierSelectionSnapshot {
+  selection: Selection
+  range: Range | null
+  anchorNode: Node | null
+  anchorOffset: number
+  focusNode: Node | null
+  focusOffset: number
+}
+let linkModifierSelection: LinkModifierSelectionSnapshot | null = null
+let linkModifierSelectionTimer: ReturnType<typeof setTimeout> | undefined
 /** A press that dismisses the link editor must not also open the link (PRD F-9). */
 let linkOpenSuppressedByPopupDismiss = false
 const LINK_HOVER_DELAY = 900
@@ -1336,6 +1364,32 @@ const baseInsertCommands = blockCommands(chooseImage, insertBoard)
 const insertTarget = ref<BlockInsertTarget | null>(null)
 const normalInsertTarget = shallowRef<BlockInsertTarget | null>(null)
 const tableCellInsertTarget = shallowRef<BlockInsertTarget | null>(null)
+
+interface TableCellBlockHint {
+  top: number
+  left: number
+  cellRow: number | null
+  blockPos: number
+  node: PMNode
+  type: CellBlockType
+  conversion: CellBlockConversionState
+}
+
+/** Left-gutter type icon for a filled text block inside a cell (F-3, U-3=A). */
+const tableCellBlockHint = shallowRef<TableCellBlockHint | null>(null)
+const tableCellBlockMenuOpen = ref(false)
+const tableCellBlockMenuPos = ref<number | null>(null)
+const tableCellBlockMenuAnchor = shallowRef<{ top: number; left: number } | null>(null)
+const tableCellBlockMenuAutofocus = ref(false)
+const tableCellBlockMenuRef = ref<InstanceType<typeof BlockCursorMenu>>()
+const tableCellBlockConversion = computed<CellBlockConversionState | null>(() => {
+  void editorRevision.value
+  const current = editor.value
+  const position = tableCellBlockMenuPos.value
+  if (!current || !tableCellBlockMenuOpen.value || position == null) return null
+  const location = cellBlockLocationAt(current.state.doc, position)
+  return location && location.type ? cellBlockConversionState(location.node) : null
+})
 const insertMenuOpen = ref(false)
 const insertMenuTarget = shallowRef<BlockInsertTarget | null>(null)
 const insertMenuPanel = ref<HTMLElement>()
@@ -1605,6 +1659,24 @@ function selectedTableCell(current: Editor): SelectedTableCell | null {
 let tableCellInsertFrame = 0
 const TABLE_CELL_INSERT_GAP = 4
 
+function tableCellControlHasFocus(): boolean {
+  const active = document.activeElement
+  if (!(active instanceof Element)) return false
+  if (active.closest('.block-cursor-hint--cell')) return true
+  if (tableCellInsertTarget.value && active.closest('.block-insert-trigger')) return true
+  if (tableCellBlockMenuOpen.value &&
+    active.closest('.block-cursor-menu, .table-tools-style')) return true
+  return false
+}
+
+function onTableCellControlBlur(): void {
+  window.setTimeout(() => {
+    if (tableCellControlHasFocus() || insertMenuOpen.value || tableCellBlockMenuOpen.value) return
+    tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
+  }, 0)
+}
+
 /**
  * Places the insert button against the caret's cell. When there is a cell to its left,
  * the button lives in that previous cell's right edge, so the editing cell stays clear.
@@ -1612,23 +1684,53 @@ const TABLE_CELL_INSERT_GAP = 4
 function refreshTableCellInsertTarget(): void {
   const current = editor.value
   const root = editorRoot.value
-  if (insertMenuOpen.value) return
-  if (!bodyEditable.value || !current || !root || !current.view.hasFocus()) {
+  if (insertMenuOpen.value || tableCellBlockMenuOpen.value) return
+  const controlFocused = tableCellControlHasFocus()
+  if (
+    !current ||
+    !root ||
+    !blockCursorEditingAllowed(current) ||
+    (!current.view.hasFocus() && !controlFocused)
+  ) {
     tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
+    return
+  }
+  const selection = current.state.selection
+  if (selection instanceof CellSelection) {
+    tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
+    return
+  }
+  let location = cellBlockForSelection(current.state)
+  if (!location) {
+    // A selection covering several blocks in one cell still shows the left entry for the
+    // block under the head (PRD §2.4); conversions apply to that head block only.
+    const headBlock = cellBlockLocationAt(current.state.doc, selection.head)
+    const anchorBlock = cellBlockLocationAt(current.state.doc, selection.from)
+    if (headBlock && anchorBlock && headBlock.cellPos === anchorBlock.cellPos) location = headBlock
+  }
+  if (
+    !location ||
+    location.serial ||
+    !location.type ||
+    location.type === 'codeBlock'
+  ) {
+    tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
     return
   }
   const cell = selectedTableCell(current)
   if (!cell) {
     tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
     return
   }
-  const selection = current.state.selection
-  const block = insertBlockAt(
-    current.state.doc,
-    selection instanceof CellSelection ? cell.pos + 1 : selection.head,
-  ) ?? insertBlockAt(current.state.doc, cell.pos + 1)
+  const block = insertBlockAt(current.state.doc, selection.head) ??
+    insertBlockAt(current.state.doc, cell.pos + 1)
   if (!block || block.cellStart == null) {
     tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
     return
   }
 
@@ -1646,6 +1748,7 @@ function refreshTableCellInsertTarget(): void {
     cellRect.left >= visible.right
   ) {
     tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
     return
   }
 
@@ -1672,7 +1775,7 @@ function refreshTableCellInsertTarget(): void {
     }
   }
 
-  const caretPos = selection instanceof CellSelection ? block.start + 1 : selection.head
+  const caretPos = selection.head
   let lineTop = cellRect.top
   let lineBottom = cellRect.top + INSERT_BUTTON_SIZE
   try {
@@ -1694,24 +1797,45 @@ function refreshTableCellInsertTarget(): void {
   )
   const safeTop = rootRect.top + top
   const safeLeft = rootRect.left + left
-  tableCellInsertTarget.value = {
+  const empty = !blockHasContent(location.node)
+  if (empty && location.type !== 'horizontalRule') {
+    tableCellBlockHint.value = null
+    tableCellInsertTarget.value = {
+      top,
+      left,
+      menuTop: Math.min(rootRect.height - 8, top + INSERT_BUTTON_SIZE + 4),
+      menuLeft: Math.max(0, Math.min(
+        left + INSERT_BUTTON_SIZE + 6,
+        rootRect.width - INSERT_MENU_WIDTH - 8,
+      )),
+      start: block.start,
+      end: block.start + block.node.nodeSize,
+      empty: true,
+      safeTop: safeTop - 12,
+      safeBottom: safeTop + INSERT_BUTTON_SIZE + 12,
+      safeLeft: safeLeft - 12,
+      safeRight: safeLeft + INSERT_BUTTON_SIZE + 12,
+      cellRow,
+      inTableCell: true,
+      isNormalBlock: false,
+    }
+    return
+  }
+  const conversion = cellBlockConversionState(location.node)
+  if (!conversion) {
+    tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
+    return
+  }
+  tableCellInsertTarget.value = null
+  tableCellBlockHint.value = {
     top,
     left,
-    menuTop: Math.min(rootRect.height - 8, top + INSERT_BUTTON_SIZE + 4),
-    menuLeft: Math.max(0, Math.min(
-      left + INSERT_BUTTON_SIZE + 6,
-      rootRect.width - INSERT_MENU_WIDTH - 8,
-    )),
-    start: block.start,
-    end: block.start + block.node.nodeSize,
-    empty: block.node.content.size === 0,
-    safeTop: safeTop - 12,
-    safeBottom: safeTop + INSERT_BUTTON_SIZE + 12,
-    safeLeft: safeLeft - 12,
-    safeRight: safeLeft + INSERT_BUTTON_SIZE + 12,
     cellRow,
-    inTableCell: true,
-    isNormalBlock: false,
+    blockPos: location.blockPos,
+    node: location.node,
+    type: location.type,
+    conversion,
   }
 }
 
@@ -1727,6 +1851,160 @@ function openTableCellInsertMenu(): void {
   if (!tableCellInsertTarget.value) return
   insertTarget.value = tableCellInsertTarget.value
   openInsertMenu()
+}
+
+const TABLE_CELL_BLOCK_HINT_SIZE = 26
+
+function tableCellBlockMenuPlacement(): { top: number; left: number } | null {
+  const current = editor.value
+  const root = editorRoot.value
+  const hint = tableCellBlockHint.value
+  if (!current || !root || !hint) return null
+  const dom = current.view.nodeDOM(hint.blockPos)
+  const anchor = dom instanceof HTMLElement
+    ? dom
+    : selectedTableCell(current)?.dom ?? null
+  if (!anchor) return null
+  const viewport = tableViewportRect(anchor)
+  if (!viewport) return null
+  const rootRect = root.getBoundingClientRect()
+  const rect = untransformedRect(anchor)
+  const menuHeight = tableCellBlockMenuRef.value?.panel?.offsetHeight ?? 320
+  const placement = placeBlockCursorMenu({
+    capsule: {
+      top: hint.top,
+      left: hint.left,
+      width: TABLE_CELL_BLOCK_HINT_SIZE,
+      height: TABLE_CELL_BLOCK_HINT_SIZE,
+    },
+    block: {
+      top: rect.top - rootRect.top,
+      left: rect.left - rootRect.left,
+      width: rect.width,
+      height: rect.height,
+    },
+    menuWidth: BLOCK_CURSOR_MENU_WIDTH,
+    menuHeight,
+    viewport: {
+      top: viewport.top - rootRect.top,
+      left: viewport.left - rootRect.left,
+      right: viewport.right - rootRect.left,
+      bottom: viewport.bottom - rootRect.top,
+    },
+    edgePadding: 8,
+    gap: BLOCK_CURSOR_MENU_GAP,
+  })
+  return { top: placement.top, left: placement.left }
+}
+
+function closeTableCellBlockMenu(restoreFocus = false): void {
+  if (tableCellBlockMenuOpen.value) tableCellBlockMenuOpen.value = false
+  tableCellBlockMenuPos.value = null
+  tableCellBlockMenuAnchor.value = null
+  tableCellBlockMenuAutofocus.value = false
+  detachTableCellBlockMenuListeners()
+  if (restoreFocus) {
+    const current = editor.value
+    if (current && blockCursorEditingAllowed(current)) {
+      current.view.focus()
+      editorFocused.value = current.view.hasFocus()
+      refreshBlockCursorLayout()
+      scheduleRefreshTableCellInsertTarget()
+    }
+  }
+}
+
+function openTableCellBlockMenu(autofocus: boolean): void {
+  const current = editor.value
+  const hint = tableCellBlockHint.value
+  if (!current || !blockCursorEditingAllowed(current) || !hint || tableCellBlockMenuOpen.value) return
+  if (tableBlockMenuOpen.value) closeTableBlockMenu(false)
+  if (blockCursorMenuOpen.value) closeBlockCursorMenu(false)
+  if (insertMenuOpen.value) closeInsertMenu()
+  tableCellBlockMenuPos.value = hint.blockPos
+  tableCellBlockMenuAutofocus.value = autofocus
+  const anchor = tableCellBlockMenuPlacement()
+  if (!anchor) {
+    tableCellBlockMenuPos.value = null
+    return
+  }
+  tableCellBlockMenuAnchor.value = anchor
+  tableCellBlockMenuOpen.value = true
+  attachTableCellBlockMenuListeners()
+  void nextTick(() => {
+    if (!tableCellBlockMenuOpen.value) return
+    const next = tableCellBlockMenuPlacement()
+    if (next) tableCellBlockMenuAnchor.value = next
+    else closeTableCellBlockMenu(false)
+  })
+}
+
+function onTableCellBlockMenuOutsidePointerDown(event: PointerEvent): void {
+  if (!tableCellBlockMenuOpen.value) return
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('.block-cursor-menu, .block-cursor-hint--cell')) return
+  closeTableCellBlockMenu(false)
+}
+
+function onTableCellBlockMenuEscape(event: KeyboardEvent): void {
+  if (!tableCellBlockMenuOpen.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopPropagation()
+  closeTableCellBlockMenu(true)
+}
+
+function attachTableCellBlockMenuListeners(): void {
+  window.addEventListener('pointerdown', onTableCellBlockMenuOutsidePointerDown, true)
+  window.addEventListener('keydown', onTableCellBlockMenuEscape, true)
+}
+
+function detachTableCellBlockMenuListeners(): void {
+  window.removeEventListener('pointerdown', onTableCellBlockMenuOutsidePointerDown, true)
+  window.removeEventListener('keydown', onTableCellBlockMenuEscape, true)
+}
+
+function chooseTableCellBlockConversion(target: CellBlockType): void {
+  const current = editor.value
+  const position = tableCellBlockMenuPos.value
+  if (!current || position == null || !blockCursorEditingAllowed(current)) return
+  const transaction = convertCellBlockTransaction(current.state, position, target)
+  closeTableCellBlockMenu(false)
+  if (transaction) current.view.dispatch(transaction)
+  current.view.focus()
+  editorFocused.value = current.view.hasFocus()
+  refreshBlockCursorLayout()
+  scheduleRefreshTableCellInsertTarget()
+}
+
+function setTableCellBlockStyle(target: CellBlockType): void {
+  const current = editor.value
+  if (!current || !blockCursorEditingAllowed(current)) return
+  const state = current.state
+  const style = cellTextBlockStyleForSelection(state)
+  if (!style || !style.available) {
+    focusTableToolbarEditor()
+    return
+  }
+  const location = cellBlockForSelection(state)
+  if (!location || location.serial) {
+    focusTableToolbarEditor()
+    return
+  }
+  const transaction = convertCellBlockTransaction(state, location.blockPos, target)
+  if (transaction) current.view.dispatch(transaction)
+  current.view.focus()
+  editorFocused.value = current.view.hasFocus()
+  refreshBlockCursorLayout()
+  scheduleRefreshTableCellInsertTarget()
+  scheduleRefreshTableBlockMenuAnchor()
+}
+
+function focusTableToolbarEditor(): void {
+  const current = editor.value
+  if (!current || !blockCursorEditingAllowed(current)) return
+  current.view.focus()
+  editorFocused.value = current.view.hasFocus()
+  refreshBlockCursorLayout()
 }
 
 function cancelHideInsertTarget(): void {
@@ -1792,7 +2070,7 @@ interface TableInsertRailTrack {
 const tableInsertHandles = shallowRef<TableInsertHandle[]>([])
 /** A first-column block button occupies the gutter where that row's insert dot lives. */
 const visibleTableInsertHandles = computed(() => {
-  const row = tableCellInsertTarget.value?.cellRow
+  const row = tableCellInsertTarget.value?.cellRow ?? tableCellBlockHint.value?.cellRow ?? null
   return row == null
     ? tableInsertHandles.value
     : tableInsertHandles.value.filter((handle) =>
@@ -3646,7 +3924,8 @@ function showBlockCursorCopied(): void {
   }, 1800)
 }
 
-function chooseBlockCursorConversion(target: NormalBlockType): void {
+function chooseBlockCursorConversion(target: CellBlockType): void {
+  if (target === 'codeBlock' || target === 'horizontalRule') return
   const current = editor.value
   const position = blockCursorMenuTargetPos.value
   if (!current || position == null || !blockCursorEditingAllowed(current)) return
@@ -3713,6 +3992,7 @@ function removeBlockCursorBlock(): void {
 
 function mapBlockCursorStateThroughTransaction(transaction: Transaction): void {
   if (!transaction.docChanged) return
+  if (tableCellBlockMenuOpen.value) closeTableCellBlockMenu(false)
   if (blockDrag) finishBlockDrag(false)
   if (insertMenuOpen.value && insertMenuTarget.value?.isNormalBlock) {
     const mapped = mapBlockCursorTargetThroughTransaction(transaction, insertMenuTarget.value.start)
@@ -3996,8 +4276,35 @@ function chooseInsertCommand(item: BlockCommand): void {
   const current = editor.value
   const target = visibleInsertTarget.value
   if (!current || !target) return
-  if (target.inTableCell && (item.picker === 'table' || item.icon === 'table')) {
+  if (target.inTableCell) {
+    const cellTarget = item.cellTarget
+    const location = cellBlockForSelection(current.state) ??
+      cellBlockLocationAt(current.state.doc, target.start + 1)
     closeInsertMenu()
+    if (!cellTarget) {
+      current.commands.focus()
+      return
+    }
+    let converted = false
+    if (location && !location.serial) {
+      const transaction = convertCellBlockTransaction(current.state, location.blockPos, cellTarget)
+      if (transaction) {
+        current.view.dispatch(transaction)
+        converted = true
+      }
+    }
+    if (!converted) {
+      // Structural empties (for example an empty item inside a list) follow the
+      // Tiptap command result on the caret's text block (PRD F-5).
+      const position = Math.min(target.start + 1, current.state.doc.content.size)
+      current.chain().focus().setTextSelection(position).run()
+      item.run(current, { from: position, to: position }, item.tableSize)
+    }
+    current.view.focus()
+    current.commands.focus()
+    editorFocused.value = current.view.hasFocus()
+    refreshBlockCursorLayout()
+    scheduleRefreshTableCellInsertTarget()
     return
   }
   let position = target.start + 1
@@ -5097,11 +5404,13 @@ const editor = useEditor({
   onBlur: () => {
     window.setTimeout(() => {
       editorFocused.value = editor.value?.view.hasFocus() ?? false
-      if (!blockCursorMenuOpen.value) refreshBlockCursorLayout()
+      const keepTableControl = tableCellControlHasFocus()
+      if (!keepTableControl && !insertMenuOpen.value) tableCellInsertTarget.value = null
+      if (!keepTableControl && !tableCellBlockMenuOpen.value) tableCellBlockHint.value = null
+      if (!blockCursorMenuOpen.value && !keepTableControl) refreshBlockCursorLayout()
     }, 0)
     cancelPendingSelectionComment()
     lastSelectionCommentId = null
-    if (!insertMenuOpen.value) tableCellInsertTarget.value = null
     emit('cursor', null)
   },
   onCreate: ({ editor }) => {
@@ -5515,6 +5824,7 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
   const lower = key.length === 1 ? key.toLowerCase() : key
   const mod = event.metaKey || event.ctrlKey
   const plainMod = mod && !event.altKey && !event.shiftKey
+  const slashMenuActive = !!(SLASH_COMMANDS_KEY.getState(state) as { active?: boolean } | undefined)?.active
 
   if (isLinkShortcutEvent(event)) {
     if (!canEditLinks.value) return false
@@ -5524,6 +5834,46 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
     event.stopPropagation()
     openLinkEditorFromSelection()
     return true
+  }
+
+  if (
+    mod &&
+    selection instanceof TextSelection &&
+    tableCellContextForSelection(state)
+  ) {
+    const digit = /^(?:Digit|Numpad)([1-9])$/.exec(event.code)?.[1] ??
+      (/^[1-9]$/.test(key) ? key : '')
+    const letter = /^Key([A-Za-z])$/.exec(event.code)?.[1]?.toLowerCase() ?? lower
+    let runShortcut: (() => boolean) | null = null
+    const closed = () => current.chain().focus().command(({ tr }) => {
+      closeHistory(tr)
+      return true
+    })
+    if (event.altKey && !event.shiftKey && ['1', '2', '3'].includes(digit)) {
+      const level = Number(digit) as 1 | 2 | 3
+      runShortcut = () => closed().toggleHeading({ level }).run()
+    } else if (!event.altKey && event.shiftKey && digit === '7') {
+      runShortcut = () => closed().toggleOrderedList().run()
+    } else if (!event.altKey && event.shiftKey && digit === '8') {
+      runShortcut = () => closed().toggleBulletList().run()
+    } else if (!event.altKey && event.shiftKey && digit === '9') {
+      runShortcut = () => closed().toggleTaskList().run()
+    } else if (!event.altKey && event.shiftKey && letter === 'b') {
+      runShortcut = () => closed().toggleBlockquote().run()
+    } else if (event.altKey && !event.shiftKey && letter === 'c') {
+      runShortcut = () => closed().toggleCodeBlock().run()
+    }
+    if (runShortcut) {
+      event.preventDefault()
+      event.stopPropagation()
+      const changed = runShortcut()
+      if (changed) {
+        editorFocused.value = current.view.hasFocus()
+        refreshBlockCursorLayout()
+        scheduleRefreshTableCellInsertTarget()
+      }
+      return true
+    }
   }
 
   if (!mod && selectionInTable(state) && !insertMenuOpen.value && !tableBlockMenuOpen.value && openBoardId.value == null) {
@@ -5637,7 +5987,7 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
         : key === 'ArrowUp' ? 'up'
           : key === 'ArrowDown' ? 'down'
             : null
-  if (arrowDirection) {
+  if (arrowDirection && !slashMenuActive) {
     if (event.shiftKey || event.altKey || mod) return false
     if (!bodyEditable.value) return false
     if (!(selection instanceof TextSelection) || !selection.empty) return false
@@ -6318,6 +6668,7 @@ const tableToolbarInfo = computed<TableToolbarInfo>(() => {
     serialIncluded: false,
     rowsSelected: false,
     columnsSelected: false,
+    textBlockStyle: null,
   }
   const current = editor.value
   if (!current || !bodyEditable.value) return empty
@@ -6340,6 +6691,7 @@ const tableToolbarInfo = computed<TableToolbarInfo>(() => {
       serialIncluded: description.serialIncluded,
       rowsSelected: description.rowsSelected,
       columnsSelected: description.columnsSelected,
+      textBlockStyle: null,
     }
   }
   const description = describeTableSelection(rows, null, { serial })
@@ -6351,6 +6703,7 @@ const tableToolbarInfo = computed<TableToolbarInfo>(() => {
     serialIncluded: false,
     rowsSelected: false,
     columnsSelected: false,
+    textBlockStyle: cellTextBlockStyleForSelection(current.state),
   }
 })
 
@@ -6740,6 +7093,9 @@ watch(canShowBlockCursor, (allowed) => {
     closeBlockCursorMenu(false)
     clearNormalInsertTarget()
     if (insertMenuOpen.value) closeInsertMenu()
+    tableCellInsertTarget.value = null
+    tableCellBlockHint.value = null
+    if (tableCellBlockMenuOpen.value) closeTableCellBlockMenu(false)
     editorFocused.value = false
     clearBlockCursorGeometry()
     return
@@ -6828,6 +7184,7 @@ onBeforeUnmount(() => {
   clearTimeout(tableCopyTimer)
   clearTimeout(linkHoverTimer)
   clearTimeout(linkHoverHideTimer)
+  clearPendingLinkModifierSelection()
   mentionObserver?.disconnect()
   if (mentionFrame) cancelAnimationFrame(mentionFrame)
   stopBoardEnter()
@@ -6890,6 +7247,9 @@ const EMPTY_HEADING_SLUGS: ReadonlySet<string> = new Set()
  * steps alike). Reading `editorRevision` makes computed validation re-run after updates.
  */
 function liveLinkTitleContext(): TitleLinkContext {
+  // Read-only previews ("原文") follow the live article's headings instead of their own
+  // snapshot document, without turning on collaboration (PRD v3.2 D-11/5.5/AC-44).
+  if (props.titleLinkContext) return props.titleLinkContext
   void editorRevision.value
   const current = editor.value
   return {
@@ -7230,8 +7590,86 @@ function clearLinkGesture(): void {
   linkDragSelectionStart = null
 }
 
+function clearPendingLinkModifierSelection(): void {
+  if (linkModifierSelectionTimer) clearTimeout(linkModifierSelectionTimer)
+  linkModifierSelectionTimer = undefined
+  linkModifierSelection = null
+}
+
+/**
+ * Remembers the selection/caret before a modifier link press. Some browsers still clear
+ * the native DOM selection after a prevented click when the same link position was clicked
+ * earlier (T11-verify D-2); this snapshot is restored once the click has been handled.
+ */
+function captureLinkModifierSelection(view: Editor['view']): void {
+  const doc = view.dom.ownerDocument
+  const dom = doc.getSelection?.()
+  let range: Range | null = null
+  let anchorNode: Node | null = null
+  let anchorOffset = 0
+  let focusNode: Node | null = null
+  let focusOffset = 0
+  if (dom && dom.rangeCount > 0) {
+    const current = dom.getRangeAt(0)
+    if (view.dom.contains(current.startContainer) && view.dom.contains(current.endContainer)) {
+      range = current.cloneRange()
+      anchorNode = dom.anchorNode
+      anchorOffset = dom.anchorOffset
+      focusNode = dom.focusNode
+      focusOffset = dom.focusOffset
+    }
+  }
+  linkModifierSelection = {
+    selection: view.state.selection,
+    range,
+    anchorNode,
+    anchorOffset,
+    focusNode,
+    focusOffset,
+  }
+}
+
+function restoreLinkModifierSelection(view: Editor['view'], snapshot: LinkModifierSelectionSnapshot): void {
+  // Keep ProseMirror's state and the native selection consistent. A selection-only
+  // transaction has no document change, history entry or collaboration step.
+  if (!snapshot.selection.eq(view.state.selection)) {
+    try {
+      view.dispatch(view.state.tr.setSelection(snapshot.selection).setMeta('addToHistory', false))
+    } catch {
+      // A collaborative update may have replaced the document while the click ran.
+    }
+  }
+  if (!snapshot.range) return
+  const dom = view.dom.ownerDocument.getSelection?.()
+  if (!dom) return
+  const unchanged = dom.rangeCount > 0 &&
+    dom.anchorNode === snapshot.anchorNode &&
+    dom.anchorOffset === snapshot.anchorOffset &&
+    dom.focusNode === snapshot.focusNode &&
+    dom.focusOffset === snapshot.focusOffset
+  if (unchanged) return
+  try {
+    dom.removeAllRanges()
+    dom.addRange(snapshot.range.cloneRange())
+  } catch {
+    // The selection nodes may have been replaced while the click was processed.
+  }
+}
+
+function scheduleLinkModifierSelectionRestore(view: Editor['view'], snapshot: LinkModifierSelectionSnapshot): void {
+  if (linkModifierSelectionTimer) clearTimeout(linkModifierSelectionTimer)
+  // Defer past the click's native default action, which is what clears the selection.
+  linkModifierSelectionTimer = setTimeout(() => {
+    linkModifierSelectionTimer = undefined
+    if (linkModifierSelection === snapshot) linkModifierSelection = null
+    if (!editor.value || editor.value.view !== view) return
+    restoreLinkModifierSelection(view, snapshot)
+  }, 0)
+}
+
 function onEditorLinkPointerDown(view: Editor['view'], event: PointerEvent): boolean {
   clearLinkGesture()
+  clearPendingLinkModifierSelection()
   if (event.button !== 0) return false
   const anchor = linkAnchorForOpen(view, event.target)
   if (!anchor) return false
@@ -7334,6 +7772,7 @@ function onEditorViewMouseDown(view: Editor['view'], event: Event): boolean {
       keepsSelection) {
       linkDragSelectionStart =
         view.posAtCoords({ left: mouseEvent.clientX, top: mouseEvent.clientY })?.pos ?? null
+      captureLinkModifierSelection(view)
       mouseEvent.preventDefault()
       return true
     }
@@ -7364,7 +7803,22 @@ function onEditorLinkClick(view: Editor['view'], event: MouseEvent): boolean {
   const anchor = linkAnchorForOpen(view, event.target)
   if (!anchor || anchor !== rawAnchor || !gesture || linkGestureAnchor !== anchor) {
     clearLinkGesture()
+    clearPendingLinkModifierSelection()
     return false
+  }
+  const modifierSelection = linkModifierSelection
+  const preserveSelection = modifierSelection != null &&
+    shouldPreserveLinkModifierSelection(gesture, {
+      button: event.button,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      shiftKey: event.shiftKey,
+    })
+  if (preserveSelection && modifierSelection) {
+    scheduleLinkModifierSelectionRestore(view, modifierSelection)
+  } else if (linkModifierSelection) {
+    linkModifierSelection = null
   }
   const opens = shouldOpenLinkOnClick(gesture, {
     button: event.button,
@@ -8076,9 +8530,29 @@ defineExpose({
             :style="{ top: `${tableCellInsertTarget.top}px`, left: `${tableCellInsertTarget.left}px` }"
             title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
             :aria-expanded="insertMenuOpen" @pointerdown.prevent.stop
+            @blur="onTableCellControlBlur"
             @click.stop="openTableCellInsertMenu">
       <AppIcon name="plus" :size="15" />
     </button>
+    <button v-if="bodyEditable && tableCellBlockHint" type="button"
+            class="block-cursor-hint block-cursor-hint--cell"
+            :style="{ top: `${tableCellBlockHint.top}px`, left: `${tableCellBlockHint.left}px` }"
+            :title="`${cellBlockTypeLabel(tableCellBlockHint.type)}，打开转换为菜单`"
+            :aria-label="`${cellBlockTypeLabel(tableCellBlockHint.type)}，转换为`"
+            aria-haspopup="menu" :aria-expanded="tableCellBlockMenuOpen"
+            @pointerdown.prevent.stop @mousedown.prevent.stop
+            @blur="onTableCellControlBlur"
+            @click.stop="openTableCellBlockMenu(true)">
+      <BlockCursorIcon :type="tableCellBlockHint.type" :size="17" />
+    </button>
+    <BlockCursorMenu v-if="canShowBlockCursor && tableCellBlockMenuOpen && tableCellBlockMenuAnchor && tableCellBlockConversion"
+                     ref="tableCellBlockMenuRef"
+                     :conversion="tableCellBlockConversion"
+                     :targets="CELL_BLOCK_TARGETS" :show-actions="false"
+                     :top="tableCellBlockMenuAnchor.top" :left="tableCellBlockMenuAnchor.left"
+                     :autofocus="tableCellBlockMenuAutofocus"
+                     @close="closeTableCellBlockMenu(true)"
+                     @convert="chooseTableCellBlockConversion" />
     <button v-if="bodyEditable && visibleInsertTarget" class="block-insert-trigger" type="button"
             :style="{ top: `${visibleInsertTarget.top}px`, left: `${visibleInsertTarget.left}px` }"
             title="插入内容块" aria-label="插入内容块" aria-haspopup="menu"
@@ -8265,6 +8739,8 @@ defineExpose({
         @toggle-sticky-column="toggleTableStickyColumn"
         @clear-sticky="clearTableSticky"
         @equalize="equalizeTableColumns"
+        @set-block-style="setTableCellBlockStyle"
+        @focus-editor="focusTableToolbarEditor"
         @delete-table="deleteWholeTable" />
     </BubbleMenu>
 

@@ -1,3 +1,4 @@
+import { resolveTitleLinkTarget, type TitleLinkContext } from './linkHeadings'
 import { validateLinkAddress } from './linkEdit'
 
 export type LinkOpenProtocol = 'http' | 'https' | 'mailto'
@@ -83,6 +84,21 @@ export function isLinkOpenGesture(
   }
   if (input.metaKey === true) return false
   return true
+}
+
+/**
+ * Whether a click is a plain primary click with no modifier key at all (PRD v3.2 5.5).
+ *
+ * History version diff title links require an unmodified click; unlike the editor, the
+ * platform modifier (⌘ / Ctrl) does not open a link there and must never fall through to
+ * the native `target=_blank` anchor.
+ */
+export function isUnmodifiedPrimaryClick(input: LinkModifierInput): boolean {
+  return (input.button ?? 0) === 0 &&
+    input.ctrlKey !== true &&
+    input.metaKey !== true &&
+    input.altKey !== true &&
+    input.shiftKey !== true
 }
 
 /**
@@ -221,9 +237,18 @@ export interface LinkClickInput {
  * `click.selectionNonEmpty` is false while `gesture.selectionNonEmpty` still records the
  * press-time selection.
  */
+export interface LinkOpenClickOptions {
+  /**
+   * When false, only an unmodified primary click opens (history version diff title links,
+   * PRD v3.2 5.5: modifier clicks never jump and must not open a new tab). Defaults to true.
+   */
+  allowPlatformModifier?: boolean
+}
+
 export function shouldOpenLinkOnClick(
   gesture: LinkGesture | null,
   click: LinkClickInput,
+  options?: LinkOpenClickOptions,
 ): boolean {
   if (!gesture) return false
   if (gesture.cancelled || gesture.moved || gesture.leftLink) return false
@@ -235,7 +260,27 @@ export function shouldOpenLinkOnClick(
   if (click.detail > 1) return false
   const elapsed = click.time - gesture.startedAt
   if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > LINK_LONG_PRESS_MS) return false
+  if (options?.allowPlatformModifier === false) return isUnmodifiedPrimaryClick(click)
   return isLinkOpenGesture(click, click.editable, gesture.platform)
+}
+
+/**
+ * Whether a modifier-gesture click must keep the selection/caret that existed before the
+ * press (PRD v3 F-3 / AC-5 / AC-30). Editing mode suppresses mousedown's default action
+ * for this gesture; browsers may still collapse the native DOM selection after the click
+ * when the same link position was clicked earlier (T11-verify D-2), so the editor restores
+ * the snapshotted selection when this returns true. Plain clicks, drags and gestures that
+ * left the link never preserve the old selection.
+ */
+export function shouldPreserveLinkModifierSelection(
+  gesture: LinkGesture | null,
+  click: LinkModifierInput,
+): boolean {
+  if (!gesture) return false
+  if (gesture.cancelled || gesture.moved || gesture.leftLink || gesture.popupOpen) return false
+  if (!gesture.startedOnLink || !gesture.endedOnLink) return false
+  if (gesture.button !== 0) return false
+  return isLinkModifierOpenGesture(click, gesture.platform)
 }
 
 export interface LinkOpenActions {
@@ -257,4 +302,32 @@ export function openLinkAddress(
   if (address.protocol === 'mailto') actions.openMailto(address.value)
   else actions.openNewTab(address.value)
   return address
+}
+
+export type LinkOpenTarget =
+  | { kind: 'title-hit'; slug: string }
+  /** Title-form link whose slug is missing, undecodable or has a malformed `%` fragment. */
+  | { kind: 'title-miss' }
+  | { kind: 'http'; value: string }
+  | { kind: 'mailto'; value: string }
+  /** Any other stored address: never opened, never executed, never navigated. */
+  | { kind: 'blocked' }
+
+/**
+ * Classifies a clicked link for read-only views such as the history version diff (PRD v3.2
+ * 5.5). Title-form links take precedence with the live article's title context; plain
+ * explicit HTTP(S) and `mailto:` follow the editor whitelist; everything else is blocked.
+ */
+export function classifyLinkOpenTarget(
+  rawHref: unknown,
+  titleContext?: TitleLinkContext | null,
+): LinkOpenTarget {
+  const raw = typeof rawHref === 'string' ? rawHref : ''
+  const title = resolveTitleLinkTarget(raw, titleContext)
+  if (title.kind === 'hit') return { kind: 'title-hit', slug: title.slug }
+  if (title.kind === 'miss' || title.kind === 'invalid-fragment') return { kind: 'title-miss' }
+  const address = resolveOpenableLinkAddress(raw)
+  if (!address) return { kind: 'blocked' }
+  if (address.protocol === 'mailto') return { kind: 'mailto', value: address.value }
+  return { kind: 'http', value: address.value }
 }

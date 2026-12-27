@@ -16,6 +16,7 @@ import {
   type TableCellShape,
   type TableRowShape,
 } from './tableModel'
+import type { CellBlockType } from './tableTextBlocks'
 
 /** Human readable names aligned with `FEISHU_CELL_BG_COLORS` (two rows of 8). */
 export const FEISHU_CELL_BG_COLOR_NAMES = [
@@ -739,6 +740,14 @@ export interface TableToolbarInfo {
   serialIncluded: boolean
   rowsSelected: boolean
   columnsSelected: boolean
+  /** 「段落样式」回显/可转换状态; null unless a text selection covers one cell block. */
+  textBlockStyle: TableTextBlockStyleInfo | null
+}
+
+export interface TableTextBlockStyleInfo {
+  current: CellBlockType
+  available: boolean
+  reason: string | null
 }
 
 export interface TableToolbarState {

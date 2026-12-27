@@ -916,7 +916,47 @@
 }
 .doc-body th:not([colwidth]), .doc-body td:not([colwidth]) { width: 120px; }
 .doc-body th, .doc-body td { font-size: 14px; }
-.doc-body th p, .doc-body td p { margin: 0; font-size: 14px; line-height: 23px; }
+/* Only the cell's own paragraph stays at the compact 14px/23px body size. Paragraphs
+   nested in lists/quotes keep the normal article styles (PRD F-9, U-5=B). */
+.doc-body th > p, .doc-body td > p { margin: 0; font-size: 14px; line-height: 23px; }
+.doc-body th ul, .doc-body td ul,
+.doc-body th ol, .doc-body td ol,
+.doc-body th blockquote, .doc-body td blockquote { font-size: 16px; }
+.doc-body th ul, .doc-body td ul,
+.doc-body th ol, .doc-body td ol,
+.doc-body th blockquote, .doc-body td blockquote { font-weight: 400; }
+.doc-body th pre, .doc-body td pre { max-width: 100%; }
+/* P1 code blocks keep their article typography, but their toolbar wraps inside the
+   default 120px cell instead of widening the column or clipping controls. */
+.doc-body th .kb-code-block, .doc-body td .kb-code-block {
+  contain: inline-size;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.doc-body th .kb-code-header, .doc-body td .kb-code-header {
+  height: auto;
+  min-width: 0;
+  padding-bottom: 8px;
+  flex-wrap: wrap;
+}
+.doc-body th .kb-code-meta, .doc-body td .kb-code-meta {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: 0;
+  flex-wrap: wrap;
+}
+.doc-body th .kb-code-title, .doc-body td .kb-code-title {
+  min-width: 0;
+  max-width: 100%;
+}
+.doc-body th .kb-code-language, .doc-body td .kb-code-language,
+.doc-body th .kb-code-copy, .doc-body td .kb-code-copy {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
 .doc-body th { font-weight: 600; text-align: left; background: var(--table-head-bg); }
 
 /* The serial column is generated from row order. TableSerial marks its cells read-only;
@@ -1152,6 +1192,9 @@
 .table-tool-btn-text { width: auto; padding: 0 8px; font-size: 12px; }
 .table-tool-btn--text-danger { width: auto; padding: 0 8px; gap: 4px; font-size: 12px; color: #d83931; }
 .table-tool-btn--text-danger:hover { background: #fef0ef; }
+.table-tool-btn--style { width: auto; padding: 0 6px; gap: 4px; }
+.table-tool-style-label { font-size: 12px; line-height: 1; white-space: nowrap; }
+.table-tool-btn--style.is-muted { color: var(--text-3); }
 .table-tool-code { font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .table-tool-icon { flex: none; display: block; }
 .table-tools-popover {
@@ -1161,8 +1204,25 @@
   white-space: normal; text-align: left;
 }
 .table-tools-popover--right { left: auto; right: 0; }
+.table-tools-popover--up { top: auto; bottom: calc(100% + 8px); }
 .table-tools-palette { width: 232px; }
 .table-tools-palette-title { padding: 0 2px 8px; font-size: 12px; color: var(--text-2); }
+.table-tools-style { width: 200px; display: flex; flex-direction: column; gap: 1px; padding: 6px; overflow-y: auto; }
+.table-tools-style-title { padding: 4px 8px 4px; font-size: 12px; font-weight: 600; color: var(--text-2); }
+.table-tools-style-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 8px;
+  border: 0; border-radius: 5px; background: transparent; color: var(--text);
+  font-size: 13px; text-align: left; cursor: pointer;
+}
+.table-tools-style-item:hover { background: #f2f3f5; }
+.table-tools-style-item.on { color: var(--primary); background: var(--primary-soft); }
+.table-tools-style-item:focus-visible { outline: 2px solid rgba(51, 112, 255, 0.35); outline-offset: -2px; }
+.table-tools-style-item:disabled { color: #b6bbc3; background: transparent; cursor: not-allowed; }
+.table-tools-style-item > .table-tool-icon:last-child { margin-left: auto; }
+.table-tools-style-reason {
+  margin: 4px 2px 2px; padding: 6px 8px; border-radius: 5px;
+  background: var(--hover); color: var(--text-3); font-size: 12px; line-height: 1.5;
+}
 .table-tools-palette-grid { display: grid; grid-template-columns: repeat(8, 22px); grid-auto-rows: 22px; gap: 4px; }
 .table-bg-swatch {
   position: relative; width: 22px; height: 22px; padding: 0; border: 0;
@@ -1611,6 +1671,25 @@
   background: #e5e7eb;
   color: #3c4351;
   cursor: grabbing;
+}
+/* Inside a table cell the entry is a type icon only: no drag grip (U-3=A). */
+.block-cursor-hint--cell {
+  width: 26px;
+  padding: 0;
+  justify-content: center;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.block-cursor-hint--cell:hover,
+.block-cursor-hint--cell:focus-visible,
+.block-cursor-hint--cell[aria-expanded='true'] {
+  outline: none;
+  background: var(--hover);
+  color: var(--primary);
+}
+.block-cursor-hint--cell:focus-visible {
+  outline: 2px solid rgba(51, 112, 255, 0.35);
+  outline-offset: -1px;
 }
 .block-cursor-icon {
   display: inline-flex;

@@ -5,16 +5,19 @@ import type { PageDetail, Version } from '../types'
 import { fullTime, parseTime, toast } from '../utils'
 import { useAuth } from '../stores/auth'
 import BlockEditor from '../editor/BlockEditor.vue'
+import type { TitleLinkContext } from '../editor/linkHeadings'
 import Modal from './Modal.vue'
 import VersionDiff from './VersionDiff.vue'
 
 const props = defineProps<{
   pageKey: string
   canRestore: boolean
+  /** Live title-link context of the current article (PRD v3.2 5.5/D-11). */
+  titleLinkContext: TitleLinkContext
   /** Flushes pending editor changes and returns the revision the snapshot should be based on. */
   savePending: () => Promise<number>
 }>()
-const emit = defineEmits<{ close: []; restored: []; conflict: [] }>()
+const emit = defineEmits<{ close: []; restored: []; conflict: []; linkHeading: [slug: string] }>()
 
 const auth = useAuth()
 
@@ -395,6 +398,11 @@ async function restore() {
 function closePreview() {
   if (!restoring.value) preview.value = null
 }
+
+/** A title-form link clicked in the read-only "原文" or "差异" preview jumps the live article. */
+function onPreviewLinkHeading(slug: string) {
+  emit('linkHeading', slug)
+}
 </script>
 
 <template>
@@ -487,13 +495,15 @@ function closePreview() {
         </div>
         <template v-if="previewMode === 'content'">
           <h1 class="preview-title">{{ preview.title || '无标题' }}</h1>
-          <BlockEditor :content="preview.content || ''" :editable="false" :commentable="false" :current-user-id="auth.user?.id" />
+          <BlockEditor :content="preview.content || ''" :editable="false" :commentable="false" :current-user-id="auth.user?.id"
+                       :title-link-context="titleLinkContext" @link-heading="onPreviewLinkHeading" />
         </template>
         <template v-else>
           <div v-if="baselineLoading" class="version-empty muted">正在生成差异…</div>
           <VersionDiff v-else-if="diffPair" :old-html="diffPair.oldHtml" :new-html="diffPair.newHtml"
                        :old-label="diffPair.oldLabel" :new-label="diffPair.newLabel"
-                       :old-title="diffPair.oldTitle" :new-title="diffPair.newTitle" />
+                       :old-title="diffPair.oldTitle" :new-title="diffPair.newTitle"
+                       :title-link-context="titleLinkContext" @link-heading="onPreviewLinkHeading" />
           <div v-else class="version-empty muted">没有可对比的版本</div>
         </template>
       </div>
@@ -521,7 +531,8 @@ function closePreview() {
       <div class="modal-body version-preview">
         <VersionDiff :old-html="comparison.old.content || ''" :new-html="comparison.new.content || ''"
                      :old-label="versionStamp(comparison.old)" :new-label="versionStamp(comparison.new)"
-                     :old-title="comparison.old.title" :new-title="comparison.new.title" />
+                     :old-title="comparison.old.title" :new-title="comparison.new.title"
+                     :title-link-context="titleLinkContext" @link-heading="onPreviewLinkHeading" />
       </div>
       <footer class="modal-foot">
         <button class="btn" @click="comparison = null">关闭</button>

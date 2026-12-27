@@ -213,6 +213,57 @@ export interface PdfRenderOptions {
   onProgress?: PdfProgress
 }
 
+/**
+ * Export-only wrapping for code blocks inside table cells (PRD AC-19 / AC-22, DEF-1).
+ *
+ * Stored article HTML is rendered outside ProseMirror, so it does not inherit
+ * `.ProseMirror pre { white-space: pre-wrap }`. A default `<pre>` keeps `white-space: pre`
+ * and html2canvas rasterises only the clipped prefix of a line longer than the cell.
+ * Wrapping is constrained to `.pdf-export-body` so the editor/reader styles (U-5=B:
+ * 14px body, H1/H2/H3 26/22/20px) stay untouched.
+ */
+export const PDF_CELL_CODE_CSS = `
+    .pdf-export-body th .kb-code-block, .pdf-export-body td .kb-code-block,
+    .pdf-export-body th .kb-code-body, .pdf-export-body td .kb-code-body,
+    .pdf-export-body th pre, .pdf-export-body td pre {
+      max-width: 100% !important;
+      min-width: 0 !important;
+      box-sizing: border-box !important;
+      overflow: visible !important;
+    }
+    .pdf-export-body th .kb-code-block, .pdf-export-body td .kb-code-block {
+      width: 100% !important;
+      contain: none !important;
+    }
+    .pdf-export-body th pre, .pdf-export-body td pre,
+    .pdf-export-body th pre code, .pdf-export-body td pre code {
+      white-space: pre-wrap !important;
+      overflow-wrap: anywhere !important;
+      word-break: break-word !important;
+    }
+`
+
+/** The complete `<style>` text injected into the offscreen PDF host. Pure for unit tests. */
+export function pdfExportStyleText(): string {
+  return `
+    .pdf-export-body .pdf-page > :first-child { margin-top: 0 !important; }
+    .pdf-export-body .pdf-page > * + * { margin-top: 0.5em; }
+    .pdf-export-body table { max-width: 100% !important; table-layout: fixed; }
+    .pdf-export-body .tableWrapper { max-height: none !important; overflow: visible !important; }
+    .pdf-export-body th, .pdf-export-body td {
+      position: static !important; top: auto !important; left: auto !important;
+      z-index: auto !important; min-width: 0 !important;
+    }
+    .pdf-export-body tr[data-sticky-row] { position: static !important; }
+    /* Serial column values injected into the export copy (storage HTML stays empty). */
+    .pdf-export-body .table-serial-export { width: 48px; min-width: 48px; padding: 0; text-align: center; vertical-align: middle; }
+    .pdf-export-body .table-serial-export p {
+      margin: 0; padding: 6px 4px; text-align: center; font-size: 13px; line-height: 20px; color: #646a73;
+    }
+    ${PDF_CELL_CODE_CSS}
+  `
+}
+
 export async function pdfFromHtml(title: string, contentHtml: string, options: PdfRenderOptions = {}): Promise<Blob> {
   const onProgress = options.onProgress
   const [{ jsPDF }, html2canvasModule] = await Promise.all([import('jspdf'), import('html2canvas')])
@@ -231,22 +282,7 @@ export async function pdfFromHtml(title: string, contentHtml: string, options: P
     'z-index:-1',
   ].join(';')
   const style = document.createElement('style')
-  style.textContent = `
-    .pdf-export-body .pdf-page > :first-child { margin-top: 0 !important; }
-    .pdf-export-body .pdf-page > * + * { margin-top: 0.5em; }
-    .pdf-export-body table { max-width: 100% !important; table-layout: fixed; }
-    .pdf-export-body .tableWrapper { max-height: none !important; overflow: visible !important; }
-    .pdf-export-body th, .pdf-export-body td {
-      position: static !important; top: auto !important; left: auto !important;
-      z-index: auto !important; min-width: 0 !important;
-    }
-    .pdf-export-body tr[data-sticky-row] { position: static !important; }
-    /* Serial column values injected into the export copy (storage HTML stays empty). */
-    .pdf-export-body .table-serial-export { width: 48px; min-width: 48px; padding: 0; text-align: center; vertical-align: middle; }
-    .pdf-export-body .table-serial-export p {
-      margin: 0; padding: 6px 4px; text-align: center; font-size: 13px; line-height: 20px; color: #646a73;
-    }
-  `
+  style.textContent = pdfExportStyleText()
   host.appendChild(style)
   const article = document.createElement('div')
   article.className = 'doc-body pdf-export-body'

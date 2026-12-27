@@ -17,6 +17,10 @@ import {
 } from './tableKeyboard'
 import { blockCommands, commandsForTableCellContext } from './commands'
 import type { TableRowShape } from './tableModel'
+import { PDF_CELL_CODE_CSS, pdfExportStyleText } from '../transfer/pdf'
+// The test runner's file list is outside this change's scope; running the new cell
+// text block tests from this already-registered file keeps `npm run test:board` covering them.
+import './tableTextBlocks.test'
 
 function grid(rows: number, columns: number): TableRowShape[] {
   return Array.from({ length: rows }, () => ({
@@ -196,8 +200,44 @@ assert.equal(isImeCompositionEvent({ keyCode: 65, key: 'a' }), false)
   assert.equal(topLevel.some((command) => command.title === '表格'), true, 'top-level menus keep the table entry')
   const inCell = commandsForTableCellContext(commands, true)
   assert.equal(inCell.some((command) => command.title === '表格'), false, 'inside a cell the table entry is hidden')
-  assert.equal(inCell.length, commands.length - 1)
+  assert.equal(inCell.some((command) => command.title === '图片'), false, 'U-2=A: images are hidden inside a cell')
+  assert.equal(inCell.some((command) => command.title === '画板'), false, 'U-2=A: boards are hidden inside a cell')
+  assert.deepEqual(
+    inCell.map((command) => command.title),
+    ['正文', '一级标题', '二级标题', '三级标题', '无序列表', '有序列表', '待办列表', '引用', '代码块', '分割线'],
+    'U-2=A: only text block commands remain inside a cell',
+  )
   assert.ok(inCell.some((command) => command.title === '正文'))
+}
+
+// --- PDF export: cell code blocks wrap instead of being clipped (DEF-1 / AC-19, AC-22) ----
+
+{
+  const css = pdfExportStyleText()
+  assert.ok(css.includes(PDF_CELL_CODE_CSS), 'pdfFromHtml injects the export-only cell code CSS')
+  assert.ok(css.includes('.pdf-export-body table { max-width: 100% !important; table-layout: fixed; }'),
+    'existing table geometry rules are kept')
+  for (const selector of [
+    '.pdf-export-body th pre, .pdf-export-body td pre',
+    '.pdf-export-body th pre code, .pdf-export-body td pre code',
+    '.pdf-export-body th .kb-code-block, .pdf-export-body td .kb-code-block',
+  ]) {
+    assert.ok(PDF_CELL_CODE_CSS.includes(selector), `export CSS targets ${selector}`)
+  }
+  for (const declaration of [
+    'white-space: pre-wrap !important',
+    'overflow-wrap: anywhere !important',
+    'word-break: break-word !important',
+    'max-width: 100% !important',
+    'min-width: 0 !important',
+    'overflow: visible !important',
+  ]) {
+    assert.ok(PDF_CELL_CODE_CSS.includes(declaration), `export CSS declares ${declaration}`)
+  }
+  assert.ok(PDF_CELL_CODE_CSS.includes('contain: none !important'),
+    'the export copy drops inline-size containment before html2canvas measures it')
+  assert.equal(/(^|[\s,])\.doc-body\s+(pre|th|td|code)/.test(PDF_CELL_CODE_CSS), false,
+    'export rules are scoped to .pdf-export-body and never change editor/reader styles (U-5=B)')
 }
 
 console.log('ok tableKeyboard tests')

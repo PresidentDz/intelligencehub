@@ -368,3 +368,47 @@ assert.equal(
   canonicalFlowUrl,
   'uses window.location.origin + window.location.pathname, not the stored pathname',
 )
+
+// --- v3.2 history previews resolve against the live article headings (PRD 5.5/AC-44) ----
+// The preview snapshot may be missing a heading the live article has (V3) or keep one that
+// was later renamed/deleted (V4); resolution only consults the supplied live context.
+const livePreviewContext: TitleLinkContext = {
+  origin: 'http://localhost:5173',
+  pageKey: key,
+  headingSlugs: new Set(['流程图']),
+}
+const staleSnapshotContext: TitleLinkContext = {
+  origin: 'http://localhost:5173',
+  pageKey: key,
+  headingSlugs: new Set(['流程总览']),
+}
+assert.deepEqual(resolveTitleLinkTarget('#流程图', livePreviewContext), {
+  kind: 'hit',
+  slug: '流程图',
+  savedValue: '#流程图',
+})
+assert.deepEqual(
+  resolveTitleLinkTarget('#流程图', staleSnapshotContext),
+  { kind: 'miss', slug: '流程图' },
+  'a heading present only in the preview snapshot is a miss against the live article',
+)
+assert.deepEqual(
+  resolveTitleLinkTarget(`http://localhost:5173/wiki/pages/${key}#%E6%B5%81%E7%A8%8B%E5%9B%BE`, livePreviewContext),
+  { kind: 'hit', slug: '流程图', savedValue: '#流程图' },
+  'same-document URL hits against the live article even when the snapshot lacked the heading',
+)
+assert.deepEqual(
+  resolveTitleLinkTarget(`http://localhost:5173/wiki/pages/${key}#%E6%B5%81%E7%A8%8B%E5%9B%BE`, staleSnapshotContext),
+  { kind: 'miss', slug: '流程图' },
+  'same-document URL misses when the live article no longer has the heading',
+)
+assert.deepEqual(
+  resolveTitleLinkTarget('#旧标题', livePreviewContext),
+  { kind: 'miss', slug: '旧标题' },
+  'a deleted heading is a miss',
+)
+assert.deepEqual(
+  resolveTitleLinkTarget('#%E0%A4%A', livePreviewContext),
+  { kind: 'invalid-fragment' },
+  'a malformed percent escape is reported for the toast',
+)

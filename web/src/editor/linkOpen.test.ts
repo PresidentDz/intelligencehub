@@ -8,19 +8,23 @@ import assert from 'node:assert/strict'
 import {
   LINK_CLICK_SLOP_PX,
   LINK_LONG_PRESS_MS,
+  classifyLinkOpenTarget,
   createLinkGesture,
   isLinkDragBeyondSlop,
   isLinkModifierOpenGesture,
   isLinkOpenGesture,
+  isUnmodifiedPrimaryClick,
   linkPlatformFromNavigator,
   markLinkGestureMoved,
   openLinkAddress,
   resolveOpenableLinkAddress,
   selectionBlocksLinkOpen,
   shouldOpenLinkOnClick,
+  shouldPreserveLinkModifierSelection,
   type LinkClickInput,
   type LinkGesture,
 } from './linkOpen'
+import type { TitleLinkContext } from './linkHeadings'
 
 // --- protocol validation (F-6/F-7) -----------------------------------------------------
 
@@ -558,3 +562,190 @@ assert.deepEqual(resolveOpenableLinkAddress('https://example.com/article#section
   value: 'https://example.com/article#section',
   protocol: 'https',
 })
+
+// --- v3.2 history preview / version diff title links (PRD D-11/5.5/AC-44) --------------
+// The diff title-link gesture is a plain primary click with no modifier at all: on macOS
+// even ⌘+click must not jump (and must never fall through to the native target=_blank).
+assert.equal(isUnmodifiedPrimaryClick({ button: 0 }), true, 'unmodified primary click')
+assert.equal(isUnmodifiedPrimaryClick({ button: 0, metaKey: true }), false, 'macOS Cmd+click is modified')
+assert.equal(isUnmodifiedPrimaryClick({ button: 0, ctrlKey: true }), false, 'Ctrl+click is modified')
+assert.equal(isUnmodifiedPrimaryClick({ button: 0, altKey: true }), false, 'Alt+click is modified')
+assert.equal(isUnmodifiedPrimaryClick({ button: 0, shiftKey: true }), false, 'Shift+click is modified')
+assert.equal(isUnmodifiedPrimaryClick({ button: 1 }), false, 'middle click is not primary')
+assert.equal(isUnmodifiedPrimaryClick({ button: 2 }), false, 'right click is not primary')
+
+const diffOptions = { allowPlatformModifier: false }
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), baseClick, diffOptions),
+  true,
+  'diff plain click opens on macOS',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, metaKey: true }, diffOptions),
+  false,
+  'diff Cmd+click never opens on macOS',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, ctrlKey: true }, diffOptions),
+  false,
+  'diff Ctrl+click never opens elsewhere',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, altKey: true }, diffOptions),
+  false,
+  'diff Alt+click never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'other' }), { ...baseClick, shiftKey: true }, diffOptions),
+  false,
+  'diff Shift+click never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, detail: 2 }, diffOptions),
+  false,
+  'diff second click of a double click never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ moved: true }), baseClick, diffOptions),
+  false,
+  'diff drag never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ leftLink: true }), baseClick, diffOptions),
+  false,
+  'diff press moved off the link never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ cancelled: true }), baseClick, diffOptions),
+  false,
+  'diff wheel/cancel never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, time: 1000 + LINK_LONG_PRESS_MS + 1 }, diffOptions),
+  false,
+  'diff long press never opens',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture(), { ...baseClick, time: 1000 + LINK_LONG_PRESS_MS }, diffOptions),
+  true,
+  'diff long-press threshold boundary',
+)
+assert.equal(
+  shouldOpenLinkOnClick(gesture({ platform: 'mac' }), { ...baseClick, metaKey: true }),
+  true,
+  'editor still accepts the platform modifier click without the diff option',
+)
+
+// Live context: the same link resolves against the live article's current headings only.
+const liveContext: TitleLinkContext = {
+  origin: 'http://localhost:5173',
+  pageKey: 'abc123',
+  headingSlugs: new Set(['流程图']),
+}
+const renamedContext: TitleLinkContext = {
+  origin: 'http://localhost:5173',
+  pageKey: 'abc123',
+  headingSlugs: new Set(['流程总览']),
+}
+assert.deepEqual(classifyLinkOpenTarget('#流程图', liveContext), { kind: 'title-hit', slug: '流程图' })
+assert.deepEqual(classifyLinkOpenTarget('#流程图', renamedContext), { kind: 'title-miss' })
+assert.deepEqual(
+  classifyLinkOpenTarget('http://localhost:5173/wiki/pages/abc123#%E6%B5%81%E7%A8%8B%E5%9B%BE', liveContext),
+  { kind: 'title-hit', slug: '流程图' },
+  'same-document URL hits with the live title set',
+)
+assert.deepEqual(
+  classifyLinkOpenTarget('http://localhost:5173/wiki/pages/abc123#%E6%B5%81%E7%A8%8B%E5%9B%BE', renamedContext),
+  { kind: 'title-miss' },
+  'same-document URL misses when only the snapshot had the heading',
+)
+assert.deepEqual(classifyLinkOpenTarget('#旧标题', liveContext), { kind: 'title-miss' })
+assert.deepEqual(classifyLinkOpenTarget('#%E0%A4%A', liveContext), { kind: 'title-miss' }, 'malformed fragment')
+assert.deepEqual(classifyLinkOpenTarget('#%20', liveContext), { kind: 'title-miss' }, 'a decoded space never matches a slug')
+assert.deepEqual(
+  classifyLinkOpenTarget('#%25E6%B5%81%E7%A8%8B%E5%9B%BE', liveContext),
+  { kind: 'title-miss' },
+  'undecodable fragment',
+)
+assert.deepEqual(classifyLinkOpenTarget('https://example.com/a', liveContext), {
+  kind: 'http',
+  value: 'https://example.com/a',
+})
+assert.deepEqual(classifyLinkOpenTarget('mailto:a@b.com?subject=x', liveContext), {
+  kind: 'mailto',
+  value: 'mailto:a@b.com?subject=x',
+})
+for (const blocked of [
+  '/legacy', 'example.com', 'a@b.com', 'localhost:3000', 'javascript:alert(1)',
+  'data:text/html,x', 'file:///tmp/a', 'ftp://example.com', '#', '# a', '  ',
+]) {
+  assert.deepEqual(classifyLinkOpenTarget(blocked, liveContext), { kind: 'blocked' }, `blocked: ${JSON.stringify(blocked)}`)
+}
+assert.deepEqual(
+  classifyLinkOpenTarget('http://localhost:5173/wiki/pages/abc123?reveal=1#流程图', liveContext),
+  { kind: 'http', value: 'http://localhost:5173/wiki/pages/abc123?reveal=1#流程图' },
+  'same-document URL with a query is an ordinary external link',
+)
+assert.deepEqual(
+  classifyLinkOpenTarget('http://localhost:5173/wiki/pages/other#流程图', liveContext),
+  { kind: 'http', value: 'http://localhost:5173/wiki/pages/other#流程图' },
+  'another article key stays an external link',
+)
+
+// --- modifier click selection preservation (PRD AC-5/AC-30, T11 D-2) -------------------
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac' }), { button: 0, metaKey: true }),
+  true,
+  'macOS Cmd+click keeps the previous selection',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'other' }), { button: 0, ctrlKey: true }),
+  true,
+  'non-macOS Ctrl+click keeps the previous selection',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac', crossLinkSelectionBlocked: true }), { button: 0, metaKey: true }),
+  true,
+  'a blocked cross-link modifier click still keeps the previous selection',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac' }), { button: 0 }),
+  false,
+  'a plain click never restores the previous selection',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac' }), { button: 0, ctrlKey: true }),
+  false,
+  'macOS Ctrl+click is a context menu, not a modifier open',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'other' }), { button: 0, metaKey: true }),
+  false,
+  'Windows/Linux Meta+click is not a modifier open',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac' }), { button: 0, metaKey: true, altKey: true }),
+  false,
+  'Alt+click never opens or restores',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac', moved: true }), { button: 0, metaKey: true }),
+  false,
+  'a modifier drag selects new text instead of restoring the old selection',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac', leftLink: true }), { button: 0, metaKey: true }),
+  false,
+  'leaving the link cancels restoration',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac', cancelled: true }), { button: 0, metaKey: true }),
+  false,
+  'a cancelled gesture never restores',
+)
+assert.equal(
+  shouldPreserveLinkModifierSelection(gesture({ platform: 'mac', endedOnLink: false }), { button: 0, metaKey: true }),
+  false,
+  'releasing outside the link never restores',
+)
+assert.equal(shouldPreserveLinkModifierSelection(null, { button: 0, metaKey: true }), false, 'no gesture')

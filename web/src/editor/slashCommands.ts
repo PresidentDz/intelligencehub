@@ -10,6 +10,8 @@ interface SlashOptions {
   insertBoard: (editor: Editor) => void
 }
 
+export const SLASH_COMMANDS_KEY = new PluginKey('slashCommands')
+
 /** Typing "/" opens a menu of block types, like Feishu Docs. */
 export const SlashCommands = Extension.create<SlashOptions>({
   name: 'slashCommands',
@@ -23,7 +25,7 @@ export const SlashCommands = Extension.create<SlashOptions>({
     return [
       Suggestion<BlockCommand, BlockCommand>({
         editor: this.editor,
-        pluginKey: new PluginKey('slashCommands'),
+        pluginKey: SLASH_COMMANDS_KEY,
         char: '/',
         startOfLine: false,
         allowSpaces: false,

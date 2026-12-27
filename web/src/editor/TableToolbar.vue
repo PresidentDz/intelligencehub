@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import TableToolIcon from './TableToolIcon.vue'
+import BlockCursorIcon from './BlockCursorIcon.vue'
 import { FEISHU_CELL_BG_COLOR_NAMES, FEISHU_CELL_BG_ROWS, type TableToolbarInfo, type TableToolbarState } from './tableInteractions'
 import type { CellTextAlign, CellVerticalAlign } from './tableModel'
+import { CELL_BLOCK_TARGETS, cellBlockTypeLabel, type CellBlockType } from './tableTextBlocks'
 
 const props = withDefaults(defineProps<{
   info: TableToolbarInfo
@@ -38,11 +40,17 @@ const emit = defineEmits<{
   'clear-sticky': []
   equalize: []
   'delete-table': []
+  'set-block-style': [type: CellBlockType]
+  'focus-editor': []
 }>()
 
-type Panel = 'bg' | 'align' | 'more' | null
+type Panel = 'bg' | 'align' | 'more' | 'style' | null
 const root = ref<HTMLElement>()
+const styleMenu = ref<HTMLElement>()
 const openPanel = ref<Panel>(null)
+const styleMenuAbove = ref(false)
+const styleMenuStyle = ref<{ maxHeight?: string }>({})
+const STYLE_MENU_ESTIMATE = 380
 
 const paletteRows = computed(() =>
   FEISHU_CELL_BG_ROWS.map((colors, rowIndex) =>
@@ -72,6 +80,62 @@ const showLinkTool = computed(() => props.info.hasTextSelection || props.state.l
 
 function togglePanel(panel: Exclude<Panel, null>): void {
   openPanel.value = openPanel.value === panel ? null : panel
+  if (openPanel.value === 'style') {
+    placeStyleMenu()
+    void nextTick(() => focusStyleMenu())
+  }
+}
+
+/** Keep the 10-item paragraph style menu inside the viewport (F-13). */
+function placeStyleMenu(): void {
+  const rect = root.value?.getBoundingClientRect()
+  if (!rect) return
+  const gap = 16
+  const spaceBelow = window.innerHeight - rect.bottom - gap
+  const spaceAbove = rect.top - gap
+  styleMenuAbove.value = spaceBelow < STYLE_MENU_ESTIMATE && spaceAbove > spaceBelow
+  const available = Math.max(160, styleMenuAbove.value ? spaceAbove : spaceBelow)
+  styleMenuStyle.value = { maxHeight: `${Math.min(STYLE_MENU_ESTIMATE, available)}px` }
+}
+
+function styleMenuItems(): HTMLButtonElement[] {
+  return Array.from(styleMenu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+}
+
+function focusStyleMenu(): void {
+  const items = styleMenuItems()
+  if (!items.length) return
+  const current = props.info.textBlockStyle?.current
+  const preferred = items.find((item) => item.dataset.blockType === current) ?? items[0]
+  preferred?.focus()
+}
+
+function onStyleMenuKeyDown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    openPanel.value = null
+    emit('focus-editor')
+    return
+  }
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return
+  const items = styleMenuItems()
+  if (!items.length) return
+  event.preventDefault()
+  const current = items.indexOf(document.activeElement as HTMLButtonElement)
+  if (event.key === 'Home') { items[0]?.focus(); return }
+  if (event.key === 'End') { items[items.length - 1]?.focus(); return }
+  const step = event.key === 'ArrowUp' ? -1 : 1
+  const next = current < 0
+    ? (step > 0 ? 0 : items.length - 1)
+    : (current + step + items.length) % items.length
+  items[next]?.focus()
+}
+
+function chooseBlockStyle(type: CellBlockType): void {
+  if (!props.info.textBlockStyle?.available) return
+  openPanel.value = null
+  emit('set-block-style', type)
 }
 
 function chooseBg(color: string | null): void {
@@ -102,11 +166,16 @@ function onDocumentKeyDown(event: KeyboardEvent): void {
   if (event.key !== 'Escape' || !openPanel.value) return
   event.preventDefault()
   event.stopPropagation()
+  const wasStyle = openPanel.value === 'style'
   openPanel.value = null
+  if (wasStyle) emit('focus-editor')
 }
 
 watch(() => props.active, (active) => {
   if (!active) openPanel.value = null
+})
+watch(() => props.info.textBlockStyle, (style) => {
+  if (!style && openPanel.value === 'style') openPanel.value = null
 })
 
 onMounted(() => {
@@ -204,6 +273,41 @@ onBeforeUnmount(() => {
                 @mousedown.prevent @click="chooseValign('bottom')">
           <span class="table-tools-valign-glyph table-tools-valign-glyph--bottom" aria-hidden="true" />底部对齐
         </button>
+      </div>
+    </div>
+
+    <div v-if="showTextTools && info.textBlockStyle" class="table-tool-wrap">
+      <button type="button" class="table-tool-btn table-tool-btn--style"
+              :class="{ on: openPanel === 'style', 'is-muted': !info.textBlockStyle.available }"
+              aria-label="段落样式"
+              :title="info.textBlockStyle.available
+                ? `段落样式，当前：${cellBlockTypeLabel(info.textBlockStyle.current)}`
+                : info.textBlockStyle.reason ?? '段落样式'"
+              aria-haspopup="menu" :aria-expanded="openPanel === 'style'"
+              @mousedown.prevent @click="togglePanel('style')">
+        <BlockCursorIcon :type="info.textBlockStyle.current" :size="14" />
+        <span class="table-tool-style-label">段落样式</span>
+        <TableToolIcon name="chevron" :size="9" />
+      </button>
+      <div v-if="openPanel === 'style'" ref="styleMenu" class="table-tools-popover table-tools-style"
+           :class="{ 'table-tools-popover--up': styleMenuAbove }" :style="styleMenuStyle"
+           role="menu" aria-label="段落样式" @keydown="onStyleMenuKeyDown">
+        <div class="table-tools-style-title">段落样式</div>
+        <button v-for="item in CELL_BLOCK_TARGETS" :key="item.type" type="button"
+                class="table-tools-style-item" :class="{ on: info.textBlockStyle.current === item.type }"
+                role="menuitemradio" :aria-checked="info.textBlockStyle.current === item.type"
+                :data-block-type="item.type" :disabled="!info.textBlockStyle.available"
+                :title="info.textBlockStyle.available
+                  ? item.label
+                  : info.textBlockStyle.reason ?? undefined"
+                @mousedown.prevent @click="chooseBlockStyle(item.type)">
+          <BlockCursorIcon :type="item.type" :size="15" />
+          <span>{{ item.label }}</span>
+          <TableToolIcon v-if="info.textBlockStyle.current === item.type" name="check" :size="12" />
+        </button>
+        <div v-if="!info.textBlockStyle.available && info.textBlockStyle.reason" class="table-tools-style-reason" role="note">
+          {{ info.textBlockStyle.reason }}
+        </div>
       </div>
     </div>
 

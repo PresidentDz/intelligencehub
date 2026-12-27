@@ -239,7 +239,8 @@ export function resolveBlockCursorTarget(
   return selection?.block ?? null
 }
 
-function singleParagraphContent(node: PMNode): Fragment | null {
+/** Inline content of a single-paragraph block (paragraph/heading/single-item list/quote). */
+export function singleParagraphContent(node: PMNode): Fragment | null {
   if (node.type.name === 'paragraph' || node.type.name === 'heading') return node.content
   if (node.type.name === 'blockquote') {
     if (node.childCount !== 1) return null
