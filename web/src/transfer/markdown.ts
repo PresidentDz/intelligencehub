@@ -1,6 +1,7 @@
 import { generateHTML, generateJSON, type JSONContent } from '@tiptap/core'
 import { MarkdownManager } from '@tiptap/markdown'
 import { schemaExtensions } from '../editor/schema'
+import { markdownParseExtensions } from '../editor/markdownSchema'
 import {
   isHeaderCell,
   layoutTableRows,
@@ -15,9 +16,7 @@ import {
 
 // The editor only has H1-H3. Parse with all six levels and clamp afterwards, otherwise
 // marked turns #### headings into plain paragraphs.
-const parseExtensions = schemaExtensions.map((e) =>
-  e.name === 'starterKit' ? e.configure({ heading: { levels: [1, 2, 3, 4, 5, 6] } }) : e,
-)
+const parseExtensions = markdownParseExtensions(schemaExtensions)
 let parser: MarkdownManager | undefined
 let serializer: MarkdownManager | undefined
 

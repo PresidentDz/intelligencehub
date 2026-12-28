@@ -244,6 +244,16 @@ export const PDF_CELL_CODE_CSS = `
     }
 `
 
+/** Flat block indentation in the offscreen PDF host (mirrors editor.css, 25px per level). */
+export const PDF_BLOCK_INDENT_CSS = `
+    .pdf-export-body p[data-indent="1"], .pdf-export-body h1[data-indent="1"], .pdf-export-body h2[data-indent="1"], .pdf-export-body h3[data-indent="1"], .pdf-export-body h4[data-indent="1"] { padding-left: 25px; }
+    .pdf-export-body p[data-indent="2"], .pdf-export-body h1[data-indent="2"], .pdf-export-body h2[data-indent="2"], .pdf-export-body h3[data-indent="2"], .pdf-export-body h4[data-indent="2"] { padding-left: 50px; }
+    .pdf-export-body p[data-indent="3"], .pdf-export-body h1[data-indent="3"], .pdf-export-body h2[data-indent="3"], .pdf-export-body h3[data-indent="3"], .pdf-export-body h4[data-indent="3"] { padding-left: 75px; }
+    .pdf-export-body p[data-indent="4"], .pdf-export-body h1[data-indent="4"], .pdf-export-body h2[data-indent="4"], .pdf-export-body h3[data-indent="4"], .pdf-export-body h4[data-indent="4"] { padding-left: 100px; }
+    .pdf-export-body p[data-indent="5"], .pdf-export-body h1[data-indent="5"], .pdf-export-body h2[data-indent="5"], .pdf-export-body h3[data-indent="5"], .pdf-export-body h4[data-indent="5"] { padding-left: 125px; }
+    .pdf-export-body p[data-indent="6"], .pdf-export-body h1[data-indent="6"], .pdf-export-body h2[data-indent="6"], .pdf-export-body h3[data-indent="6"], .pdf-export-body h4[data-indent="6"] { padding-left: 150px; }
+`
+
 /** The complete `<style>` text injected into the offscreen PDF host. Pure for unit tests. */
 export function pdfExportStyleText(): string {
   return `
@@ -263,6 +273,7 @@ export function pdfExportStyleText(): string {
     }
     ${PDF_CELL_CODE_CSS}
     ${textToneCss('.pdf-export-body')}
+    ${PDF_BLOCK_INDENT_CSS}
   `
 }
 

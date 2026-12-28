@@ -3,6 +3,7 @@ package com.zhixu.kb.common;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
+import org.jsoup.select.Elements;
 
 /**
  * Checks for HtmlSanitizer's table cell attribute whitelist (PRD AC-01/AC-08).
@@ -23,6 +24,7 @@ public final class HtmlSanitizerTest {
         test.testDangerousMarkupStaysRemoved();
         test.testLegacyTableAttributesSurvive();
         test.testTextToneMarkWhitelist();
+        test.testBlockIndentWhitelistAndBounds();
         System.out.println("ok HtmlSanitizerTest (" + checks + " assertions)");
     }
 
@@ -187,6 +189,47 @@ public final class HtmlSanitizerTest {
         assertEqual("hi", hi.text(), "highlight text content kept");
         assertTrue(!cleaned.contains("javascript:"), "javascript payload removed");
         assertTrue(!cleaned.contains("expression("), "CSS expression removed");
+    }
+
+    /** Block indentation uses data-indent on paragraph/h1-h4, validated after cleaning. */
+    public void testBlockIndentWhitelistAndBounds() {
+        String input = "<p data-indent=\"2\" style=\"padding-left:999px\" onclick=\"alert(1)\">p</p>"
+                + "<h1 data-indent=\"1\">h1</h1>"
+                + "<h2 data-indent=\"6\">h2</h2>"
+                + "<h3 data-indent=\"03\">h3</h3>"
+                + "<h4 data-indent=\" 4 \">h4</h4>"
+                + "<p data-indent=\"0\">zero</p>"
+                + "<p data-indent=\"7\">seven</p>"
+                + "<p data-indent=\"-1\">negative</p>"
+                + "<p data-indent=\"2.5\">decimal</p>"
+                + "<p data-indent=\"2px\">unit</p>"
+                + "<p data-indent=\"abc\">letters</p>"
+                + "<div data-indent=\"2\">div</div>";
+        String cleaned = HtmlSanitizer.clean(input);
+        Document doc = Jsoup.parseBodyFragment(cleaned);
+        Elements paragraphs = doc.select("p");
+        Elements headings = doc.select("h1, h2, h3, h4");
+
+        assertEqual("2", paragraphs.get(0).attr("data-indent"), "valid p data-indent kept");
+        assertTrue(!paragraphs.get(0).hasAttr("style"), "p inline style stripped");
+        assertTrue(!paragraphs.get(0).hasAttr("onclick"), "p event handler stripped");
+        assertEqual("p", paragraphs.get(0).text(), "p content kept");
+
+        assertEqual("1", headings.get(0).attr("data-indent"), "h1 data-indent kept");
+        assertEqual("6", headings.get(1).attr("data-indent"), "h2 max data-indent kept");
+        assertEqual("3", headings.get(2).attr("data-indent"), "h3 data-indent canonicalised");
+        assertEqual("4", headings.get(3).attr("data-indent"), "h4 trimmed data-indent kept");
+
+        String[] invalid = {"0", "7", "-1", "2.5", "2px", "abc"};
+        String[] invalidText = {"zero", "seven", "negative", "decimal", "unit", "letters"};
+        for (int i = 0; i < invalid.length; i++) {
+            Element paragraph = paragraphs.get(i + 1);
+            assertTrue(!paragraph.hasAttr("data-indent"), "invalid data-indent removed: " + invalid[i]);
+            assertEqual(invalidText[i], paragraph.text(), "content kept after invalid data-indent: " + invalid[i]);
+        }
+        assertTrue(!doc.selectFirst("div").hasAttr("data-indent"), "data-indent not allowed on div");
+        assertEqual("div", doc.selectFirst("div").text(), "div content kept");
+        assertTrue(!cleaned.contains("alert(1)"), "onclick payload removed");
     }
 
     private static String cellAttr(String name, String value) {

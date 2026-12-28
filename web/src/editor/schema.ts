@@ -4,6 +4,7 @@ import Image from '@tiptap/extension-image'
 import { TaskList } from '@tiptap/extension-list'
 import { TaskItem } from './taskItem'
 import { TaskListBehavior } from './taskList'
+import { IndentHeading, IndentParagraph } from './blockIndent'
 import {
   TableKit,
   Table as BaseTable,
@@ -189,11 +190,16 @@ const TableRow = BaseTableRow.extend({
  */
 export const schemaExtensions = [
   StarterKit.configure({
-    heading: { levels: [1, 2, 3] },
+    // Replaced by IndentParagraph / IndentHeading so flat `data-indent` is parsed and
+    // serialized on every paragraph and H1-H3 block.
+    heading: false,
+    paragraph: false,
     link: { openOnClick: false, autolink: true, defaultProtocol: 'https', protocols: ['http', 'https', 'mailto'] },
     // Replaced by MermaidCodeBlock, which renders ```mermaid fences as diagrams.
     codeBlock: false,
   }),
+  IndentParagraph,
+  IndentHeading.configure({ levels: [1, 2, 3] }),
   MermaidCodeBlock,
   MentionNode,
   BoardNode,

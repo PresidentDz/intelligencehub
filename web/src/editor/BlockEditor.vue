@@ -29,6 +29,7 @@ import { SLASH_COMMANDS_KEY, SlashCommands } from './slashCommands'
 import SlashMenu from './SlashMenu.vue'
 import { MentionCommands } from './MentionCommands'
 import { schemaExtensions } from './schema'
+import { applyBlockIndent } from './blockIndent'
 import { historyAvailability } from './articleHistory'
 import {
   LINK_CONFLICT_MESSAGE,
@@ -6134,7 +6135,14 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
   }
 
   if (key === 'Tab' && !mod && !event.altKey) {
-    return handleTableTabNavigation(view, event)
+    if (handleTableTabNavigation(view, event)) return true
+    if (!bodyEditable.value) return false
+    // Top-level paragraphs and headings use flat data-indent; lists and code blocks return
+    // handled=false so their own Tab/Shift+Tab shortcuts continue unchanged.
+    const indent = applyBlockIndent(state, event.shiftKey ? 'out' : 'in')
+    if (!indent.handled) return false
+    if (indent.transaction) view.dispatch(indent.transaction)
+    return true
   }
 
   const arrowDirection: TableArrowDirection | null =

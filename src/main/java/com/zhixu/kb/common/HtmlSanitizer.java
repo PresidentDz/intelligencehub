@@ -18,6 +18,11 @@ public final class HtmlSanitizer {
             .addAttributes("img", "src", "alt", "title", "width")
             .addAttributes("ol", "start")
             .addAttributes("ul", "data-type")
+            .addAttributes("p", "data-indent")
+            .addAttributes("h1", "data-indent")
+            .addAttributes("h2", "data-indent")
+            .addAttributes("h3", "data-indent")
+            .addAttributes("h4", "data-indent")
             .addAttributes("li", "data-type", "data-checked", "data-task-id", "data-assignee-id", "data-assignee-name",
                     "data-due-at", "data-due-has-time", "data-reminder")
             .addAttributes("code", "class")
@@ -51,6 +56,8 @@ public final class HtmlSanitizer {
             "white", "light-gray", "light-red", "light-orange", "light-yellow", "light-green",
             "light-blue", "light-purple", "dark-gray", "gray-blue", "red", "orange", "yellow",
             "green", "blue", "purple");
+    /** Maximum block indentation level; keep in sync with web/src/editor/blockIndent.ts. */
+    private static final int MAX_BLOCK_INDENT = 6;
 
     private HtmlSanitizer() {}
 
@@ -59,6 +66,7 @@ public final class HtmlSanitizer {
         Document document = Jsoup.parseBodyFragment(cleaned);
         document.outputSettings(OUTPUT);
         sanitizeCellAttributes(document);
+        sanitizeBlockIndentAttributes(document);
         return document.body().html();
     }
 
@@ -77,6 +85,17 @@ public final class HtmlSanitizer {
         for (Element span : document.select("span")) {
             normalizeAttribute(span, "data-text-color", HtmlSanitizer::normalizeTextColor);
             normalizeAttribute(span, "data-text-highlight", HtmlSanitizer::normalizeTextHighlight);
+        }
+    }
+
+    /**
+     * Validates `data-indent` on paragraph/heading blocks after cleaning. Only integers in
+     * 1..MAX survive (written canonically); zero, out-of-range and arbitrary values drop the
+     * attribute while the block and its content stay intact.
+     */
+    private static void sanitizeBlockIndentAttributes(Document document) {
+        for (Element block : document.select("p, h1, h2, h3, h4")) {
+            normalizeAttribute(block, "data-indent", HtmlSanitizer::normalizeBlockIndent);
         }
     }
 
@@ -124,6 +143,18 @@ public final class HtmlSanitizer {
         if (value == null) return null;
         String candidate = value.trim().toLowerCase(Locale.ROOT);
         return ALLOWED_TEXT_HIGHLIGHTS.contains(candidate) ? candidate : null;
+    }
+
+    static String normalizeBlockIndent(String value) {
+        if (value == null) return null;
+        String candidate = value.trim();
+        if (!candidate.matches("[0-9]+")) return null;
+        try {
+            int indent = Integer.parseInt(candidate);
+            return indent >= 1 && indent <= MAX_BLOCK_INDENT ? String.valueOf(indent) : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     public static String plainText(String html) {
