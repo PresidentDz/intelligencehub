@@ -17,6 +17,7 @@ import { MentionNode } from './MentionNode'
 import { VueNodeViewRenderer } from '@tiptap/vue-3'
 import BoardBlock from '../components/BoardBlock.vue'
 import { normalizeBgColor, normalizeTextAlign, normalizeValign } from './tableModel'
+import { TextColor, TextHighlight } from './textMarks'
 
 /**
  * A board inside the document (PRD F-1).
@@ -208,6 +209,8 @@ export const schemaExtensions = [
     },
   }),
   TaskListBehavior,
+  TextColor,
+  TextHighlight,
   TableKit.configure({
     table: false,
     tableCell: false,

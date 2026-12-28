@@ -14,6 +14,7 @@ import {
   planTableModA,
   planTablePageScroll,
   planTableTabMove,
+  shouldCaptureTableTab,
 } from './tableKeyboard'
 import { blockCommands, commandsForTableCellContext } from './commands'
 import type { TableRowShape } from './tableModel'
@@ -238,6 +239,54 @@ assert.equal(isImeCompositionEvent({ keyCode: 65, key: 'a' }), false)
     'the export copy drops inline-size containment before html2canvas measures it')
   assert.equal(/(^|[\s,])\.doc-body\s+(pre|th|td|code)/.test(PDF_CELL_CODE_CSS), false,
     'export rules are scoped to .pdf-export-body and never change editor/reader styles (U-5=B)')
+}
+
+// --- AC-13 Tab capture priority ------------------------------------------------------
+
+{
+  const base = {
+    key: 'Tab',
+    editable: true,
+    targetInEditor: true,
+    targetInOverlay: false,
+    selectionInTable: true,
+  }
+  assert.equal(shouldCaptureTableTab(base), true, 'an unmodified Tab in editable table content is captured')
+  assert.equal(
+    shouldCaptureTableTab({ ...base, targetInOverlay: true }),
+    false,
+    'Tab inside a toolbar, menu or popover stays native focus traversal',
+  )
+  assert.equal(
+    shouldCaptureTableTab({ ...base, selectionInTable: false }),
+    false,
+    'Tab outside a table is not intercepted',
+  )
+  assert.equal(
+    shouldCaptureTableTab({ ...base, composing: true }),
+    false,
+    'IME composition keeps Tab',
+  )
+  assert.equal(
+    shouldCaptureTableTab({ ...base, editable: false }),
+    false,
+    'read-only/history views never capture Tab',
+  )
+  assert.equal(
+    shouldCaptureTableTab({ ...base, metaKey: true }),
+    false,
+    'modified shortcuts keep their existing behavior',
+  )
+  assert.equal(
+    shouldCaptureTableTab({ ...base, defaultPrevented: true }),
+    false,
+    'an already-handled event is never routed twice',
+  )
+  assert.equal(
+    shouldCaptureTableTab({ ...base, targetInEditor: false }),
+    false,
+    'focus outside the editor is left to the browser',
+  )
 }
 
 console.log('ok tableKeyboard tests')

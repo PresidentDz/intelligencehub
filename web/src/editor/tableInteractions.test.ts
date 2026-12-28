@@ -22,6 +22,7 @@ import {
   resolveBlockHandleBehavior,
   resolveBlockHandleGesture,
   rowsForTableMenu,
+  shouldShowTableToolbar,
   summarizeCellAttribute,
   tableBlockMenuState,
   tableHandleMenuPlacement,
@@ -30,6 +31,7 @@ import {
   tableStickyOffsetPx,
   tableToolbarAnchorRect,
 } from './tableInteractions'
+import { placeToolbarPopover } from './tableToolbarPlacement'
 
 // --- F-11 palette metadata ------------------------------------------------------------
 
@@ -504,6 +506,106 @@ assert.equal(
     { top: 56, bottom: 56, left: 200, right: 900 },
     'a caret in a long table anchors the toolbar to the visible table top',
   )
+}
+
+// --- AC-11 toolbar visibility / AC-12 popover viewport placement ----------------------
+
+{
+  const base = {
+    editable: true,
+    inTable: true,
+    editorFocused: true,
+    toolbarFocused: false,
+  }
+  assert.equal(
+    shouldShowTableToolbar({ ...base, selectionKind: 'none' }),
+    false,
+    'a bare caret never shows the table toolbar',
+  )
+  assert.equal(
+    shouldShowTableToolbar({ ...base, selectionKind: 'text' }),
+    true,
+    'a non-empty text selection shows the table toolbar',
+  )
+  assert.equal(
+    shouldShowTableToolbar({ ...base, selectionKind: 'cell' }),
+    true,
+    'a CellSelection shows the table toolbar',
+  )
+  assert.equal(
+    shouldShowTableToolbar({
+      ...base,
+      selectionKind: 'cell',
+      editorFocused: false,
+      toolbarFocused: true,
+    }),
+    true,
+    'keyboard focus inside the toolbar keeps the selection toolbar mounted',
+  )
+  assert.equal(
+    shouldShowTableToolbar({
+      ...base,
+      selectionKind: 'text',
+      editorFocused: false,
+      toolbarFocused: false,
+    }),
+    false,
+    'blurring to another page control hides the toolbar',
+  )
+  assert.equal(
+    shouldShowTableToolbar({ ...base, selectionKind: 'text', editable: false }),
+    false,
+    'read-only/history rendering never shows the editing toolbar',
+  )
+  assert.equal(
+    shouldShowTableToolbar({ ...base, selectionKind: 'text', inTable: false }),
+    false,
+    'a selection outside the table is owned by the normal bubble menu',
+  )
+}
+
+{
+  const viewport = { top: 56, bottom: 720, left: 0, right: 1440 }
+  const selection = { top: 636, bottom: 654, left: 500, right: 620 }
+  const bottomToolbar = placeToolbarPopover({
+    trigger: { top: 590, bottom: 628, left: 520, right: 548 },
+    panel: { width: 232, height: 202 },
+    viewport,
+    selection,
+    gap: 8,
+  })
+  assert.equal(bottomToolbar.side, 'above', 'a popover near the bottom flips above')
+  assert.equal(bottomToolbar.top, 380)
+  assert.ok(bottomToolbar.top + 202 <= selection.top - 8, 'the flipped popover does not cover the selection')
+
+  const topToolbar = placeToolbarPopover({
+    trigger: { top: 90, bottom: 128, left: 500, right: 528 },
+    panel: { width: 232, height: 202 },
+    viewport,
+    selection: { top: 136, bottom: 154, left: 480, right: 620 },
+    gap: 8,
+  })
+  assert.equal(topToolbar.side, 'below')
+  assert.ok(topToolbar.top >= 154 + 8, 'a below flip starts below the selected text, not on top of it')
+
+  const rightEdge = placeToolbarPopover({
+    trigger: { top: 300, bottom: 328, left: 572, right: 600 },
+    panel: { width: 232, height: 202 },
+    viewport: { top: 0, bottom: 720, left: 0, right: 760 },
+    gap: 8,
+  })
+  assert.equal(rightEdge.left, 368, 'a right-edge popover flips its horizontal anchor')
+  assert.ok(rightEdge.left + 232 <= 760 - 8, 'the flipped popover stays inside the right edge')
+
+  const shortViewport = placeToolbarPopover({
+    trigger: { top: 180, bottom: 208, left: 520, right: 548 },
+    panel: { width: 232, height: 202 },
+    viewport: { top: 0, bottom: 240, left: 0, right: 760 },
+    gap: 8,
+  })
+  assert.equal(shortViewport.top, 8)
+  assert.equal(shortViewport.maxHeight, 164, 'a short viewport caps the panel and leaves it scrollable')
+  assert.ok(shortViewport.top + shortViewport.maxHeight <= 240 - 8)
 }
 
 // --- F-13/F-205 single table entry handle --------------------------------------------

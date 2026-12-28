@@ -38,6 +38,7 @@ import {
   tableSerialPlan,
   TABLE_HEADER_FILL,
 } from '../editor/tableModel'
+import { textColorOption, textHighlightOption } from '../editor/textPalette'
 
 /**
  * Converts the editor document to a real .docx file (not an HTML wrapper): headings,
@@ -146,6 +147,10 @@ async function imageRun(attrs: Record<string, any> | undefined): Promise<ImageRu
 /** One text node may carry several marks; links wrap the run in a Word hyperlink. */
 function textRun(node: DocNode, boldAll: boolean): ParagraphChild {
   const code = hasMark(node, 'code')
+  const colorMark = (node.marks ?? []).find((mark) => mark.type === 'textColor')
+  const highlightMark = (node.marks ?? []).find((mark) => mark.type === 'textHighlight')
+  const color = textColorOption(colorMark?.attrs?.value)
+  const highlight = textHighlightOption(highlightMark?.attrs?.value)
   const run = new TextRun({
     text: node.text ?? '',
     bold: boldAll || hasMark(node, 'bold') || undefined,
@@ -154,8 +159,12 @@ function textRun(node: DocNode, boldAll: boolean): ParagraphChild {
     underline: hasMark(node, 'underline') ? { type: UnderlineType.SINGLE } : undefined,
     font: code ? CODE_FONT : undefined,
     size: code ? 19 : undefined,
-    color: code ? 'D83931' : undefined,
-    shading: code ? { type: ShadingType.CLEAR, fill: 'F2F3F5', color: 'auto' } : undefined,
+    color: color?.wordFill ?? (code ? 'D83931' : undefined),
+    shading: highlight
+      ? { type: ShadingType.CLEAR, fill: highlight.wordFill, color: 'auto' }
+      : code
+        ? { type: ShadingType.CLEAR, fill: 'F2F3F5', color: 'auto' }
+        : undefined,
   })
   const link = linkOf(node)
   return link ? new ExternalHyperlink({ link, children: [run] }) : run

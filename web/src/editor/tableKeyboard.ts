@@ -174,6 +174,32 @@ export function isImeCompositionEvent(event: { isComposing?: boolean; keyCode?: 
   return event.isComposing === true || event.keyCode === 229 || event.key === 'Process'
 }
 
+export interface TableTabCaptureInput {
+  key: string
+  metaKey?: boolean
+  ctrlKey?: boolean
+  altKey?: boolean
+  composing?: boolean
+  defaultPrevented?: boolean
+  editable?: boolean
+  targetInEditor?: boolean
+  targetInOverlay?: boolean
+  selectionInTable?: boolean
+}
+
+/**
+ * AC-13 capture priority: only an unmodified Tab aimed at editable table content is
+ * taken before the browser/Tiptap keymaps. A Tab inside a toolbar, menu, popover or
+ * input stays native focus traversal.
+ */
+export function shouldCaptureTableTab(input: TableTabCaptureInput): boolean {
+  if (input.key !== 'Tab') return false
+  if (input.metaKey || input.ctrlKey || input.altKey) return false
+  if (input.composing || input.defaultPrevented) return false
+  if (!input.editable || !input.targetInEditor || input.targetInOverlay) return false
+  return input.selectionInTable === true
+}
+
 export type TablePageScrollDirection = 'up' | 'down'
 
 export interface TablePageScrollEvent {

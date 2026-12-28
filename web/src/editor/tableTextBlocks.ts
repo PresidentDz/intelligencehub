@@ -43,6 +43,24 @@ export const CELL_BLOCK_TARGETS: readonly CellBlockTargetMeta[] = [
   { type: 'horizontalRule', label: '分割线', icon: 'divider' },
 ]
 
+/**
+ * Feishu paragraph-style dropdown order (PRD table-text-editing-feishu-parity AC-7):
+ * ordered list before unordered, task list, code block / divider, quote last.
+ * Conversion menus keep `CELL_BLOCK_TARGETS` for their existing contract.
+ */
+export const PARAGRAPH_STYLE_TARGETS: readonly CellBlockTargetMeta[] = [
+  { type: 'paragraph', label: '正文', icon: 'text' },
+  { type: 'heading1', label: '一级标题', icon: 'heading-1' },
+  { type: 'heading2', label: '二级标题', icon: 'heading-2' },
+  { type: 'heading3', label: '三级标题', icon: 'heading-3' },
+  { type: 'orderedList', label: '有序列表', icon: 'ordered-list' },
+  { type: 'bulletList', label: '无序列表', icon: 'bullet-list' },
+  { type: 'taskList', label: '待办列表', icon: 'task' },
+  { type: 'codeBlock', label: '代码块', icon: 'code' },
+  { type: 'horizontalRule', label: '分割线', icon: 'divider' },
+  { type: 'blockquote', label: '引用', icon: 'quote' },
+]
+
 const INLINE_ONLY_CODE_BLOCK_NODES = new Set(['text', 'hardBreak'])
 
 export function cellBlockTypeLabel(type: CellBlockType): string {
@@ -212,6 +230,8 @@ export interface CellTextBlockStyleState {
   current: CellBlockType
   available: boolean
   reason: string | null
+  /** True when the selected cells hold different block types. */
+  mixed?: boolean
 }
 
 /**
@@ -227,6 +247,142 @@ export function cellTextBlockStyleForSelection(state: EditorState): CellTextBloc
   const conversion = cellBlockConversionState(location.node)
   if (!conversion) return null
   return { current: conversion.current, available: conversion.available, reason: conversion.reason }
+}
+
+/**
+ * Paragraph-style availability for a CellSelection: every selected cell must
+ * contain exactly one convertible block (AC-3). Mixed cell types are allowed
+ * (all become the chosen target) and reported as `mixed` for the menu state.
+ */
+export function cellTextBlockStyleForCellSelection(state: EditorState): CellTextBlockStyleState | null {
+  const selection = state.selection
+  if (!(selection instanceof CellSelection)) return null
+  let reason: string | null = null
+  let current: CellBlockType | null = null
+  let uniform = true
+  let convertible = 0
+  selection.forEachCell((cellNode, cellPos) => {
+    if (isSerialTableCell(state.doc, cellPos)) {
+      reason ??= '序号列不支持段落样式'
+      return
+    }
+    if (cellNode.childCount !== 1) {
+      reason ??= BLOCK_CONVERSION_UNAVAILABLE_REASON
+      return
+    }
+    const conversion = cellBlockConversionState(cellNode.child(0))
+    if (!conversion) {
+      reason ??= '当前内容块不支持转换'
+      return
+    }
+    if (!conversion.available) {
+      reason ??= conversion.reason ?? BLOCK_CONVERSION_UNAVAILABLE_REASON
+      return
+    }
+    convertible += 1
+    if (current == null) current = conversion.current
+    else if (current !== conversion.current) uniform = false
+  })
+  if (reason == null && convertible === 0) reason = BLOCK_CONVERSION_UNAVAILABLE_REASON
+  return {
+    current: uniform && current ? current : 'paragraph',
+    available: reason == null,
+    reason,
+    mixed: !uniform,
+  }
+}
+
+export interface CellSelectionBlockConversionPlan {
+  allowed: boolean
+  reason: string | null
+  replacements: { from: number; to: number; nodes: PMNode[] }[]
+  anchorCell: number | null
+  headCell: number | null
+}
+
+/** Plans a batch block conversion over all selected cells without touching the doc. */
+export function planCellSelectionBlockConversion(
+  state: EditorState,
+  target: CellBlockType,
+): CellSelectionBlockConversionPlan {
+  const selection = state.selection
+  if (!(selection instanceof CellSelection)) {
+    return { allowed: false, reason: '请先选择单元格区域', replacements: [], anchorCell: null, headCell: null }
+  }
+  const style = cellTextBlockStyleForCellSelection(state)
+  if (!style?.available) {
+    return {
+      allowed: false,
+      reason: style?.reason ?? BLOCK_CONVERSION_UNAVAILABLE_REASON,
+      replacements: [],
+      anchorCell: null,
+      headCell: null,
+    }
+  }
+  const replacements: CellSelectionBlockConversionPlan['replacements'] = []
+  let reason: string | null = null
+  selection.forEachCell((cellNode, cellPos) => {
+    if (reason != null || cellNode.childCount !== 1) return
+    const block = cellNode.child(0)
+    if (style.mixed && cellBlockConversionState(block)?.current === target && target !== 'paragraph') {
+      // A mixed cell selection applies the chosen style to every cell; cells already
+      // in the target style stay put instead of hitting the single-cell toggle-off rule.
+      return
+    }
+    const plan = planCellBlockConversion(block, target)
+    if (!plan.allowed) {
+      reason = plan.reason ?? BLOCK_CONVERSION_UNAVAILABLE_REASON
+      return
+    }
+    if (plan.noop || !plan.nodes) return
+    const from = cellPos + 1
+    replacements.push({ from, to: from + block.nodeSize, nodes: plan.nodes })
+  })
+  if (reason != null) {
+    return { allowed: false, reason, replacements: [], anchorCell: null, headCell: null }
+  }
+  return {
+    allowed: true,
+    reason: null,
+    replacements: replacements.sort((left, right) => right.from - left.from),
+    anchorCell: selection.$anchorCell.pos,
+    headCell: selection.$headCell.pos,
+  }
+}
+
+export interface CellSelectionBlockConversionResult {
+  transaction: Transaction | null
+  allowed: boolean
+  reason: string | null
+}
+
+/**
+ * Applies a paragraph style to every selected cell in one transaction / one undo
+ * step, preserving the CellSelection over the same cells where possible.
+ */
+export function convertSelectedCellBlocksTransaction(
+  state: EditorState,
+  target: CellBlockType,
+): CellSelectionBlockConversionResult {
+  const plan = planCellSelectionBlockConversion(state, target)
+  if (!plan.allowed) return { transaction: null, allowed: false, reason: plan.reason }
+  if (plan.replacements.length === 0) return { transaction: null, allowed: true, reason: null }
+  const transaction = state.tr
+  for (const replacement of plan.replacements) {
+    transaction.replaceWith(replacement.from, replacement.to, replacement.nodes)
+  }
+  if (plan.anchorCell != null && plan.headCell != null) {
+    const anchor = transaction.mapping.map(plan.anchorCell, 1)
+    const head = transaction.mapping.map(plan.headCell, 1)
+    try {
+      transaction.setSelection(CellSelection.create(transaction.doc, anchor, head))
+    } catch {
+      // Positions may no longer resolve to a cell for unusual merged tables; the
+      // mapped text selection remains valid.
+    }
+  }
+  closeHistory(transaction)
+  return { transaction, allowed: true, reason: null }
 }
 
 export interface CellBlockConversionPlan {

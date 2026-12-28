@@ -748,6 +748,8 @@ export interface TableTextBlockStyleInfo {
   current: CellBlockType
   available: boolean
   reason: string | null
+  /** True when selected cells hold different block types (CellSelection). */
+  mixed?: boolean
 }
 
 export interface TableToolbarState {
@@ -762,6 +764,10 @@ export interface TableToolbarState {
   underline: boolean
   strike: boolean
   code: boolean
+  textColor: string | null
+  textColorMixed: boolean
+  textHighlight: string | null
+  textHighlightMixed: boolean
   link: boolean
   headerRow: boolean
   headerColumn: boolean
@@ -770,4 +776,24 @@ export interface TableToolbarState {
   stickyColumn: boolean
   stickyActive: boolean
   copyState: TableCopyState
+}
+
+export type TableToolbarSelectionKind = 'none' | 'text' | 'cell'
+
+export interface TableToolbarVisibilityInput {
+  editable: boolean
+  selectionKind: TableToolbarSelectionKind
+  inTable: boolean
+  editorFocused: boolean
+  toolbarFocused: boolean
+}
+
+/**
+ * AC-11 visibility matrix: a bare caret never shows the toolbar; a non-empty text or
+ * CellSelection does, including while keyboard focus is inside the toolbar/popover.
+ */
+export function shouldShowTableToolbar(input: TableToolbarVisibilityInput): boolean {
+  if (!input.editable || !input.inTable) return false
+  if (input.selectionKind !== 'text' && input.selectionKind !== 'cell') return false
+  return input.editorFocused || input.toolbarFocused
 }

@@ -75,7 +75,7 @@ onMounted(() => {
     <button type="button" class="table-block-menu-item" role="menuitem"
             :disabled="!canEqualize" title="按当前表格总宽均分数据列"
             @mousedown.prevent @click="emit('equalize')">
-      <TableToolIcon name="align" :size="14" /><span>均分列宽</span>
+      <TableToolIcon name="equalize" :size="14" /><span>均分列宽</span>
     </button>
     <button type="button" class="table-block-menu-item" role="menuitem"
             title="复制整张表格" @mousedown.prevent @click="emit('copy')">
@@ -83,11 +83,11 @@ onMounted(() => {
     </button>
     <button type="button" class="table-block-menu-item" role="menuitem"
             title="剪切整张表格" @mousedown.prevent @click="emit('cut')">
-      <TableToolIcon name="split" :size="14" /><span>剪切</span>
+      <TableToolIcon name="cut" :size="14" /><span>剪切</span>
     </button>
     <button type="button" class="table-block-menu-item table-block-menu-item--danger" role="menuitem"
             title="删除整张表格（可撤销）" @mousedown.prevent @click="emit('remove')">
-      <TableToolIcon name="delete-row" :size="14" /><span>删除</span>
+      <TableToolIcon name="delete" :size="14" /><span>删除</span>
     </button>
     <div class="table-block-menu-sep" role="separator" />
     <div class="table-block-menu-hint">拖动左侧手柄可移动表格</div>

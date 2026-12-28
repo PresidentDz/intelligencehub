@@ -22,6 +22,7 @@ public final class HtmlSanitizerTest {
         test.testInvalidValuesAreRemovedWithoutLosingContent();
         test.testDangerousMarkupStaysRemoved();
         test.testLegacyTableAttributesSurvive();
+        test.testTextToneMarkWhitelist();
         System.out.println("ok HtmlSanitizerTest (" + checks + " assertions)");
     }
 
@@ -163,6 +164,29 @@ public final class HtmlSanitizerTest {
         assertEqual("A", td.text(), "body cell kept");
         assertTrue(cleaned.contains("<thead>"), "thead kept");
         assertEqual("plain text", HtmlSanitizer.plainText("<p>plain <b>text</b></p>"), "plainText unchanged");
+    }
+
+    /** AC-4/AC-5: symbolic text colour / highlight marks survive, arbitrary CSS does not. */
+    public void testTextToneMarkWhitelist() {
+        String input = "<p>"
+                + "<span data-text-color=\"RED\">red</span>"
+                + "<span data-text-highlight=\"light-yellow\" style=\"background:url(javascript:alert(1))\">hi</span>"
+                + "<span data-text-color=\"expression(alert(1))\" data-text-highlight=\"#ff0000\">plain</span>"
+                + "</p>";
+        String cleaned = HtmlSanitizer.clean(input);
+        Document doc = Jsoup.parseBodyFragment(cleaned);
+        Element red = doc.select("span").get(0);
+        Element hi = doc.select("span").get(1);
+        Element plain = doc.select("span").get(2);
+        assertEqual("red", red.attr("data-text-color"), "valid text color normalised");
+        assertEqual("light-yellow", hi.attr("data-text-highlight"), "valid highlight kept");
+        assertTrue(!hi.hasAttr("style"), "inline CSS never kept on a highlight span");
+        assertTrue(!plain.hasAttr("data-text-color"), "invalid text color removed");
+        assertTrue(!plain.hasAttr("data-text-highlight"), "arbitrary hex CSS removed from highlight");
+        assertEqual("plain", plain.text(), "text content kept when mark removed");
+        assertEqual("hi", hi.text(), "highlight text content kept");
+        assertTrue(!cleaned.contains("javascript:"), "javascript payload removed");
+        assertTrue(!cleaned.contains("expression("), "CSS expression removed");
     }
 
     private static String cellAttr(String name, String value) {

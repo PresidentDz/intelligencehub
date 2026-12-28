@@ -23,7 +23,7 @@ public final class HtmlSanitizer {
             .addAttributes("code", "class")
             .addAttributes("pre", "class", "data-code-title")
             .addAttributes("div", "data-type", "data-board-id", "data-task-content")
-            .addAttributes("span", "data-mention-id", "data-mention-name")
+            .addAttributes("span", "data-mention-id", "data-mention-name", "data-text-color", "data-text-highlight")
             .addAttributes("table", "data-sticky-header", "data-serial")
             .addAttributes("tr", "height", "data-sticky-row")
             .addAttributes("th", "colspan", "rowspan", "colwidth", "data-sticky-column",
@@ -43,6 +43,14 @@ public final class HtmlSanitizer {
             "#cdb2fa");
     private static final Set<String> ALLOWED_TEXT_ALIGNS = Set.of("left", "center", "right");
     private static final Set<String> ALLOWED_VALIGNS = Set.of("top", "middle", "bottom");
+    /** Symbolic text colour tokens (must match web/src/editor/textPalette.ts). */
+    private static final Set<String> ALLOWED_TEXT_COLORS = Set.of(
+            "default", "gray", "red", "orange", "yellow", "green", "blue", "purple");
+    /** Symbolic text highlight tokens (16 colours, same palette order as the editor). */
+    private static final Set<String> ALLOWED_TEXT_HIGHLIGHTS = Set.of(
+            "white", "light-gray", "light-red", "light-orange", "light-yellow", "light-green",
+            "light-blue", "light-purple", "dark-gray", "gray-blue", "red", "orange", "yellow",
+            "green", "blue", "purple");
 
     private HtmlSanitizer() {}
 
@@ -65,6 +73,10 @@ public final class HtmlSanitizer {
             normalizeAttribute(cell, "data-bg-color", HtmlSanitizer::normalizeBgColor);
             normalizeAttribute(cell, "data-text-align", HtmlSanitizer::normalizeTextAlign);
             normalizeAttribute(cell, "data-valign", HtmlSanitizer::normalizeValign);
+        }
+        for (Element span : document.select("span")) {
+            normalizeAttribute(span, "data-text-color", HtmlSanitizer::normalizeTextColor);
+            normalizeAttribute(span, "data-text-highlight", HtmlSanitizer::normalizeTextHighlight);
         }
     }
 
@@ -100,6 +112,18 @@ public final class HtmlSanitizer {
         if (value == null) return null;
         String candidate = value.trim().toLowerCase(Locale.ROOT);
         return ALLOWED_VALIGNS.contains(candidate) ? candidate : null;
+    }
+
+    static String normalizeTextColor(String value) {
+        if (value == null) return null;
+        String candidate = value.trim().toLowerCase(Locale.ROOT);
+        return ALLOWED_TEXT_COLORS.contains(candidate) ? candidate : null;
+    }
+
+    static String normalizeTextHighlight(String value) {
+        if (value == null) return null;
+        String candidate = value.trim().toLowerCase(Locale.ROOT);
+        return ALLOWED_TEXT_HIGHLIGHTS.contains(candidate) ? candidate : null;
     }
 
     public static String plainText(String html) {

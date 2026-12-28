@@ -113,6 +113,7 @@ import {
   planTitleRowToggle,
   resolveBlockHandleBehavior,
   resolveBlockHandleGesture,
+  shouldShowTableToolbar as computeTableToolbarVisibility,
   summarizeCellAttribute,
   tableBlockMenuState as computeTableBlockMenuState,
   tableHandleMenuPlacement,
@@ -134,10 +135,26 @@ import {
   cellBlockLocationAt,
   cellBlockTypeLabel,
   cellTextBlockStyleForSelection,
+  cellTextBlockStyleForCellSelection,
   convertCellBlockTransaction,
+  convertSelectedCellBlocksTransaction,
   type CellBlockConversionState,
   type CellBlockType,
 } from './tableTextBlocks'
+import {
+  clearMarksInSelection,
+  setMarkValueInSelection,
+  summarizeMarkInSelection,
+  toggleMarkInSelection,
+} from './tableTextFormat'
+import {
+  normalizeTextColor,
+  normalizeTextHighlight,
+  textColorCss,
+  textHighlightCss,
+  type TextColorValue,
+  type TextHighlightValue,
+} from './textPalette'
 import TableBlockMenu from './TableBlockMenu.vue'
 import BlockCursorIcon from './BlockCursorIcon.vue'
 import BlockCursorMenu from './BlockCursorMenu.vue'
@@ -165,6 +182,7 @@ import {
   planTableModA,
   planTablePageScroll,
   planTableTabMove,
+  shouldCaptureTableTab,
   type TableArrowDirection,
 } from './tableKeyboard'
 import { selectAll } from '@tiptap/pm/commands'
@@ -1175,6 +1193,7 @@ function captureBoardPressSelection(): void {
 
 function onDocumentPointerDownCapture(event: PointerEvent): void {
   const target = event.target instanceof Element ? event.target : null
+  hideTableToolbarForOutsidePress(target)
   if (target?.closest('.board-block')) {
     boardPressActive = true
     captureBoardPressSelection()
@@ -1187,6 +1206,7 @@ function onDocumentPointerDownCapture(event: PointerEvent): void {
 /** Fallback when a browser/synthetic event has no pointerdown phase. */
 function onDocumentMouseDownCapture(event: MouseEvent): void {
   const target = event.target instanceof Element ? event.target : null
+  hideTableToolbarForOutsidePress(target)
   if (target?.closest('.board-block')) {
     boardPressActive = true
     captureBoardPressSelection()
@@ -1196,9 +1216,50 @@ function onDocumentMouseDownCapture(event: MouseEvent): void {
   pendingBoardTextSelection = null
 }
 
+/**
+ * AC-11: hide explicitly when focus moves to the page, title or sidebar. Tiptap's
+ * BubbleMenu stores a one-shot `preventHide` flag on inside mousedown; because toolbar
+ * buttons prevent the default focus change, that flag can survive until the next real
+ * blur and swallow the first outside click. Owning the hide here keeps the visibility
+ * contract independent of that internal flag.
+ */
+function hideTableToolbarForOutsidePress(target: Element | null): void {
+  const current = editor.value
+  if (!current || !tableToolbarActive.value) return
+  if (target && (target.closest('.table-tools') ||
+      target === current.view.dom || current.view.dom.contains(target))) return
+  current.view.dispatch(current.state.tr.setMeta('tableTools', 'hide'))
+}
+
 /** Keyboard interaction in the body ends any board-press selection guard. */
 function onDocumentKeyDownCapture(event: KeyboardEvent): void {
   const target = event.target instanceof Element ? event.target : null
+  if (event.key === 'Tab' && target) {
+    const current = editor.value
+    const inEditor = !!current && (target === current.view.dom || current.view.dom.contains(target))
+    const inOverlay = !!target.closest(
+      '.table-tools, .table-block-menu, .block-cursor-menu, .block-insert-panel, .slash-menu, ' +
+      '.link-editor, .bubble-menu, .task-popover, [role="menu"], [role="dialog"], [role="toolbar"]',
+    )
+    const capture = shouldCaptureTableTab({
+      key: event.key,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+      altKey: event.altKey,
+      composing: isImeCompositionEvent(event) || !!current?.view.composing,
+      defaultPrevented: event.defaultPrevented,
+      editable: tableToolbarEditingAllowed(current),
+      targetInEditor: inEditor,
+      targetInOverlay: inOverlay,
+      selectionInTable: !!current && selectionInTable(current.state),
+    })
+    if (capture && current && handleTableTabNavigation(current.view, event)) {
+      // Capture runs before browser focus traversal and before Tiptap's list/code/table
+      // keymaps; stop the event so none of them can consume the same Tab.
+      event.stopPropagation()
+      return
+    }
+  }
   if (target?.closest('.board-block')) return
   boardPressActive = false
   pendingBoardTextSelection = null
@@ -1980,6 +2041,16 @@ function setTableCellBlockStyle(target: CellBlockType): void {
   const current = editor.value
   if (!current || !blockCursorEditingAllowed(current)) return
   const state = current.state
+  if (state.selection instanceof CellSelection) {
+    const result = convertSelectedCellBlocksTransaction(state, target)
+    if (result.transaction) current.view.dispatch(result.transaction)
+    current.view.focus()
+    editorFocused.value = current.view.hasFocus()
+    refreshBlockCursorLayout()
+    scheduleRefreshTableCellInsertTarget()
+    scheduleRefreshTableBlockMenuAnchor()
+    return
+  }
   const style = cellTextBlockStyleForSelection(state)
   if (!style || !style.available) {
     focusTableToolbarEditor()
@@ -4220,7 +4291,7 @@ function onEditorPointerLeave(): void {
   if (linkHoverToolbar.value) scheduleHideLinkHoverToolbar()
 }
 
-function onViewportChange(): void {
+function onViewportChange(event?: Event): void {
   // Scroll events run before paint; measure synchronously so the pinned header does not
   // trail the page by a frame while the reader scrolls.
   updateTableStickyOffsets()
@@ -4234,6 +4305,17 @@ function onViewportChange(): void {
   refreshBlockDragHandle()
   refreshBlockCursorLayout()
   updateLinkFloatingPositions()
+  const current = editor.value
+  if (
+    current &&
+    tableToolbarActive.value &&
+    event?.type === 'scroll' &&
+    event.target instanceof Element
+  ) {
+    // Follow both the page scroller and the table's own horizontal scroll wrapper on the
+    // same frame as the scroll event, so the floating toolbar never trails the selection.
+    current.view.dispatch(current.state.tr.setMeta('tableTools', 'updatePosition'))
+  }
 }
 
 let tableControlScope: HTMLElement | null = null
@@ -4915,6 +4997,10 @@ const cellClickHandlers = {
       }
     }
     if (e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false
+    // The column-resizing plugin marks the document with `resize-cursor` when the pointer is
+    // over a column edge. Cell-click correction must not preventDefault in that state or it
+    // swallows the plugin's own mousedown and column dragging stops working.
+    if (view.dom.classList.contains('resize-cursor')) return false
     const resizeRow = rowResizeAt(view, e)
     if (resizeRow) {
       startRowResize(view, resizeRow, e)
@@ -5473,13 +5559,31 @@ function observeMentions(dom: HTMLElement | undefined = editor.value?.view.dom) 
 
 watch(() => props.currentUserId, markMyMentions)
 
-const tableMenuOptions = computed(() => ({
-  placement: 'top' as const,
-  offset: 8,
-  flip: { padding: 8 },
-  shift: { padding: 8 },
-  scrollTarget: editor.value?.view.dom.closest<HTMLElement>('.page-scroll') ?? window,
-}))
+const tableMenuOptions = computed(() => {
+  const scroller = editor.value?.view.dom.closest<HTMLElement>('.page-scroll') ?? null
+  return {
+    placement: 'top' as const,
+    offset: 8,
+    flip: { padding: 8, boundary: scroller ?? undefined },
+    shift: { padding: 8, boundary: scroller ?? undefined },
+    // Hide once the selection is clipped out of the table/viewport instead of pinning
+    // a toolbar to an unrelated table edge.
+    hide: { strategy: 'referenceHidden' as const },
+    // The toolbar content is mounted lazily (it is unmounted while hidden so Vue never
+    // patches a detached BubbleMenu element). Reposition once that content has real
+    // dimensions; otherwise the first frame measures the empty 10×10 wrapper and can
+    // land on top of the selected text while the pointer is still dragging.
+    onShow: () => {
+      void nextTick(() => {
+        const current = editor.value
+        if (current && tableToolbarActive.value) {
+          current.view.dispatch(current.state.tr.setMeta('tableTools', 'updatePosition'))
+        }
+      })
+    },
+    scrollTarget: scroller ?? window,
+  }
+})
 
 /** The `.tableWrapper` DOM node of the table containing the selection, if any. */
 function tableDom(): HTMLElement | null {
@@ -5602,6 +5706,15 @@ function decorateClipboardTableHtml(
         if (label != null) cell.textContent = label
       }
     })
+  })
+  template.content.querySelectorAll<HTMLElement>('[data-text-color], [data-text-highlight]').forEach((span) => {
+    const color = textColorCss(span.getAttribute('data-text-color'))
+    if (color) span.style.color = color
+    const highlight = textHighlightCss(span.getAttribute('data-text-highlight'))
+    if (highlight) {
+      span.style.backgroundColor = highlight
+      span.style.borderRadius = '2px'
+    }
   })
   return template.innerHTML
 }
@@ -5809,6 +5922,71 @@ function moveSelectionOutsideTable(
 }
 
 /**
+ * Shared table Tab routing used by both ProseMirror's keydown handler and the document
+ * capture gate. The capture gate is intentionally registered before the browser's
+ * focus traversal and before Tiptap's built-in table/list/code keymaps, so Tab cannot
+ * indent a list item, insert a code-block tab, or leave the editor.
+ */
+function handleTableTabNavigation(view: Editor['view'], event: KeyboardEvent): boolean {
+  if (
+    event.key !== 'Tab' ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.altKey ||
+    isImeCompositionEvent(event) ||
+    view.composing
+  ) return false
+  if (
+    !props.editable ||
+    !bodyEditable.value ||
+    !documentEditable.value ||
+    !view.editable ||
+    openBoardId.value != null ||
+    collabReset ||
+    collabResetEditingBlocked.value
+  ) return false
+
+  const state = view.state
+  if (!selectionInTable(state)) return false
+  const context = tableCellContextAtSelection(state, event.shiftKey ? 'anchor' : 'head')
+  if (!context) return false
+  const layout = keyboardTableLayout(tableMenuRows(context.table))
+  const serial = context.table.attrs.serial === true
+  const plan = planTableTabMove(
+    layout,
+    { row: context.cellRect.top, column: context.cellRect.left },
+    event.shiftKey ? 'backward' : 'forward',
+    { serial },
+  )
+  event.preventDefault()
+  clearCellRangeMemory()
+  releaseNativeSelectionSync(view)
+  cellClickAnchor = null
+  if (plan.kind === 'noop') return true
+  if (plan.kind === 'cell') {
+    const tr = state.tr
+    const moved = setTextSelectionInTableCell(
+      tr,
+      context.tablePos,
+      context.table,
+      context.map,
+      plan.row,
+      plan.column,
+      'start',
+    )
+    if (moved) {
+      view.dispatch(tr)
+      revealSelectionCell(view)
+    }
+    return true
+  }
+  if (appendTableRow(state, view.dispatch, context.tablePos, plan.column)) {
+    revealSelectionCell(view)
+  }
+  return true
+}
+
+/**
  * Table keyboard handling (PRD F-20 / AC-24), run before ProseMirror's table keymap:
  * Tab / Shift+Tab, boundary arrows, Esc from CellSelection, cell-select then select-all
  * for Mod-A, Delete/Backspace clearing, and copy/cut shortcuts. IME composition and
@@ -5936,49 +6114,27 @@ function handleEditorKeyDown(view: Editor['view'], event: KeyboardEvent): boolea
 
   if (key === 'Escape') {
     if (!bodyEditable.value) return false
-    if (!(selection instanceof CellSelection)) return false
-    if (!tableCellContextForSelection(state)) return false
-    const anchor = selection.$anchorCell
-    const tr = state.tr
-    tr.setSelection(TextSelection.near(tr.doc.resolve(anchor.pos + 1), 1))
-    view.dispatch(tr)
-    return true
+    if (selection instanceof CellSelection) {
+      if (!tableCellContextForSelection(state)) return false
+      const anchor = selection.$anchorCell
+      const tr = state.tr
+      tr.setSelection(TextSelection.near(tr.doc.resolve(anchor.pos + 1), 1))
+      view.dispatch(tr)
+      return true
+    }
+    if (selection instanceof TextSelection && !selection.empty && selectionInTable(state)) {
+      // AC-11: the first Esc may have closed a toolbar popover; the next one collapses
+      // the text selection, which also makes the table toolbar hide.
+      view.dispatch(state.tr.setSelection(
+        TextSelection.near(state.doc.resolve(selection.from), 1),
+      ))
+      return true
+    }
+    return false
   }
 
   if (key === 'Tab' && !mod && !event.altKey) {
-    if (!bodyEditable.value) return false
-    const context = tableCellContextAtSelection(state, event.shiftKey ? 'anchor' : 'head')
-    if (!context) return false
-    const layout = keyboardTableLayout(tableMenuRows(context.table))
-    const serial = context.table.attrs.serial === true
-    const plan = planTableTabMove(
-      layout,
-      { row: context.cellRect.top, column: context.cellRect.left },
-      event.shiftKey ? 'backward' : 'forward',
-      { serial },
-    )
-    if (plan.kind === 'noop') return true
-    if (plan.kind === 'cell') {
-      const tr = state.tr
-      const moved = setTextSelectionInTableCell(
-        tr,
-        context.tablePos,
-        context.table,
-        context.map,
-        plan.row,
-        plan.column,
-        'start',
-      )
-      if (moved) {
-        view.dispatch(tr)
-        revealSelectionCell(view)
-      }
-      return true
-    }
-    if (appendTableRow(state, view.dispatch, context.tablePos, plan.column)) {
-      revealSelectionCell(view)
-    }
-    return true
+    return handleTableTabNavigation(view, event)
   }
 
   const arrowDirection: TableArrowDirection | null =
@@ -6652,10 +6808,60 @@ function textBubbleVisible({ editor: ed, state }: { editor: { isActive: (name: s
     !selectionInTable(state)
 }
 
+function tableToolbarSelectionActive(state: EditorState): boolean {
+  const selection = state.selection
+  return selection instanceof CellSelection || (!selection.empty && selectionInTable(state))
+}
+
+function tableToolbarEditingAllowed(current: Editor | null | undefined): boolean {
+  return !!current &&
+    props.editable &&
+    bodyEditable.value &&
+    documentEditable.value &&
+    current.isEditable &&
+    openBoardId.value == null &&
+    !collabReset &&
+    !collabResetEditingBlocked.value
+}
+
+function tableToolbarHasFocus(element?: HTMLElement | null): boolean {
+  const active = document.activeElement
+  if (!(active instanceof Node)) return false
+  const rootElement = element ??
+    editorRoot.value?.querySelector<HTMLElement>('.table-tools') ??
+    null
+  return !!rootElement && rootElement.contains(active)
+}
+
+/** AC-11: no toolbar for a bare caret; keep it while focus is inside the toolbar. */
+function shouldShowTableToolbar({
+  element,
+  state,
+}: {
+  element: HTMLElement
+  state: EditorState
+}): boolean {
+  const current = editor.value
+  if (!current || !tableToolbarEditingAllowed(current)) return false
+  const selection = state.selection
+  return computeTableToolbarVisibility({
+    editable: true,
+    selectionKind: selection instanceof CellSelection
+      ? 'cell'
+      : selection.empty ? 'none' : 'text',
+    inTable: selectionInTable(state),
+    editorFocused: current.view.hasFocus(),
+    toolbarFocused: tableToolbarHasFocus(element),
+  })
+}
+
 const tableToolbarActive = computed<boolean>(() => {
   void editorRevision.value
   const current = editor.value
-  return !!current && bodyEditable.value && (current.isActive('table') || selectionInTable(current.state))
+  return tableToolbarEditingAllowed(current) &&
+    !!current &&
+    tableToolbarSelectionActive(current.state) &&
+    selectionInTable(current.state)
 })
 
 const tableToolbarInfo = computed<TableToolbarInfo>(() => {
@@ -6691,7 +6897,7 @@ const tableToolbarInfo = computed<TableToolbarInfo>(() => {
       serialIncluded: description.serialIncluded,
       rowsSelected: description.rowsSelected,
       columnsSelected: description.columnsSelected,
-      textBlockStyle: null,
+      textBlockStyle: cellTextBlockStyleForCellSelection(current.state),
     }
   }
   const description = describeTableSelection(rows, null, { serial })
@@ -6722,6 +6928,10 @@ const tableToolbarState = computed<TableToolbarState>(() => {
     underline: false,
     strike: false,
     code: false,
+    textColor: null,
+    textColorMixed: false,
+    textHighlight: null,
+    textHighlightMixed: false,
     link: false,
     headerRow: false,
     headerColumn: false,
@@ -6738,6 +6948,22 @@ const tableToolbarState = computed<TableToolbarState>(() => {
   const verticalAlign = summarizeCellAttribute(entries.map(({ node }) => normalizeValign(node.attrs.verticalAlign)))
   const header = tableHeaderState.value
   const sticky = tableStickyState.value
+  const selection = current.state.selection
+  const hasTextRange = selection instanceof CellSelection || !selection.empty
+  const boldSummary = summarizeMarkInSelection(current.state, 'bold')
+  const italicSummary = summarizeMarkInSelection(current.state, 'italic')
+  const underlineSummary = summarizeMarkInSelection(current.state, 'underline')
+  const strikeSummary = summarizeMarkInSelection(current.state, 'strike')
+  const codeSummary = summarizeMarkInSelection(current.state, 'code')
+  const linkSummary = summarizeMarkInSelection(current.state, 'link')
+  const colorSummary = summarizeMarkInSelection(current.state, 'textColor')
+  const highlightSummary = summarizeMarkInSelection(current.state, 'textHighlight')
+  const sortedColor = colorSummary.hasText && !colorSummary.mixed
+    ? normalizeTextColor(colorSummary.value)
+    : colorSummary.hasText ? null : normalizeTextColor(current.getAttributes('textColor').value)
+  const sortedHighlight = highlightSummary.hasText && !highlightSummary.mixed
+    ? normalizeTextHighlight(highlightSummary.value)
+    : highlightSummary.hasText ? null : normalizeTextHighlight(current.getAttributes('textHighlight').value)
   return {
     backgroundColor: bg.mixed ? null : bg.value,
     backgroundColorMixed: bg.mixed,
@@ -6745,12 +6971,16 @@ const tableToolbarState = computed<TableToolbarState>(() => {
     textAlignMixed: textAlign.mixed,
     verticalAlign: verticalAlign.mixed ? null : verticalAlign.value,
     verticalAlignMixed: verticalAlign.mixed,
-    bold: current.isActive('bold'),
-    italic: current.isActive('italic'),
-    underline: current.isActive('underline'),
-    strike: current.isActive('strike'),
-    code: current.isActive('code'),
-    link: current.isActive('link'),
+    bold: hasTextRange ? boldSummary.active : current.isActive('bold'),
+    italic: hasTextRange ? italicSummary.active : current.isActive('italic'),
+    underline: hasTextRange ? underlineSummary.active : current.isActive('underline'),
+    strike: hasTextRange ? strikeSummary.active : current.isActive('strike'),
+    code: hasTextRange ? codeSummary.active : current.isActive('code'),
+    textColor: sortedColor,
+    textColorMixed: colorSummary.mixed,
+    textHighlight: sortedHighlight,
+    textHighlightMixed: highlightSummary.mixed,
+    link: hasTextRange ? linkSummary.active : current.isActive('link'),
     headerRow: header.row,
     headerColumn: header.column,
     serial: tableSerialState.value,
@@ -7021,9 +7251,59 @@ function scheduleTableStickyOffsets(): void {
 }
 
 /**
- * Anchor the unified toolbar to the visible part of the current selection. For a text
- * caret in a long table it anchors to the visible table top, never to the original table
- * header that may now be far above the reading viewport.
+ * Client rect of a non-empty text selection. DOM Range rects are used when available
+ * because a wrapped text selection spans more than its two endpoint positions; the
+ * ProseMirror coordinates remain the fallback while a transaction is settling.
+ */
+function textSelectionViewportRect(
+  current: Editor,
+  selection: TextSelection,
+): SelectionRectLike | null {
+  const rects: SelectionRectLike[] = []
+  const domSelection = current.view.dom.ownerDocument.getSelection()
+  if (domSelection && domSelection.rangeCount === 1 && !domSelection.isCollapsed) {
+    const range = domSelection.getRangeAt(0)
+    if (current.view.dom.contains(range.commonAncestorContainer)) {
+      for (const rect of Array.from(range.getClientRects())) {
+        if (rect.width > 0 && rect.height > 0) {
+          rects.push({ top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right })
+        }
+      }
+      if (!rects.length) {
+        const rect = range.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          rects.push({ top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right })
+        }
+      }
+    }
+  }
+  if (!rects.length) {
+    try {
+      const start = current.view.coordsAtPos(selection.from)
+      const end = current.view.coordsAtPos(Math.max(selection.from, selection.to - 1), -1)
+      rects.push({
+        top: Math.min(start.top, end.top),
+        bottom: Math.max(start.bottom, end.bottom),
+        left: Math.min(start.left, end.left),
+        right: Math.max(start.right, end.right),
+      })
+    } catch {
+      return null
+    }
+  }
+  return {
+    top: Math.min(...rects.map((rect) => rect.top)),
+    bottom: Math.max(...rects.map((rect) => rect.bottom)),
+    left: Math.min(...rects.map((rect) => rect.left)),
+    right: Math.max(...rects.map((rect) => rect.right)),
+  }
+}
+
+/**
+ * Anchor the unified toolbar to the actual text/CellSelection rectangle (never the table
+ * header). A selection that has scrolled wholly out of the reading viewport keeps its
+ * real rect so Floating UI's `hide` middleware hides the toolbar instead of pinning it to
+ * the table edge.
  */
 function tableVirtualElement() {
   const current = editor.value
@@ -7050,6 +7330,8 @@ function tableVirtualElement() {
       found = true
     })
     if (found) selectionRect = { top, left, bottom, right }
+  } else if (!selection.empty && selectionInTable(current.state)) {
+    selectionRect = textSelectionViewportRect(current, selection as TextSelection)
   }
   if (!table) {
     const dom = tableDom()
@@ -7058,8 +7340,28 @@ function tableVirtualElement() {
   }
   if (!table) return null
   const visible = visibleTableRect(table)
+  const visibleSelection = selectionRect ? intersectTableRects(selectionRect, visible) : null
+  if (selectionRect && (!visible || !visibleSelection)) {
+    const reference = new DOMRect(
+      selectionRect.left,
+      selectionRect.top,
+      selectionRect.right - selectionRect.left,
+      selectionRect.bottom - selectionRect.top,
+    )
+    return {
+      contextElement: table,
+      getBoundingClientRect: () => reference,
+      getClientRects: () => [reference],
+    }
+  }
   if (!visible) return null
-  const anchor = tableToolbarAnchorRect(selectionRect, visible)
+  const anchor = selectionRect
+    ? tableToolbarAnchorRect(
+        visibleSelection,
+        visible,
+        Math.max(1, visible.bottom - visible.top),
+      )
+    : tableToolbarAnchorRect(null, visible)
   const expandUp = selectionRect ? 0 : 22
   const rect = new DOMRect(
     anchor.left,
@@ -7069,6 +7371,7 @@ function tableVirtualElement() {
   )
   const reference = rect
   return {
+    contextElement: table,
     getBoundingClientRect: () => reference,
     getClientRects: () => [reference],
   }
@@ -8376,29 +8679,105 @@ function addTableColumnAfter(): void {
   editor.value?.chain().focus().addColumnAfter().run()
 }
 
-function toggleTableBold(): void {
+type TableInlineMark = 'bold' | 'italic' | 'underline' | 'strike' | 'code'
+
+function toggleTableMark(name: TableInlineMark): void {
   if (!bodyEditable.value) return
-  editor.value?.chain().focus().toggleBold().run()
+  const current = editor.value
+  if (!current) return
+  if (current.state.selection instanceof CellSelection) {
+    const transaction = toggleMarkInSelection(current.state, name)
+    if (transaction) {
+      current.view.dispatch(transaction)
+      current.view.focus()
+    }
+    return
+  }
+  const chain = current.chain().focus()
+  if (name === 'bold') chain.toggleBold()
+  else if (name === 'italic') chain.toggleItalic()
+  else if (name === 'underline') chain.toggleUnderline()
+  else if (name === 'strike') chain.toggleStrike()
+  else chain.toggleCode()
+  chain.run()
+}
+
+function toggleTableBold(): void {
+  toggleTableMark('bold')
 }
 
 function toggleTableItalic(): void {
-  if (!bodyEditable.value) return
-  editor.value?.chain().focus().toggleItalic().run()
+  toggleTableMark('italic')
 }
 
 function toggleTableUnderline(): void {
-  if (!bodyEditable.value) return
-  editor.value?.chain().focus().toggleUnderline().run()
+  toggleTableMark('underline')
 }
 
 function toggleTableStrike(): void {
-  if (!bodyEditable.value) return
-  editor.value?.chain().focus().toggleStrike().run()
+  toggleTableMark('strike')
 }
 
 function toggleTableCode(): void {
+  toggleTableMark('code')
+}
+
+function setTableTextColor(value: TextColorValue | null): void {
   if (!bodyEditable.value) return
-  editor.value?.chain().focus().toggleCode().run()
+  const current = editor.value
+  if (!current) return
+  const normalized = value == null ? null : normalizeTextColor(value)
+  if (value != null && !normalized) return
+  const selection = current.state.selection
+  if (selection instanceof CellSelection || !selection.empty) {
+    const transaction = setMarkValueInSelection(current.state, 'textColor', normalized)
+    if (transaction) {
+      current.view.dispatch(transaction)
+      current.view.focus()
+    }
+    return
+  }
+  const chain = current.chain().focus()
+  if (normalized) chain.setMark('textColor', { value: normalized })
+  else chain.unsetMark('textColor')
+  chain.run()
+}
+
+function setTableTextHighlight(value: TextHighlightValue | null): void {
+  if (!bodyEditable.value) return
+  const current = editor.value
+  if (!current) return
+  const normalized = value == null ? null : normalizeTextHighlight(value)
+  if (value != null && !normalized) return
+  const selection = current.state.selection
+  if (selection instanceof CellSelection || !selection.empty) {
+    const transaction = setMarkValueInSelection(current.state, 'textHighlight', normalized)
+    if (transaction) {
+      current.view.dispatch(transaction)
+      current.view.focus()
+    }
+    return
+  }
+  const chain = current.chain().focus()
+  if (normalized) chain.setMark('textHighlight', { value: normalized })
+  else chain.unsetMark('textHighlight')
+  chain.run()
+}
+
+function clearTableTextTone(): void {
+  if (!bodyEditable.value) return
+  const current = editor.value
+  if (!current) return
+  const selection = current.state.selection
+  if (selection instanceof CellSelection || !selection.empty) {
+    const transaction = clearMarksInSelection(current.state, ['textColor', 'textHighlight'])
+    if (transaction) {
+      current.view.dispatch(transaction)
+      current.view.focus()
+    }
+    return
+  }
+  current.chain().focus().unsetMark('textColor').unsetMark('textHighlight').run()
 }
 
 function commentSelection() {
@@ -8710,10 +9089,10 @@ defineExpose({
     </button>
 
     <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="table-tools" plugin-key="tableTools"
-                role="toolbar" aria-label="表格工具栏" :update-delay="0"
-                :should-show="({ editor: ed, state }) => bodyEditable && (ed.isActive('table') || selectionInTable(state))"
+                role="toolbar" aria-label="表格工具栏" :update-delay="0" :resize-delay="0"
+                :should-show="shouldShowTableToolbar"
                 :options="tableMenuOptions" :get-referenced-virtual-element="tableVirtualElement">
-      <TableToolbar
+      <TableToolbar v-if="tableToolbarActive"
         :info="tableToolbarInfo" :state="tableToolbarState" :active="tableToolbarActive"
         @merge="mergeTableSelection"
         @split="splitTableSelection"
@@ -8725,6 +9104,9 @@ defineExpose({
         @toggle-underline="toggleTableUnderline"
         @toggle-strike="toggleTableStrike"
         @toggle-code="toggleTableCode"
+        @set-text-color="setTableTextColor"
+        @set-highlight="setTableTextHighlight"
+        @clear-text-tone="clearTableTextTone"
         @link="openLinkEditorFromSelection"
         @comment="commentSelection"
         @copy="copyTableSelection()"

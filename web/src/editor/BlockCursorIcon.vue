@@ -5,46 +5,53 @@ withDefaults(defineProps<{
   type: CellBlockType
   size?: number
 }>(), { size: 16 })
-
-function headingLabel(type: CellBlockType): string {
-  if (type === 'heading1') return 'H1'
-  if (type === 'heading2') return 'H2'
-  if (type === 'heading3') return 'H3'
-  return ''
-}
 </script>
 
 <template>
   <span class="block-cursor-icon" :style="{ width: `${size}px`, height: `${size}px` }" aria-hidden="true">
-    <template v-if="type === 'paragraph'">T</template>
-    <template v-else-if="type.startsWith('heading')">{{ headingLabel(type) }}</template>
-    <svg v-else-if="type === 'bulletList'" viewBox="0 0 16 16" fill="none">
-      <circle cx="2.4" cy="4" r="1" fill="currentColor" />
-      <circle cx="2.4" cy="8" r="1" fill="currentColor" />
-      <circle cx="2.4" cy="12" r="1" fill="currentColor" />
-      <path d="M5.2 4h8M5.2 8h8M5.2 12h8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-    </svg>
-    <svg v-else-if="type === 'orderedList'" viewBox="0 0 16 16" fill="none">
-      <path d="M1.3 4.2 2.4 3.6V6M1.3 8.1c.3-.5 1.5-.6 1.5.1 0 .5-.8.8-1.5 1.7h1.7M1.5 11.4c.4-.4 1.4-.5 1.4.2 0 .4-.3.6-.6.7.4.1.7.4.7.9 0 .7-1.1 1-1.7.5"
-            stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
-      <path d="M5.6 4h8M5.6 8h8M5.6 12h8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-    </svg>
-    <svg v-else-if="type === 'taskList'" viewBox="0 0 16 16" fill="none">
-      <rect x="1.2" y="1.5" width="4" height="4" rx="1" stroke="currentColor" stroke-width="1.2" />
-      <path d="m2.1 3.5.7.7 1.2-1.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
-      <rect x="1.2" y="8.5" width="4" height="4" rx="1" stroke="currentColor" stroke-width="1.2" />
-      <path d="M7.2 3.5h7.1M7.2 10.5h7.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-    </svg>
-    <svg v-else-if="type === 'codeBlock'" viewBox="0 0 16 16" fill="none">
-      <path d="M5.6 4.4 2.8 8l2.8 3.6M10.4 4.4 13.2 8l-2.8 3.6M8.9 3.7 7.1 12.3"
-            stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-    </svg>
-    <svg v-else-if="type === 'horizontalRule'" viewBox="0 0 16 16" fill="none">
-      <path d="M2.4 8h11.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-    </svg>
-    <svg v-else viewBox="0 0 16 16" fill="none">
-      <path d="M2 2.5v10.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-      <path d="M5.2 4.2h8M5.2 8h7M5.2 11.8h5.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+         stroke-linecap="round" stroke-linejoin="round" focusable="false">
+      <template v-if="type === 'paragraph'">
+        <path d="M5 6h14M12 6v13M9.3 19h5.4" />
+      </template>
+      <template v-else-if="type === 'heading1'">
+        <path d="M4 6v12M10 6v12M4 12h6" />
+        <path d="m14.6 9.4 2-1.4v10M14 18h5" />
+      </template>
+      <template v-else-if="type === 'heading2'">
+        <path d="M4 6v12M10 6v12M4 12h6" />
+        <path d="M13.6 8.8c.3-1.3 1.4-2.1 2.8-2.1 1.6 0 2.8 1 2.8 2.4 0 1.3-.9 2.2-2.2 3.4l-3.2 2.8h5.7" />
+      </template>
+      <template v-else-if="type === 'heading3'">
+        <path d="M4 6v12M10 6v12M4 12h6" />
+        <path d="M13.8 8.7c.3-1.1 1.3-1.8 2.7-1.8 1.5 0 2.6.8 2.6 2.1 0 1-.7 1.8-1.8 2.1 1.1.2 2 .9 2 2.1 0 1.4-1.2 2.4-2.8 2.4-1.3 0-2.4-.7-2.8-1.8" />
+      </template>
+      <template v-else-if="type === 'bulletList'">
+        <circle cx="5" cy="7" r="1.4" fill="currentColor" stroke="none" />
+        <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+        <circle cx="5" cy="17" r="1.4" fill="currentColor" stroke="none" />
+        <path d="M9 7h11M9 12h11M9 17h11" />
+      </template>
+      <template v-else-if="type === 'orderedList'">
+        <path d="M8.5 7H20M8.5 12H20M8.5 17H20" />
+        <path d="M3.5 6.4 5 5.5v3.2M3.4 10.6c.4-.6 2-.7 2 .1 0 .6-1 1-2 2.1h2.2M3.5 15.2c.5-.5 1.9-.6 1.9.2 0 .5-.4.8-.8.9.5.1.9.5.9 1.1 0 .8-1.4 1.2-2.2.6" />
+      </template>
+      <template v-else-if="type === 'taskList'">
+        <rect x="3.5" y="5" width="6.5" height="6.5" rx="1.5" />
+        <path d="m5.1 8.3 1.1 1.1 1.8-2" />
+        <rect x="3.5" y="13" width="6.5" height="6.5" rx="1.5" />
+        <path d="M13 8.3h7.5M13 16.3h7.5" />
+      </template>
+      <template v-else-if="type === 'codeBlock'">
+        <path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14" />
+      </template>
+      <template v-else-if="type === 'horizontalRule'">
+        <path d="M4 12h16" />
+      </template>
+      <template v-else>
+        <path d="M5 4.5v15" />
+        <path d="M8.5 7h10.5M8.5 12h9M8.5 17h7" />
+      </template>
     </svg>
   </span>
 </template>

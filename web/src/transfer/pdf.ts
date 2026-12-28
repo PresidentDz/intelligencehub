@@ -8,6 +8,7 @@ import {
   tableSerialPlan,
   type TableRowShape,
 } from '../editor/tableModel'
+import { textToneCss } from '../editor/textPalette'
 
 /**
  * Renders an article as one continuous PDF page in the browser. The whole document is
@@ -261,6 +262,7 @@ export function pdfExportStyleText(): string {
       margin: 0; padding: 6px 4px; text-align: center; font-size: 13px; line-height: 20px; color: #646a73;
     }
     ${PDF_CELL_CODE_CSS}
+    ${textToneCss('.pdf-export-body')}
   `
 }
 

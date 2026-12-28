@@ -16,6 +16,7 @@ import {
 import { blockCommands, commandsForTableCellContext } from './commands'
 import {
   CELL_BLOCK_TARGETS,
+  PARAGRAPH_STYLE_TARGETS,
   cellBlockConversionState,
   cellBlockForRange,
   cellBlockForSelection,
@@ -23,10 +24,25 @@ import {
   cellBlockType,
   cellBlockTypeLabel,
   cellTextBlockStyleForSelection,
+  cellTextBlockStyleForCellSelection,
   convertCellBlockTransaction,
+  convertSelectedCellBlocksTransaction,
   isSerialTableCell,
   planCellBlockConversion,
 } from './tableTextBlocks'
+import {
+  clearMarksInSelection,
+  setMarkValueInSelection,
+  summarizeMarkInSelection,
+  toggleMarkInSelection,
+} from './tableTextFormat'
+import {
+  normalizeTextColor,
+  normalizeTextHighlight,
+  textColorOption,
+  textHighlightOption,
+} from './textPalette'
+import { pdfExportStyleText } from '../transfer/pdf'
 
 const schema = new Schema({
   nodes: {
@@ -143,6 +159,32 @@ const schema = new Schema({
     bold: {
       parseDOM: [{ tag: 'strong' }],
       toDOM: () => ['strong', 0],
+    },
+    italic: {
+      parseDOM: [{ tag: 'em' }],
+      toDOM: () => ['em', 0],
+    },
+    underline: {
+      parseDOM: [{ tag: 'u' }],
+      toDOM: () => ['u', 0],
+    },
+    strike: {
+      parseDOM: [{ tag: 's' }],
+      toDOM: () => ['s', 0],
+    },
+    code: {
+      parseDOM: [{ tag: 'code' }],
+      toDOM: () => ['code', 0],
+    },
+    textColor: {
+      attrs: { value: { default: null } },
+      parseDOM: [{ tag: 'span[data-text-color]' }],
+      toDOM: (mark) => ['span', { 'data-text-color': mark.attrs.value }, 0],
+    },
+    textHighlight: {
+      attrs: { value: { default: null } },
+      parseDOM: [{ tag: 'span[data-text-highlight]' }],
+      toDOM: (mark) => ['span', { 'data-text-highlight': mark.attrs.value }, 0],
     },
     link: {
       attrs: { href: { default: null } },
@@ -496,5 +538,176 @@ function firstNode(plan: ReturnType<typeof planCellBlockConversion>): PMNode {
   assert.equal(dividerUndone.doc.firstChild!.firstChild!.firstChild!.childCount, 1)
   assert.equal(dividerUndone.doc.firstChild!.firstChild!.firstChild!.firstChild!.textContent, 'abc')
 }
+
+function cellPositions(document: PMNode): number[] {
+  const positions: number[] = []
+  document.descendants((node, pos) => {
+    if (node.type.name === 'tableCell' || node.type.name === 'tableHeader') positions.push(pos)
+  })
+  return positions
+}
+
+function cellSelectionState(document: PMNode, first: number, last: number): EditorState {
+  const positions = cellPositions(document)
+  const initial = stateFor(document)
+  return initial.apply(initial.tr.setSelection(
+    CellSelection.create(initial.doc, positions[first], positions[last]),
+  ))
+}
+
+function allTextHasMark(document: PMNode, markName: string): boolean {
+  let sawText = false
+  let allMarked = true
+  document.descendants((node) => {
+    if (!node.isText) return
+    sawText = true
+    if (!node.marks.some((mark) => mark.type.name === markName)) allMarked = false
+  })
+  return sawText && allMarked
+}
+
+// --- AC-3/AC-4: CellSelection inline marks -------------------------------------------
+
+{
+  const document = doc(table([
+    [cell([paragraph('A')]), cell([paragraph('B')])],
+    [cell([paragraph('C')]), cell([paragraph('D')])],
+  ]))
+  const state = cellSelectionState(document, 0, 3)
+  const transaction = toggleMarkInSelection(state, 'bold')
+  assert.ok(transaction, 'bold must apply to a CellSelection')
+  const applied = state.apply(transaction!)
+  assert.ok(allTextHasMark(applied.doc, 'bold'), 'every selected cell gets bold')
+  assert.equal(undoOnce(applied).doc.textContent, 'ABCD')
+  assert.ok(!allTextHasMark(undoOnce(applied).doc, 'bold'), 'one undo removes bold from all cells')
+
+  const partial = stateFor(document).apply(stateFor(document).tr.setSelection(
+    TextSelection.create(document, CELL_TEXT_POS, CELL_TEXT_POS + 1),
+  ))
+  const partialBold = partial.apply(toggleMarkInSelection(partial, 'bold')!)
+  const mixedState = cellSelectionState(partialBold.doc, 0, 3)
+  const mixed = summarizeMarkInSelection(mixedState, 'bold')
+  assert.equal(mixed.mixed, true, 'partially bold selection is mixed')
+  assert.equal(mixed.active, false)
+  const unified = mixedState.apply(toggleMarkInSelection(mixedState, 'bold')!)
+  assert.ok(allTextHasMark(unified.doc, 'bold'), 'toggling a mixed selection makes all cells bold')
+}
+
+{
+  const document = doc(table([[cell([paragraph('A')]), cell([paragraph('B')])]]))
+  let state = cellSelectionState(document, 0, 1)
+  state = state.apply(setMarkValueInSelection(state, 'textColor', 'red')!)
+  state = state.apply(setMarkValueInSelection(state, 'textHighlight', 'light-yellow')!)
+  assert.ok(allTextHasMark(state.doc, 'textColor'))
+  assert.ok(allTextHasMark(state.doc, 'textHighlight'))
+  const color = summarizeMarkInSelection(state, 'textColor')
+  const highlight = summarizeMarkInSelection(state, 'textHighlight')
+  assert.equal(color.value, 'red')
+  assert.equal(color.mixed, false)
+  assert.equal(highlight.value, 'light-yellow')
+
+  const afterOneUndo = undoOnce(state)
+  assert.ok(allTextHasMark(afterOneUndo.doc, 'textColor'), 'undo of highlight keeps text colour')
+  assert.ok(!allTextHasMark(afterOneUndo.doc, 'textHighlight'), 'highlight has its own undo step')
+  const afterTwoUndos = undoOnce(afterOneUndo)
+  assert.ok(!allTextHasMark(afterTwoUndos.doc, 'textColor'), 'second undo removes text colour')
+}
+
+{
+  const document = doc(table([[cell([paragraph('A')]), cell([paragraph('B')])]]))
+  const state = cellSelectionState(document, 0, 1)
+  let marked = state.apply(setMarkValueInSelection(state, 'textColor', 'red')!)
+  marked = marked.apply(setMarkValueInSelection(marked, 'textHighlight', 'light-yellow')!)
+  const cleared = marked.apply(clearMarksInSelection(marked, ['textColor', 'textHighlight'])!)
+  assert.equal(cleared.doc.textContent, 'AB', 'clearing a tone never loses text')
+  assert.ok(!allTextHasMark(cleared.doc, 'textColor'))
+  assert.ok(!allTextHasMark(cleared.doc, 'textHighlight'))
+}
+
+// --- AC-3: batch paragraph styles under a CellSelection --------------------------------
+
+{
+  const document = doc(table([[cell([paragraph('A')]), cell([paragraph('B')])]]))
+  const state = cellSelectionState(document, 0, 1)
+  assert.equal(cellTextBlockStyleForCellSelection(state)?.available, true)
+  const result = convertSelectedCellBlocksTransaction(state, 'heading2')
+  assert.ok(result.transaction, 'single-block cells convert in one batch')
+  const applied = state.apply(result.transaction!)
+  const headings: number[] = []
+  applied.doc.descendants((node) => {
+    if (node.type.name === 'heading') headings.push(Number(node.attrs.level))
+  })
+  assert.deepEqual(headings, [2, 2])
+  assert.ok(applied.selection instanceof CellSelection, 'the cell selection is preserved')
+  assert.equal(undoOnce(applied).doc.firstChild!.firstChild!.firstChild!.firstChild!.type.name, 'paragraph')
+}
+
+{
+  const document = doc(table([[
+    cell([paragraph('A'), paragraph('A2')]),
+    cell([paragraph('B')]),
+  ]]))
+  const state = cellSelectionState(document, 0, 1)
+  const style = cellTextBlockStyleForCellSelection(state)
+  assert.equal(style?.available, false, 'a multi-block cell disables batch conversion')
+  assert.equal(style?.reason, BLOCK_CONVERSION_UNAVAILABLE_REASON)
+  const result = convertSelectedCellBlocksTransaction(state, 'heading2')
+  assert.equal(result.transaction, null)
+  assert.equal(result.allowed, false)
+
+  const textState = stateFor(document).apply(stateFor(document).tr.setSelection(
+    TextSelection.create(document, CELL_TEXT_POS, CELL_TEXT_POS + 3),
+  ))
+  const textStyle = cellTextBlockStyleForSelection(textState)
+  assert.equal(textStyle, null, 'text selection across two blocks hides the style entry')
+}
+
+{
+  const document = doc(table([[
+    cell([paragraph('序号')]),
+    cell([paragraph('A')]),
+  ]], true))
+  const state = cellSelectionState(document, 0, 1)
+  const style = cellTextBlockStyleForCellSelection(state)
+  assert.equal(style?.available, false, 'serial column cells cannot be restyled')
+  assert.match(style?.reason ?? '', /序号/)
+}
+
+{
+  const document = doc(table([[
+    cell([paragraph('A')]),
+    cell([heading(2, 'B')]),
+  ]]))
+  const state = cellSelectionState(document, 0, 1)
+  const style = cellTextBlockStyleForCellSelection(state)
+  assert.equal(style?.available, true, 'mixed convertible cells can be batch-applied')
+  assert.equal(style?.mixed, true)
+  const applied = state.apply(convertSelectedCellBlocksTransaction(state, 'heading2').transaction!)
+  const levels: number[] = []
+  applied.doc.descendants((node) => {
+    if (node.type.name === 'heading') levels.push(Number(node.attrs.level))
+  })
+  assert.deepEqual(levels, [2, 2], 'the existing H2 cell stays H2 in a mixed batch')
+}
+
+// --- AC-4/AC-5: palette only accepts fixed symbolic values -----------------------------
+
+assert.equal(normalizeTextColor('RED'), 'red')
+assert.equal(normalizeTextColor('url(javascript:alert(1))'), null)
+assert.equal(normalizeTextHighlight('light-yellow'), 'light-yellow')
+assert.equal(normalizeTextHighlight('#ff0000'), null)
+assert.equal(textColorOption('red')?.wordFill, 'F54A45', 'Word export maps text colour')
+assert.equal(textHighlightOption('light-yellow')?.wordFill, 'FFFFCC', 'Word export maps highlight')
+const pdfCss = pdfExportStyleText()
+assert.match(pdfCss, /\[data-text-color='red'\]/, 'PDF export keeps text colour rules')
+assert.match(pdfCss, /\[data-text-highlight='light-yellow'\]/, 'PDF export keeps highlight rules')
+
+// --- AC-7: paragraph-style dropdown order matches Feishu -------------------------------
+
+assert.deepEqual(
+  PARAGRAPH_STYLE_TARGETS.map((target) => target.label),
+  ['正文', '一级标题', '二级标题', '三级标题', '有序列表', '无序列表', '待办列表', '代码块', '分割线', '引用'],
+  'paragraph style menu uses the Feishu visual order',
+)
 
 console.log('ok tableTextBlocks tests')
