@@ -18,6 +18,20 @@ export interface ColumnResizePlan {
   changed: boolean
 }
 
+export interface ColumnBoundaryCandidate {
+  /** Position immediately before the cell whose right edge forms the boundary. */
+  cellPosition: number
+  /** Grid column whose right edge this candidate represents. */
+  targetColumn: number
+  edgeX: number
+  top: number
+  bottom: number
+}
+
+export interface ColumnBoundaryHit extends ColumnBoundaryCandidate {
+  distance: number
+}
+
 export interface TableCellResizeInfo {
   table: PMNode
   tableStart: number
@@ -105,6 +119,54 @@ export function leftColumnHandlePosition(doc: PMNode, cellPosition: number): num
   const leftOffset = map.map[info.rect.top * map.width + info.rect.left - 1]
   if (leftOffset == null || leftOffset === info.offset) return null
   return info.tableStart + leftOffset
+}
+
+/**
+ * Picks the nearest rendered column right edge at the pointer. Using cell geometry instead
+ * of `event.target` keeps the hit area working when the browser targets the table, wrapper
+ * or a decoration at the visible line, including the outer edge of the last column.
+ */
+export function pickColumnBoundaryAtPoint(
+  candidates: readonly ColumnBoundaryCandidate[],
+  pointerX: number,
+  pointerY: number,
+  handleWidth: number,
+): ColumnBoundaryHit | null {
+  if (
+    !Number.isFinite(pointerX) ||
+    !Number.isFinite(pointerY) ||
+    !Number.isFinite(handleWidth) ||
+    handleWidth <= 0
+  ) {
+    return null
+  }
+  let best: ColumnBoundaryHit | null = null
+  for (const candidate of candidates) {
+    if (
+      !Number.isInteger(candidate.cellPosition) ||
+      candidate.cellPosition < 0 ||
+      !Number.isInteger(candidate.targetColumn) ||
+      candidate.targetColumn < 0 ||
+      !Number.isFinite(candidate.edgeX) ||
+      !Number.isFinite(candidate.top) ||
+      !Number.isFinite(candidate.bottom) ||
+      candidate.bottom < candidate.top ||
+      pointerY < candidate.top ||
+      pointerY > candidate.bottom
+    ) {
+      continue
+    }
+    const distance = Math.abs(pointerX - candidate.edgeX)
+    if (distance > handleWidth) continue
+    if (
+      !best ||
+      distance < best.distance ||
+      (distance === best.distance && candidate.targetColumn < best.targetColumn)
+    ) {
+      best = { ...candidate, distance }
+    }
+  }
+  return best
 }
 
 export interface CellColwidthUpdate {

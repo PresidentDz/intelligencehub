@@ -99,3 +99,118 @@
 - 拖拽期间若发生远端协作文档变更，以 `same table/target column` 校验和事务丢弃保护；跨用户并发拖拽同一列的最终结果仍取决于协同合并顺序。
 - 拖动中按 Esc 不单独处理（当前以 `blur`、`buttons === 0`、失焦与只读切换取消）；不涉及 RTL、缩放或非默认 DPR 的额外适配。
 - 未变更 `cellMinWidth: 48`、表格节点 schema、存储格式、后端、协同协议与导出。
+
+## 回归修复（2026-12-30）：非首列列线无法拖动
+
+- 子任务：`T2-fix-all-column-lines`
+- 状态：修复、自测与本轮真实浏览器验证完成；**尚未 commit/push、未合并、未部署**，待 Janus 统一提交合并。
+- 范围：仅修改 `web/src/editor/tableColumnResize.ts`、`web/src/editor/tableColumnResizePlugin.ts`、`web/src/editor/tableColumnResize.test.ts` 与本报告；未新增依赖，未改后端、导出、协同协议、表格 schema/存储格式，`cellMinWidth` 仍为 `48`。
+
+### 用户复现与基线核验
+
+用户反馈：列宽修复后，第一列右侧列线可拖动，第二列及后续列线无法拖动。
+
+在隔离环境（独立后端 `127.0.0.1:18875`、独立前端 `127.0.0.1:15275`、独立库、无头系统 Chrome）中，用真实多步鼠标事件对 4 列表格逐条列线做基线探针。为避免把推测当成结论，需明确区分本次直接复现到的现象与未复现到的现象：
+
+- **未在合成探针中直接复现“第二、三列全部拖不动”**：修复前基线下，从各列内侧右边界 `rect.right - 2px` 起拖并跨入相邻单元格，四列均可改变目标列宽（`evidence/baseline-probe.json`）。因此本报告不把“当前基线所有非首列均失效”写成已直接复现。
+- **直接复现到末列可见线外缘无法命中**：修复前从最后一列 `rect.right` 起拖时，hit target 为 `TABLE`，computed cursor 为 `auto`，列宽不变（`evidence/conditions.log` 的 `nofocus-3-right`）。原因是命中判断依赖 `event.target.closest('td, th')`，可见 handle 线位于末列外侧时浏览器返回 `TABLE`/wrapper，`mousedown` 不会进入列宽插件。
+- **直接验证到插件先后顺序会导致非首列拖拽被 `tableEditing` 接管**：将自定义插件 `priority` 临时降为 `90`（使其排在 `Table` 的 `tableEditing` 之后）后，四列跨格拖动均产生非预期 `CellSelection`，且一次撤销无法恢复原选区（`evidence/reversed-order-fourcol.log`）；这与“非首列右拖会跨入相邻单元格、首列右拖可能仍停留在当前单元格内”的触发条件一致。
+- **确认最终运行顺序已固定**：修复后运行时插件顺序为 `tableColumnResize$` index `8`，`selectingCells$` index `35`（`evidence/plugin-order.json`），自定义插件先于 `tableEditing` 收到 `mousedown`。
+- **修复后末列外缘命中已恢复**：同一坐标仍以 `TABLE` 为 DOM target，但 computed cursor 为 `col-resize`，四列均可拖动，拖动期间保持原 `TextSelection`（`evidence/fixed-conditions.log`）。
+
+基线直接复现的缺陷是“列线命中依赖 DOM target，末列外缘必然漏判”；用户所述“非首列全部拖动失败”在本机当前基线未完整重现，但已通过对插件顺序的反转实验确认其机制风险。修复同时消除这两个根因，而不是只补末列特例。
+
+### 根因与修复
+
+根因有两点：
+
+1. **`mousedown` 所有权依赖隐式插件顺序**：`TableColumnResize` 原先未声明 `priority`，与 `@tiptap/extension-table` 同属默认优先级时只能依赖注册顺序；一旦 `tableEditing` 先收到跨格拖动，它会在 `window` 上安装 cell-selection 监听并派发 `CellSelection`，干扰非首列跨格拖拽。
+2. **命中列线依赖 `event.target`**：可见 `.column-resize-handle` 线位于最后一列外侧时，DOM target 是 `TABLE` 或 wrapper 而非 `td/th`，旧逻辑直接返回未命中；悬浮状态与按下状态也可能不一致。
+
+修复内容：
+
+- `TableColumnResize` 显式设置 `priority: 200`，高于 `Table` 的默认 `100`；回归单测锁定该约束，确保不依赖 `schemaExtensions` 的排列顺序。
+- 新增纯函数 `pickColumnBoundaryAtPoint()`：按真实单元格几何与 6px 热区选择最近列右边界，等距时确定性优先左侧边界，拒绝非有限值、越界纵向范围及非法 `handleWidth`。
+- 插件命中改为 `elementsFromPoint` + 附近单元格矩形；命中 `TABLE`/wrapper 或列线外侧时回退扫描附近单元格，覆盖末列外缘且不会把合并格内部当作边界。
+- `mousedown` 时立即重新计算命中并调用 `startDrag()`；成功接管后 `preventDefault()` 并返回 `true`，在 `tableEditing` 前消费事件。`startDrag` 不修改 DOM、文档或选区，零位移仍严格 no-op。
+- handle decoration 改用 `TableMap.findCell()` 去重，合并格只在其真实右边界生成可拖动 handle；拖动会话保存起始单元格节点，提交前校验仍是同一节点，避免远端并发修改后误落库。
+- 未改动 `cellMinWidth: 48`、表格节点属性/存储格式、CSS、`BlockEditor.vue` 的 `resize-cursor` 放行逻辑，也未恢复 Tiptap 自带 `resizable`。
+
+### 真实浏览器验证
+
+验证根目录：`/tmp/janus_ui/T2-fix-all-column-lines-20261230-a1`（证据位于其 `evidence/` 下，属于临时目录）。
+
+#### 逐列线矩阵：47/47 PASS
+
+命令：`node verify-matrix-t2.mjs`
+
+结果：`evidence/matrix-full.log` 显示 `SUMMARY total=47 passed=47 failed=0`；完整数值见 `evidence/matrix-t2/results.json`，每条列线均保存 `down/up/drag/dropped` 截图（共 188 张，如 `evidence/matrix-t2/fourcol-col1-right-drag.png`）。
+
+覆盖 6 种表格形态：`fourcol`（4 列明确 `colwidth`）、`nocol4`（4 列无 `colwidth`）、`inserted`（编辑器命令新建 2×4 空表）、`serial`（带序号列）、`merged`（含 rowspan/colspan）、`partial`（部分列缺 `colwidth`）。除 `serial` 的 48px 序号列只测向右（已在下限，向左会被钳制）外，其余每条列线均测向左和向右，共 47 条用例。
+
+每条用例均用多步鼠标移动跨越到相邻单元格，并验证：
+
+- 单击不拖动：`mousedown`、`mouseup` 后的 `<col>`/各单元格/表格 rect 宽、`colwidth` 属性、文档 JSON、选区、历史步数全部不变，`MutationObserver` 记录 0 条表格 DOM 变更。
+- 拖动中：仅目标列宽随 `±4..±40px` 连续变化，其他列不变，表宽同步变化；选区保持起始 `TextSelection`，不出现非预期 `CellSelection`，历史和文档不提前提交。
+- 松手：只增加 1 个历史步，`colwidth` 为非负整数且 `>= 48`，合并格写入覆盖列宽；一次撤销恢复文档、选区、列宽与表宽。
+
+4 列明确 `colwidth` 的逐列结果（起始 `[150,100,100,100]`，表宽 `451px`）：
+
+| 列线 | 向右 +40 后 | 表宽 | 向左 -40 后 | 表宽 | 单步撤销 |
+| --- | --- | --- | --- | --- | --- |
+| 第 1 列 | `[190,100,100,100]` | 491px | `[110,100,100,100]` | 411px | 恢复 `[150,100,100,100]` |
+| 第 2 列 | `[150,140,100,100]` | 491px | `[150,60,100,100]` | 411px | 恢复原值 |
+| 第 3 列 | `[150,100,140,100]` | 491px | `[150,100,60,100]` | 411px | 恢复原值 |
+| 第 4 列（末列外缘） | `[150,100,100,140]` | 491px | `[150,100,100,60]` | 411px | 恢复原值 |
+
+其他场景代表结果：
+
+- 无 `colwidth`：`[120,120,120,120]`，每条列线右拖均为目标列 `+40`、表宽 `481→521`，撤销后 `colwidth` 回缺失状态。
+- 新建空表：`[120,120,120,120]`，四条列线左右拖动与撤销全部通过。
+- 序号列：`[48,120,120,120]`，四条边界均命中且不改变序号列；非首列 `±40` 正常，表宽同步。
+- 部分缺 `colwidth`：`[120,120,100,120]`，四条列线均正确落库，缺失列只补目标列，不污染其他列。
+- 合并格：四条列线左右拖动与撤销全部通过，未出现 NaN、0 或负数。
+
+#### 合并格边界专项：3/3 PASS
+
+命令：`node verify-merged-boundaries.mjs`
+
+证据：`evidence/merged-boundaries.log`、`evidence/merged-boundaries/results.json`、`evidence/merged-boundaries/*.png`。
+
+- 合并格 `BC2` 右边（第 1 行）：目标为第 3 列，落库 `BC2 colwidth="100,140"`，C1/C3 为 140，其余列保持原宽。
+- 合并格 `BC2` 左边（第 1 行）：目标为第 1 列，A1/A3 `150→190`，未误改跨列单元格。
+- 第 2 行 `B3` 右边：目标为第 2 列，`BC2 colwidth="140,100"`，B1/B3 为 140。
+
+三段均验证单击 no-op、拖动中选区不变、单历史步落库和一次撤销恢复。
+
+#### 既有交互回归：6/6 PASS
+
+命令：`node verify-regressions-t2.mjs`
+
+证据：`evidence/regressions.log`、`evidence/regression-results.json`、`evidence/regressions/*.png`。
+
+通过项：普通单元格点击与文本选区、拖拽产生 `CellSelection`、行高拖拽与一次撤销、整表拖拽、边缘插入列、只读态隐藏 resize 控件；另验证双标签页实时协同与保存持久化。协同脚本两个标签页共用同一 admin 会话，因此只作为同一用户双窗口协作与持久化回归，不表述为两个独立用户。
+
+### 自动化检查
+
+在 `web` 下执行：
+
+- `npm run test:board`：通过，`ok 39 test file(s) in 14120 ms`（`evidence/test-board.log`）。
+- `npm run typecheck`：通过，`vue-tsc --noEmit` exit 0（`evidence/typecheck.log`）。
+- `npm run build`：通过，`✓ built in 1.14s`，仅有既有 chunk >500kB 提示（`evidence/build.log`）。
+
+新增单测覆盖：
+
+- `TableColumnResize` 优先级严格高于 `Table`，锁定先于 `tableEditing` 的插件顺序；
+- 4 列表格两行中每一列边界的目标列均正确；
+- 每条列线在热区 `-2/0/+2px` 均命中，等距选择确定，纵向越界、横向越界及 NaN `handleWidth` 安全拒绝；
+- colspan 内部不是列边界，合并格右边缘命中其最后一列；
+- 既有零位移 no-op、48px 下限、部分/整表 `colwidth`、单事务与一次撤销测试继续通过。
+
+### 残余风险
+
+- 用户原始“第二、三列全部拖不动”未在本机当前基线合成探针中完整复现；本次通过末列外缘漏判、插件顺序反转后的 `CellSelection` 接管两项可复现机制修复，并以逐列线矩阵、跨格拖动和顺序锁定测试覆盖。交付后仍应在用户原环境复测一次。
+- 浏览器证据来自隔离无头系统 Chrome，位于 `/tmp/janus_ui/T2-fix-all-column-lines-20261230-a1/evidence/`，属于临时目录，长期归档需另行复制。
+- 正文撤销快捷键仍需编辑器先获得焦点，这是既有 `BlockEditor` 设计；正常先点击正文再拖拽时可一步撤销。
+- 同一列并发拖拽的最终结果仍取决于协同合并顺序；提交前节点一致性校验会阻止对已被远端替换的表格误写。
+- 本轮未做独立验证，以上为 T2 实现自测与真实浏览器证据；最终交付仍待 Janus 统一提交、合并与按流程验证。

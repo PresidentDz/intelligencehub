@@ -3,15 +3,21 @@
  * history commits. Run with `npm run test:board`.
  */
 import assert from 'node:assert/strict'
+import { Table } from '@tiptap/extension-table'
 import { TableMap } from '@tiptap/pm/tables'
 
 import {
   columnEndAtCellPosition,
   documentsDifferOnlyByColwidth,
   leftColumnHandlePosition,
+  pickColumnBoundaryAtPoint,
   planColumnResizeWidths,
   planTableColumnWidthUpdates,
 } from './tableColumnResize'
+import {
+  TABLE_COLUMN_RESIZE_PRIORITY,
+  TableColumnResize,
+} from './tableColumnResizePlugin'
 import {
   applyClosedTransaction,
   buildDoc,
@@ -24,6 +30,90 @@ import {
 } from './tableTestHelpers'
 
 const initial = [150, 100, 100]
+
+assert.ok(
+  (TableColumnResize.config.priority ?? 100) > (Table.config.priority ?? 100),
+  'column resize plugin must run before tableEditing regardless of extension registration order',
+)
+assert.equal(TableColumnResize.config.priority, TABLE_COLUMN_RESIZE_PRIORITY)
+
+const fourColTable = buildTable([
+  [
+    { text: 'A1', colwidth: [150] },
+    { text: 'B1', colwidth: [100] },
+    { text: 'C1', colwidth: [100] },
+    { text: 'D1', colwidth: [100] },
+  ],
+  [
+    { text: 'A2', colwidth: [150] },
+    { text: 'B2', colwidth: [100] },
+    { text: 'C2', colwidth: [100] },
+    { text: 'D2', colwidth: [100] },
+  ],
+])
+const fourColDoc = buildDoc(fourColTable)
+for (let column = 0; column < 4; column++) {
+  assert.equal(
+    columnEndAtCellPosition(fourColDoc, cellDocPos(0, fourColTable, 0, column)),
+    column,
+    `first-row column ${column} boundary targets its own column`,
+  )
+  assert.equal(
+    columnEndAtCellPosition(fourColDoc, cellDocPos(0, fourColTable, 1, column)),
+    column,
+    `second-row column ${column} boundary targets its own column`,
+  )
+}
+
+const boundaryCandidates = [
+  { cellPosition: 1, targetColumn: 0, edgeX: 150, top: 0, bottom: 40 },
+  { cellPosition: 8, targetColumn: 1, edgeX: 250, top: 0, bottom: 40 },
+  { cellPosition: 15, targetColumn: 2, edgeX: 350, top: 0, bottom: 40 },
+  { cellPosition: 22, targetColumn: 3, edgeX: 450, top: 0, bottom: 40 },
+]
+for (let column = 0; column < 4; column++) {
+  const edgeX = 150 + column * 100
+  for (const offset of [-2, 0, 2]) {
+    const hit = pickColumnBoundaryAtPoint(boundaryCandidates, edgeX + offset, 20, 6)
+    assert.equal(hit?.targetColumn, column, `boundary ${column} stays draggable at offset ${offset}`)
+  }
+}
+assert.equal(
+  pickColumnBoundaryAtPoint(boundaryCandidates, 151, 20, 6)?.targetColumn,
+  0,
+  'equal-distance hits choose a deterministic left boundary',
+)
+assert.equal(
+  pickColumnBoundaryAtPoint(boundaryCandidates, 150, 50, 6),
+  null,
+  'a boundary outside the row vertical span is ignored',
+)
+assert.equal(
+  pickColumnBoundaryAtPoint(boundaryCandidates, 158, 20, 6),
+  null,
+  'pointer outside the horizontal heat zone is ignored',
+)
+assert.equal(
+  pickColumnBoundaryAtPoint(boundaryCandidates, 150, 20, Number.NaN),
+  null,
+  'invalid handle width cannot select a boundary',
+)
+
+const mergedBoundaryCandidates = [
+  { cellPosition: 1, targetColumn: 0, edgeX: 150, top: 0, bottom: 40 },
+  { cellPosition: 8, targetColumn: 2, edgeX: 350, top: 40, bottom: 80 },
+  { cellPosition: 22, targetColumn: 3, edgeX: 450, top: 40, bottom: 80 },
+]
+assert.equal(
+  pickColumnBoundaryAtPoint(mergedBoundaryCandidates, 250, 60, 6),
+  null,
+  'the interior of a colspan cell is not a column boundary',
+)
+assert.equal(
+  pickColumnBoundaryAtPoint(mergedBoundaryCandidates, 350, 60, 6)?.targetColumn,
+  2,
+  'the right edge of a colspan cell targets its last spanned column',
+)
 
 const click = planColumnResizeWidths(initial, 1, 0)
 assert.deepEqual(click?.widths, initial, 'zero-delta click keeps every column width')

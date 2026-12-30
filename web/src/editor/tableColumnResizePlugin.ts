@@ -9,9 +9,11 @@ import {
   columnEndAtCellPosition,
   documentsDifferOnlyByColwidth,
   leftColumnHandlePosition,
+  pickColumnBoundaryAtPoint,
   planColumnResizeWidths,
   planTableColumnWidthUpdates,
   tableCellInfoAtPosition,
+  type ColumnBoundaryCandidate,
   type ColumnResizePlan,
 } from './tableColumnResize'
 
@@ -19,6 +21,9 @@ export interface TableColumnResizeOptions {
   handleWidth: number
   cellMinWidth: number
 }
+
+/** Keep this above @tiptap/extension-table's default 100 priority. */
+export const TABLE_COLUMN_RESIZE_PRIORITY = 200
 
 interface ResizePluginState {
   activeHandle: number
@@ -52,6 +57,7 @@ export function withoutAutomaticColwidthFix<P extends Plugin>(plugin: P): P {
 interface DragSession {
   view: EditorView
   handle: number
+  initialCell: PMNode
   targetColumn: number
   startX: number
   table: HTMLTableElement
@@ -73,16 +79,13 @@ function handleDecorations(doc: PMNode, cellPosition: number): DecorationSet {
   if (column < 0) return DecorationSet.empty
 
   const decorations: Decoration[] = []
+  const seen = new Set<number>()
   for (let row = 0; row < map.height; row++) {
-    const index = row * map.width + column
-    const offset = map.map[index]
-    if (
-      offset == null ||
-      (column !== map.width - 1 && map.map[index] === map.map[index + 1]) ||
-      (row > 0 && map.map[index] === map.map[index - map.width])
-    ) {
-      continue
-    }
+    const offset = map.map[row * map.width + column]
+    if (offset == null || seen.has(offset)) continue
+    seen.add(offset)
+    const rect = map.findCell(offset)
+    if (rect.right - 1 !== column) continue
     const cell = info.table.nodeAt(offset)
     if (!cell) continue
     const widgetPos = info.tableStart + offset + cell.nodeSize - 1
@@ -108,24 +111,94 @@ function cellPositionForDom(view: EditorView, cell: HTMLTableCellElement): numbe
   }
 }
 
+function columnBoundaryAtPoint(
+  view: EditorView,
+  clientX: number,
+  clientY: number,
+  handleWidth: number,
+): number {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return -1
+  const doc = view.dom.ownerDocument
+  const elements = typeof doc.elementsFromPoint === 'function'
+    ? doc.elementsFromPoint(clientX, clientY)
+    : []
+  const candidates: ColumnBoundaryCandidate[] = []
+  const hitCells = new Set<HTMLTableCellElement>()
+  for (const element of elements) {
+    if (!(element instanceof Element)) continue
+    const cell = element.closest<HTMLTableCellElement>('td, th')
+    if (cell && view.dom.contains(cell)) hitCells.add(cell)
+  }
+
+  const addCellCandidates = (cell: HTMLTableCellElement) => {
+    const rect = cell.getBoundingClientRect()
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      clientY < rect.top ||
+      clientY > rect.bottom ||
+      (Math.abs(clientX - rect.right) > handleWidth && Math.abs(clientX - rect.left) > handleWidth)
+    ) {
+      return
+    }
+    const cellPosition = cellPositionForDom(view, cell)
+    if (cellPosition == null) return
+    const push = (position: number, edgeX: number) => {
+      const targetColumn = columnEndAtCellPosition(view.state.doc, position)
+      if (targetColumn == null) return
+      candidates.push({
+        cellPosition: position,
+        targetColumn,
+        edgeX,
+        top: rect.top,
+        bottom: rect.bottom,
+      })
+    }
+    if (Math.abs(clientX - rect.right) <= handleWidth) push(cellPosition, rect.right)
+    if (Math.abs(clientX - rect.left) <= handleWidth) {
+      const leftPosition = leftColumnHandlePosition(view.state.doc, cellPosition)
+      if (leftPosition != null) push(leftPosition, rect.left)
+    }
+  }
+
+  // The common case only inspects the cell under the pointer. A target hit on the table or
+  // wrapper (notably the visible line at the last column's outer edge) falls back to geometry.
+  for (const cell of hitCells) addCellCandidates(cell)
+  if (!hitCells.size) {
+    const tables = new Map<HTMLTableElement, true>()
+    const addTable = (table: HTMLTableElement | null) => {
+      if (table && view.dom.contains(table)) tables.set(table, true)
+    }
+    for (const element of elements) {
+      if (element instanceof Element) addTable(element.closest<HTMLTableElement>('table'))
+    }
+    for (const table of view.dom.querySelectorAll<HTMLTableElement>('table')) {
+      const rect = table.getBoundingClientRect()
+      if (
+        clientX >= rect.left - handleWidth &&
+        clientX <= rect.right + handleWidth &&
+        clientY >= rect.top - 1 &&
+        clientY <= rect.bottom + 1
+      ) {
+        addTable(table)
+      }
+    }
+    for (const table of tables.keys()) {
+      for (const cell of table.querySelectorAll<HTMLTableCellElement>('td, th')) {
+        if (view.dom.contains(cell)) addCellCandidates(cell)
+      }
+    }
+  }
+  return pickColumnBoundaryAtPoint(candidates, clientX, clientY, handleWidth)?.cellPosition ?? -1
+}
+
 function handleAtPoint(
   view: EditorView,
   event: MouseEvent,
   handleWidth: number,
 ): number {
   if (!view.editable || event.buttons !== 0) return -1
-  const target = event.target instanceof Element ? event.target : null
-  const cell = target?.closest<HTMLTableCellElement>('td, th') ?? null
-  if (!cell || !view.dom.contains(cell)) return -1
-  const rect = cell.getBoundingClientRect()
-  const nearLeft = event.clientX - rect.left <= handleWidth
-  const nearRight = rect.right - event.clientX <= handleWidth
-  if (!nearLeft && !nearRight) return -1
-  const cellPosition = cellPositionForDom(view, cell)
-  if (cellPosition == null) return -1
-  return nearLeft
-    ? (leftColumnHandlePosition(view.state.doc, cellPosition) ?? -1)
-    : cellPosition
+  return columnBoundaryAtPoint(view, event.clientX, event.clientY, handleWidth)
 }
 
 function tableDomForCell(view: EditorView, cellPosition: number): HTMLTableElement | null {
@@ -204,10 +277,9 @@ function cancelDrag(): void {
 
 function commitDrag(session: DragSession): void {
   const view = session.view
-  const currentHandle = tableColumnResizeKey.getState(view.state)?.activeHandle ?? -1
   if (
-    currentHandle !== session.handle ||
-    session.targetColumn !== columnEndAtCellPosition(view.state.doc, currentHandle) ||
+    view.state.doc.nodeAt(session.handle) !== session.initialCell ||
+    session.targetColumn !== columnEndAtCellPosition(view.state.doc, session.handle) ||
     !session.table.isConnected ||
     session.currentWidth === session.initialWidths[session.targetColumn]
   ) {
@@ -215,7 +287,7 @@ function commitDrag(session: DragSession): void {
     return
   }
 
-  const info = tableCellInfoAtPosition(view.state.doc, currentHandle)
+  const info = tableCellInfoAtPosition(view.state.doc, session.handle)
   if (!info) {
     restorePreview(session)
     return
@@ -288,23 +360,26 @@ function startDrag(
   event: MouseEvent,
   activeHandle: number,
   minWidth: number,
-): void {
+): boolean {
   const targetColumn = columnEndAtCellPosition(view.state.doc, activeHandle)
   const table = tableDomForCell(view, activeHandle)
-  if (targetColumn == null || !table) return
+  if (targetColumn == null || !table) return false
   const columns = tableColumns(table)
   let expectedColumns = 0
   const info = tableCellInfoAtPosition(view.state.doc, activeHandle)
-  if (!info) return
+  if (!info) return false
+  const initialCell = info.table.nodeAt(info.offset)
+  if (!initialCell) return false
   expectedColumns = TableMap.get(info.table).width
   const widths = renderedWidths(columns, expectedColumns)
-  if (!widths) return
+  if (!widths) return false
   const plan = planColumnResizeWidths(widths, targetColumn, 0, minWidth)
-  if (!plan) return
+  if (!plan) return false
 
   const session: DragSession = {
     view,
     handle: activeHandle,
+    initialCell,
     targetColumn,
     startX: event.clientX,
     table,
@@ -322,10 +397,12 @@ function startDrag(
   win.addEventListener('mousemove', onDragMove, true)
   win.addEventListener('mouseup', onDragEnd, true)
   win.addEventListener('blur', onDragBlur)
+  return true
 }
 
 export const TableColumnResize = Extension.create<TableColumnResizeOptions>({
   name: 'tableColumnResize',
+  priority: TABLE_COLUMN_RESIZE_PRIORITY,
 
   addOptions() {
     return {
@@ -379,10 +456,17 @@ export const TableColumnResize = Extension.create<TableColumnResizeOptions>({
             },
             mousedown(view, event) {
               if (!view.editable || event.button !== 0) return false
-              const activeHandle = tableColumnResizeKey.getState(view.state)?.activeHandle ?? -1
-              if (activeHandle < 0 || activeDrag) return false
+              if (activeDrag) return false
+              const activeHandle = columnBoundaryAtPoint(
+                view,
+                event.clientX,
+                event.clientY,
+                options.handleWidth,
+              )
+              if (activeHandle < 0) return false
+              if (!startDrag(view, event, activeHandle, options.cellMinWidth)) return false
+              setActiveHandle(view, activeHandle)
               event.preventDefault()
-              startDrag(view, event, activeHandle, options.cellMinWidth)
               return true
             },
           },
