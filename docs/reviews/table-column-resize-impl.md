@@ -337,3 +337,125 @@
 - 横向滚动表在撤销列宽时，ProseMirror 可能因恢复的选区位于首列而把表格滚回选区（上述 `scrollLeft 400→21`）；拖动预览与落库本身不改变横向滚动位置。这是既有选区滚动行为，本轮未改动。
 - 正文撤销快捷键仍要求编辑器先聚焦，属于既有 `BlockEditor` 设计；并发拖拽同一列的最终结果仍取决于协同合并顺序。
 - 本轮改动尚未 commit/push，以上为 T3 实现自测与真实浏览器证据；最终交付待 Janus 统一提交、合并与独立验证。
+
+## 真实手动交互修复（2026-12-30）：无预悬停列线接管与 10px 总热区
+
+### 用户反馈与问题定义
+
+用户重启项目后反馈“还是不能手动、自由调整列宽度，要求能手动调整列宽度”。上一轮 T3 的自动化在每次按下前都先 `mouseMoved` 精确悬停到列线，且文本选区只测了单元格中部；真实鼠标会从单元格中部直接移到列线按下、手指会抖 1–3px、会拖完一条立刻再拖同一列线。本轮以“真实手动链路可用”为唯一目标，先复现再修复。
+
+### 手动链路基线复现（修复前）
+
+环境：隔离后端 `127.0.0.1:18880`（独立库 `zhixu_t4_manual_col_drag_20261230_a1`，从冻结快照克隆）、基线前端 `127.0.0.1:15281`（T3 已提交代码 `b59d9b7`）、修复前端 `127.0.0.1:15282`、独立无头 Chrome CDP `19281`。证据根目录 `/tmp/janus_ui/T4-manual-col-drag-20261230-a1/`。
+
+基线探针 `probe-manual-baseline.mjs`（结果 `evidence/baseline/manual-results.json`、截图 `evidence/baseline/no-hover-col0..3.png`）：
+
+| 手动场景（4 列普通表，初始 `[150,100,100,100]`，表宽 451） | 修复前基线结果 |
+| --- | --- |
+| 指针从单元格中部直接到第 1/2/3 列线按下（无预先 hover） | `onEditorViewMouseDown` 返回 `true` 并 `preventDefault`，自定义插件 mousedown 未收到；列宽 `[150,100,100,100]`、表宽 451、历史 +0，拖动无效 |
+| 指针从单元格中部直接到第 4 列末列外缘按下 | 目标不是单元格，`onEditorViewMouseDown` 返回 `false`，插件接管，拖 +40 → `[150,100,100,140]`、表宽 491、历史 +1 |
+| 预先 hover 使 `bodyClass` 含 `resize-cursor` 后再按第 1 列线（T3 自动化的路径） | `onEditorViewMouseDown` 返回 `false`，插件接管，拖 +40 → `[190,100,100,100]`、表宽 491、历史 +1 |
+| 第 1 列拖完 +30 松手后不移动，立即在同线再拖 +30 | 松手后 `resize-cursor`/handle 被清空（`handles=0`）；第二次按下又被 `onEditorViewMouseDown` 吞掉，列宽保持 `[180,100,100,100]`、历史 +0 |
+| 2×4 空单元格表无预悬停按第 1 列线 | `onEditorViewMouseDown` 返回 `true`/`preventDefault`，列宽 `[120,120,120,120]`、历史 +0，拖动不启动 |
+
+热区基线探针 `probe-baseline-hotzone.mjs`（`evidence/baseline/hotzone.json`）与同坐标对照 `probe-hotzone-compare.mjs`（`evidence/baseline/hotzone-compare.json`、`evidence/fixed/hotzone-compare.json`，截图 `evidence/{baseline,fixed}/hotzone-*-padding10.png`）：
+
+- 基线把 `handleWidth: 10` 当成“边界左右各 10px”再加 0.5px 容差，实际命中半径 10.5px：`rightPadding10`（x=591.06，距真实边界 10px，紧邻末字符）与 `leftPadding10`（x=611.06）均出现 `resize-cursor` 与 2 个 handle；`±6px` 也命中。
+- 修复后 10px 是**总热区**（±5.5px）：`±5px` 命中并显示 `col-resize` + handle；`±6px`、`±10px` padding、首字符/末字符边缘均不命中。同坐标截图从基线有 handle 变为修复后无 handle。
+
+### 根因
+
+1. **事件顺序 + hover class 依赖**：ProseMirror 的 `someProp` 先查 `editorProps` 再查 `state.plugins`。`BlockEditor.vue` 的 `cellClickHandlers.mousedown`（约 4935 行）在 `view.dom` 没有 `resize-cursor` class 时，对列线/单元格边缘事件 `preventDefault()` 并返回 `true`。真实用户从单元格中部直接移到列线按下时，最后一次 `mousemove` 可能还没把 class 设上，mousedown 就被 `onEditorViewMouseDown` 吞掉；T3 自动化每次都先精确 hover，掩盖了这个问题。
+2. **松手清空反馈**：T3 的 `onDragEnd` 在 mouseup 后无条件 `clearActiveHandle`，指针还在列线上也被清空，用户必须移开再回来；紧接着再次按下时又因没有 `resize-cursor` 被第 1 条吞掉。
+3. **热区语义错误**：`handleWidth: 10` 被当成单侧半径（10.5px），覆盖了单元格 10px 左右内边距里的首尾文字，违背飞书“约 10px 总热区”的实测机制。
+
+### 修复
+
+- `web/src/editor/tableColumnResizePlugin.ts`
+  - 在插件 `view(view)` 中注册 **document capture 阶段** `mousedown` 监听：只接受 `button===0`、`view.editable`、无活动拖动且目标位于 `view.dom` 内的事件；用几何 `columnBoundaryAtPoint` 命中真实列线后直接 `startDrag`，随后 `view.focus()`、`setActiveHandle`、`preventDefault()`、`stopPropagation()`。它先于 ProseMirror `editorProps`（`onEditorViewMouseDown`）和 `tableEditing` 执行，**不读取 `resize-cursor` class**，命中即接管。
+  - `onDragEnd` 提交后按松手坐标重新调用 `columnBoundaryAtPoint` 并 `setActiveHandle`：指针仍在新列线热区则保留 handle/`col-resize`，可原地立即再次拖动；不在热区才清空。
+  - 清理路径补齐：窗口/编辑器 `blur`、拖动中 `buttons===0`、`Escape` 取消、鼠标离开编辑器、只读切换均清除 handle/cursor 并恢复预览；`destroy` 移除 capture 监听。
+- `web/src/editor/tableColumnResize.ts`
+  - 新增 `columnResizeHitRadius(handleWidth) = handleWidth / 2 + 0.5`；10px 配置对应 ±5.5px 总热区，集中在真实列线两侧，不再侵占 10px padding 内的首尾文字。
+  - 4px 拖动阈值、48px 最小列宽（`cellMinWidth` 未改）、合并格/部分缺 `colwidth`/整表 `colwidth` 的单事务落库逻辑保持不变。
+- `web/src/editor/tableColumnResize.test.ts`
+  - 新增/更新单测：`columnResizeHitRadius(10)=5.5`、`(6)=3.5`、非正/NaN 为 0；`±5/±5.5` 命中、`±6/±10` 与 10px padding 拒绝；列宽变化后按新几何仍可立即命中同一条线、旧边界不再命中；结构防回归断言 document capture 监听在插件中注册、命中不依赖 `resize-cursor`、松手后重新按几何保留反馈。
+- 未修改 `BlockEditor.vue`、`editor.css`、后端/导出/协同协议与表格存储格式，未新增依赖。
+
+### 修改文件
+
+- `web/src/editor/tableColumnResize.ts`
+- `web/src/editor/tableColumnResizePlugin.ts`
+- `web/src/editor/tableColumnResize.test.ts`
+- `docs/reviews/table-column-resize-impl.md`
+
+### 真实浏览器验证（修复后）
+
+所有拖动均使用 `manualDragVerify`：先把指针停在表格中部的安全点，**不向列线发送任何 hover**，直接 `mousePressed` 到列线（起点可偏 ±5px），再分 8–12 步跨格拖动，校验拖动中宽度/表宽/选区/历史、松手落库与一步撤销。
+
+#### 手动主矩阵：33/33 PASS
+
+命令：`node verify-manual-t4.mjs`；日志 `evidence/fixed/manual-matrix.log`，结果 `evidence/fixed/manual-results.json`，截图 `evidence/fixed/fourcol-boundary-1-hover.png`、`fourcol-col1-drag.png`、`fourcol-col1-undone.png`、`text-edge-select.png`。
+
+| 4 列普通表（初始 `[150,100,100,100]`，表宽 451，历史基数 1） | 起点偏移 | 拖动 | 结果 |
+| --- | --- | --- | --- |
+| 第 1 列线（x=601.06） | -5px / +5px / 0 | +40 / -30 / +40 | `[190,100,100,100]` / `[120,100,100,100]` / `[190,100,100,100]`，表宽 491/421/491，历史各 +1，一步撤销恢复 |
+| 第 2 列线（x=701.06） | -5 / +5 / 0 | +40 / -30 / +40 | `[150,140,100,100]` / `[150,70,100,100]` / `[150,140,100,100]`，表宽 491/421/491 |
+| 第 3 列线（x=801.06） | -5 / +5 / 0 | +40 / -30 / +40 | `[150,100,140,100]` / `[150,100,70,100]` / `[150,100,140,100]` |
+| 第 4 列末列外缘（x=901.06） | -5 / +5 / 0 | +40 / -30 / +40 | `[150,100,100,140]` / `[150,100,100,70]` / `[150,100,100,140]` |
+
+- 每条列线、每个偏移下的拖动中每一步：仅目标列宽随指针变化、其余列不变、表宽同步、选区保持 `TextSelection` 不变、无 `CellSelection`、文档与历史在松手前不变、`resize-cursor` 全程连续；松手无宽度/表宽跳动，落库 `colwidth` 正确，一步撤销恢复原文档/宽度/表宽/选区/数据库。
+- 手抖点击：每条列线在偏移 `-2/0/+2` × 位移 `0/+1/+3/-2/-3px` 组合下，`mousedown` 后与 `mouseup` 后宽度、表宽、`colstyle`/表内联样式、单元格矩形、`colwidth`、文档、选区、历史全部不变；`MutationObserver` 记录到 0 个表格 DOM 变更；松手后指针仍在列线则保留 handle/`col-resize`。
+- 快速移动按下：`fourcol-fast-press-col0/col2` 从表格中部快速移动到边界附近立即按下（无停顿/无 hover），拖动 +40 分别得到 `[190,100,100,100]`、`[150,100,140,100]`，历史 +1。
+- 连续二次拖动（不移动鼠标）：`fourcol-second-drag-col0/col2` 第一次 +30 得 `[180,100,100,100]`，松手后 `resize-cursor` 与 handle 保留；原地按下第二次 +30 得 `[210,100,100,100]`，两次独立历史步，两次撤销依次回到 `[180,...]`、`[150,...]`。
+- 逐列依次拖动：四条列线各 +20 → `[170,120,120,120]`，历史恰好 +4；四次撤销依次 `[170,120,120,100] → [170,120,100,100] → [170,100,100,100] → [150,100,100,100]`。
+- 最小宽度：第 3 列左拖 -100 钳制在 `[150,100,48,100]`，指针落在相邻列线上时反馈保留，无 0/负/NaN。
+- 文本边缘与 10px padding：`textsel` 表在左右边界 `±5px` 命中；`±6px`、`leftTextPadding10`、`rightTextPadding10`、首字符边缘/中心、末字符边缘/中心均不进入 resize。间隔 >500ms 的单击 `leftPadding10`、`leftFirstCharEdge/Center`、`rightLastCharCenter/Edge`、`rightPadding10` 全部形成空 `TextSelection` 光标且列宽/历史不变；从首字符左缘拖到末字符右缘得到非空 `TextSelection`（`domText="SecondCell"`），不改列宽/历史、不进入 resize。
+- 空单元格表（`emptycells`，2×4，`colwidth=120`）：四条列线无预悬停 `+30/-30` 全部通过（如第 1 列 `[150,120,120,120]` / `[90,120,120,120]`）。
+- 特殊表：无 `colwidth` 表 `nocol4` 四条列线 `+30/-30` 全部通过（如第 3 列 `[120,120,150,120]` / `[120,120,90,120]`）；部分缺 `colwidth` 表 `partial`（初始 `[120,120,100,120]`）四条列线全部通过（第 2 列 `[120,150,100,120]` / `[120,90,100,120]`）；序号列 `serial`（初始 `[48,120,120,120]`）首列 48px 边界 +30 → `[78,120,120,120]`，其余列线双向通过；合并格 `merged` 第 0/1/3 列线与普通列线一致，`BC2` 合并格右边界（命中第 3 列）`+40/-40` → `[150,100,140,100]` / `[150,100,60,100]`，左边界（命中第 1 列）`+30/-30` → `[180,100,100,100]` / `[120,100,100,100]`，colspan 内部无光标/无 handle/不可拖。
+- 失焦/取消/离开：拖动中触发 `blur` 或 `Escape` 均恢复预览宽度/表宽/文档/历史并清空 handle/cursor，随后 `mouseup` 为 no-op；指针离开编辑器后 handle/cursor 清空。
+
+#### 环境与刷新矩阵：5/5 PASS
+
+命令：`node verify-env-t4.mjs`；日志 `evidence/fixed/env-matrix.log`，结果 `evidence/fixed/env-results.json`。
+
+- 吸顶表头：`.page-scroll` 滚动 `scrollTop=600` 后首行吸顶（top 56.05，容器顶 56），无预悬停按吸顶表头第 2 列线 `-5px` 起拖 +40 → `[150,140,100,100]`、表宽 491，一步撤销恢复；handle 覆盖吸顶行高度；截图 `evidence/fixed/sticky-no-hover-drag.png`、`sticky-drag-fixed.png`。
+- 横向滚动表：`tableWrapper.scrollLeft=400` 后第 6 列线无预悬停 `+5px` 右拖 +40、`-5px` 左拖 -30，拖动/落库期间 `scrollLeft` 保持 400，列宽正确、一步撤销恢复；截图 `evidence/fixed/wide-drag.png`。
+- 视口两端：第 2 列线拖到视口 `x=1400` 得 `[150,799,100,100]`、表宽 1150；向左拖到 `x=20` 钳制到 `[150,48,100,100]`、表宽 399，撤销恢复。
+- 新建空表 + 刷新：真实斜杠菜单插入 2×4 空表（`[120,120,120,120]`，无 `colwidth`），四条列线无预悬停各拖 +30 全部通过；持久化 `[120,160,120,120]` 后刷新仍一致，刷新后无预悬停拖第 3 列 -20 → `[120,160,100,120]`；截图 `evidence/fixed/empty-inserted-after-reload.png`。
+- 已有表刷新：`fourcol` 拖到 `[150,100,140,100]`，刷新后保持一致并可继续拖动第 4 列 -20；截图/结果见 `env-results.json`。
+
+刷新后全部列线复验（命令 `node verify-reload-all-t4.mjs`，结果 `evidence/fixed/reload-all-results.json`，日志 `evidence/fixed/reload-all.log`，2/2 PASS）：
+
+- `fourcol`：刷新前四条列线无预悬停各 +20 → `[170,120,120,120]`；刷新后宽度保持 `[170,120,120,120]`，四条列线逐一无预悬停拖动并一步撤销：第 1 列 `[185,120,120,120]`、第 2 列 `[170,105,120,120]`、第 3 列 `[170,120,135,120]`、第 4 列 `[170,120,120,105]`，撤销后均回到 `[170,120,120,120]`。
+- `nocol4`（初始无 `colwidth`）：刷新前四条列线各 +20 → `[140,140,140,140]`；刷新后逐条 `+15/-15` 全部通过并一步撤销回 `[140,140,140,140]`。
+
+#### 交互回归：7/7 PASS
+
+命令：`node verify-regressions-t4.mjs`；结果 `evidence/fixed/regressions/results.json`，截图同目录 `evidence/fixed/regressions/*.png`。
+
+- 普通单元格点击进入 `TextSelection` 光标；单元格内文本拖选（含从首字符左缘到末字符右缘）仍为非空 `TextSelection`，不改文档/列宽，不进入 resize。
+- 跨单元格拖选生成非空 `CellSelection`，不改文档/列宽。
+- 行高拖拽：悬停出现 `row-resize-cursor`，拖动仅改变目标行高、列宽不变，落库 `rowHeight` 并一步撤销恢复。
+- 整表拖拽：块拖拽 handle 出现并成功将表格移到后一段落之后，表格结构完整。
+- 边缘插入点：悬停表格右缘出现插入按钮，点击后新增一列且表宽增长。
+- 只读态：`-5/0/+5px` 悬停均无 `resize-cursor` 与 handle；按下拖动列宽、文档、历史均不变，无残留 handle/cursor。
+- 快速连续拖四条列线（无预悬停、不等待持久化）：依次得到 `[140,105,140,105]`，历史 +4，数据库最终一致，四次撤销恢复原文档与宽度。
+
+### 自动化检查
+
+在 `web` 下执行，日志位于 `/tmp/janus_ui/T4-manual-col-drag-20261230-a1/evidence/fixed/`：
+
+- `npm run test:board`：通过，`ok 39 test file(s) in 14557 ms`（`test-board.log`；`tableColumnResize.test.ts` 由 `tableInteractions.test.ts` 引入执行）。
+- `npm run typecheck`：通过，`vue-tsc --noEmit` exit 0（`typecheck.log`）。
+- `npm run build`：通过，`✓ built in 1.12s`，仅既有 chunk >500kB 提示（`build.log`）。
+- `git diff --check`：无输出；`git status --short` 仅包含本轮 3 个 `web/src/editor` 源文件与报告文件。
+
+### 残余风险
+
+- 真实浏览器证据来自隔离无头 Chrome 159，且保存在 `/tmp/janus_ui/T4-manual-col-drag-20261230-a1/` 临时目录；长期归档需另行复制。交付后建议在用户原桌面环境复测一次真实鼠标手感。
+- 列线命中热区为真实边界 ±5.5px（总宽约 11px，对齐飞书约 10px 总热区）。距列线 5.5px 内的点击会进入列宽拖动；单元格 10px padding 内的首尾文字已恢复可点击/可选，但极靠近列线的字形边缘仍属热区，这是列线可拖动性的必要取舍。
+- 行高拖拽与列线在单元格右下/左下角 5.5px 内存在优先级取舍：角落按下会先被列宽 capture 接管；常规行高中部拖拽已回归通过。
+- 横向滚动表撤销列宽时，ProseMirror 可能因恢复首列选区把表格滚回选区，属既有选区滚动行为；拖动/落库期间滚动位置不变。
+- 正文撤销快捷键仍要求编辑器先聚焦（本轮拖动开始时 `view.focus()` 已改善）；并发拖拽同一列的最终结果仍取决于协同合并顺序。
+- 本轮代码尚未 commit/push；以上为 T4 实现自测与真实浏览器证据，最终交付待 Janus 统一提交、合并与独立验证。

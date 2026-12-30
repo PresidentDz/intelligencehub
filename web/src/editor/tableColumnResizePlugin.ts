@@ -5,9 +5,9 @@ import type { Node as PMNode } from '@tiptap/pm/model'
 import { TableMap, cellAround } from '@tiptap/pm/tables'
 
 import {
-  TABLE_COLUMN_RESIZE_HIT_TOLERANCE,
   TABLE_COLUMN_RESIZE_MIN_WIDTH,
   columnEndAtCellPosition,
+  columnResizeHitRadius,
   documentsDifferOnlyByColwidth,
   hasColumnResizeDragStarted,
   leftColumnHandlePosition,
@@ -69,6 +69,7 @@ interface DragSession {
   initialTableWidth: string
   initialTableMinWidth: string
   minWidth: number
+  handleWidth: number
   dragStarted: boolean
   previewApplied: boolean
   currentWidth: number
@@ -127,6 +128,8 @@ function columnBoundaryAtPoint(
   handleWidth: number,
 ): number {
   if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return -1
+  const hitRadius = columnResizeHitRadius(handleWidth)
+  if (hitRadius <= 0) return -1
   const doc = view.dom.ownerDocument
   const elements = typeof doc.elementsFromPoint === 'function'
     ? doc.elementsFromPoint(clientX, clientY)
@@ -146,8 +149,8 @@ function columnBoundaryAtPoint(
       rect.height <= 0 ||
       clientY < rect.top ||
       clientY > rect.bottom ||
-      (Math.abs(clientX - rect.right) > handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE &&
-        Math.abs(clientX - rect.left) > handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE)
+      (Math.abs(clientX - rect.right) > hitRadius &&
+        Math.abs(clientX - rect.left) > hitRadius)
     ) {
       return
     }
@@ -164,10 +167,10 @@ function columnBoundaryAtPoint(
         bottom: rect.bottom,
       })
     }
-    if (Math.abs(clientX - rect.right) <= handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE) {
+    if (Math.abs(clientX - rect.right) <= hitRadius) {
       push(cellPosition, rect.right)
     }
-    if (Math.abs(clientX - rect.left) <= handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE) {
+    if (Math.abs(clientX - rect.left) <= hitRadius) {
       const leftPosition = leftColumnHandlePosition(view.state.doc, cellPosition)
       if (leftPosition != null) push(leftPosition, rect.left)
     }
@@ -187,8 +190,8 @@ function columnBoundaryAtPoint(
     for (const table of view.dom.querySelectorAll<HTMLTableElement>('table')) {
       const rect = table.getBoundingClientRect()
       if (
-        clientX >= rect.left - handleWidth &&
-        clientX <= rect.right + handleWidth &&
+        clientX >= rect.left - hitRadius &&
+        clientX <= rect.right + hitRadius &&
         clientY >= rect.top - 1 &&
         clientY <= rect.bottom + 1
       ) {
@@ -275,6 +278,7 @@ function stopDragListeners(session: DragSession): void {
   win.removeEventListener('mousemove', onDragMove, true)
   win.removeEventListener('mouseup', onDragEnd, true)
   win.removeEventListener('blur', onDragBlur)
+  win.removeEventListener('keydown', onDragKeyDown, true)
 }
 
 let activeDrag: DragSession | null = null
@@ -370,7 +374,13 @@ function onDragEnd(event: MouseEvent): void {
   activeDrag = null
   stopDragListeners(session)
   commitDrag(session)
-  clearActiveHandle(session.view)
+  if (session.view.isDestroyed) return
+  // Keep the visible handle/cursor at the new boundary after release so the user can
+  // immediately drag the same line again without moving the pointer away and back.
+  const handle = session.view.editable
+    ? columnBoundaryAtPoint(session.view, event.clientX, event.clientY, session.handleWidth)
+    : -1
+  setActiveHandle(session.view, handle)
 }
 
 function onDragBlur(): void {
@@ -379,11 +389,22 @@ function onDragBlur(): void {
   if (session) clearActiveHandle(session.view)
 }
 
+function onDragKeyDown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  const session = activeDrag
+  if (!session) return
+  cancelDrag()
+  clearActiveHandle(session.view)
+  event.preventDefault()
+  event.stopPropagation()
+}
+
 function startDrag(
   view: EditorView,
   event: MouseEvent,
   activeHandle: number,
   minWidth: number,
+  handleWidth: number,
 ): boolean {
   const targetColumn = columnEndAtCellPosition(view.state.doc, activeHandle)
   const table = tableDomForCell(view, activeHandle)
@@ -413,6 +434,7 @@ function startDrag(
     initialTableWidth: table.style.width,
     initialTableMinWidth: table.style.minWidth,
     minWidth,
+    handleWidth,
     dragStarted: false,
     previewApplied: false,
     currentWidth: widths[targetColumn] as number,
@@ -422,6 +444,7 @@ function startDrag(
   win.addEventListener('mousemove', onDragMove, true)
   win.addEventListener('mouseup', onDragEnd, true)
   win.addEventListener('blur', onDragBlur)
+  win.addEventListener('keydown', onDragKeyDown, true)
   return true
 }
 
@@ -489,7 +512,7 @@ export const TableColumnResize = Extension.create<TableColumnResizeOptions>({
                 options.handleWidth,
               )
               if (activeHandle < 0) return false
-              if (!startDrag(view, event, activeHandle, options.cellMinWidth)) return false
+              if (!startDrag(view, event, activeHandle, options.cellMinWidth, options.handleWidth)) return false
               setActiveHandle(view, activeHandle)
               event.preventDefault()
               return true
@@ -497,6 +520,35 @@ export const TableColumnResize = Extension.create<TableColumnResizeOptions>({
           },
         },
         view(view) {
+          const doc = view.dom.ownerDocument
+          const win = doc.defaultView
+          const onDocumentMouseDown = (event: MouseEvent) => {
+            if (event.button !== 0 || !view.editable || activeDrag) return
+            const target = event.target
+            if (!(target instanceof Node) || !view.dom.contains(target)) return
+            const activeHandle = columnBoundaryAtPoint(
+              view,
+              event.clientX,
+              event.clientY,
+              options.handleWidth,
+            )
+            if (activeHandle < 0) return
+            if (!startDrag(view, event, activeHandle, options.cellMinWidth, options.handleWidth)) return
+            view.focus()
+            setActiveHandle(view, activeHandle)
+            event.preventDefault()
+            // Capture phase runs before ProseMirror's editorProps/plugin mousedown handlers
+            // and tableEditing. Stop here so cell-click correction cannot swallow the press
+            // or start cell-range tracking when no hover class was set beforehand.
+            event.stopPropagation()
+          }
+          const onFocusLost = () => {
+            if (activeDrag?.view === view) cancelDrag()
+            clearActiveHandle(view)
+          }
+          doc.addEventListener('mousedown', onDocumentMouseDown, true)
+          view.dom.addEventListener('blur', onFocusLost)
+          win?.addEventListener('blur', onFocusLost)
           return {
             update(updatedView) {
               if (!updatedView.editable) {
@@ -513,6 +565,9 @@ export const TableColumnResize = Extension.create<TableColumnResizeOptions>({
               }
             },
             destroy() {
+              doc.removeEventListener('mousedown', onDocumentMouseDown, true)
+              view.dom.removeEventListener('blur', onFocusLost)
+              win?.removeEventListener('blur', onFocusLost)
               if (activeDrag?.view === view) cancelDrag()
             },
           }

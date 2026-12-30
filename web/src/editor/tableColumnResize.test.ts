@@ -3,12 +3,14 @@
  * history commits. Run with `npm run test:board`.
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { Table } from '@tiptap/extension-table'
 import { TableMap } from '@tiptap/pm/tables'
 
 import {
   TABLE_COLUMN_RESIZE_DRAG_THRESHOLD,
   columnEndAtCellPosition,
+  columnResizeHitRadius,
   documentsDifferOnlyByColwidth,
   hasColumnResizeDragStarted,
   leftColumnHandlePosition,
@@ -158,28 +160,84 @@ assert.equal(hasColumnResizeDragStarted(Number.NaN), false, 'NaN movement never 
 assert.equal(hasColumnResizeDragStarted(8, 0), false, 'a non-positive threshold is rejected')
 assert.equal(hasColumnResizeDragStarted(8, Number.NaN), false, 'a NaN threshold is rejected')
 
-// The shipped 10px hit band must accept the real-world ±8px pointer offsets users make
-// when aiming at a 1px column line, while still rejecting a clearly non-edge click.
+// The shipped 10px handle width is the total hot zone across the line (±5px plus subpixel
+// tolerance). It must stay out of the cell's 10px horizontal padding so the first and last
+// glyphs remain clickable/selectable, while still giving the 1px line a usable grab band.
+assert.equal(columnResizeHitRadius(10), 5.5)
+assert.equal(columnResizeHitRadius(6), 3.5)
+assert.equal(columnResizeHitRadius(0), 0)
+assert.equal(columnResizeHitRadius(-4), 0)
+assert.equal(columnResizeHitRadius(Number.NaN), 0)
 for (let column = 0; column < 4; column++) {
   const edgeX = 150 + column * 100
-  for (const offset of [-10, -8, -6, -4, 0, 4, 6, 8, 10]) {
+  for (const offset of [-5, -4, 0, 4, 5, -5.5, 5.5]) {
     assert.equal(
       pickColumnBoundaryAtPoint(boundaryCandidates, edgeX + offset, 20, 10)?.targetColumn,
       column,
-      `10px heat zone keeps boundary ${column} draggable at ${offset}px`,
+      `10px total heat zone keeps boundary ${column} draggable at ${offset}px`,
+    )
+  }
+  for (const offset of [-10, -6, 6, 10, -5.6, 5.6]) {
+    assert.equal(
+      pickColumnBoundaryAtPoint(boundaryCandidates, edgeX + offset, 20, 10),
+      null,
+      `boundary ${column} rejects a pointer ${offset}px away without stealing cell text`,
     )
   }
   assert.equal(
-    pickColumnBoundaryAtPoint(boundaryCandidates, edgeX - 11, 20, 10),
+    pickColumnBoundaryAtPoint(boundaryCandidates, edgeX + 10, 20, 10),
     null,
-    `boundary ${column} rejects a pointer 11px away`,
-  )
-  assert.equal(
-    pickColumnBoundaryAtPoint(boundaryCandidates, edgeX + 11, 20, 10),
-    null,
-    `boundary ${column} rejects a pointer 11px away on the right`,
+    `boundary ${column} never reaches the first/last glyph inside the 10px cell padding`,
   )
 }
+
+// Growing one column shifts that boundary and every later boundary. Re-reading the rendered
+// geometry at the new edge keeps the same line immediately draggable (no fresh hover
+// required), while the vacated old edge stops being a hit target.
+const resizedCandidates = boundaryCandidates.map((candidate) => ({
+  ...candidate,
+  edgeX: candidate.edgeX + (candidate.targetColumn >= 1 ? 40 : 0),
+}))
+assert.equal(
+  pickColumnBoundaryAtPoint(resizedCandidates, 290, 20, 10)?.targetColumn,
+  1,
+  'the moved line is still draggable at its new edge for a back-to-back drag',
+)
+assert.equal(
+  pickColumnBoundaryAtPoint(resizedCandidates, 250, 20, 10),
+  null,
+  'the old edge is no longer draggable after the column moved',
+)
+
+// Structural guard for the real-manual failure: a press must claim the column line from
+// geometry in the document capture phase, before editorProps/tableEditing, without relying
+// on a hover class being set by a previous mousemove. Release must re-resolve the line so
+// the user can drag it again without moving the pointer.
+const resizePluginSource = readFileSync(
+  new URL('./tableColumnResizePlugin.ts', import.meta.url),
+  'utf8',
+)
+const captureStart = resizePluginSource.indexOf('const onDocumentMouseDown')
+const captureEnd = resizePluginSource.indexOf("doc.addEventListener('mousedown'", captureStart)
+assert.ok(
+  captureStart >= 0 && captureEnd > captureStart,
+  'column resize registers a document-level mousedown capture handler',
+)
+const captureBody = resizePluginSource.slice(captureStart, captureEnd)
+assert.ok(captureBody.includes('columnBoundaryAtPoint'), 'capture press resolves the column line from geometry')
+assert.ok(captureBody.includes('startDrag'), 'capture press starts the resize session directly')
+assert.ok(captureBody.includes('stopPropagation'), 'capture press stops editorProps/tableEditing from taking the drag')
+assert.ok(!captureBody.includes('resize-cursor'), 'capture press does not depend on a prior hover class')
+assert.ok(
+  resizePluginSource.includes("doc.addEventListener('mousedown', onDocumentMouseDown, true)"),
+  'document mousedown listener is registered in the capture phase',
+)
+const dragEndStart = resizePluginSource.indexOf('function onDragEnd')
+const dragEndEnd = resizePluginSource.indexOf('function onDragBlur', dragEndStart)
+const dragEndBody = resizePluginSource.slice(dragEndStart, dragEndEnd)
+assert.ok(dragEndBody.includes('columnBoundaryAtPoint'), 'release re-resolves the moved line under the pointer')
+assert.ok(dragEndBody.includes('setActiveHandle(session.view, handle)'), 'release keeps feedback when the pointer is still on the line')
+assert.ok(!dragEndBody.includes('clearActiveHandle'), 'release does not unconditionally clear the handle')
 
 const missingMergedTable = buildTable([
   [

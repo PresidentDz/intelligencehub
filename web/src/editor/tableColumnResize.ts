@@ -18,6 +18,16 @@ export const TABLE_COLUMN_RESIZE_DRAG_THRESHOLD = 4
 /** Fractional cell rects and integer pointer coordinates need a sub-pixel hit tolerance. */
 export const TABLE_COLUMN_RESIZE_HIT_TOLERANCE = 0.5
 
+/**
+ * The configured handle width is the total hot zone across the line (10px like Feishu),
+ * split evenly on both sides. Treating it as a per-side radius made the band reach the
+ * first and last glyphs inside the cell's 10px horizontal padding and steal text clicks.
+ */
+export function columnResizeHitRadius(handleWidth: number): number {
+  if (!Number.isFinite(handleWidth) || handleWidth <= 0) return 0
+  return handleWidth / 2 + TABLE_COLUMN_RESIZE_HIT_TOLERANCE
+}
+
 export interface ColumnResizePlan {
   widths: number[]
   targetColumn: number
@@ -159,6 +169,7 @@ export function pickColumnBoundaryAtPoint(
   ) {
     return null
   }
+  const hitRadius = columnResizeHitRadius(handleWidth)
   let best: ColumnBoundaryHit | null = null
   for (const candidate of candidates) {
     if (
@@ -176,7 +187,7 @@ export function pickColumnBoundaryAtPoint(
       continue
     }
     const distance = Math.abs(pointerX - candidate.edgeX)
-    if (distance > handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE) continue
+    if (distance > hitRadius) continue
     if (
       !best ||
       distance < best.distance ||
