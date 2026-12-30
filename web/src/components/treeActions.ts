@@ -1,9 +1,10 @@
 import { reactive } from 'vue'
 import type { Router } from 'vue-router'
 import { api, errorMessage } from '../api'
-import { useSpaces } from '../stores/spaces'
+import { useSpaces, type TreeNode } from '../stores/spaces'
 import { toast } from '../utils'
 import { pageLocation } from '../pageLinks'
+import { isNoReadAccess, moveBlockReason } from './treePermissions'
 
 export type DropZone = 'before' | 'after' | 'inside'
 
@@ -46,6 +47,34 @@ export async function dropOn(spaceId: number, targetId: number | null, zone: Dro
   drag.id = drag.overId = null
   drag.zone = null
   if (id == null || id === targetId) return
+  const findNode = (nodes: TreeNode[]): TreeNode | undefined => {
+    let found: TreeNode | undefined
+    const visit = (items: TreeNode[]) => {
+      for (const node of items) {
+        if (node.id === id) {
+          found = node
+          return
+        }
+        visit(node.children)
+        if (found) return
+      }
+    }
+    visit(nodes)
+    return found
+  }
+  const source = findNode(spaces.tree())
+  const sourceReason = source ? moveBlockReason(source) : null
+  if (sourceReason) {
+    toast(sourceReason, 'error')
+    return
+  }
+  if (zone === 'inside' && targetId != null) {
+    const target = spaces.pages.find((page) => page.id === targetId)
+    if (target && isNoReadAccess(target)) {
+      toast('缺少该页面的编辑权限', 'error')
+      return
+    }
+  }
   let parentId: number | null
   let index: number
   if (targetId == null) {

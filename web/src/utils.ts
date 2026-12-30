@@ -1,8 +1,9 @@
 import { reactive } from 'vue'
 import type { DirectoryUser } from './types'
 
-/** Server timestamps are SQLite CURRENT_TIMESTAMP values in UTC: "YYYY-MM-DD HH:MM:SS". */
+/** Server timestamps use UTC, either as SQL "YYYY-MM-DD HH:MM:SS" or ISO-8601. */
 export function parseTime(s: string): Date {
+  if (/(?:Z|[+-]\d\d:\d\d)$/i.test(s)) return new Date(s)
   return new Date(s.replace(' ', 'T') + 'Z')
 }
 

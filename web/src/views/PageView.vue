@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { api, apiPath, ApiError, errorMessage } from '../api'
+import { api, apiErrorCode, apiPath, ApiError, errorMessage } from '../api'
 import { copyText } from '../clipboard'
 import { anchorScope, commentThreadCount, sameTextAnchor } from '../commentAnchors'
 import { pageLocation, pageSlug } from '../pageLinks'
@@ -20,16 +20,21 @@ import type {
   PageAccess,
   PageDetail,
   PageLiker,
+  PermissionRequestContext,
+  PermissionRequestItem,
   PageReader,
   PageRoleValue,
+  PageSettingRole,
   TextAnchor,
   TocHeading,
   Visibility,
 } from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
+import { isGenericUnavailableError, isPageNoAccessError, unicodeLength } from '../permissionRequestRules'
 import {
   accessCan,
+  ADD_ROLE_OPTIONS,
   audienceAvatarIsGeneric,
   audienceAvatarText,
   canFromLegacyRole,
@@ -61,6 +66,7 @@ import CollaboratorManager from '../components/CollaboratorManager.vue'
 import PermissionSettingsDialog from '../components/PermissionSettingsDialog.vue'
 import TransferOwnerDialog from '../components/TransferOwnerDialog.vue'
 import DocumentInfoDialog from '../components/DocumentInfoDialog.vue'
+import PermissionRequestDialog from '../components/PermissionRequestDialog.vue'
 import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip, type PageExportResult } from '../transfer/exporter'
 import { chooseSaveTarget, safeName } from '../transfer/files'
 import { subscribePage } from '../live/sharedLiveClient'
@@ -88,8 +94,17 @@ const pageKey = computed(() => page.value?.publicId ?? (typeof props.pageKey ===
 const access = ref<PageAccess | null>(null)
 const noAccess = ref(false)
 const noAccessMessage = ref('你无权访问此文档')
-const lastSpaceKey = ref<string | null>(null)
-type ActiveDialog = 'share' | 'collaborators' | 'settings' | 'transfer' | 'info'
+const unavailableMode = ref<'request' | 'generic' | null>(null)
+const permissionContext = ref<PermissionRequestContext | null>(null)
+const permissionContextLoading = ref(false)
+const permissionContextError = ref('')
+const requestFormOpen = ref(false)
+const requestRole = ref<PageSettingRole | null>(null)
+const requestNote = ref('')
+const requestSubmitting = ref(false)
+const requestSubmitError = ref('')
+let permissionContextSequence = 0
+type ActiveDialog = 'share' | 'collaborators' | 'permissionRequests' | 'settings' | 'transfer' | 'info'
 const activeDialog = ref<ActiveDialog | null>(null)
 const dialogReturnSelector = ref('.more-trigger-btn')
 const loadError = ref('')
@@ -116,6 +131,28 @@ const canonicalPageUrl = computed(() => {
   const href = router.resolve({ name: 'page', params: pageRouteParams() }).href
   return new URL(href, location.href).href
 })
+const permissionRequestRoles = computed(() => {
+  const available = permissionContext.value?.request.requestableRoles ?? []
+  return ADD_ROLE_OPTIONS.filter((option) => available.includes(option.value))
+})
+const requestNoteLength = computed(() => unicodeLength(requestNote.value))
+const requestRoleLabel = computed(() =>
+  ADD_ROLE_OPTIONS.find((option) => option.value === requestRole.value)?.label ?? '未选择')
+
+function permissionRoleLabel(role: PageSettingRole | null | undefined): string {
+  return ADD_ROLE_OPTIONS.find((option) => option.value === role)?.label ?? '无'
+}
+
+function blockReasonText(reason: PermissionRequestContext['request']['blockReason']): string {
+  switch (reason) {
+    case 'PENDING': return '你的申请正在等待审批'
+    case 'ALREADY_EFFECTIVE': return '你已拥有全部可申请权限'
+    case 'SPACE_MEMBER_REQUIRED': return '只有当前空间活跃成员可以提交权限申请'
+    case 'APPROVED_ROLE_ACTIVE': return '已批准的权限当前仍然有效'
+    case 'PAGE_DELETED': return '页面已删除，无法继续申请'
+    default: return ''
+  }
+}
 const headings = ref<TocHeading[]>([])
 /** Stable, shareable fragment for each heading (duplicates get -2, -3, …). */
 const headingSlugsByIndex = computed<Map<number, string>>(() => buildHeadingSlugs(headings.value))
@@ -483,7 +520,7 @@ async function heartbeat() {
     lastPresenceKey = sentKey
     lastCursorAt = Date.now()
   } catch (e) {
-    if (isForbidden(e)) handleForbidden(e)
+    if (handleReadForbidden(e)) return
     // Otherwise ignore: the next beat retries.
   }
 }
@@ -522,7 +559,7 @@ async function sendPresence() {
     if (data.readers) readers.value = data.readers
   } catch (e) {
     lastPresenceKey = '' // retry with the next selection change or heartbeat
-    if (isForbidden(e)) handleForbidden(e)
+    handleReadForbidden(e)
   }
 }
 
@@ -2542,7 +2579,7 @@ async function sendDraft() {
       icon: icon.value,
     })
   } catch (e) {
-    if (isForbidden(e)) handleForbidden(e)
+    if (handleReadForbidden(e)) return
     // Best-effort: the next autosave still delivers the content.
   }
 }
@@ -2583,7 +2620,7 @@ async function syncFromServer(force = false) {
     baseTitle = state.title ?? ''
     await applyRemoteBody(state.content ?? '', state.title ?? '', state.icon ?? '')
   } catch (e) {
-    if (isForbidden(e)) handleForbidden(e)
+    if (handleReadForbidden(e)) return
     // Best-effort: the next poll retries.
   } finally {
     syncing = false
@@ -2647,7 +2684,7 @@ async function syncCollab(attempt = 0): Promise<void> {
     }
     editor.applyCollabPayload(state)
   } catch (e) {
-    if (isForbidden(e)) handleForbidden(e)
+    if (handleReadForbidden(e)) return
     // The live channel or the next call retries; local steps stay queued in the editor.
   }
 }
@@ -2698,7 +2735,7 @@ async function saveMetaNow(): Promise<void> {
     page.value.updatedAt = saved.updatedAt ?? page.value.updatedAt
     baseTitle = value
   } catch (e) {
-    if (isForbidden(e)) handleForbidden(e)
+    if (handleReadForbidden(e)) return
     // The next keystroke, snapshot or export retries.
   }
 }
@@ -2958,7 +2995,7 @@ async function syncEngagement(): Promise<void> {
     const data = await api.get<EngagementSnapshot>(`/pages/${encodeURIComponent(key)}/comments`)
     if (page.value?.id === id) applyEngagementSnapshot(data)
   } catch (e) {
-    if (isForbidden(e)) handleForbidden(e)
+    if (handleReadForbidden(e)) return
     // The next live event or reconnect retries.
   } finally {
     engagementSyncInFlight = false
@@ -3315,6 +3352,16 @@ function isForbidden(e: unknown): boolean {
   return e instanceof ApiError && e.status === 403
 }
 
+function isPageNoAccess(e: unknown): boolean {
+  return isPageNoAccessError(e)
+}
+
+function genericUnavailableMessage(e: unknown): string {
+  if (apiErrorCode(e) === 'PAGE_DELETED') return '页面已删除'
+  if (e instanceof ApiError && e.status === 404) return '页面不存在或当前不可访问'
+  return '当前内容暂不可用'
+}
+
 /** Stops every live connection and clears the document so revoked content cannot linger. */
 function stopPageConnections() {
   stopPresence()
@@ -3337,9 +3384,11 @@ function stopPageConnections() {
   emitBoardExit()
 }
 
-function enterNoAccess(message = '你无权访问此文档') {
+function enterNoAccess(mode: 'request' | 'generic' = 'generic', message = '当前内容不可用') {
   noAccess.value = true
-  noAccessMessage.value = message || '你无权访问此文档'
+  unavailableMode.value = mode
+  document.title = mode === 'request' ? '权限申请 · 知序' : '内容不可用 · 知序'
+  noAccessMessage.value = message || (mode === 'request' ? '你没有阅读此页面的权限' : '当前内容不可用')
   stopPageConnections()
   activeDialog.value = null
   panel.value = null
@@ -3360,14 +3409,134 @@ function enterNoAccess(message = '你无权访问此文档') {
   readers.value = []
   status.value = 'saved'
   loadError.value = ''
+  permissionContext.value = null
+  permissionContextError.value = ''
+  permissionContextLoading.value = mode === 'request'
+  requestFormOpen.value = false
+  requestSubmitting.value = false
+  requestSubmitError.value = ''
+  if (mode === 'request') void loadPermissionRequestContext()
 }
 
 function handleForbidden(e: unknown) {
+  if (isPageNoAccess(e)) {
+    enterNoAccess('request', '你没有阅读此页面的权限')
+    return true
+  }
   if (isForbidden(e)) {
-    enterNoAccess(errorMessage(e))
+    toast(errorMessage(e), 'error')
     return true
   }
   return false
+}
+
+/** Background sync calls use this variant so an action-level 403 never clears the article or spams toasts. */
+function handleReadForbidden(e: unknown): boolean {
+  if (!isPageNoAccess(e)) return false
+  enterNoAccess('request', '你没有阅读此页面的权限')
+  return true
+}
+
+function applyPermissionRequestContext(context: PermissionRequestContext, preserveForm: boolean) {
+  permissionContext.value = context
+  noAccess.value = true
+  unavailableMode.value = 'request'
+  const currentSpace = spaces.list.find((space) => space.publicId === context.page.space.publicId)
+  if (currentSpace) spaces.pageSpaceId = currentSpace.id
+  document.title = `${context.page.title || '无标题'} · 权限申请 · 知序`
+  if (preserveForm && requestFormOpen.value && context.request.canSubmit) return
+  requestFormOpen.value = !context.request.latest
+  requestRole.value = context.request.requestableRoles[0] ?? null
+  requestNote.value = context.request.latest?.note ?? ''
+  requestSubmitError.value = ''
+}
+
+async function loadPermissionRequestContext(preserveForm = false) {
+  const sequence = ++permissionContextSequence
+  permissionContextLoading.value = true
+  permissionContextError.value = ''
+  try {
+    const context = await api.get<PermissionRequestContext>(
+      `/pages/${encodeURIComponent(props.pageKey)}/permission-request-context`)
+    if (sequence !== permissionContextSequence) return
+    if (props.pageKey !== context.page.publicId) {
+      const params: Record<string, string> = { key: context.page.publicId }
+      const slug = pageSlug(context.page.title)
+      if (slug) params.slug = slug
+      await router.replace({ name: 'page', params, query: route.query, hash: route.hash })
+      return
+    }
+    if (context.canRead) {
+      noAccess.value = false
+      unavailableMode.value = null
+      permissionContext.value = null
+      await load()
+      return
+    }
+    applyPermissionRequestContext(context, preserveForm)
+    permissionContextLoading.value = false
+  } catch (e) {
+    if (sequence !== permissionContextSequence) return
+    if (isGenericUnavailableError(e)) {
+      enterNoAccess('generic', genericUnavailableMessage(e))
+      return
+    }
+    permissionContextError.value = errorMessage(e)
+    permissionContextLoading.value = false
+  }
+}
+
+function openResubmissionForm() {
+  const context = permissionContext.value
+  if (!context?.request.canSubmit || !context.request.requestableRoles.length) return
+  const previous = context.request.latest
+  requestRole.value = previous && context.request.requestableRoles.includes(previous.requestedRole)
+    ? previous.requestedRole
+    : context.request.requestableRoles[0] ?? null
+  requestNote.value = previous?.note ?? ''
+  requestSubmitError.value = ''
+  requestFormOpen.value = true
+}
+
+async function submitPermissionRequest() {
+  const context = permissionContext.value
+  if (!context || requestSubmitting.value) return
+  if (!requestRole.value) {
+    requestSubmitError.value = '请选择要申请的权限'
+    return
+  }
+  if (requestNoteLength.value > 200) {
+    requestSubmitError.value = '备注不能超过 200 个字符'
+    return
+  }
+  requestSubmitting.value = true
+  requestSubmitError.value = ''
+  try {
+    const response = await api.post<{
+      request: PermissionRequestItem
+      canSubmit: boolean
+      blockReason: PermissionRequestContext['request']['blockReason']
+    }>(`/pages/${encodeURIComponent(context.page.publicId)}/permission-requests`, {
+      role: requestRole.value,
+      ...(requestNote.value.trim() ? { note: requestNote.value.trim() } : {}),
+    })
+    if (permissionContext.value !== context) return
+    context.request.latest = response.request
+    context.request.canSubmit = response.canSubmit
+    context.request.blockReason = response.blockReason
+    requestFormOpen.value = false
+    requestSubmitError.value = ''
+    toast('权限申请已提交，等待审批')
+  } catch (e) {
+    requestSubmitError.value = errorMessage(e)
+  } finally {
+    requestSubmitting.value = false
+  }
+}
+
+function refreshPermissionRequestState() {
+  if (permissionContextLoading.value) return
+  void loadPermissionRequestContext(true)
 }
 
 let accessSeq = 0
@@ -3382,7 +3551,7 @@ async function refreshAccess(): Promise<PageAccess | null> {
     const previous = access.value?.effectiveRole ?? page.value?.effectiveRole
     access.value = next
     if (next.effectiveRole === 'none') {
-      enterNoAccess('你无权访问此文档')
+      enterNoAccess('request', '你没有阅读此页面的权限')
       return null
     }
     if (previous !== next.effectiveRole && next.effectiveRole === 'read') {
@@ -3408,6 +3577,12 @@ async function ensureAccess(): Promise<boolean> {
 }
 
 async function load() {
+  permissionContextSequence += 1
+  noAccess.value = false
+  unavailableMode.value = null
+  permissionContext.value = null
+  permissionContextLoading.value = false
+  permissionContextError.value = ''
   try {
     const data = await api.get<{ page: PageDetail }>(`/pages/by-key/${encodeURIComponent(props.pageKey)}`)
     // Legacy numeric links and stale bookmarks are upgraded to the opaque token in place;
@@ -3417,7 +3592,6 @@ async function load() {
       return
     }
     page.value = data.page
-    lastSpaceKey.value = data.page.spacePublicId
     access.value = null
     lastEngagementVersion = data.page.engagementVersion ?? 0
     // The canonical URL has no space segment; the sidebar follows the loaded page.
@@ -3434,15 +3608,19 @@ async function load() {
       access.value = await api.get<PageAccess>(
         `/pages/${encodeURIComponent(data.page.publicId)}/access`)
     } catch (e) {
-      if (isForbidden(e)) throw e
+      if (isPageNoAccess(e)) throw e
       toast(`权限信息加载失败：${errorMessage(e)}`, 'error')
+    }
+    if (access.value?.effectiveRole === 'none') {
+      enterNoAccess('request', '你没有阅读此页面的权限')
+      return
     }
     try {
       const commentsData = await api.get<EngagementSnapshot>(
         `/pages/${encodeURIComponent(data.page.publicId)}/comments`)
       applyEngagementSnapshot(commentsData)
     } catch (e) {
-      if (isForbidden(e)) throw e
+      if (isPageNoAccess(e)) throw e
       toast(errorMessage(e), 'error')
     }
     status.value = 'saved'
@@ -3462,8 +3640,16 @@ async function load() {
       return
     }
     connectLive()
+    openPermissionRequestsFromRoute()
   } catch (e) {
-    if (handleForbidden(e)) return
+    if (isPageNoAccess(e)) {
+      enterNoAccess('request', '你没有阅读此页面的权限')
+      return
+    }
+    if (isGenericUnavailableError(e)) {
+      enterNoAccess('generic', genericUnavailableMessage(e))
+      return
+    }
     loadError.value = errorMessage(e)
   }
 }
@@ -4483,9 +4669,40 @@ async function openAccessDialog(dialog: ActiveDialog, trigger: 'header' | 'more'
   activeDialog.value = dialog
 }
 
+function openPermissionRequestsFromRoute() {
+  if (route.query.permissionRequests !== '1') return
+  if (!page.value || !access.value || !canManageCollaborators.value) return
+  dialogReturnSelector.value = '.more-trigger-btn'
+  activeDialog.value = 'permissionRequests'
+}
+
+function openPermissionRequestsDialog() {
+  if (!page.value || !canManageCollaborators.value) return
+  dialogReturnSelector.value = '.share-header-btn'
+  activeDialog.value = 'permissionRequests'
+}
+
+async function closeActiveDialog() {
+  activeDialog.value = null
+  if (route.query.permissionRequests === '1') {
+    const { permissionRequests: _ignored, ...query } = route.query
+    await router.replace({ name: 'page', params: pageRouteParams(), query, hash: route.hash })
+  }
+}
+
 function onDialogPermissionsChanged() {
   void refreshAccess()
 }
+
+watch(() => route.query.permissionRequests, (value) => {
+  if (value === '1') openPermissionRequestsFromRoute()
+})
+
+watch(() => route.query.permissionRecheck, async (value, previous) => {
+  if (!value || value === previous) return
+  activeDialog.value = null
+  await load()
+})
 
 async function copyContentFromMenu() {
   moreMenuOpen.value = false
@@ -4689,12 +4906,129 @@ onBeforeRouteLeave(async () => {
 </script>
 
 <template>
-  <div v-if="noAccess" class="page-no-access" role="alert">
+  <main v-if="noAccess && unavailableMode === 'request'" class="permission-page">
+    <section class="permission-card">
+      <template v-if="permissionContext">
+        <header class="permission-identity">
+          <span class="permission-icon" aria-hidden="true">{{ permissionContext.page.icon || '📄' }}</span>
+          <div>
+            <h1>{{ permissionContext.page.title || '无标题' }}</h1>
+            <p class="muted">
+              {{ permissionContext.page.space.name }} · 所有者 {{ permissionContext.page.owner.name }} · 当前权限：无阅读权限
+            </p>
+          </div>
+        </header>
+
+        <div class="permission-notice" role="status">
+          <AppIcon name="lock" :size="22" />
+          <div>
+            <strong>你没有阅读此页面的权限</strong>
+            <p>可以看完页面信息后向所有者申请权限。审批通过前不会展示正文。</p>
+          </div>
+        </div>
+
+        <section v-if="permissionContext.request.latest" class="request-status"
+                 :class="`status-${permissionContext.request.latest.status}`" aria-label="最新申请状态">
+          <div class="status-heading">
+            <strong>最新申请</strong>
+            <span class="status-badge">
+              {{ permissionContext.request.latest.status === 'pending' ? '待审批'
+                : permissionContext.request.latest.status === 'approved' ? '已通过' : '已拒绝' }}
+            </span>
+          </div>
+          <dl>
+            <div><dt>申请角色</dt><dd>{{ permissionRoleLabel(permissionContext.request.latest.requestedRole) }}</dd></div>
+            <div v-if="permissionContext.request.latest.note">
+              <dt>我的备注</dt><dd>{{ permissionContext.request.latest.note }}</dd>
+            </div>
+            <div>
+              <dt>提交时间</dt><dd>{{ fullTime(permissionContext.request.latest.submittedAt) }}</dd>
+            </div>
+            <div v-if="permissionContext.request.latest.grantedRole">
+              <dt>批准角色</dt><dd>{{ permissionRoleLabel(permissionContext.request.latest.grantedRole) }}</dd>
+            </div>
+            <div v-if="permissionContext.request.latest.reviewedAt">
+              <dt>处理时间</dt><dd>{{ fullTime(permissionContext.request.latest.reviewedAt) }}</dd>
+            </div>
+            <div v-if="permissionContext.request.latest.reviewNote">
+              <dt>审批备注</dt><dd>{{ permissionContext.request.latest.reviewNote }}</dd>
+            </div>
+          </dl>
+          <button v-if="permissionContext.request.canSubmit && !requestFormOpen"
+                  type="button" class="btn primary small" @click="openResubmissionForm">
+            重新申请
+          </button>
+        </section>
+
+        <p v-else-if="blockReasonText(permissionContext.request.blockReason)" class="permission-block-reason">
+          {{ blockReasonText(permissionContext.request.blockReason) }}
+        </p>
+
+        <form v-if="permissionContext.request.canSubmit && requestFormOpen" class="permission-form"
+              @submit.prevent="submitPermissionRequest">
+          <fieldset :disabled="requestSubmitting">
+            <legend>申请权限</legend>
+            <div class="role-options">
+              <label v-for="option in permissionRequestRoles" :key="option.value" class="role-option">
+                <input v-model="requestRole" type="radio" name="permission-role" :value="option.value" />
+                <span>
+                  <strong>{{ option.label }}</strong>
+                  <small>{{ option.value === 'read' ? '可以阅读页面正文'
+                    : option.value === 'edit' ? '可以阅读和编辑页面' : '可以编辑并管理页面权限' }}</small>
+                </span>
+              </label>
+            </div>
+            <label class="request-note">
+              <span>备注（可选，{{ requestNoteLength }}/200）</span>
+              <textarea v-model="requestNote" rows="4" :disabled="requestSubmitting"
+                        placeholder="说明需要访问或编辑的原因，仅纯文本保存" />
+            </label>
+            <p v-if="requestNoteLength > 200" class="form-error">备注不能超过 200 个字符</p>
+            <p v-if="requestSubmitError" class="form-error" role="alert">{{ requestSubmitError }}</p>
+            <div class="permission-form-actions">
+              <button v-if="permissionContext.request.latest" type="button" class="btn small"
+                      :disabled="requestSubmitting" @click="requestFormOpen = false">
+                取消
+              </button>
+              <button class="btn primary" type="submit"
+                      :disabled="requestSubmitting || !requestRole || requestNoteLength > 200">
+                {{ requestSubmitting ? '提交中…' : `申请${requestRoleLabel}` }}
+              </button>
+            </div>
+          </fieldset>
+        </form>
+
+        <p v-else-if="permissionContext.request.latest && !permissionContext.request.canSubmit
+          && permissionContext.request.blockReason !== 'PENDING'"
+              class="permission-block-reason">
+          {{ blockReasonText(permissionContext.request.blockReason) }}
+        </p>
+        <p v-if="permissionContextError" class="form-error" role="alert">{{ permissionContextError }}</p>
+
+        <footer class="permission-footer">
+          <button type="button" class="btn small ghost" :disabled="permissionContextLoading"
+                  @click="refreshPermissionRequestState">
+            {{ permissionContextLoading ? '刷新中…' : '刷新状态' }}
+          </button>
+          <RouterLink class="btn small ghost" :to="{ name: 'space', params: { spaceId: permissionContext.page.space.publicId } }">
+            返回空间
+          </RouterLink>
+          <RouterLink class="btn small ghost" :to="{ name: 'home' }">返回首页</RouterLink>
+        </footer>
+      </template>
+      <div v-else-if="permissionContextError" class="permission-state permission-state-error">
+        <p>无法加载权限申请信息。</p>
+        <p class="muted">{{ permissionContextError }}</p>
+        <button type="button" class="btn primary" @click="loadPermissionRequestContext()">重试</button>
+      </div>
+      <div v-else class="permission-state muted">正在加载权限申请信息…</div>
+    </section>
+  </main>
+  <div v-else-if="noAccess" class="page-no-access" role="alert">
     <AppIcon name="lock" :size="38" />
-    <h2>你无权访问此文档</h2>
-    <p class="muted">{{ noAccessMessage }}。当前正文、协同连接、在线心跳与实时推送已停止。</p>
+    <h2>内容不可用</h2>
+    <p class="muted">{{ noAccessMessage }}</p>
     <div class="page-no-access-actions">
-      <RouterLink v-if="lastSpaceKey" class="btn primary" :to="{ name: 'space', params: { spaceId: lastSpaceKey } }">返回空间</RouterLink>
       <RouterLink class="btn" :to="{ name: 'home' }">返回首页</RouterLink>
     </div>
   </div>
@@ -5072,10 +5406,15 @@ onBeforeRouteLeave(async () => {
                 @close="activeDialog = null"
                 @open-settings="openAccessDialog('settings')"
                 @open-collaborators="openAccessDialog('collaborators')"
+                @open-permission-requests="openPermissionRequestsDialog"
                 @permissions-changed="onDialogPermissionsChanged" />
     <CollaboratorManager v-if="activeDialog === 'collaborators' && access" :page-key="page.publicId" :access="access"
                          :return-focus-selector="dialogReturnSelector"
                          @close="activeDialog = null" @permissions-changed="onDialogPermissionsChanged" />
+    <PermissionRequestDialog v-if="activeDialog === 'permissionRequests' && access && canManageCollaborators"
+                             :page-key="page.publicId" :page-title="title || '无标题'"
+                             :return-focus-selector="dialogReturnSelector"
+                             @close="closeActiveDialog" @permissions-changed="onDialogPermissionsChanged" />
     <PermissionSettingsDialog v-if="activeDialog === 'settings' && access" :page-key="page.publicId" :access="access"
                               :return-focus-selector="dialogReturnSelector"
                               @close="activeDialog = null" @saved="onDialogPermissionsChanged"
@@ -5096,3 +5435,59 @@ onBeforeRouteLeave(async () => {
                  @comments-changed="onBoardCommentsChanged" @editing-change="onBoardEditingChange" />
   </div>
 </template>
+
+<style scoped>
+.permission-page {
+  min-height: 100%; padding: 48px 24px; overflow-y: auto;
+  background: linear-gradient(180deg, #f5f7fb 0, var(--bg, #fff) 300px);
+}
+.permission-card {
+  width: min(680px, 100%); margin: 0 auto; padding: 28px; border: 1px solid var(--line);
+  border-radius: 14px; background: #fff; box-shadow: 0 10px 32px rgba(31, 35, 41, 0.07);
+}
+.permission-identity { display: flex; align-items: center; gap: 14px; }
+.permission-identity h1 { margin: 0; font-size: 24px; line-height: 1.35; overflow-wrap: anywhere; }
+.permission-identity p { margin: 5px 0 0; }
+.permission-icon { font-size: 34px; flex: none; }
+.permission-notice {
+  display: flex; align-items: flex-start; gap: 12px; margin-top: 22px; padding: 16px;
+  border: 1px solid #dce5f8; border-radius: 10px; background: #f5f8ff; color: #294f9b;
+}
+.permission-notice p { margin: 4px 0 0; color: var(--text-2); font-size: 13px; }
+.request-status {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+  margin-top: 18px; padding: 16px; border-radius: 10px; background: #fafbfc; border: 1px solid var(--line-soft);
+}
+.status-pending { background: #fff9ed; border-color: #f1dfba; }
+.status-rejected { background: #fff4f4; border-color: #f1cccc; }
+.status-approved { background: #f1faf4; border-color: #c7e5d1; }
+.status-heading { display: flex; align-items: center; gap: 8px; }
+.status-badge { padding: 2px 7px; border-radius: 999px; background: rgba(31, 35, 41, 0.08); font-size: 12px; }
+.request-status dl { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 0; }
+.request-status dt { color: var(--text-3); font-size: 12px; }
+.request-status dd { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.permission-form { margin-top: 18px; }
+.permission-form fieldset { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; border: 0; }
+.permission-form legend { margin-bottom: 10px; font-weight: 600; }
+.role-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.role-option {
+  display: flex; align-items: flex-start; gap: 7px; padding: 11px; border: 1px solid var(--line);
+  border-radius: 9px; cursor: pointer;
+}
+.role-option:has(input:checked) { border-color: var(--primary); background: var(--primary-soft); }
+.role-option input { width: auto; margin-top: 2px; }
+.role-option span { display: flex; flex-direction: column; gap: 3px; }
+.role-option small { color: var(--text-3); line-height: 1.35; }
+.request-note { display: flex; flex-direction: column; gap: 5px; }
+.permission-form-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.permission-block-reason { margin: 16px 0 0; color: var(--text-2); }
+.permission-footer { display: flex; justify-content: flex-end; gap: 6px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.permission-state { padding: 44px 8px; text-align: center; }
+.permission-state p { margin: 0 0 8px; }
+.permission-state-error { color: var(--danger); }
+@media (max-width: 600px) {
+  .permission-page { padding: 20px 12px; }
+  .permission-card { padding: 20px 16px; }
+  .role-options, .request-status dl { grid-template-columns: 1fr; }
+}
+</style>

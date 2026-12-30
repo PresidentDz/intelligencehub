@@ -858,9 +858,17 @@ public final class PagePermissionP0IntegrationTest {
                     "pages").isEmpty(), "revoked page disappears from recent pages");
             assertTrue(rowIds(invoke(home, "favorites", new Class<?>[]{User.class}, READER),
                     "pages").isEmpty(), "revoked page disappears from favorites");
-            assertTrue(rowIds(invoke(spaces, "pages", new Class<?>[]{String.class, User.class},
-                            "space-private", READER), "pages").isEmpty(),
-                    "propagating none removes the subtree from the page tree");
+            Map<String, Object> deniedTree = invokeMap(spaces, "pages",
+                    new Class<?>[]{String.class, User.class}, "space-private", READER);
+            List<Map<String, Object>> deniedPages =
+                    (List<Map<String, Object>>) deniedTree.get("pages");
+            assertTrue(rowIds(deniedTree, "pages").containsAll(List.of(10, 11, 12)),
+                    "complete directory keeps the denied subtree");
+            assertTrue(deniedPages.stream().filter(row ->
+                            List.of(10, 11, 12).contains(((Number) row.get("id")).intValue()))
+                    .allMatch(row -> "none".equals(row.get("effectiveRole"))
+                            && Boolean.FALSE.equals(row.get("canRead"))),
+                    "denied directory nodes expose effectiveRole=none and canRead=false");
             expectApi(HttpStatus.FORBIDDEN, "PAGE_NO_ACCESS",
                     () -> boards.detail(boardId, READER), "board detail is denied after page revocation");
             expectApi(HttpStatus.FORBIDDEN, "PAGE_NO_ACCESS",
@@ -882,8 +890,12 @@ public final class PagePermissionP0IntegrationTest {
             Map<String, Object> child = ((List<Map<String, Object>>) tree.get("pages")).stream()
                     .filter(row -> ((Number) row.get("id")).intValue() == 11)
                     .findFirst().orElseThrow();
-            assertEqual(null, child.get("parentId"),
-                    "a readable child does not leak a denied parent id or title");
+            assertEqual(10, ((Number) child.get("parentId")).intValue(),
+                    "complete directory keeps the child's real denied parent id");
+            assertEqual("read", child.get("effectiveRole"),
+                    "an explicit child grant remains independently readable");
+            assertEqual(true, child.get("canRead"),
+                    "canRead follows the child's effective role");
             Map<String, Object> search = invokeMap(home, "search",
                     new Class<?>[]{String.class, User.class}, "子页", READER);
             List<Map<String, Object>> results = (List<Map<String, Object>>) search.get("results");

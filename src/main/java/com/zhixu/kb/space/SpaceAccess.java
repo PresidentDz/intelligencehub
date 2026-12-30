@@ -3,6 +3,7 @@ package com.zhixu.kb.space;
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.PublicId;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -37,12 +38,12 @@ public class SpaceAccess {
             List<SpaceRef> rows = jdbc.query("SELECT id,public_id FROM spaces WHERE id=?",
                     (rs, n) -> new SpaceRef(rs.getInt("id"), rs.getString("public_id")),
                     Integer.parseInt(key));
-            if (rows.isEmpty()) throw ApiException.notFound("知识空间不存在");
+            if (rows.isEmpty()) throw spaceNotFound();
             return rows.get(0);
         }
         List<SpaceRef> rows = jdbc.query("SELECT id,public_id FROM spaces WHERE public_id=?",
                 (rs, n) -> new SpaceRef(rs.getInt("id"), rs.getString("public_id")), key);
-        if (rows.isEmpty()) throw ApiException.notFound("知识空间不存在");
+        if (rows.isEmpty()) throw spaceNotFound();
         return rows.get(0);
     }
 
@@ -54,10 +55,25 @@ public class SpaceAccess {
         return jdbc.queryForObject("SELECT public_id FROM spaces WHERE id=?", String.class, spaceId);
     }
 
+    /** Returns whether a live space is visible to the user without revealing why it is not. */
+    public boolean visible(int spaceId, User user) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM spaces s WHERE s.id=? AND " + VISIBLE,
+                Integer.class, concat(spaceId, params(user)));
+        return count != null && count > 0;
+    }
+
+    /** Directory/context access: invisible and nonexistent spaces deliberately look identical. */
+    public void requireVisible(int spaceId, User user) {
+        if (!visible(spaceId, user)) {
+            throw spaceNotFound();
+        }
+    }
+
     /** Returns null when the user cannot see the space. Throws 404 if the space does not exist. */
     public Role roleOf(int spaceId, User user) {
         List<String> visibility = jdbc.queryForList("SELECT visibility FROM spaces WHERE id=?", String.class, spaceId);
-        if (visibility.isEmpty()) throw ApiException.notFound("知识空间不存在");
+        if (visibility.isEmpty()) throw spaceNotFound();
         if (user.isAdmin()) return Role.admin;
         List<String> member = jdbc.queryForList("SELECT role FROM space_members WHERE space_id=? AND user_id=?", String.class, spaceId, user.id());
         if (!member.isEmpty()) return Role.valueOf(member.get(0));
@@ -70,5 +86,16 @@ public class SpaceAccess {
         if (role.ordinal() < minimum.ordinal())
             throw ApiException.forbidden(minimum == Role.admin ? "需要空间管理员权限" : "你在该空间只有阅读权限");
         return role;
+    }
+
+    private static Object[] concat(int first, Object[] rest) {
+        Object[] result = new Object[rest.length + 1];
+        result[0] = first;
+        System.arraycopy(rest, 0, result, 1, rest.length);
+        return result;
+    }
+
+    private static ApiException spaceNotFound() {
+        return new ApiException(HttpStatus.NOT_FOUND, "SPACE_NOT_FOUND", "知识空间不存在");
     }
 }

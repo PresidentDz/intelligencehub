@@ -21,6 +21,7 @@ const emit = defineEmits<{
   close: []
   openSettings: []
   openCollaborators: []
+  openPermissionRequests: []
   permissionsChanged: []
 }>()
 
@@ -253,10 +254,16 @@ function selectFallbackUrl(event: FocusEvent) {
       </section>
     </div>
     <footer class="modal-foot share-foot">
-      <button type="button" class="btn small ghost" :disabled="!canManageCollaborators"
-              :title="manageTitle" @click="emit('openCollaborators')">
-        <AppIcon name="users" :size="15" /> 管理协作者
-      </button>
+      <div class="share-foot-actions">
+        <button v-if="canManageCollaborators" type="button" class="btn small ghost"
+                @click="emit('openPermissionRequests')">
+          <AppIcon name="lock" :size="15" /> 权限申请
+        </button>
+        <button type="button" class="btn small ghost" :disabled="!canManageCollaborators"
+                :title="manageTitle" @click="emit('openCollaborators')">
+          <AppIcon name="users" :size="15" /> 管理协作者
+        </button>
+      </div>
       <button type="button" class="btn primary" @click="emit('close')">完成</button>
     </footer>
   </Modal>
@@ -305,6 +312,7 @@ function selectFallbackUrl(event: FocusEvent) {
 .share-copy-fallback { display: flex; flex-direction: column; gap: 4px; }
 .share-copy-fallback p { margin: 0; }
 .share-foot { justify-content: space-between; }
+.share-foot-actions { display: flex; align-items: center; gap: 6px; }
 @media (max-width: 560px) {
   .share-invite-grid { grid-template-columns: 1fr; }
   .share-invite-grid .share-check { padding-bottom: 0; }

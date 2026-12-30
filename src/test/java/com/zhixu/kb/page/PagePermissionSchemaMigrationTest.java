@@ -43,7 +43,7 @@ public final class PagePermissionSchemaMigrationTest {
             assertEqual(1, columnCount(db.jdbc, "page_visits", "visit_count"), "schema.sql creates visit_count");
             assertEqual(1, columnCount(db.jdbc, "page_visits", "first_visited_at"),
                     "schema.sql creates first_visited_at");
-            for (String table : List.of("page_permissions", "page_permission_settings", "page_operation_logs",
+            for (String table : List.of("page_permissions", "page_permission_requests", "page_permission_settings", "page_operation_logs",
                     "user_document_privacy", "page_visit_daily", "page_file_refs")) {
                 assertEqual(1, tableCount(db.jdbc, table), "schema.sql creates " + table);
             }
@@ -98,6 +98,8 @@ public final class PagePermissionSchemaMigrationTest {
 
             assertEqual(0, db.jdbc.queryForObject("SELECT COUNT(*) FROM page_permissions", Integer.class),
                     "migration does not pre-populate page permissions");
+            assertEqual(0, db.jdbc.queryForObject("SELECT COUNT(*) FROM page_permission_requests", Integer.class),
+                    "migration does not pre-populate permission requests");
             assertEqual(0, db.jdbc.queryForObject("SELECT COUNT(*) FROM page_permission_settings", Integer.class),
                     "migration does not pre-populate page settings");
             assertEqual(0, db.jdbc.queryForObject("SELECT COUNT(*) FROM user_document_privacy", Integer.class),

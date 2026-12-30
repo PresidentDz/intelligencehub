@@ -265,6 +265,39 @@ CREATE TABLE IF NOT EXISTS page_permissions(
   CONSTRAINT page_permissions_updater FOREIGN KEY (updated_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- One current request per page and requester. Resubmission reuses the row and increments version;
+-- successful actions are preserved separately in page_operation_logs.
+CREATE TABLE IF NOT EXISTS page_permission_requests(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  page_id INT NOT NULL,
+  requester_id INT NOT NULL,
+  version INT NOT NULL DEFAULT 1,
+  status VARCHAR(16) NOT NULL,
+  requested_role VARCHAR(16) NOT NULL,
+  note VARCHAR(200) NULL,
+  reviewer_id INT NULL,
+  granted_role VARCHAR(16) NULL,
+  review_note VARCHAR(200) NULL,
+  submitted_at DATETIME NOT NULL,
+  reviewed_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY permission_request_page_requester (page_id, requester_id),
+  KEY permission_request_pending (page_id, status, submitted_at, id),
+  KEY permission_request_requester (requester_id, updated_at, id),
+  CONSTRAINT permission_request_status CHECK (status IN ('pending', 'approved', 'rejected')),
+  CONSTRAINT permission_request_requested_role CHECK (requested_role IN ('read', 'edit', 'manage')),
+  CONSTRAINT permission_request_granted_role CHECK (granted_role IS NULL OR granted_role IN ('read', 'edit', 'manage')),
+  CONSTRAINT permission_request_state CHECK (
+    (status = 'pending' AND reviewer_id IS NULL AND granted_role IS NULL AND reviewed_at IS NULL)
+    OR (status = 'approved' AND reviewer_id IS NOT NULL AND granted_role IS NOT NULL AND reviewed_at IS NOT NULL)
+    OR (status = 'rejected' AND reviewer_id IS NOT NULL AND granted_role IS NULL AND reviewed_at IS NOT NULL)
+  ),
+  CONSTRAINT permission_request_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT permission_request_requester FOREIGN KEY (requester_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT permission_request_reviewer FOREIGN KEY (reviewer_id) REFERENCES users(id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- One row per page; a missing row uses the defaults (copy=read, export=edit, comment=read,
 -- collaborator=manage, audience=read).
 CREATE TABLE IF NOT EXISTS page_permission_settings(

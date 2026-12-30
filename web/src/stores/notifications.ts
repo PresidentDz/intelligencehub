@@ -66,6 +66,12 @@ export const useNotifications = defineStore('notifications', () => {
         if (message.type === 'notification') {
           if (message.kind === 'task') {
             toast(message.excerpt || `任务提醒：《${message.pageTitle || '无标题'}》`)
+          } else if (message.kind === 'perm_request') {
+            toast(`新的页面权限申请：《${message.pageTitle || '无标题'}》`)
+          } else if (message.kind === 'perm_granted') {
+            toast(`页面权限申请已通过：《${message.pageTitle || '无标题'}》`)
+          } else if (message.kind === 'perm_rejected') {
+            toast(`页面权限申请未通过：《${message.pageTitle || '无标题'}》`)
           } else {
             const where = message.kind === 'comment' ? '的评论中' : ''
             toast(`${message.actorName || '有人'} 在《${message.pageTitle || '无标题'}》${where} @ 了你`)

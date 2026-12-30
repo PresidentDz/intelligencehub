@@ -5,6 +5,12 @@ import { useSpaces, type TreeNode } from '../stores/spaces'
 import { api, errorMessage } from '../api'
 import { toast } from '../utils'
 import { createPage, drag, dropOn, zoneFor } from './treeActions'
+import {
+  createChildBlockReason,
+  deleteBlockReason,
+  isNoReadAccess,
+  moveBlockReason,
+} from './treePermissions'
 import { pageLocation } from '../pageLinks'
 import AppIcon from './AppIcon.vue'
 
@@ -19,6 +25,14 @@ const active = computed(() => {
   return key === props.node.publicId || (typeof key === 'string' && /^\d+$/.test(key) && Number(key) === props.node.id)
 })
 const dropClass = computed(() => (drag.overId === props.node.id && drag.zone ? `drop-${drag.zone}` : ''))
+const noReadAccess = computed(() => isNoReadAccess(props.node))
+const createReason = computed(() => props.canEdit ? createChildBlockReason(props.node) : '当前空间只读')
+const moveReason = computed(() => props.canEdit ? moveBlockReason(props.node) : '当前空间只读')
+const deleteReason = computed(() => props.canEdit ? deleteBlockReason(props.node) : '当前空间只读')
+const rowTitle = computed(() => {
+  if (noReadAccess.value) return '无阅读权限，点击可申请'
+  return moveReason.value ?? '拖动以调整层级：拖到页面中间设为子页面，拖到上下边缘调整顺序'
+})
 
 function toggle() {
   if (open.value) spaces.expanded.delete(props.node.id)
@@ -26,6 +40,11 @@ function toggle() {
 }
 
 function onDragStart(e: DragEvent) {
+  if (moveReason.value) {
+    e.preventDefault()
+    toast(moveReason.value, 'error')
+    return
+  }
   drag.id = props.node.id
   drag.overId = null
   drag.zone = null
@@ -41,9 +60,11 @@ function onDragEnd() {
 
 function onDragOver(e: DragEvent) {
   if (drag.id == null || drag.id === props.node.id || spaces.isAncestor(drag.id, props.node.id)) return
+  const zone = zoneFor(e)
+  if (zone === 'inside' && noReadAccess.value) return
   e.preventDefault()
   drag.overId = props.node.id
-  drag.zone = zoneFor(e)
+  drag.zone = zone
 }
 
 function onDragLeave(e: DragEvent) {
@@ -61,6 +82,10 @@ function onDrop(e: DragEvent) {
 }
 
 async function remove() {
+  if (deleteReason.value) {
+    toast(deleteReason.value, 'error')
+    return
+  }
   const hasChildren = props.node.children.length > 0
   if (!confirm(`删除「${props.node.title || '无标题'}」${hasChildren ? '及其所有子页面' : ''}？删除后可在回收站恢复。`)) return
   try {
@@ -80,19 +105,27 @@ async function remove() {
 
 <template>
   <div class="tree-item">
-    <div class="tree-row" :class="[{ active }, dropClass]" :data-page-id="node.id" :style="{ paddingLeft: 8 + depth * 16 + 'px' }"
-         :draggable="canEdit" :title="canEdit ? '拖动以调整层级：拖到页面中间设为子页面，拖到上下边缘调整顺序' : undefined"
+    <div class="tree-row" :class="[{ active, 'no-access': noReadAccess }, dropClass]" :data-page-id="node.id" :style="{ paddingLeft: 8 + depth * 16 + 'px' }"
+         :draggable="canEdit && !moveReason" :title="rowTitle"
          @dragstart="onDragStart" @dragend="onDragEnd"
          @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
       <button class="caret" :class="{ open, hidden: !node.children.length }" :tabindex="node.children.length ? 0 : -1"
               :aria-label="open ? '收起' : '展开'" @click.stop="toggle">▸</button>
-      <RouterLink class="tree-link" :to="pageLocation(node.publicId, node.title)">
+      <RouterLink class="tree-link" :class="{ 'no-access': noReadAccess }" :to="pageLocation(node.publicId, node.title)">
         <span class="page-icon">{{ node.icon || '📄' }}</span>
         <span class="ellipsis" :class="{ untitled: !node.title }">{{ node.title || '无标题' }}</span>
+        <span v-if="noReadAccess" class="access-lock" aria-label="无阅读权限" title="无阅读权限，点击可申请">
+          <AppIcon name="lock" :size="12" />
+        </span>
       </RouterLink>
       <span v-if="canEdit" class="row-actions">
-        <button class="icon-btn" title="删除" @click.stop="remove"><AppIcon name="trash" :size="14" /></button>
-        <button class="icon-btn" title="新建子页面" @click.stop="createPage(router, spaceId, node.id)"><AppIcon name="plus" :size="14" /></button>
+        <button class="icon-btn" :disabled="!!deleteReason" :title="deleteReason || '删除'" @click.stop="remove">
+          <AppIcon name="trash" :size="14" />
+        </button>
+        <button class="icon-btn" :disabled="!!createReason" :title="createReason || '新建子页面'"
+                @click.stop="createPage(router, spaceId, node.id)">
+          <AppIcon name="plus" :size="14" />
+        </button>
       </span>
     </div>
     <template v-if="open">

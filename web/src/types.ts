@@ -43,6 +43,10 @@ export interface TreePage {
   title: string
   icon: string
   position: number
+  ownerId?: number
+  ownerName?: string
+  effectiveRole?: PageRoleValue
+  canRead?: boolean
 }
 
 export interface PageDetail {
@@ -251,8 +255,8 @@ export interface PageReader {
 
 export interface NotificationItem {
   id: number
-  /** 'mention' for an article-body mention, 'comment' for a comment/reply, 'task' for a checklist reminder. */
-  type: 'mention' | 'comment' | string
+  /** Article mentions, comments/tasks, and page permission lifecycle notifications. */
+  type: 'mention' | 'comment' | 'task' | 'perm_request' | 'perm_granted' | 'perm_rejected' | string
   occurrence: number
   commentId?: number | null
   commentPublicId?: string | null
@@ -268,6 +272,50 @@ export interface NotificationItem {
   spaceId: number
   spaceName: string
   spaceIcon: string
+}
+
+export interface PermissionRequestItem {
+  id: number
+  version: number
+  status: 'pending' | 'approved' | 'rejected'
+  requestedRole: PageSettingRole
+  note: string | null
+  grantedRole: PageSettingRole | null
+  reviewer: { id: number; name: string } | null
+  reviewNote: string | null
+  submittedAt: string
+  reviewedAt: string | null
+}
+
+export interface PermissionRequestContext {
+  page: {
+    publicId: string
+    title: string
+    icon: string
+    space: { publicId: string; name: string }
+    owner: { id: number; name: string }
+  }
+  effectiveRole: PageRoleValue
+  canRead: boolean
+  request: {
+    canSubmit: boolean
+    requestableRoles: PageSettingRole[]
+    blockReason: 'PENDING' | 'ALREADY_EFFECTIVE' | 'SPACE_MEMBER_REQUIRED' | 'APPROVED_ROLE_ACTIVE' | 'PAGE_DELETED' | null
+    latest: PermissionRequestItem | null
+  }
+}
+
+export interface PendingPermissionRequest {
+  id: number
+  version: number
+  requester: { id: number; username: string; name: string }
+  requesterEffectiveRole: PageRoleValue
+  requestedRole: PageSettingRole
+  note: string | null
+  submittedAt: string
+  canApprove: boolean
+  canReject: boolean
+  maxGrantRole: PageSettingRole
 }
 
 export interface TrashItem {

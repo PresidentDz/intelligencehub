@@ -16,6 +16,13 @@ export class ApiError extends Error {
   }
 }
 
+/** Stable server error code carried in the JSON error body, when present. */
+export function apiErrorCode(error: unknown): string | null {
+  if (!(error instanceof ApiError) || !error.data || typeof error.data !== 'object') return null
+  const code = (error.data as { code?: unknown }).code
+  return typeof code === 'string' ? code : null
+}
+
 let onUnauthorized: () => void = () => {}
 /**
  * The page usually has several requests in flight. When a logout or expired session makes

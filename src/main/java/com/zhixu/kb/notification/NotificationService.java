@@ -2,6 +2,7 @@ package com.zhixu.kb.notification;
 
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.page.PageAccessService;
+import com.zhixu.kb.page.PageRole;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
@@ -179,6 +180,24 @@ public class NotificationService {
         announce(List.of(recipientId), pageId, "page_permission", actor, excerpt);
     }
 
+    /** Lifecycle notification: the request note is deliberately not copied into the inbox. */
+    public void notifyPermissionRequest(int pageId, int recipientId, User actor) {
+        jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,occurrence,excerpt)" +
+                        " VALUES(?,'perm_request',?,?,0,?)",
+                recipientId, actor.id(), pageId, "有一条新的页面权限申请待处理");
+        publishInboxChanged(List.of(recipientId));
+    }
+
+    /** Lifecycle notification visible to the applicant while the page's space remains visible. */
+    public void notifyPermissionResult(int pageId, int recipientId, User actor, boolean granted) {
+        String type = granted ? "perm_granted" : "perm_rejected";
+        String excerpt = granted ? "你的页面权限申请已通过" : "你的页面权限申请未通过";
+        jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,occurrence,excerpt)" +
+                        " VALUES(?,?,?,?,0,?)",
+                recipientId, type, actor.id(), pageId, excerpt);
+        publishInboxChanged(List.of(recipientId));
+    }
+
     /** Tells clients to reload the inbox after a page ACL changed. */
     public void publishInboxChanged(Collection<Integer> userIds) {
         if (userIds == null || userIds.isEmpty()) return;
@@ -196,6 +215,7 @@ public class NotificationService {
     public Map<String, Object> list(int userId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT n.id,n.type,n.occurrence,n.comment_id commentId,c.public_id commentPublicId,n.excerpt,n.read_at readAt,n.created_at createdAt," +
+                        "n.actor_id notificationActorId," +
                         " a.id actorId,a.name actorName,COALESCE(d.name,a.department,'') actorDepartment," +
                         " p.id pageId,p.public_id pagePublicId,p.title pageTitle,p.space_id spaceId,s.name spaceName,s.icon spaceIcon" +
                         " FROM notifications n JOIN users a ON a.id=n.actor_id JOIN pages p ON p.id=n.page_id" +
@@ -207,41 +227,98 @@ public class NotificationService {
         List<Map<String, Object>> items = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
             if (items.size() >= 50) break;
-            int pageId = ((Number) row.get("pageId")).intValue();
-            if (!canReadPage(pageId, userId)) continue;
+            if (!notificationVisible(row, userId)) continue;
             Map<String, Object> item = new LinkedHashMap<>(row);
+            item.remove("notificationActorId");
             item.put("read", row.get("readAt") != null);
             items.add(item);
         }
-        List<Integer> unreadPages = jdbc.queryForList(
-                "SELECT n.page_id FROM notifications n JOIN pages p ON p.id=n.page_id" +
+        List<Map<String, Object>> unreadRows = jdbc.queryForList(
+                "SELECT n.id,n.type,n.actor_id notificationActorId,n.page_id pageId,p.space_id spaceId" +
+                        " FROM notifications n JOIN pages p ON p.id=n.page_id" +
                         " LEFT JOIN comments c ON c.id=n.comment_id" +
                         " WHERE n.user_id=? AND n.read_at IS NULL AND p.deleted_at IS NULL" +
                         " AND (n.comment_id IS NULL OR c.id IS NOT NULL)",
-                Integer.class, userId);
+                userId);
         int unread = 0;
-        for (Integer pageId : unreadPages) if (canReadPage(pageId, userId)) unread++;
+        for (Map<String, Object> row : unreadRows) {
+            if (notificationVisible(row, userId)) unread++;
+        }
         return Map.of("notifications", items, "unread", unread);
     }
 
     public void markRead(int userId, int id) {
-        jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND read_at IS NULL", id, userId);
-        afterCommit(() -> live.publishChanged(userId));
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT n.id,n.type,n.actor_id notificationActorId,n.page_id pageId,p.space_id spaceId,p.deleted_at deletedAt" +
+                        " FROM notifications n JOIN pages p ON p.id=n.page_id WHERE n.id=? AND n.user_id=?",
+                id, userId);
+        if (!rows.isEmpty() && rows.get(0).get("deletedAt") == null
+                && notificationVisible(rows.get(0), userId)) {
+            int changed = jdbc.update(
+                    "UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND read_at IS NULL",
+                    id, userId);
+            if (changed > 0) afterCommit(() -> live.publishChanged(userId));
+        }
     }
 
     public void markAllRead(int userId) {
         List<Map<String, Object>> pageNotifications = jdbc.queryForList(
-                "SELECT n.id,n.page_id pageId FROM notifications n JOIN pages p ON p.id=n.page_id" +
+                "SELECT n.id,n.type,n.actor_id notificationActorId,n.page_id pageId,p.space_id spaceId" +
+                        " FROM notifications n JOIN pages p ON p.id=n.page_id" +
                         " WHERE n.user_id=? AND n.read_at IS NULL AND p.deleted_at IS NULL",
                 userId);
         for (Map<String, Object> row : pageNotifications) {
-            int pageId = ((Number) row.get("pageId")).intValue();
-            if (!canReadPage(pageId, userId)) continue;
+            if (!notificationVisible(row, userId)) continue;
             int id = ((Number) row.get("id")).intValue();
             jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND read_at IS NULL",
                     id, userId);
         }
         afterCommit(() -> live.publishChanged(userId));
+    }
+
+    /**
+     * Only the three permission lifecycle types have dynamic-space visibility. Every other
+     * notification retains the original page-read requirement.
+     */
+    private boolean notificationVisible(Map<String, Object> row, int userId) {
+        String type = String.valueOf(row.get("type"));
+        int pageId = ((Number) row.get("pageId")).intValue();
+        int spaceId = ((Number) row.get("spaceId")).intValue();
+        if (!canRead(spaceId, userId)) return false;
+        if ("perm_granted".equals(type) || "perm_rejected".equals(type)) return true;
+        if ("perm_request".equals(type)) {
+            int requesterId = ((Number) row.get("notificationActorId")).intValue();
+            int notificationId = ((Number) row.get("id")).intValue();
+            Integer latestId = jdbc.queryForObject(
+                    "SELECT COALESCE(MAX(id),0) FROM notifications" +
+                            " WHERE user_id=? AND page_id=? AND actor_id=? AND type='perm_request'",
+                    Integer.class, userId, pageId, requesterId);
+            if (latestId == null || notificationId != latestId) return false;
+            Integer pending = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM page_permission_requests" +
+                            " WHERE page_id=? AND requester_id=? AND status='pending'",
+                    Integer.class, pageId, requesterId);
+            return pending != null && pending > 0 && canApproveRequests(pageId, userId);
+        }
+        return canReadPage(pageId, userId);
+    }
+
+    private boolean canApproveRequests(int pageId, int userId) {
+        List<User> users = jdbc.query(
+                "SELECT u.id,u.username,u.name,u.role,COALESCE(d.name,u.department,'') department,u.active" +
+                        " FROM users u LEFT JOIN departments d ON d.id=u.department_id" +
+                        " WHERE u.id=? AND u.active=1",
+                (rs, n) -> User.from(rs), userId);
+        if (users.isEmpty()) return false;
+        try {
+            PageAccessService.Resolution resolution = access.resolve(pageId, users.get(0));
+            PageRole minimum = access.settings(pageId).settings().collaboratorMinRole();
+            return resolution.role().atLeast(minimum);
+        } catch (Exception ex) {
+            if (ex instanceof com.zhixu.kb.common.ApiException api
+                    && api.status() == org.springframework.http.HttpStatus.NOT_FOUND) return false;
+            throw ex;
+        }
     }
 
     /** Text of the block containing the mention, trimmed around the mention itself. */

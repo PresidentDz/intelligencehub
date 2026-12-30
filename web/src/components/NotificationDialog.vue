@@ -35,13 +35,30 @@ async function readAll() {
 async function open(item: NotificationItem) {
   void store.markRead(item.id)
   emit('close')
-  const query: Record<string, string> = item.type === 'comment' && (item.commentPublicId || item.commentId)
-    ? { comment: String(item.commentPublicId ?? item.commentId) }
-    : item.type === 'task' ? {} : { mention: String(item.occurrence) }
-  // Keep the marker in the URL so it can be shared/reloaded, and change the nonce so the
-  // same notification reveals again even when its article is already open.
-  query.reveal = String(Date.now())
+  const permissionType = item.type === 'perm_request'
+    || item.type === 'perm_granted'
+    || item.type === 'perm_rejected'
+  const query: Record<string, string> = permissionType
+    ? {}
+    : item.type === 'comment' && (item.commentPublicId || item.commentId)
+      ? { comment: String(item.commentPublicId ?? item.commentId) }
+      : item.type === 'task' ? {} : { mention: String(item.occurrence) }
+  if (item.type === 'perm_request') query.permissionRequests = '1'
+  if (permissionType) query.permissionRecheck = String(Date.now())
+  else {
+    // Keep the marker in the URL so it can be shared/reloaded, and change the nonce so the
+    // same notification reveals again even when its article is already open.
+    query.reveal = String(Date.now())
+  }
   await router.push(pageLocation(item.pagePublicId, item.pageTitle, query))
+}
+
+function notificationIcon(type: NotificationItem['type']): string {
+  if (type === 'task') return '⏰'
+  if (type === 'perm_request') return '🔐'
+  if (type === 'perm_granted') return '✓'
+  if (type === 'perm_rejected') return '×'
+  return ''
 }
 </script>
 
@@ -57,9 +74,20 @@ async function open(item: NotificationItem) {
       <p v-else-if="!store.items.length" class="muted pad">暂无通知。有人在文章里 @ 你或任务到期时，会出现在这里。</p>
       <div v-else class="inbox-list">
         <button v-for="item in store.items" :key="item.id" class="inbox-row" :class="{ unread: !item.read }" @click="open(item)">
-          <span class="inbox-avatar" :class="{ task: item.type === 'task' }">{{ item.type === 'task' ? '⏰' : item.actorName.slice(0, 1) }}</span>
+          <span class="inbox-avatar" :class="{ task: item.type === 'task', permission: item.type.startsWith('perm_') }">
+            {{ notificationIcon(item.type) || item.actorName.slice(0, 1) }}
+          </span>
           <span class="inbox-main">
             <span v-if="item.type === 'task'" class="inbox-line"><strong>任务提醒</strong> ·《{{ item.pageTitle || '无标题' }}》</span>
+            <span v-else-if="item.type === 'perm_request'" class="inbox-line">
+              <strong>{{ item.actorName }}</strong> 申请访问《{{ item.pageTitle || '无标题' }}》
+            </span>
+            <span v-else-if="item.type === 'perm_granted'" class="inbox-line">
+              《{{ item.pageTitle || '无标题' }}》的权限申请已通过
+            </span>
+            <span v-else-if="item.type === 'perm_rejected'" class="inbox-line">
+              《{{ item.pageTitle || '无标题' }}》的权限申请未通过
+            </span>
             <span v-else class="inbox-line"><strong>{{ item.actorName }}</strong> 在《{{ item.pageTitle || '无标题' }}》<template v-if="item.type === 'comment'">的评论中</template> @ 了你</span>
             <span v-if="item.excerpt" class="inbox-excerpt">{{ item.excerpt }}</span>
             <span class="inbox-meta">{{ item.spaceIcon }} {{ item.spaceName }} · {{ relativeTime(item.createdAt) }}</span>
@@ -87,6 +115,7 @@ async function open(item: NotificationItem) {
   margin-top: 1px; border-radius: 50%; background: var(--primary); color: #fff; font-size: 13px;
 }
 .inbox-avatar.task { background: #fff3e8; color: #d9730d; font-size: 15px; }
+.inbox-avatar.permission { background: #edf3ff; color: #315fcb; font-size: 15px; }
 .inbox-main { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
 .inbox-line { font-size: 14px; line-height: 1.5; color: var(--text); }
 .inbox-excerpt {

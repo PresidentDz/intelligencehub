@@ -14,4 +14,5 @@ java -cp "$classpath" com.zhixu.kb.page.PagePermissionSettingsTest
 java -cp "$classpath" com.zhixu.kb.page.DocumentStatisticsTest
 java -cp "$classpath" com.zhixu.kb.page.PagePermissionSchemaMigrationTest
 java -cp "$classpath" com.zhixu.kb.page.PagePermissionP0IntegrationTest
+java -cp "$classpath" com.zhixu.kb.page.PagePermissionRequestIntegrationTest
 java -cp "$classpath" com.zhixu.kb.common.LiveErrorNegotiationHttpTest

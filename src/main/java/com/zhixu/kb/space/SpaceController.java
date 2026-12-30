@@ -150,6 +150,8 @@ public class SpaceController {
     Map<String, Object> removeMember(@PathVariable String id, @PathVariable int userId, User user) {
         int spaceId = access.idByKey(id);
         if (userId != user.id()) access.require(spaceId, user, Role.admin);
+        jdbc.update("DELETE pr FROM page_permission_requests pr JOIN pages p ON p.id=pr.page_id" +
+                " WHERE p.space_id=? AND pr.requester_id=? AND pr.status='pending'", spaceId, userId);
         jdbc.update("DELETE pp FROM page_permissions pp JOIN pages p ON p.id=pp.page_id" +
                 " WHERE p.space_id=? AND pp.user_id=?", spaceId, userId);
         jdbc.update("DELETE FROM space_members WHERE space_id=? AND user_id=?", spaceId, userId);
@@ -162,33 +164,19 @@ public class SpaceController {
     @GetMapping("/{id}/pages")
     Map<String, Object> pages(@PathVariable String id, User user) {
         int spaceId = access.idByKey(id);
-        access.require(spaceId, user, Role.reader);
+        access.requireVisible(spaceId, user);
         List<Map<String, Object>> candidates = jdbc.queryForList(
                 "SELECT p.id,p.public_id publicId,p.parent_id parentId,p.title,p.icon,p.position," +
                         " COALESCE(p.owner_id,p.created_by) ownerId,o.name ownerName" +
                         " FROM pages p LEFT JOIN users o ON o.id=COALESCE(p.owner_id,p.created_by)" +
                         " WHERE p.space_id=? AND p.deleted_at IS NULL ORDER BY p.position,p.id", spaceId);
-        Map<Integer, Map<String, Object>> byId = new HashMap<>();
-        for (Map<String, Object> row : candidates)
-            byId.put(((Number) row.get("id")).intValue(), row);
-        Set<Integer> readable = new HashSet<>();
-        for (Map<String, Object> row : candidates) {
-            int pageId = ((Number) row.get("id")).intValue();
-            if (pageAccess.canRead(pageId, user)) readable.add(pageId);
-        }
         List<Map<String, Object>> pages = new ArrayList<>();
         for (Map<String, Object> row : candidates) {
             int pageId = ((Number) row.get("id")).intValue();
-            if (!readable.contains(pageId)) continue;
-            Integer originalParent = row.get("parentId") == null ? null : ((Number) row.get("parentId")).intValue();
             Map<String, Object> item = new LinkedHashMap<>(row);
-            Integer visibleParent = originalParent;
-            while (visibleParent != null && !readable.contains(visibleParent)) {
-                Map<String, Object> parent = byId.get(visibleParent);
-                visibleParent = parent == null || parent.get("parentId") == null
-                        ? null : ((Number) parent.get("parentId")).intValue();
-            }
-            item.put("parentId", visibleParent);
+            String effectiveRole = pageAccess.resolve(pageId, user).effectiveRole();
+            item.put("effectiveRole", effectiveRole);
+            item.put("canRead", !"none".equals(effectiveRole));
             pages.add(item);
         }
         return Map.of("pages", pages);

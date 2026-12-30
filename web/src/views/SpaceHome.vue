@@ -10,6 +10,9 @@ import { toast } from '../utils'
 import { exportZip } from '../transfer/exporter'
 import { chooseSaveTarget, safeName } from '../transfer/files'
 import { pageLocation } from '../pageLinks'
+import { isNoReadAccess } from '../components/treePermissions'
+import AppIcon from '../components/AppIcon.vue'
+import type { TreeNode } from '../stores/spaces'
 
 const props = defineProps<{ spaceId: string }>()
 const spaces = useSpaces()
@@ -41,6 +44,17 @@ async function exportSpace() {
   }
 }
 const roots = computed(() => (spaces.treeSpaceId === id.value ? spaces.tree() : []))
+const directory = computed(() => {
+  const rows: { page: TreeNode; depth: number }[] = []
+  const visit = (nodes: TreeNode[], depth: number) => {
+    nodes.forEach((page) => {
+      rows.push({ page, depth })
+      visit(page.children, depth + 1)
+    })
+  }
+  visit(roots.value, 0)
+  return rows
+})
 </script>
 
 <template>
@@ -66,12 +80,20 @@ const roots = computed(() => (spaces.treeSpaceId === id.value ? spaces.tree() : 
       </div>
       <h2 class="section-title">目录</h2>
       <div class="doc-list">
-        <RouterLink v-for="p in roots" :key="p.id" class="doc-row" :to="pageLocation(p.publicId, p.title)">
-          <span class="page-icon">{{ p.icon || '📄' }}</span>
-          <span class="doc-title ellipsis">{{ p.title || '无标题' }}</span>
-          <span v-if="p.children.length" class="muted tiny">{{ p.children.length }} 个子页面</span>
+        <RouterLink v-for="row in directory" :key="row.page.id" class="doc-row"
+                    :class="{ 'no-access': isNoReadAccess(row.page) }"
+                    :style="{ paddingLeft: 10 + row.depth * 22 + 'px' }"
+                    :title="isNoReadAccess(row.page) ? '无阅读权限，点击可申请' : undefined"
+                    :to="pageLocation(row.page.publicId, row.page.title)">
+          <span class="page-icon">{{ row.page.icon || '📄' }}</span>
+          <span class="doc-title ellipsis">{{ row.page.title || '无标题' }}</span>
+          <span v-if="row.page.ownerName" class="muted tiny">{{ row.page.ownerName }}</span>
+          <span v-if="row.page.children.length" class="muted tiny">{{ row.page.children.length }} 个子页面</span>
+          <span v-if="isNoReadAccess(row.page)" class="access-note">
+            <AppIcon name="lock" :size="12" /> 无阅读权限，点击可申请
+          </span>
         </RouterLink>
-        <p v-if="!roots.length" class="empty">空间里还没有页面</p>
+        <p v-if="!directory.length" class="empty">空间里还没有页面</p>
       </div>
     </div>
     <p v-else class="empty">知识空间不存在或无权访问</p>
