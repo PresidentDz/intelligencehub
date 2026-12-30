@@ -19,6 +19,8 @@ import { VueNodeViewRenderer } from '@tiptap/vue-3'
 import BoardBlock from '../components/BoardBlock.vue'
 import { normalizeBgColor, normalizeTextAlign, normalizeValign } from './tableModel'
 import { TextColor, TextHighlight } from './textMarks'
+import { TableColumnResize, withoutAutomaticColwidthFix } from './tableColumnResizePlugin'
+import { TableColumnResizeView } from './tableColumnResizeView'
 
 /**
  * A board inside the document (PRD F-1).
@@ -150,6 +152,10 @@ const Table = BaseTable.extend({
       },
     }
   },
+
+  addProseMirrorPlugins() {
+    return (this.parent?.() ?? []).map(withoutAutomaticColwidthFix)
+  },
 })
 
 const TableRow = BaseTableRow.extend({
@@ -223,7 +229,16 @@ export const schemaExtensions = [
     tableHeader: false,
     tableRow: false,
   }),
-  Table.configure({ resizable: true, handleWidth: 6, cellMinWidth: 48 }),
+  // The stock prosemirror-tables plugin rewrites the colgroup and commits on every mouseup,
+  // even when the pointer did not move. Our replacement defers all DOM/document changes
+  // until a real width change while retaining the same table schema and TableView.
+  Table.configure({
+    resizable: false,
+    handleWidth: 6,
+    cellMinWidth: 48,
+    View: TableColumnResizeView,
+  }),
+  TableColumnResize.configure({ handleWidth: 6, cellMinWidth: 48 }),
   TableCell,
   TableHeader,
   TableRow,

@@ -32,6 +32,7 @@ import {
   tableToolbarAnchorRect,
 } from './tableInteractions'
 import { placeToolbarPopover } from './tableToolbarPlacement'
+import './tableColumnResize.test'
 
 // --- F-11 palette metadata ------------------------------------------------------------
 

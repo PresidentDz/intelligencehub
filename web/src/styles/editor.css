@@ -1372,7 +1372,17 @@
 .doc-body [data-text-highlight='green'] { background-color: #b7edb1; border-radius: 2px; box-decoration-break: clone; }
 .doc-body [data-text-highlight='blue'] { background-color: #bacefd; border-radius: 2px; box-decoration-break: clone; }
 .doc-body [data-text-highlight='purple'] { background-color: #cdb2fa; border-radius: 2px; box-decoration-break: clone; }
-.doc-body .column-resize-handle { position: absolute; top: 0; right: -2px; bottom: 0; width: 4px; background: var(--primary); cursor: col-resize; }
+.doc-body.resize-cursor,
+.doc-body.resize-cursor * { cursor: col-resize !important; }
+.doc-body .column-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -2px;
+  bottom: 0;
+  width: 4px;
+  background: var(--primary);
+  pointer-events: none;
+}
 
 /* Inline @mention in the article: coloured text only. The mentioned person's own
    mention gets a blue pill with white text instead of bold. */
