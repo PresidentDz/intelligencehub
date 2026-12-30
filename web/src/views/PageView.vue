@@ -69,7 +69,11 @@ import DocumentInfoDialog from '../components/DocumentInfoDialog.vue'
 import PermissionRequestDialog from '../components/PermissionRequestDialog.vue'
 import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip, type PageExportResult } from '../transfer/exporter'
 import { chooseSaveTarget, safeName } from '../transfer/files'
-import { subscribePage } from '../live/sharedLiveClient'
+import { subscribeNotifications, subscribePage } from '../live/sharedLiveClient'
+import {
+  createPermissionContextRefreshQueue,
+  permissionContextChangeKey,
+} from '../permissionContextLive'
 
 const props = defineProps<{ pageKey: string }>()
 const spaces = useSpaces()
@@ -3384,9 +3388,40 @@ function stopPageConnections() {
   emitBoardExit()
 }
 
+let disconnectPermissionContextLive: (() => void) | undefined
+let permissionContextLiveOpen = false
+
+const permissionContextRefresh = createPermissionContextRefreshQueue(
+  () => noAccess.value && unavailableMode.value === 'request'
+    && !permissionContextLoading.value && !requestSubmitting.value,
+  () => loadPermissionRequestContext(true),
+)
+
+function startPermissionContextLive() {
+  if (disconnectPermissionContextLive) return
+  permissionContextLiveOpen = false
+  disconnectPermissionContextLive = subscribeNotifications({
+    onOpen: () => {
+      if (permissionContextLiveOpen) permissionContextRefresh.notify()
+      permissionContextLiveOpen = true
+    },
+    onMessage: (data) => {
+      if (permissionContextChangeKey(data) === props.pageKey) permissionContextRefresh.notify()
+    },
+  })
+}
+
+function stopPermissionContextLive() {
+  disconnectPermissionContextLive?.()
+  disconnectPermissionContextLive = undefined
+  permissionContextLiveOpen = false
+  permissionContextRefresh.cancel()
+}
+
 function enterNoAccess(mode: 'request' | 'generic' = 'generic', message = '当前内容不可用') {
   noAccess.value = true
   unavailableMode.value = mode
+  permissionContextRefresh.cancel()
   document.title = mode === 'request' ? '权限申请 · 知序' : '内容不可用 · 知序'
   noAccessMessage.value = message || (mode === 'request' ? '你没有阅读此页面的权限' : '当前内容不可用')
   stopPageConnections()
@@ -3415,7 +3450,12 @@ function enterNoAccess(mode: 'request' | 'generic' = 'generic', message = '当�
   requestFormOpen.value = false
   requestSubmitting.value = false
   requestSubmitError.value = ''
-  if (mode === 'request') void loadPermissionRequestContext()
+  if (mode === 'request') {
+    startPermissionContextLive()
+    void loadPermissionRequestContext()
+  } else {
+    stopPermissionContextLive()
+  }
 }
 
 function handleForbidden(e: unknown) {
@@ -3483,6 +3523,8 @@ async function loadPermissionRequestContext(preserveForm = false) {
     }
     permissionContextError.value = errorMessage(e)
     permissionContextLoading.value = false
+  } finally {
+    if (sequence === permissionContextSequence) permissionContextRefresh.resume()
   }
 }
 
@@ -3531,11 +3573,12 @@ async function submitPermissionRequest() {
     requestSubmitError.value = errorMessage(e)
   } finally {
     requestSubmitting.value = false
+    permissionContextRefresh.resume()
   }
 }
 
 function refreshPermissionRequestState() {
-  if (permissionContextLoading.value) return
+  if (permissionContextLoading.value || requestSubmitting.value) return
   void loadPermissionRequestContext(true)
 }
 
@@ -3577,6 +3620,7 @@ async function ensureAccess(): Promise<boolean> {
 }
 
 async function load() {
+  stopPermissionContextLive()
   permissionContextSequence += 1
   noAccess.value = false
   unavailableMode.value = null
@@ -4886,6 +4930,7 @@ onBeforeUnmount(() => {
   if (commentMarginFrame) cancelAnimationFrame(commentMarginFrame)
   clearTimeout(scrollbarHideTimer)
   onPageScrollbarPointerUp()
+  stopPermissionContextLive()
   if (scrollFrame) cancelAnimationFrame(scrollFrame)
   if (scrollbarFrame) cancelAnimationFrame(scrollbarFrame)
   cancelPageScrollAnimation()
@@ -5006,7 +5051,7 @@ onBeforeRouteLeave(async () => {
         <p v-if="permissionContextError" class="form-error" role="alert">{{ permissionContextError }}</p>
 
         <footer class="permission-footer">
-          <button type="button" class="btn small ghost" :disabled="permissionContextLoading"
+          <button type="button" class="btn small ghost" :disabled="permissionContextLoading || requestSubmitting"
                   @click="refreshPermissionRequestState">
             {{ permissionContextLoading ? '刷新中…' : '刷新状态' }}
           </button>

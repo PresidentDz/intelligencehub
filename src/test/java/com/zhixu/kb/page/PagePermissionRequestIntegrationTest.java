@@ -17,6 +17,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitterProbe;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -59,6 +60,7 @@ public final class PagePermissionRequestIntegrationTest {
         testLifecycleApprovalsAndAudit();
         testApprovalEligibilityAndRoleLimits();
         testTransactionRollback();
+        testOwnerTransferContextEvents();
         testNotificationVisibilityAndMemberCleanup();
         testSchemaAndMigrationConsistency();
         testLegacyEntryPoints();
@@ -496,6 +498,146 @@ public final class PagePermissionRequestIntegrationTest {
         }
     }
 
+    private static void testOwnerTransferContextEvents() throws Exception {
+        Fixture f = Fixture.create();
+        if (f == null) return;
+        try {
+            explicit(f.jdbc, 10, READER.id(), "none", false);
+            explicit(f.jdbc, 20, REVIEWER.id(), "none", false);
+            f.jdbc.update("INSERT INTO space_members(space_id,user_id,role) VALUES" +
+                    "(2,?,'reader'),(2,?,'reader')", TARGET.id(), REVIEWER.id());
+
+            SseEmitterProbe privateReader = new SseEmitterProbe(
+                    f.notificationLive.subscribe(READER.id()));
+            SseEmitterProbe privateOwner = new SseEmitterProbe(
+                    f.notificationLive.subscribe(OWNER.id()));
+            SseEmitterProbe privateAdmin = new SseEmitterProbe(
+                    f.notificationLive.subscribe(SYS_ADMIN.id()));
+            SseEmitterProbe privateTarget = new SseEmitterProbe(
+                    f.notificationLive.subscribe(TARGET.id()));
+            SseEmitterProbe privateOutsider = new SseEmitterProbe(
+                    f.notificationLive.subscribe(OUTSIDER.id()));
+            SseEmitterProbe privateDisabled = new SseEmitterProbe(
+                    f.notificationLive.subscribe(DISABLED.id()));
+
+            expectApi(HttpStatus.CONFLICT, "OWNER_CHANGED",
+                    () -> tx(f, () -> f.permissions.transferOwner(10,
+                            Map.of("newOwnerId", TARGET.id(), "expectedOwnerId", 999,
+                                    "previousOwnerRole", "none"), OWNER)),
+                    "stale expectedOwnerId is rejected before any event is scheduled");
+            assertEqual(0L, eventCount(privateReader, "permission-context-changed"),
+                    "conflicted transfer pushes no context event");
+
+            f.transactions.execute(status -> {
+                f.permissions.transferOwner(10, Map.of("newOwnerId", TARGET.id(),
+                        "expectedOwnerId", OWNER.id(), "previousOwnerRole", "none"), OWNER);
+                assertEqual(0L, eventCount(privateReader, "permission-context-changed"),
+                        "context event waits until the owner transfer commits");
+                return null;
+            });
+            for (SseEmitterProbe probe : List.of(privateReader, privateOwner, privateAdmin, privateTarget)) {
+                assertEqual(1L, eventCount(probe, "permission-context-changed"),
+                        "every active private-space viewer gets exactly one context event");
+            }
+            assertEqual(0L, eventCount(privateOutsider, "permission-context-changed"),
+                    "private-space non-member receives no context event");
+            assertEqual(0L, eventCount(privateDisabled, "permission-context-changed"),
+                    "inactive member receives no context event");
+            Map<?, ?> event = firstEvent(privateReader, "permission-context-changed");
+            assertEqual("page-parent", event.get("pageKey"),
+                    "event carries the page public id for filtering");
+            assertTrue(!String.valueOf(event).contains(TITLE) && !String.valueOf(event).contains(BODY)
+                            && !String.valueOf(event).contains(OWNER.name())
+                            && !String.valueOf(event).contains(TARGET.name()),
+                    "event payload contains no page title, body or owner metadata");
+            Map<String, Object> context = f.requests.context("page-parent", READER);
+            assertEqual(Map.of("id", TARGET.id(), "name", TARGET.name()),
+                    ((Map<?, ?>) context.get("page")).get("owner"),
+                    "no-access context resolves the new owner after commit");
+            expectApi(HttpStatus.FORBIDDEN, "PAGE_NO_ACCESS",
+                    () -> f.live.subscribe(10, READER.id(), "after-transfer"),
+                    "page live stream stays forbidden for effectiveRole none");
+
+            int deliveredBeforeRollback = privateReader.events().size();
+            f.transactions.executeWithoutResult(status -> {
+                f.permissions.transferOwner(10, Map.of("newOwnerId", OWNER.id(),
+                        "expectedOwnerId", TARGET.id(), "previousOwnerRole", "read"), TARGET);
+                status.setRollbackOnly();
+            });
+            assertEqual(deliveredBeforeRollback, privateReader.events().size(),
+                    "rolled-back owner transfer pushes no context event");
+            assertEqual(TARGET.id(), f.jdbc.queryForObject(
+                            "SELECT owner_id FROM pages WHERE id=10", Integer.class),
+                    "rolled-back transfer keeps the committed owner");
+
+            f.jdbc.execute("CREATE TRIGGER fail_owner_transfer_log BEFORE INSERT ON page_operation_logs" +
+                    " FOR EACH ROW BEGIN IF NEW.action='transfer_owner' THEN" +
+                    " SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='injected owner transfer failure'; END IF; END");
+            boolean failed = false;
+            try {
+                tx(f, () -> f.permissions.transferOwner(10, Map.of("newOwnerId", OWNER.id(),
+                        "expectedOwnerId", TARGET.id(), "previousOwnerRole", "read"), TARGET));
+            } catch (RuntimeException ex) {
+                failed = true;
+            }
+            f.jdbc.execute("DROP TRIGGER IF EXISTS fail_owner_transfer_log");
+            assertTrue(failed, "injected failure aborts the owner transfer transaction");
+            assertEqual(deliveredBeforeRollback, privateReader.events().size(),
+                    "failed owner transfer pushes no context event");
+            assertEqual(TARGET.id(), f.jdbc.queryForObject(
+                            "SELECT owner_id FROM pages WHERE id=10", Integer.class),
+                    "failed transfer rolls the owner back");
+
+            SseEmitterProbe publicOutsider = new SseEmitterProbe(
+                    f.notificationLive.subscribe(OUTSIDER.id()));
+            SseEmitterProbe publicReader = new SseEmitterProbe(
+                    f.notificationLive.subscribe(READER.id()));
+            SseEmitterProbe publicAdmin = new SseEmitterProbe(
+                    f.notificationLive.subscribe(SYS_ADMIN.id()));
+            SseEmitterProbe publicDisabled = new SseEmitterProbe(
+                    f.notificationLive.subscribe(DISABLED.id()));
+            SseEmitterProbe publicReviewer = new SseEmitterProbe(
+                    f.notificationLive.subscribe(REVIEWER.id()));
+            tx(f, () -> f.permissions.transferOwner(20, Map.of("newOwnerId", TARGET.id(),
+                    "expectedOwnerId", OWNER.id(), "previousOwnerRole", "read"), SYS_ADMIN));
+            for (SseEmitterProbe probe : List.of(publicOutsider, publicReader, publicAdmin, publicReviewer)) {
+                assertEqual(1L, eventCount(probe, "permission-context-changed"),
+                        "every active signed-in user gets a public-space context event");
+            }
+            assertEqual(0L, eventCount(publicDisabled, "permission-context-changed"),
+                    "inactive user receives no public-space context event");
+            Map<String, Object> publicContext = f.requests.context("page-public", OUTSIDER);
+            assertEqual(TARGET.name(),
+                    ((Map<?, ?>) ((Map<?, ?>) publicContext.get("page")).get("owner")).get("name"),
+                    "public-space non-member context shows the new owner");
+            Map<String, Object> publicNoAccess = f.requests.context("page-public", REVIEWER);
+            assertEqual(false, publicNoAccess.get("canRead"),
+                    "public-space member with explicit denial remains unreadable");
+            assertEqual(TARGET.name(),
+                    ((Map<?, ?>) ((Map<?, ?>) publicNoAccess.get("page")).get("owner")).get("name"),
+                    "public-space no-access context shows the new owner");
+            expectApi(HttpStatus.FORBIDDEN, "PAGE_NO_ACCESS",
+                    () -> f.live.subscribe(20, REVIEWER.id(), "public-none"),
+                    "public page live stream remains forbidden for explicit denial");
+        } finally {
+            f.drop();
+        }
+    }
+
+    private static long eventCount(SseEmitterProbe probe, String type) {
+        return probe.events().stream()
+                .filter(event -> event instanceof Map<?, ?> map && type.equals(map.get("type")))
+                .count();
+    }
+
+    private static Map<?, ?> firstEvent(SseEmitterProbe probe, String type) {
+        return probe.events().stream()
+                .filter(event -> event instanceof Map<?, ?> map && type.equals(map.get("type")))
+                .map(event -> (Map<?, ?>) event)
+                .findFirst()
+                .orElseThrow();
+    }
+
     private static void testNotificationVisibilityAndMemberCleanup() throws Exception {
         Fixture f = Fixture.create();
         if (f == null) return;
@@ -692,6 +834,7 @@ public final class PagePermissionRequestIntegrationTest {
         final JdbcTemplate jdbc;
         final SpaceAccess spaceAccess;
         final PageAccessService access;
+        final NotificationLiveService notificationLive;
         final NotificationService notifications;
         final PageLiveService live;
         final PagePermissionService permissions;
@@ -705,7 +848,8 @@ public final class PagePermissionRequestIntegrationTest {
             this.jdbc = db.jdbc;
             this.spaceAccess = new SpaceAccess(jdbc);
             this.access = new PageAccessService(jdbc, spaceAccess);
-            this.notifications = new NotificationService(jdbc, new NotificationLiveService(), access);
+            this.notificationLive = new NotificationLiveService();
+            this.notifications = new NotificationService(jdbc, notificationLive, access);
             this.live = new PageLiveService(jdbc, access);
             this.permissions = new PagePermissionService(jdbc, access, notifications, live,
                     new ObjectMapper(), "Asia/Shanghai");

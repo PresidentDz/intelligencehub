@@ -206,6 +206,33 @@ public class NotificationService {
         });
     }
 
+    /**
+     * Tells every active user who can see the page's space that whitelisted permission
+     * context (owner, effective role, request state) may have changed. Only the page key is
+     * pushed; clients refetch the already-filtered permission-request-context endpoint.
+     */
+    public void publishPermissionContextChanged(int pageId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT p.public_id pageKey,s.id spaceId FROM pages p JOIN spaces s ON s.id=p.space_id" +
+                        " WHERE p.id=? AND p.deleted_at IS NULL", pageId);
+        if (rows.isEmpty()) return;
+        String pageKey = String.valueOf(rows.get(0).get("pageKey"));
+        int spaceId = ((Number) rows.get(0).get("spaceId")).intValue();
+        List<Integer> recipients = jdbc.queryForList(
+                "SELECT u.id FROM users u JOIN spaces s ON s.id=?" +
+                        " WHERE u.active=1 AND (u.role='admin' OR s.visibility='public'" +
+                        " OR EXISTS(SELECT 1 FROM space_members m WHERE m.space_id=s.id AND m.user_id=u.id))",
+                Integer.class, spaceId);
+        if (recipients.isEmpty()) return;
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("type", "permission-context-changed");
+        message.put("pageKey", pageKey);
+        message.put("at", System.currentTimeMillis());
+        afterCommit(() -> {
+            for (Integer userId : recipients) live.publish(userId, message);
+        });
+    }
+
     private static String excerptOfComment(String body) {
         String text = body == null ? "" : body.replaceAll("\\s+", " ").trim();
         return text.length() <= MAX_EXCERPT ? text : text.substring(0, MAX_EXCERPT) + "…";

@@ -571,6 +571,7 @@ public class PagePermissionService {
                 limitText(String.valueOf(newOwner.get("name")), 240), json(before), json(after), detail);
         notifications.notifyPagePermission(pageId, newOwnerId, user, "你已成为该文档的所有者");
         notifications.publishInboxChanged(List.of(currentOwner, newOwnerId));
+        notifications.publishPermissionContextChanged(pageId);
         afterCommit(() -> {
             if (revokedDescendants) liveEvents.revokeSubtree(pageId);
             else liveEvents.revokePage(pageId);
