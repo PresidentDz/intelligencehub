@@ -1376,9 +1376,14 @@
 .doc-body.resize-cursor * { cursor: col-resize !important; }
 .doc-body .column-resize-handle {
   position: absolute;
-  top: 0;
+  /* Serial cells hide their generated children; the resize handle is an overlay and must
+     stay visible so the boundary between the serial column and the next column is clear. */
+  display: block;
+  /* Cells share a collapsed 1px border; overlapping the padded box by 1px removes the
+     hairline gaps between per-row handles so the line covers the table's full height. */
+  top: -1px;
   right: -2px;
-  bottom: 0;
+  bottom: -1px;
   width: 4px;
   background: var(--primary);
   pointer-events: none;

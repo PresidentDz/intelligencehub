@@ -234,11 +234,11 @@ export const schemaExtensions = [
   // until a real width change while retaining the same table schema and TableView.
   Table.configure({
     resizable: false,
-    handleWidth: 6,
+    handleWidth: 10,
     cellMinWidth: 48,
     View: TableColumnResizeView,
   }),
-  TableColumnResize.configure({ handleWidth: 6, cellMinWidth: 48 }),
+  TableColumnResize.configure({ handleWidth: 10, cellMinWidth: 48 }),
   TableCell,
   TableHeader,
   TableRow,

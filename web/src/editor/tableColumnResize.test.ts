@@ -7,8 +7,10 @@ import { Table } from '@tiptap/extension-table'
 import { TableMap } from '@tiptap/pm/tables'
 
 import {
+  TABLE_COLUMN_RESIZE_DRAG_THRESHOLD,
   columnEndAtCellPosition,
   documentsDifferOnlyByColwidth,
+  hasColumnResizeDragStarted,
   leftColumnHandlePosition,
   pickColumnBoundaryAtPoint,
   planColumnResizeWidths,
@@ -140,6 +142,44 @@ assert.ok(clamped?.widths.every((width) => Number.isFinite(width) && width > 0))
 assert.equal(planColumnResizeWidths([0, 100], 0, 20), null, 'invalid measured widths are rejected')
 assert.equal(planColumnResizeWidths(initial, 1, Number.NaN), null, 'NaN pointer deltas are rejected')
 assert.equal(planColumnResizeWidths(initial, 3, 20), null, 'out-of-range targets are rejected')
+
+assert.equal(TABLE_COLUMN_RESIZE_DRAG_THRESHOLD, 4)
+for (const delta of [0, 1, 2, 3, -1, -2, -3]) {
+  assert.equal(
+    hasColumnResizeDragStarted(delta),
+    false,
+    `a ${delta}px movement stays inside the click jitter threshold`,
+  )
+}
+for (const delta of [4, -4, 8, -8]) {
+  assert.equal(hasColumnResizeDragStarted(delta), true, `a ${delta}px move starts a drag`)
+}
+assert.equal(hasColumnResizeDragStarted(Number.NaN), false, 'NaN movement never starts a drag')
+assert.equal(hasColumnResizeDragStarted(8, 0), false, 'a non-positive threshold is rejected')
+assert.equal(hasColumnResizeDragStarted(8, Number.NaN), false, 'a NaN threshold is rejected')
+
+// The shipped 10px hit band must accept the real-world ±8px pointer offsets users make
+// when aiming at a 1px column line, while still rejecting a clearly non-edge click.
+for (let column = 0; column < 4; column++) {
+  const edgeX = 150 + column * 100
+  for (const offset of [-10, -8, -6, -4, 0, 4, 6, 8, 10]) {
+    assert.equal(
+      pickColumnBoundaryAtPoint(boundaryCandidates, edgeX + offset, 20, 10)?.targetColumn,
+      column,
+      `10px heat zone keeps boundary ${column} draggable at ${offset}px`,
+    )
+  }
+  assert.equal(
+    pickColumnBoundaryAtPoint(boundaryCandidates, edgeX - 11, 20, 10),
+    null,
+    `boundary ${column} rejects a pointer 11px away`,
+  )
+  assert.equal(
+    pickColumnBoundaryAtPoint(boundaryCandidates, edgeX + 11, 20, 10),
+    null,
+    `boundary ${column} rejects a pointer 11px away on the right`,
+  )
+}
 
 const missingMergedTable = buildTable([
   [
@@ -281,3 +321,38 @@ assert.equal(
   null,
   'a missing/invalid column measurement aborts instead of writing NaN',
 )
+
+// Dragging several column lines in a row must keep every commit independent: each drag
+// updates only its own target column and each is undone by exactly one history step.
+const sequenceStates = [createState(fourColDoc)]
+let sequenceState = sequenceStates[0]
+let sequenceWidths = [150, 100, 100, 100]
+for (let column = 0; column < 4; column++) {
+  const nextWidths = sequenceWidths.slice()
+  nextWidths[column] = (nextWidths[column] as number) + 20
+  const stepUpdates = planTableColumnWidthUpdates(tableAt(sequenceState.doc), nextWidths, column)
+  assert.ok(stepUpdates, `sequential drag for column ${column} has updates`)
+  const stepTransaction = sequenceState.tr
+  for (const update of stepUpdates) {
+    const position = 1 + update.offset
+    const cell = stepTransaction.doc.nodeAt(position)
+    assert.ok(cell)
+    stepTransaction.setNodeMarkup(position, undefined, { ...cell.attrs, colwidth: update.colwidth })
+  }
+  sequenceState = applyClosedTransaction(sequenceState, stepTransaction)
+  sequenceStates.push(sequenceState)
+  sequenceWidths = nextWidths
+  assert.deepEqual(
+    cellAt(sequenceState.doc, 0, column).attrs.colwidth,
+    [nextWidths[column]],
+    `sequential drag only writes column ${column}`,
+  )
+}
+for (let index = sequenceStates.length - 2; index >= 0; index--) {
+  sequenceState = undoState(sequenceState)
+  assert.deepEqual(
+    sequenceState.doc.toJSON(),
+    sequenceStates[index]?.doc.toJSON(),
+    `one undo reverts sequential drag step ${index + 1}`,
+  )
+}

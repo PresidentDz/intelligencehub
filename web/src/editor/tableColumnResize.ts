@@ -9,6 +9,14 @@ import type { Node as PMNode } from '@tiptap/pm/model'
 import { TableMap } from '@tiptap/pm/tables'
 
 export const TABLE_COLUMN_RESIZE_MIN_WIDTH = 48
+/**
+ * A column resize only starts after the pointer moves past this many CSS pixels.
+ * Real clicks routinely jitter 1-3px, so treating any non-zero move as a drag rewrites
+ * colwidth (and history) on what the user intended as a plain click on the column line.
+ */
+export const TABLE_COLUMN_RESIZE_DRAG_THRESHOLD = 4
+/** Fractional cell rects and integer pointer coordinates need a sub-pixel hit tolerance. */
+export const TABLE_COLUMN_RESIZE_HIT_TOLERANCE = 0.5
 
 export interface ColumnResizePlan {
   widths: number[]
@@ -37,6 +45,17 @@ export interface TableCellResizeInfo {
   tableStart: number
   offset: number
   rect: { left: number; right: number; top: number; bottom: number }
+}
+
+/** True once the pointer has moved far enough horizontally to count as a real drag. */
+export function hasColumnResizeDragStarted(
+  pointerDelta: number,
+  threshold = TABLE_COLUMN_RESIZE_DRAG_THRESHOLD,
+): boolean {
+  return Number.isFinite(pointerDelta) &&
+    Number.isFinite(threshold) &&
+    threshold > 0 &&
+    Math.abs(pointerDelta) >= threshold
 }
 
 /** Resolves a position immediately before a table cell and its grid geometry. */
@@ -157,7 +176,7 @@ export function pickColumnBoundaryAtPoint(
       continue
     }
     const distance = Math.abs(pointerX - candidate.edgeX)
-    if (distance > handleWidth) continue
+    if (distance > handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE) continue
     if (
       !best ||
       distance < best.distance ||

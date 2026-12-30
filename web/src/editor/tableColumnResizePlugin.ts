@@ -5,9 +5,11 @@ import type { Node as PMNode } from '@tiptap/pm/model'
 import { TableMap, cellAround } from '@tiptap/pm/tables'
 
 import {
+  TABLE_COLUMN_RESIZE_HIT_TOLERANCE,
   TABLE_COLUMN_RESIZE_MIN_WIDTH,
   columnEndAtCellPosition,
   documentsDifferOnlyByColwidth,
+  hasColumnResizeDragStarted,
   leftColumnHandlePosition,
   pickColumnBoundaryAtPoint,
   planColumnResizeWidths,
@@ -67,6 +69,7 @@ interface DragSession {
   initialTableWidth: string
   initialTableMinWidth: string
   minWidth: number
+  dragStarted: boolean
   previewApplied: boolean
   currentWidth: number
 }
@@ -100,6 +103,12 @@ function setActiveHandle(view: EditorView, handle: number): void {
   const current = tableColumnResizeKey.getState(view.state)
   if ((current?.activeHandle ?? -1) === handle) return
   view.dispatch(view.state.tr.setMeta(tableColumnResizeKey, { handle }))
+}
+
+function clearActiveHandle(view: EditorView): void {
+  if (view.isDestroyed) return
+  const current = tableColumnResizeKey.getState(view.state)?.activeHandle ?? -1
+  if (current >= 0) setActiveHandle(view, -1)
 }
 
 function cellPositionForDom(view: EditorView, cell: HTMLTableCellElement): number | null {
@@ -137,7 +146,8 @@ function columnBoundaryAtPoint(
       rect.height <= 0 ||
       clientY < rect.top ||
       clientY > rect.bottom ||
-      (Math.abs(clientX - rect.right) > handleWidth && Math.abs(clientX - rect.left) > handleWidth)
+      (Math.abs(clientX - rect.right) > handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE &&
+        Math.abs(clientX - rect.left) > handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE)
     ) {
       return
     }
@@ -154,8 +164,10 @@ function columnBoundaryAtPoint(
         bottom: rect.bottom,
       })
     }
-    if (Math.abs(clientX - rect.right) <= handleWidth) push(cellPosition, rect.right)
-    if (Math.abs(clientX - rect.left) <= handleWidth) {
+    if (Math.abs(clientX - rect.right) <= handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE) {
+      push(cellPosition, rect.right)
+    }
+    if (Math.abs(clientX - rect.left) <= handleWidth + TABLE_COLUMN_RESIZE_HIT_TOLERANCE) {
       const leftPosition = leftColumnHandlePosition(view.state.doc, cellPosition)
       if (leftPosition != null) push(leftPosition, rect.left)
     }
@@ -329,12 +341,21 @@ function onDragMove(event: MouseEvent): void {
   if (!session) return
   if (event.buttons === 0) {
     cancelDrag()
+    clearActiveHandle(session.view)
     return
+  }
+  const pointerDelta = event.clientX - session.startX
+  if (!session.dragStarted) {
+    if (!hasColumnResizeDragStarted(pointerDelta)) {
+      event.preventDefault()
+      return
+    }
+    session.dragStarted = true
   }
   const plan = planColumnResizeWidths(
     session.initialWidths,
     session.targetColumn,
-    event.clientX - session.startX,
+    pointerDelta,
     session.minWidth,
   )
   if (!plan) return
@@ -349,10 +370,13 @@ function onDragEnd(event: MouseEvent): void {
   activeDrag = null
   stopDragListeners(session)
   commitDrag(session)
+  clearActiveHandle(session.view)
 }
 
 function onDragBlur(): void {
+  const session = activeDrag
   cancelDrag()
+  if (session) clearActiveHandle(session.view)
 }
 
 function startDrag(
@@ -389,6 +413,7 @@ function startDrag(
     initialTableWidth: table.style.width,
     initialTableMinWidth: table.style.minWidth,
     minWidth,
+    dragStarted: false,
     previewApplied: false,
     currentWidth: widths[targetColumn] as number,
   }
@@ -406,7 +431,7 @@ export const TableColumnResize = Extension.create<TableColumnResizeOptions>({
 
   addOptions() {
     return {
-      handleWidth: 6,
+      handleWidth: 10,
       cellMinWidth: TABLE_COLUMN_RESIZE_MIN_WIDTH,
     }
   },
