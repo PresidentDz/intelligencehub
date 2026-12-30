@@ -82,7 +82,20 @@ assert.equal(editorColor([]), PRIMARY_COLOR)
 const one = boardEditors([reader(4, 'Dave', 13)], 13, 1)
 assert.equal(editorLabel(one), 'Dave 正在编辑', 'one editor label')
 assert.equal(editorTitle(one), 'Dave 正在编辑此画板', 'one editor title')
-assert.deepEqual(editorAvatars(one), { visible: [{ id: 4, name: 'Dave', initial: 'D' }], more: 0 })
+assert.deepEqual(editorAvatars(one), {
+  visible: [{ id: 4, name: 'Dave', initial: 'D', generic: false }],
+  more: 0,
+})
+const hiddenEditor: PageReader = {
+  ...reader(10, 'Ivy', 13),
+  showAvatar: false,
+  avatarMode: 'generic',
+  avatarText: '👤',
+}
+assert.deepEqual(editorAvatars([hiddenEditor]), {
+  visible: [{ id: 10, name: 'Ivy', initial: '👤', generic: true }],
+  more: 0,
+}, 'a hidden board editor avatar uses the generic marker')
 
 const two = boardEditors(readers, 12, 3)
 assert.equal(editorLabel(two), 'Alice 等 2 人正在编辑', 'two editors aggregate with the smallest id first')

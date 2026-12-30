@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, nextTick, watch } from 'vue'
-import { api, errorMessage } from '../api'
+import { api, ApiError, errorMessage } from '../api'
 import { commentThreadCount, sameTextAnchor } from '../commentAnchors'
 import { commentDraftKey, listCommentDrafts } from '../commentDrafts'
 import { COMMENT_LIKE_EMOJI } from '../commentLikeEmoji'
@@ -19,6 +19,7 @@ const props = defineProps<{
   pageId: number
   pageKey: string
   canModerate: boolean
+  canComment?: boolean
   anchor: TextAnchor | null
   anchorTop?: number | null
   resolveAnchorTop?: (anchor: TextAnchor) => number | null
@@ -46,8 +47,10 @@ const emit = defineEmits<{
     name: string
     rect: { top: number; bottom: number; left: number; right: number }
   }]
+  forbidden: [error: unknown]
 }>()
 const auth = useAuth()
+const canComment = computed(() => props.canComment !== false)
 const comments = ref<Comment[]>(props.comments)
 const body = ref('')
 const replyBody = ref('')
@@ -794,6 +797,10 @@ onMounted(() => {
 })
 
 async function submit() {
+  if (!canComment.value) {
+    toast('当前权限设置不允许评论、回复或点赞', 'error')
+    return
+  }
   if ((!body.value.trim() && !bodyImages.value.length) || bodyImagesUploading.value) return
   busy.value = true
   try {
@@ -808,13 +815,17 @@ async function submit() {
     mentionStart.value = -1
     await load()
   } catch (e) {
-    toast(errorMessage(e), 'error')
+    handleCommentError(e)
   } finally {
     busy.value = false
   }
 }
 
 async function submitReply() {
+  if (!canComment.value) {
+    toast('当前权限设置不允许评论、回复或点赞', 'error')
+    return
+  }
   const parent = replyingTo.value
   if (parent == null
     || (!replyBody.value.trim() && !replyImages.value.length)
@@ -836,7 +847,7 @@ async function submitReply() {
     replyingToId.value = null
     await load()
   } catch (e) {
-    toast(errorMessage(e), 'error')
+    handleCommentError(e)
   } finally {
     busy.value = false
   }
@@ -865,7 +876,7 @@ async function remove(c: Comment) {
       emit('deactivateComment')
     }
   } catch (e) {
-    toast(errorMessage(e), 'error')
+    handleCommentError(e)
   }
 }
 
@@ -887,12 +898,16 @@ async function saveEdit(c: Comment) {
     await load()
     toast('评论已更新')
   } catch (e) {
-    toast(errorMessage(e), 'error')
+    handleCommentError(e)
   }
 }
 
 async function toggleCommentLike(comment: Comment): Promise<void> {
   openMenuId.value = null
+  if (!canComment.value) {
+    toast('当前权限设置不允许评论、回复或点赞', 'error')
+    return
+  }
   if (likeBusy.value[comment.id]) return
   likeBusy.value = { ...likeBusy.value, [comment.id]: true }
   try {
@@ -906,7 +921,7 @@ async function toggleCommentLike(comment: Comment): Promise<void> {
     comment.likers = result.likers
     schedulePositionUpdate()
   } catch (e) {
-    toast(errorMessage(e), 'error')
+    handleCommentError(e)
   } finally {
     const next = { ...likeBusy.value }
     delete next[comment.id]
@@ -916,8 +931,14 @@ async function toggleCommentLike(comment: Comment): Promise<void> {
 
 function replyToComment(cardId: number, comment: Comment): void {
   openMenuId.value = null
+  if (!canComment.value) return
   activateCommentCardById(cardId)
   void beginReply(comment)
+}
+
+function handleCommentError(e: unknown): void {
+  toast(errorMessage(e), 'error')
+  if (e instanceof ApiError && e.status === 403) emit('forbidden', e)
 }
 
 function canManageComment(comment: Comment): boolean {
@@ -983,12 +1004,13 @@ defineExpose({
           <span class="muted tiny" :title="fullTime(position.comment.createdAt)">{{ relativeTime(position.comment.createdAt) }}</span>
           <span class="comment-head-tools">
             <button class="comment-like-btn" :class="{ liked: position.comment.likedByMe }" type="button"
-                    :disabled="likeBusy[position.comment.id]" :aria-pressed="position.comment.likedByMe ? 'true' : 'false'"
+                    :disabled="likeBusy[position.comment.id] || !canComment" :aria-pressed="position.comment.likedByMe ? 'true' : 'false'"
                     :aria-label="position.comment.likedByMe ? '取消点赞' : '点赞'"
-                    :title="position.comment.likedByMe ? '取消点赞' : '点赞'" @click.stop="toggleCommentLike(position.comment)">
+                    :title="!canComment ? '当前权限设置不允许点赞' : (position.comment.likedByMe ? '取消点赞' : '点赞')" @click.stop="toggleCommentLike(position.comment)">
               <AppIcon name="like" :size="14" :class="{ filled: position.comment.likedByMe }" />
             </button>
-            <button class="comment-reply-btn" type="button" aria-label="回复" title="回复"
+            <button class="comment-reply-btn" type="button" aria-label="回复" :title="canComment ? '回复' : '当前权限设置不允许回复'"
+                    :disabled="!canComment"
                     @click.stop="replyToComment(position.comment.id, position.comment)">
               <AppIcon name="reply" :size="14" />
             </button>
@@ -1032,8 +1054,8 @@ defineExpose({
                     @click="openCommentMention($event, user.id)">@{{ user.name }}</button><span v-if="index < position.comment.mentions.length - 1">、</span>
           </template>
         </div>
-        <button v-if="position.comment.likers?.length" class="comment-likers" :class="{ clickable: position.comment.likedByMe }"
-                type="button" :disabled="!position.comment.likedByMe" :title="position.comment.likedByMe ? '取消点赞' : '点赞用户'"
+        <button v-if="position.comment.likers?.length" class="comment-likers" :class="{ clickable: position.comment.likedByMe && canComment }"
+                type="button" :disabled="!position.comment.likedByMe || !canComment" :title="position.comment.likedByMe ? '取消点赞' : '点赞用户'"
                 @click.stop="toggleCommentLike(position.comment)">
           <img class="comment-likers-emoji" :src="COMMENT_LIKE_EMOJI" alt="赞" draggable="false">
           <span class="comment-likers-divider" aria-hidden="true"></span>
@@ -1046,12 +1068,13 @@ defineExpose({
               <span class="muted tiny" :title="fullTime(item.comment.createdAt)">{{ relativeTime(item.comment.createdAt) }}</span>
               <span class="comment-head-tools">
                 <button class="comment-like-btn" :class="{ liked: item.comment.likedByMe }" type="button"
-                        :disabled="likeBusy[item.comment.id]" :aria-pressed="item.comment.likedByMe ? 'true' : 'false'"
+                        :disabled="likeBusy[item.comment.id] || !canComment" :aria-pressed="item.comment.likedByMe ? 'true' : 'false'"
                         :aria-label="item.comment.likedByMe ? '取消点赞' : '点赞'"
-                        :title="item.comment.likedByMe ? '取消点赞' : '点赞'" @click.stop="toggleCommentLike(item.comment)">
+                        :title="!canComment ? '当前权限设置不允许点赞' : (item.comment.likedByMe ? '取消点赞' : '点赞')" @click.stop="toggleCommentLike(item.comment)">
                   <AppIcon name="like" :size="13" :class="{ filled: item.comment.likedByMe }" />
                 </button>
-                <button class="comment-reply-btn" type="button" aria-label="回复" title="回复"
+                <button class="comment-reply-btn" type="button" aria-label="回复" :title="canComment ? '回复' : '当前权限设置不允许回复'"
+                        :disabled="!canComment"
                         @click.stop="replyToComment(position.comment.id, item.comment)">
                   <AppIcon name="reply" :size="13" />
                 </button>
@@ -1088,8 +1111,8 @@ defineExpose({
             </form>
             <p v-else-if="item.comment.body.trim()" class="comment-body"><template v-for="(part, index) in commentParts(item.comment)" :key="index"><span :data-mention-id="part.userId ?? undefined" :class="{ 'comment-mention': part.userId != null, 'comment-mention-self': part.userId === auth.user?.id }" @click="openCommentMention($event, part.userId)">{{ part.text }}</span></template></p>
             <CommentImageGallery v-if="editingId !== item.comment.id" :images="item.comment.images" />
-            <button v-if="item.comment.likers?.length" class="comment-likers" :class="{ clickable: item.comment.likedByMe }"
-                    type="button" :disabled="!item.comment.likedByMe" :title="item.comment.likedByMe ? '取消点赞' : '点赞用户'"
+            <button v-if="item.comment.likers?.length" class="comment-likers" :class="{ clickable: item.comment.likedByMe && canComment }"
+                    type="button" :disabled="!item.comment.likedByMe || !canComment" :title="item.comment.likedByMe ? '取消点赞' : '点赞用户'"
                     @click.stop="toggleCommentLike(item.comment)">
               <img class="comment-likers-emoji" :src="COMMENT_LIKE_EMOJI" alt="赞" draggable="false">
               <span class="comment-likers-divider" aria-hidden="true"></span>
@@ -1097,7 +1120,7 @@ defineExpose({
             </button>
           </div>
         </div>
-        <form v-if="replyingToId != null && threadContains(position.comment, replyingToId)" class="comment-form comment-reply-form" @submit.prevent="submitReply">
+        <form v-if="canComment && replyingToId != null && threadContains(position.comment, replyingToId)" class="comment-form comment-reply-form" @submit.prevent="submitReply">
           <div class="mention-input-wrap">
           <MentionTextarea v-model="replyBody" :mentions="replyMentions" :current-user-id="auth.user?.id" :rows="2"
                              :placeholder="`回复 ${replyingTo?.author ?? '评论'}，输入 @ 提及用户`"
@@ -1118,17 +1141,20 @@ defineExpose({
           </div>
         </form>
       </div>
-      <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
-                             :page-id="pageId" :page-key="pageKey" :anchor="draft" :active="activeCardKey === draftKey(draft)"
-                             :auto-focus="autoFocusDraftKey === draftKey(draft)"
-                             :style="{ top: `${draftPositions[draftKey(draft)] ?? 0}px` }"
-                             @activate="activateDraft(draft, true)" @state-change="onDraftStateChange"
-                             @select-anchor="emit('selectAnchor', $event)"
-                             @created="onDraftCreated" @removed="removeDraftAnchor" />
+      <template v-if="canComment">
+        <SelectionCommentDraft v-for="draft in draftAnchors" :key="draftKey(draft)"
+                               :page-id="pageId" :page-key="pageKey" :anchor="draft" :active="activeCardKey === draftKey(draft)"
+                               :auto-focus="autoFocusDraftKey === draftKey(draft)"
+                               :style="{ top: `${draftPositions[draftKey(draft)] ?? 0}px` }"
+                               @activate="activateDraft(draft, true)" @state-change="onDraftStateChange"
+                               @select-anchor="emit('selectAnchor', $event)"
+                               @created="onDraftCreated" @removed="removeDraftAnchor" />
+      </template>
       <p v-if="!visibleComments.length && !draftAnchors.length && mode === 'anchor'" class="muted pad">还没有选中内容的评论</p>
       <p v-if="!visibleComments.length && mode === 'section'" class="muted pad article-comment-empty">还没有全文评论，写下第一条吧</p>
     </div>
-    <form v-if="mode === 'section'" class="comment-form article-comment-form" @submit.prevent="submit">
+    <p v-if="mode === 'section' && !canComment" class="comment-readonly-hint muted">当前权限设置不允许评论、回复或点赞；已有评论仍可阅读。</p>
+    <form v-if="mode === 'section' && canComment" class="comment-form article-comment-form" @submit.prevent="submit">
       <div class="article-comment-composer">
         <div class="mention-input-wrap">
           <MentionTextarea ref="textarea" v-model="body" :mentions="selectedMentions" :current-user-id="auth.user?.id" :rows="1"

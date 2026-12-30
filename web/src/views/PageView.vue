@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, apiPath, ApiError, errorMessage } from '../api'
+import { copyText } from '../clipboard'
 import { anchorScope, commentThreadCount, sameTextAnchor } from '../commentAnchors'
 import { pageLocation, pageSlug } from '../pageLinks'
 import { LINK_TITLE_CLICK_MISSING_MESSAGE } from '../editor/linkEdit'
@@ -13,9 +14,26 @@ import { useNotifications } from '../stores/notifications'
 import { useShortcuts } from '../stores/shortcuts'
 import { useBoardStore } from '../stores/board'
 import { boardIdOfComment, pagePanelComments } from '../board/BoardComment'
-import type { Comment, CommentAnchor, PageDetail, PageLiker, PageReader, TextAnchor, TocHeading } from '../types'
+import type {
+  Comment,
+  CommentAnchor,
+  PageAccess,
+  PageDetail,
+  PageLiker,
+  PageReader,
+  PageRoleValue,
+  TextAnchor,
+  TocHeading,
+  Visibility,
+} from '../types'
 import { SPACE_ROLE_LABEL } from '../types'
 import { fullTime, PAGE_ICONS, relativeTime, toast } from '../utils'
+import {
+  accessCan,
+  audienceAvatarIsGeneric,
+  audienceAvatarText,
+  canFromLegacyRole,
+} from '../permissionRules'
 import BlockEditor from '../editor/BlockEditor.vue'
 import { isAtomicBlockElement } from '../editor/cursorPosition'
 import { planTablePageScroll } from '../editor/tableKeyboard'
@@ -38,6 +56,11 @@ import HistoryPanel from '../components/HistoryPanel.vue'
 import TocPanel from '../components/TocPanel.vue'
 import { createPage } from '../components/treeActions'
 import ImportDialog from '../components/ImportDialog.vue'
+import SharePanel from '../components/SharePanel.vue'
+import CollaboratorManager from '../components/CollaboratorManager.vue'
+import PermissionSettingsDialog from '../components/PermissionSettingsDialog.vue'
+import TransferOwnerDialog from '../components/TransferOwnerDialog.vue'
+import DocumentInfoDialog from '../components/DocumentInfoDialog.vue'
 import { exportPageDocx, exportPageMarkdown, exportPagePdf, exportZip, type PageExportResult } from '../transfer/exporter'
 import { chooseSaveTarget, safeName } from '../transfer/files'
 import { subscribePage } from '../live/sharedLiveClient'
@@ -62,10 +85,37 @@ const page = ref<PageDetail | null>(null)
 /** Numeric primary key used by the APIs; article URLs only carry {@link props.pageKey}. */
 const pageId = computed(() => page.value?.id ?? null)
 const pageKey = computed(() => page.value?.publicId ?? (typeof props.pageKey === 'string' ? props.pageKey : null))
+const access = ref<PageAccess | null>(null)
+const noAccess = ref(false)
+const noAccessMessage = ref('你无权访问此文档')
+const lastSpaceKey = ref<string | null>(null)
+type ActiveDialog = 'share' | 'collaborators' | 'settings' | 'transfer' | 'info'
+const activeDialog = ref<ActiveDialog | null>(null)
+const dialogReturnSelector = ref('.more-trigger-btn')
 const loadError = ref('')
 const title = ref('')
 const icon = ref('')
 const content = ref('')
+/** Effective page role comes from /access once loaded, falling back to the page detail. */
+const effectiveRole = computed<PageRoleValue>(() =>
+  access.value?.effectiveRole ?? page.value?.effectiveRole ?? canFromLegacyRole(page.value?.myRole))
+const canEditContent = computed(() => effectiveRole.value === 'edit' || effectiveRole.value === 'manage')
+const canManagePage = computed(() => effectiveRole.value === 'manage')
+const canComment = computed(() => accessCan(access.value, 'comment', true))
+const canCopyContent = computed(() => accessCan(access.value, 'copy', true))
+const canExportContent = computed(() => accessCan(access.value, 'export', canEditContent.value))
+const canManageCollaborators = computed(() =>
+  accessCan(access.value, 'manageCollaborators', canManagePage.value))
+const canViewAudience = computed(() => accessCan(access.value, 'viewAudience', true))
+const canOpenPermissionSettings = computed(() => canManagePage.value)
+const canTransferOwner = computed(() => accessCan(access.value, 'transferOwner', false))
+const spaceVisibility = computed<Visibility>(() =>
+  spaces.list.find((item) => item.id === page.value?.spaceId)?.visibility ?? 'private')
+const canonicalPageUrl = computed(() => {
+  if (!page.value) return ''
+  const href = router.resolve({ name: 'page', params: pageRouteParams() }).href
+  return new URL(href, location.href).href
+})
 const headings = ref<TocHeading[]>([])
 /** Stable, shareable fragment for each heading (duplicates get -2, -3, …). */
 const headingSlugsByIndex = computed<Map<number, string>>(() => buildHeadingSlugs(headings.value))
@@ -428,8 +478,9 @@ async function heartbeat() {
     // A change made while the beat was on the wire must still be sent by its own watch.
     lastPresenceKey = sentKey
     lastCursorAt = Date.now()
-  } catch {
-    // Ignore: the next beat retries.
+  } catch (e) {
+    if (isForbidden(e)) handleForbidden(e)
+    // Otherwise ignore: the next beat retries.
   }
 }
 
@@ -465,8 +516,9 @@ async function sendPresence() {
       `/pages/${encodeURIComponent(page)}/presence`,
       presencePayload(currentCursor, currentCommentCursor, editingBoardId.value))
     if (data.readers) readers.value = data.readers
-  } catch {
+  } catch (e) {
     lastPresenceKey = '' // retry with the next selection change or heartbeat
+    if (isForbidden(e)) handleForbidden(e)
   }
 }
 
@@ -1716,6 +1768,10 @@ function onTitleClick() {
 }
 
 function startTitleComment(useSelection = false) {
+  if (!canComment.value) {
+    toast('当前权限设置不允许评论、回复或点赞', 'error')
+    return
+  }
   const textarea = titleRef.value
   let range: { start: number; end: number } | null = null
   if (useSelection) {
@@ -2205,12 +2261,13 @@ let liveEditorTimer: ReturnType<typeof setTimeout> | undefined
 let disconnectLive: (() => void) | undefined
 /** True while the live channel is open; the polling fallback stays quiet in that case. */
 let liveConnected = false
+let liveConnectionNeedsReconnect = false
 let draftTimer: ReturnType<typeof setTimeout> | undefined
 let lastDraftAt = 0
 
 interface LiveMessage {
   type: 'hello' | 'draft' | 'saved' | 'readers' | 'collab-steps' | 'collab-snapshot' | 'collab-meta' | 'board-ops'
-    | 'page-like' | 'comment-created' | 'comment-updated' | 'comment-deleted' | 'comment-like'
+    | 'page-like' | 'comment-created' | 'comment-updated' | 'comment-deleted' | 'comment-like' | 'access-revoked'
   engagementVersion?: number
   clientId?: string
   content?: string
@@ -2267,6 +2324,7 @@ function connectLive() {
   disconnectLive = subscribePage(key, liveClientId, {
     onOpen: () => {
       liveConnected = true
+      liveConnectionNeedsReconnect = false
       // Catch up on anything saved or stepped while the connection was down. The polling
       // fallback may still be in flight; retry briefly so its `syncing` guard cannot swallow
       // this one-off catch-up after polling has been switched off.
@@ -2282,6 +2340,7 @@ function connectLive() {
     },
     onError: () => {
       liveConnected = false
+      liveConnectionNeedsReconnect = true
     },
     onMessage: (data) => {
       let message: LiveMessage
@@ -2304,6 +2363,14 @@ function liveCommentNotice(message: LiveMessage): string {
 }
 
 async function onLiveMessage(message: LiveMessage) {
+  if (message.type === 'access-revoked') {
+    liveConnected = false
+    liveConnectionNeedsReconnect = true
+    disconnectLive?.()
+    disconnectLive = undefined
+    void refreshAccess()
+    return
+  }
   if (message.type === 'readers') {
     if (message.readers) readers.value = message.readers
     return
@@ -2470,7 +2537,8 @@ async function sendDraft() {
       title: title.value.trim(),
       icon: icon.value,
     })
-  } catch {
+  } catch (e) {
+    if (isForbidden(e)) handleForbidden(e)
     // Best-effort: the next autosave still delivers the content.
   }
 }
@@ -2510,7 +2578,8 @@ async function syncFromServer(force = false) {
     baseContent = state.content ?? ''
     baseTitle = state.title ?? ''
     await applyRemoteBody(state.content ?? '', state.title ?? '', state.icon ?? '')
-  } catch {
+  } catch (e) {
+    if (isForbidden(e)) handleForbidden(e)
     // Best-effort: the next poll retries.
   } finally {
     syncing = false
@@ -2573,7 +2642,8 @@ async function syncCollab(attempt = 0): Promise<void> {
       return
     }
     editor.applyCollabPayload(state)
-  } catch {
+  } catch (e) {
+    if (isForbidden(e)) handleForbidden(e)
     // The live channel or the next call retries; local steps stay queued in the editor.
   }
 }
@@ -2623,7 +2693,8 @@ async function saveMetaNow(): Promise<void> {
     page.value.revision = saved.revision
     page.value.updatedAt = saved.updatedAt ?? page.value.updatedAt
     baseTitle = value
-  } catch {
+  } catch (e) {
+    if (isForbidden(e)) handleForbidden(e)
     // The next keystroke, snapshot or export retries.
   }
 }
@@ -2648,6 +2719,10 @@ function refreshDraftCommentAnchors() {
 }
 
 function onCommentSelection(anchor: TextAnchor) {
+  if (!canComment.value) {
+    toast('当前权限设置不允许评论、回复或点赞', 'error')
+    return
+  }
   activeComment.value = null
   activeDraftAnchor.value = { ...anchor }
   composingAnchor.value = { ...anchor }
@@ -2878,7 +2953,8 @@ async function syncEngagement(): Promise<void> {
   try {
     const data = await api.get<EngagementSnapshot>(`/pages/${encodeURIComponent(key)}/comments`)
     if (page.value?.id === id) applyEngagementSnapshot(data)
-  } catch {
+  } catch (e) {
+    if (isForbidden(e)) handleForbidden(e)
     // The next live event or reconnect retries.
   } finally {
     engagementSyncInFlight = false
@@ -3007,7 +3083,7 @@ async function addShortcutFromMenu() {
     const created = await shortcuts.add('page', page.value.id)
     toast(created ? '已添加到快捷方式' : '已在快捷方式中')
   } catch (e) {
-    toast(errorMessage(e), 'error')
+    if (!handleForbidden(e)) toast(errorMessage(e), 'error')
   }
 }
 
@@ -3020,6 +3096,10 @@ function copyLinkFromMenu() {
 async function exportPage(kind: ExportKind) {
   moreMenuOpen.value = false
   if (!page.value || exporting.value) return
+  if (!canExportContent.value) {
+    toast('当前权限设置不允许导出、下载或打印', 'error')
+    return
+  }
   exporting.value = true
   try {
     const target = await chooseSaveTarget(`${safeName(title.value.trim() || '无标题')}.${EXPORT_EXTENSION[kind]}`)
@@ -3071,7 +3151,7 @@ async function exportPage(kind: ExportKind) {
     exportStateTimer = setTimeout(() => { exportState.value = null }, 900)
   } catch (e) {
     exportState.value = null
-    toast(errorMessage(e), 'error')
+    if (!handleForbidden(e)) toast(errorMessage(e), 'error')
   } finally {
     exporting.value = false
   }
@@ -3088,7 +3168,7 @@ function reportPartialExport(result: PageExportResult): void {
 }
 
 /** Whether the user may edit at all (permission and no unresolved conflict). */
-const canModify = computed(() => !!page.value && page.value.myRole !== 'reader' && status.value !== 'conflict')
+const canModify = computed(() => !!page.value && canEditContent.value && status.value !== 'conflict')
 /** Whether the editor is actually in edit mode for this tab (read mode disables autosave). */
 const canEdit = computed(() => canModify.value && !readMode.value)
 // Inline preview editing only counts on an editable article; leaving edit mode clears the
@@ -3097,6 +3177,13 @@ watch(canEdit, (value) => {
   articleEditable.value = value
   if (!value) clearInlineEdit()
 }, { immediate: true })
+watch(canEditContent, (value) => {
+  if (value) return
+  importOpen.value = false
+  iconPicker.value = false
+  modeMenuOpen.value = false
+  if (openBoardId.value != null) boardEditing.value = false
+})
 
 /**
  * Whether the body editor's local undo/redo stacks can be used (PRD article-undo F-3).
@@ -3220,6 +3307,102 @@ let baseContent = ''
 let baseTitle = ''
 let dirtySince: number | null = null
 
+function isForbidden(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 403
+}
+
+/** Stops every live connection and clears the document so revoked content cannot linger. */
+function stopPageConnections() {
+  stopPresence()
+  disconnectLive?.()
+  disconnectLive = undefined
+  liveConnected = false
+  clearInterval(syncTimer)
+  syncTimer = undefined
+  clearTimeout(timer)
+  timer = undefined
+  clearTimeout(metaTimer)
+  metaTimer = undefined
+  clearTimeout(draftTimer)
+  draftTimer = undefined
+  clearTimeout(engagementSyncTimer)
+  engagementSyncTimer = undefined
+  clearTimeout(exportStateTimer)
+  exportStateTimer = undefined
+  clearInlineEdit()
+  emitBoardExit()
+}
+
+function enterNoAccess(message = '你无权访问此文档') {
+  noAccess.value = true
+  noAccessMessage.value = message || '你无权访问此文档'
+  stopPageConnections()
+  activeDialog.value = null
+  panel.value = null
+  iconPicker.value = false
+  modeMenuOpen.value = false
+  moreMenuOpen.value = false
+  openBoardId.value = null
+  page.value = null
+  access.value = null
+  title.value = ''
+  icon.value = ''
+  content.value = ''
+  baseContent = ''
+  baseTitle = ''
+  comments.value = []
+  commentAnchors.value = []
+  draftCommentAnchors.value = []
+  readers.value = []
+  status.value = 'saved'
+  loadError.value = ''
+}
+
+function handleForbidden(e: unknown) {
+  if (isForbidden(e)) {
+    enterNoAccess(errorMessage(e))
+    return true
+  }
+  return false
+}
+
+let accessSeq = 0
+async function refreshAccess(): Promise<PageAccess | null> {
+  if (noAccess.value) return null
+  const key = pageKey.value
+  if (!key) return null
+  const seq = ++accessSeq
+  try {
+    const next = await api.get<PageAccess>(`/pages/${encodeURIComponent(key)}/access`)
+    if (seq !== accessSeq || pageKey.value !== key) return access.value
+    const previous = access.value?.effectiveRole ?? page.value?.effectiveRole
+    access.value = next
+    if (next.effectiveRole === 'none') {
+      enterNoAccess('你无权访问此文档')
+      return null
+    }
+    if (previous !== next.effectiveRole && next.effectiveRole === 'read') {
+      clearInlineEdit()
+      if (openBoardId.value != null) boardEditing.value = false
+    }
+    if (liveConnectionNeedsReconnect) {
+      liveConnectionNeedsReconnect = false
+      connectLive()
+    }
+    return next
+  } catch (e) {
+    if (handleForbidden(e)) return null
+    toast(`权限信息刷新失败：${errorMessage(e)}`, 'error')
+    return null
+  }
+}
+
+async function ensureAccess(): Promise<boolean> {
+  if (access.value) return true
+  await refreshAccess()
+  return !!access.value && !noAccess.value
+}
+
 async function load() {
   try {
     const data = await api.get<{ page: PageDetail }>(`/pages/by-key/${encodeURIComponent(props.pageKey)}`)
@@ -3230,6 +3413,8 @@ async function load() {
       return
     }
     page.value = data.page
+    lastSpaceKey.value = data.page.spacePublicId
+    access.value = null
     lastEngagementVersion = data.page.engagementVersion ?? 0
     // The canonical URL has no space segment; the sidebar follows the loaded page.
     spaces.pageSpaceId = data.page.spaceId
@@ -3242,10 +3427,18 @@ async function load() {
     commentAnchors.value = []
     refreshDraftCommentAnchors()
     try {
+      access.value = await api.get<PageAccess>(
+        `/pages/${encodeURIComponent(data.page.publicId)}/access`)
+    } catch (e) {
+      if (isForbidden(e)) throw e
+      toast(`权限信息加载失败：${errorMessage(e)}`, 'error')
+    }
+    try {
       const commentsData = await api.get<EngagementSnapshot>(
         `/pages/${encodeURIComponent(data.page.publicId)}/comments`)
       applyEngagementSnapshot(commentsData)
     } catch (e) {
+      if (isForbidden(e)) throw e
       toast(errorMessage(e), 'error')
     }
     status.value = 'saved'
@@ -3260,8 +3453,13 @@ async function load() {
     revealHeadingFromRoute()
     void revealMentionFromRoute()
     void revealCommentFromRoute()
+    if (noAccess.value) {
+      stopPageConnections()
+      return
+    }
     connectLive()
   } catch (e) {
+    if (handleForbidden(e)) return
     loadError.value = errorMessage(e)
   }
 }
@@ -3450,6 +3648,10 @@ async function performSave(): Promise<void> {
       }
     }
   } catch (e) {
+    if (handleForbidden(e)) {
+      status.value = 'saved'
+      return
+    }
     status.value = 'error'
     toast(errorMessage(e), 'error')
     timer = setTimeout(save, 5000)
@@ -4057,7 +4259,7 @@ async function toggleFavorite() {
     page.value.favorite = res.favorite
     toast(res.favorite ? '已收藏' : '已取消收藏')
   } catch (e) {
-    toast(errorMessage(e), 'error')
+    if (!handleForbidden(e)) toast(errorMessage(e), 'error')
   }
 }
 
@@ -4206,6 +4408,10 @@ function playArticleLikeAnimation(liked: boolean): void {
 
 async function togglePageLike() {
   if (!page.value || articleLikeBusy.value) return
+  if (!canComment.value) {
+    toast('当前权限设置不允许评论、回复或点赞', 'error')
+    return
+  }
   const nextLiked = !page.value.likedByMe
   if (nextLiked) localLikeEchoUntil = Date.now() + 1500
   playArticleLikeAnimation(nextLiked)
@@ -4220,6 +4426,7 @@ async function togglePageLike() {
     page.value.likedByMe = res.likedByMe
     page.value.likers = res.likers
   } catch (e) {
+    if (handleForbidden(e)) return
     toast(errorMessage(e), 'error')
   } finally {
     articleLikeBusy.value = false
@@ -4242,15 +4449,127 @@ async function onRestored() {
   toast('已恢复到该版本')
 }
 
-function copyLink() {
+async function copyLink() {
   // Copy the canonical article URL (readable slug, no transient query markers).
-  const href = router.resolve({ name: 'page', params: pageRouteParams() }).href
-  const url = new URL(href, location.href).href
-  navigator.clipboard?.writeText(url).then(() => toast('链接已复制'), () => toast('复制失败', 'error'))
+  const url = canonicalPageUrl.value
+  if (!url) return
+  const ok = await copyText(url)
+  if (ok) toast('链接已复制')
+  else toast(`复制失败，请手动复制当前地址：${url}`, 'error')
+}
+
+async function openAccessDialog(dialog: ActiveDialog, trigger: 'header' | 'more' | null = null) {
+  if (trigger === 'header') dialogReturnSelector.value = '.share-header-btn'
+  else if (trigger === 'more' || !activeDialog.value) dialogReturnSelector.value = '.more-trigger-btn'
+  moreMenuOpen.value = false
+  if (!page.value) return
+  if (!(await ensureAccess())) return
+  if (dialog === 'collaborators' && !canManageCollaborators.value) {
+    toast('当前权限设置不允许管理协作者', 'error')
+    return
+  }
+  if (dialog === 'settings' && !canOpenPermissionSettings.value) {
+    toast('仅可管理角色可修改权限设置', 'error')
+    return
+  }
+  if (dialog === 'transfer' && !canTransferOwner.value) {
+    toast('仅页面所有者或系统管理员可转移所有权', 'error')
+    return
+  }
+  activeDialog.value = dialog
+}
+
+function onDialogPermissionsChanged() {
+  void refreshAccess()
+}
+
+async function copyContentFromMenu() {
+  moreMenuOpen.value = false
+  if (!page.value) return
+  if (!canCopyContent.value) {
+    toast('当前权限设置不允许复制内容', 'error')
+    return
+  }
+  try {
+    const result = await api.post<{ format: string; text: string }>(
+      `/pages/${encodeURIComponent(pageKey.value!)}/copy`)
+    const ok = await copyText(result.text ?? '')
+    toast(ok ? '正文已复制' : '复制失败，请手动选择正文复制', ok ? 'info' : 'error')
+  } catch (e) {
+    if (handleForbidden(e)) return
+    toast(errorMessage(e), 'error')
+  }
+}
+
+function escapePrintTitle(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch] ?? ch))
+}
+
+function printAuthorizedDocument(docTitle: string, html: string): boolean {
+  const frame = document.createElement('iframe')
+  frame.setAttribute('data-print-frame', '')
+  frame.setAttribute('aria-hidden', 'true')
+  frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden'
+  document.body.appendChild(frame)
+  const doc = frame.contentDocument
+  if (!doc) {
+    frame.remove()
+    return false
+  }
+  let cleaned = false
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    window.setTimeout(() => frame.remove(), 600)
+    window.removeEventListener('afterprint', cleanup)
+  }
+  window.addEventListener('afterprint', cleanup)
+  frame.onload = () => {
+    try {
+      frame.contentWindow?.focus()
+      frame.contentWindow?.print()
+    } catch {
+      // The server-authorized content is still available; the print dialog was refused.
+    } finally {
+      cleanup()
+    }
+  }
+  doc.open()
+  doc.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escapePrintTitle(docTitle)}</title>` +
+    '<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;' +
+    'line-height:1.65;padding:32px;color:#1f2329}img{max-width:100%}table{border-collapse:collapse}' +
+    'td,th{border:1px solid #ddd;padding:6px}</style></head><body>' + html + '</body></html>')
+  doc.close()
+  window.setTimeout(cleanup, 30000)
+  return true
+}
+
+async function printFromMenu() {
+  moreMenuOpen.value = false
+  if (!page.value) return
+  if (!canExportContent.value) {
+    toast('当前权限设置不允许打印', 'error')
+    return
+  }
+  try {
+    const result = await api.post<{ format: string; title?: string; content?: string }>(
+      `/pages/${encodeURIComponent(pageKey.value!)}/print`)
+    const ok = printAuthorizedDocument(result.title || title.value.trim() || '无标题', result.content ?? '')
+    toast(ok ? '已打开打印预览' : '打印失败，请稍后重试', ok ? 'info' : 'error')
+  } catch (e) {
+    if (handleForbidden(e)) return
+    toast(errorMessage(e), 'error')
+  }
 }
 
 function beforeUnload(e: BeforeUnloadEvent) {
-  if (status.value === 'dirty' || status.value === 'saving' || status.value === 'error') {
+  if (canEditContent.value && (status.value === 'dirty' || status.value === 'saving' || status.value === 'error')) {
     save()
     e.preventDefault()
   }
@@ -4259,6 +4578,7 @@ function beforeUnload(e: BeforeUnloadEvent) {
 /** Leaves the reader list as soon as the tab closes instead of waiting for the TTL. */
 function onPageHide() {
   clearInlineEdit()
+  if (noAccess.value) return
   if (!hasActiveSession(auth)) return
   if (collabMode.value) void editorRef.value?.flushCollab()
   else if (status.value === 'dirty' || status.value === 'error') void save()
@@ -4273,6 +4593,7 @@ function onPageHide() {
 
 /** Coming back from the back-forward cache: timers were frozen, announce presence again. */
 function onPageShow() {
+  if (noAccess.value) return
   refreshActiveCursor()
   void heartbeat()
   void syncFromServer(true)
@@ -4364,7 +4685,21 @@ onBeforeRouteLeave(async () => {
 </script>
 
 <template>
-  <div v-if="loadError" class="page-scroll"><p class="empty">{{ loadError }}</p></div>
+  <div v-if="noAccess" class="page-no-access" role="alert">
+    <AppIcon name="lock" :size="38" />
+    <h2>你无权访问此文档</h2>
+    <p class="muted">{{ noAccessMessage }}。当前正文、协同连接、在线心跳与实时推送已停止。</p>
+    <div class="page-no-access-actions">
+      <RouterLink v-if="lastSpaceKey" class="btn primary" :to="{ name: 'space', params: { spaceId: lastSpaceKey } }">返回空间</RouterLink>
+      <RouterLink class="btn" :to="{ name: 'home' }">返回首页</RouterLink>
+    </div>
+  </div>
+  <div v-else-if="loadError" class="page-scroll">
+    <div class="page-no-access">
+      <p class="empty">{{ loadError }}</p>
+      <RouterLink class="btn" :to="{ name: 'home' }">返回首页</RouterLink>
+    </div>
+  </div>
   <div v-else-if="page" class="page-layout">
     <div class="page-main">
       <header class="page-header">
@@ -4381,19 +4716,19 @@ onBeforeRouteLeave(async () => {
           <span class="crumb-current ellipsis" :title="title || '无标题'">{{ title || '无标题' }}</span>
         </nav>
         <div class="header-actions">
-          <div v-if="readers.length > 1" ref="readerMenu" class="reader-menu">
+          <div v-if="canViewAudience && readers.length > 1" ref="readerMenu" class="reader-menu">
             <button type="button" class="reader-stack" :title="`${readerNames} 正在阅读这篇文章`"
                     :aria-expanded="readersOpen" @click="readersOpen = !readersOpen">
               <span v-for="reader in visibleReaders" :key="reader.id" class="avatar small reader-avatar"
-                    :class="{ commenting: reader.commentBlock != null }"
-                    :title="`${reader.name}${reader.department ? ` · ${reader.department}` : ''}${reader.commentBlock != null ? ' · 正在评论' : ''}`">{{ reader.name.slice(0, 1) }}</span>
+                    :class="{ commenting: reader.commentBlock != null, generic: audienceAvatarIsGeneric(reader) }"
+                    :title="`${reader.name}${reader.department ? ` · ${reader.department}` : ''}${reader.commentBlock != null ? ' · 正在评论' : ''}`">{{ audienceAvatarText(reader) }}</span>
               <span v-if="hiddenReaderCount" class="avatar small reader-avatar reader-more"
                     :title="`还有 ${hiddenReaderCount} 人正在阅读，点击查看全部`">+{{ hiddenReaderCount }}</span>
             </button>
             <div v-if="readersOpen" class="reader-popover">
               <p class="reader-popover-head">{{ readers.length }} 人正在阅读</p>
               <div v-for="reader in readers" :key="reader.id" class="reader-popover-item">
-                <span class="avatar small">{{ reader.name.slice(0, 1) }}</span>
+                <span class="avatar small" :class="{ generic: audienceAvatarIsGeneric(reader) }">{{ audienceAvatarText(reader) }}</span>
                 <span class="reader-popover-info">
                   <strong>{{ reader.name }}<em v-if="reader.id === auth.user?.id">（你）</em></strong>
                   <small v-if="reader.department">{{ reader.department }}</small>
@@ -4409,7 +4744,7 @@ onBeforeRouteLeave(async () => {
           <span class="save-status" :class="status" :title="`最后保存：${fullTime(page.updatedAt)}`">
             <span class="save-dot" aria-hidden="true" />{{ statusText }}
           </span>
-          <span v-if="page.myRole === 'reader'" class="badge role-badge">{{ SPACE_ROLE_LABEL.reader }}</span>
+          <span v-if="effectiveRole === 'read'" class="badge role-badge">{{ SPACE_ROLE_LABEL.reader }}</span>
 
           <span class="header-divider" aria-hidden="true"></span>
 
@@ -4437,15 +4772,20 @@ onBeforeRouteLeave(async () => {
             </svg>
             <span v-if="commentCount" class="icon-count">{{ commentCount }}</span>
           </button>
-          <button v-if="page.myRole !== 'reader'" class="icon-btn header-icon" :class="{ on: panel === 'history' }" title="历史版本" @click="toggleHistory">
+          <button class="icon-btn header-icon" :class="{ on: panel === 'history' }" title="历史版本" @click="toggleHistory">
             <svg viewBox="0 0 20 20" aria-hidden="true">
               <path d="M4.6 10a5.4 5.4 0 1 1 1.6 3.8" />
               <path d="M4 6.4v3.8h3.8" />
               <path d="M10 7.2v3.1l2 1.2" />
             </svg>
           </button>
+          <button type="button" class="icon-btn header-icon share-header-btn" title="分享" aria-label="分享"
+                  @click="openAccessDialog('share', 'header')">
+            <AppIcon name="users" :size="17" />
+            <span class="share-header-label">分享</span>
+          </button>
           <div ref="moreMenu" class="menu-anchor">
-            <button type="button" class="icon-btn header-icon" :class="{ on: moreMenuOpen }" title="更多"
+            <button type="button" class="icon-btn header-icon more-trigger-btn" :class="{ on: moreMenuOpen }" title="更多"
                     aria-haspopup="menu" :aria-expanded="moreMenuOpen" @click="toggleMoreMenu">
               <svg viewBox="0 0 20 20" aria-hidden="true">
                 <circle cx="4.5" cy="10" r="1.3" class="dot" />
@@ -4454,6 +4794,29 @@ onBeforeRouteLeave(async () => {
               </svg>
             </button>
             <div v-if="moreMenuOpen" class="menu-popover more-menu" role="menu">
+              <p class="menu-label">文档权限</p>
+              <button type="button" role="menuitem" :disabled="!canManageCollaborators"
+                      :title="canManageCollaborators ? '管理协作者' : '当前权限设置不允许管理协作者'"
+                      @click="openAccessDialog('collaborators')">
+                <AppIcon name="users" :size="16" /> <span>管理协作者</span>
+              </button>
+              <button type="button" role="menuitem" :disabled="!canOpenPermissionSettings"
+                      :title="canOpenPermissionSettings ? '权限设置' : '仅可管理角色可修改权限设置'"
+                      @click="openAccessDialog('settings')">
+                <AppIcon name="settings" :size="16" /> <span>权限设置</span>
+              </button>
+              <button type="button" role="menuitem" :disabled="!canTransferOwner"
+                      :title="canTransferOwner ? '转移所有权' : '仅页面所有者或系统管理员可转移所有权'"
+                      @click="openAccessDialog('transfer')">
+                <AppIcon name="key" :size="16" /> <span>转移所有权</span>
+              </button>
+              <button type="button" role="menuitem" @click="openAccessDialog('info')">
+                <AppIcon name="file" :size="16" /> <span>文档信息</span>
+              </button>
+              <p class="menu-label">分享与协作</p>
+              <button type="button" role="menuitem" @click="openAccessDialog('share')">
+                <AppIcon name="link" :size="16" /> <span>分享文档…</span>
+              </button>
               <button type="button" role="menuitem" @click="favoriteFromMenu">
                 <svg class="menu-icon" :class="{ filled: page.favorite }" viewBox="0 0 20 20" aria-hidden="true">
                   <path d="m10 3 2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 13.8 5.8 16l.8-4.7L3.2 8l4.7-.7z" />
@@ -4474,12 +4837,25 @@ onBeforeRouteLeave(async () => {
                 </svg>
                 <span>复制链接</span>
               </button>
-              <template v-if="page.myRole !== 'reader'">
+              <p class="menu-label">内容</p>
+              <button type="button" role="menuitem" :disabled="!canCopyContent"
+                      :title="canCopyContent ? '复制正文（纯文本）' : '当前权限设置不允许复制内容'"
+                      @click="copyContentFromMenu">
+                <AppIcon name="file" :size="16" /> <span>复制正文</span>
+              </button>
+              <button type="button" role="menuitem" :disabled="!canExportContent"
+                      :title="canExportContent ? '打印文档' : '当前权限设置不允许打印'"
+                      @click="printFromMenu">
+                <AppIcon name="file" :size="16" /> <span>打印</span>
+              </button>
+              <template v-if="canExportContent">
                 <p class="menu-label">导出为</p>
                 <button type="button" role="menuitem" :disabled="exporting" @click="exportPage('md')">Markdown（.md）</button>
                 <button type="button" role="menuitem" :disabled="exporting" @click="exportPage('pdf')">PDF（.pdf）</button>
                 <button type="button" role="menuitem" :disabled="exporting" @click="exportPage('docx')">Word（.docx）</button>
                 <button v-if="hasChildren" type="button" role="menuitem" :disabled="exporting" @click="exportPage('zip')">本页及子页面（.zip）</button>
+              </template>
+              <template v-if="canEditContent">
                 <p class="menu-label">导入</p>
                 <button type="button" role="menuitem" @click="moreMenuOpen = false; importOpen = true">Markdown 为子页面…</button>
               </template>
@@ -4503,7 +4879,7 @@ onBeforeRouteLeave(async () => {
               <button type="button" :class="{ on: readMode }" @click="setMode('read')">阅读</button>
             </div>
           </div>
-          <button v-if="page.myRole !== 'reader'" class="btn primary small new-page" @click="createPage(router, page.spaceId, page.id)">
+          <button v-if="canEditContent" class="btn primary small new-page" @click="createPage(router, page.spaceId, page.id)">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11" /></svg>
             子页面
           </button>
@@ -4623,9 +4999,9 @@ onBeforeRouteLeave(async () => {
                         'is-liking': articleLikeAnimation === 'like',
                         'is-unliking': articleLikeAnimation === 'unlike',
                       }" type="button"
-                      :disabled="articleLikeBusy" :aria-pressed="page.likedByMe ? 'true' : 'false'"
+                      :disabled="articleLikeBusy || !canComment" :aria-pressed="page.likedByMe ? 'true' : 'false'"
                       :aria-label="page.likedByMe ? '取消点赞' : '点赞'"
-                      :title="page.likedByMe ? '取消点赞' : '点赞'" @click="togglePageLike">
+                      :title="!canComment ? '当前权限设置不允许点赞' : (page.likedByMe ? '取消点赞' : '点赞')" @click="togglePageLike">
                 <AppIcon name="like" :size="34" />
               </button>
             </div>
@@ -4642,25 +5018,26 @@ onBeforeRouteLeave(async () => {
                 <span v-for="(liker, index) in pageLikers" :key="liker.id" class="article-liker"
                       :style="{ animationDelay: `${Math.min(index, 8) * 30}ms` }"
                       :title="`${liker.name} 点赞了`">
-                  <span class="avatar article-liker-avatar">{{ liker.name.slice(0, 1) }}</span>
+                  <span class="avatar article-liker-avatar" :class="{ generic: audienceAvatarIsGeneric(liker) }">{{ audienceAvatarText(liker) }}</span>
                   <span class="article-liker-name">{{ liker.name }}</span>
                 </span>
               </div>
             </div>
           </div>
-          <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="null" :comments="comments"
-                        @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" @mention-click="onMentionClick" />
+          <CommentPanel v-if="hasDocumentContent || hasFullTextComments" mode="section" :page-id="page.id" :page-key="page.publicId" :can-moderate="canManagePage" :can-comment="canComment" :anchor="null" :comments="comments"
+                        @comments-loaded="onCommentsLoaded" @select-anchor="selectCommentAnchor" @mention-click="onMentionClick"
+                        @forbidden="handleForbidden" />
         </article>
         </div>
         <Transition name="comment-drawer">
-          <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :page-key="page.publicId" :can-moderate="page.myRole === 'admin'" :anchor="selectionAnchor" :anchor-top="selectionTop"
+          <CommentPanel v-if="panel === 'comments'" ref="commentRailRef" mode="anchor" :page-id="page.id" :page-key="page.publicId" :can-moderate="canManagePage" :can-comment="canComment" :anchor="selectionAnchor" :anchor-top="selectionTop"
                         :resolve-anchor-top="resolveCommentAnchorTop" :comments="comments" :active-comment="activeComment"
                         @close="closeComments" @comments-loaded="onCommentsLoaded" @anchor-created="onAnchorCreated"
                         @drafts-changed="onDraftsChanged" @active-draft-changed="onActiveDraftChanged"
                         @select-anchor="selectCommentAnchor" @activate-comment="onCommentCardActivate"
                         @deactivate-comment="onDeactivateComment"
                         @align-active="onCommentAlignActive" @layout-changed="onCommentLayoutChanged"
-                        @mention-click="onMentionClick" />
+                        @mention-click="onMentionClick" @forbidden="handleForbidden" />
         </Transition>
         </div>
         </div>
@@ -4685,6 +5062,29 @@ onBeforeRouteLeave(async () => {
       </div>
     </div>
     <ImportDialog v-if="importOpen" :space-key="page.spacePublicId" :parent="{ id: page.id, title }" @close="importOpen = false" />
+    <SharePanel v-if="activeDialog === 'share' && access" :page-key="page.publicId" :page-title="title || '无标题'"
+                :access="access" :space-visibility="spaceVisibility" :canonical-url="canonicalPageUrl"
+                :return-focus-selector="dialogReturnSelector"
+                @close="activeDialog = null"
+                @open-settings="openAccessDialog('settings')"
+                @open-collaborators="openAccessDialog('collaborators')"
+                @permissions-changed="onDialogPermissionsChanged" />
+    <CollaboratorManager v-if="activeDialog === 'collaborators' && access" :page-key="page.publicId" :access="access"
+                         :return-focus-selector="dialogReturnSelector"
+                         @close="activeDialog = null" @permissions-changed="onDialogPermissionsChanged" />
+    <PermissionSettingsDialog v-if="activeDialog === 'settings' && access" :page-key="page.publicId" :access="access"
+                              :return-focus-selector="dialogReturnSelector"
+                              @close="activeDialog = null" @saved="onDialogPermissionsChanged"
+                              @permissions-changed="onDialogPermissionsChanged" />
+    <TransferOwnerDialog v-if="activeDialog === 'transfer' && access" :page-key="page.publicId"
+                         :page-title="title || '无标题'" :access="access"
+                         :return-focus-selector="dialogReturnSelector"
+                         @close="activeDialog = null" @transferred="onDialogPermissionsChanged"
+                         @permissions-changed="onDialogPermissionsChanged" />
+    <DocumentInfoDialog v-if="activeDialog === 'info' && access" :page-key="page.publicId"
+                        :page-title="title || '无标题'" :access="access"
+                        :return-focus-selector="dialogReturnSelector"
+                        @close="activeDialog = null" @permissions-changed="onDialogPermissionsChanged" />
     <!-- The full screen board editor (PRD F-2). The page owns it, so that opening a board
          does not re-render the document editor. -->
     <BoardEditor v-if="openBoardId != null" :board-id="openBoardId" :page-id="page.id" :editable="canEdit"

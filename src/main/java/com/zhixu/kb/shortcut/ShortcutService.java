@@ -3,6 +3,7 @@ package com.zhixu.kb.shortcut;
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Db;
+import com.zhixu.kb.page.PageAccessService;
 import com.zhixu.kb.space.SpaceAccess;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -41,10 +42,12 @@ public class ShortcutService {
 
     private final JdbcTemplate jdbc;
     private final SpaceAccess access;
+    private final PageAccessService pageAccess;
 
-    public ShortcutService(JdbcTemplate jdbc, SpaceAccess access) {
+    public ShortcutService(JdbcTemplate jdbc, SpaceAccess access, PageAccessService pageAccess) {
         this.jdbc = jdbc;
         this.access = access;
+        this.pageAccess = pageAccess;
     }
 
     /** The signed-in user's shortcuts, ordered by the position they arranged themselves. */
@@ -79,8 +82,8 @@ public class ShortcutService {
                 // page is normally still there; skip anything that vanished meanwhile.
                 if (target == null) continue;
                 boolean deleted = target.get("deletedAt") != null;
-                boolean visible = visible(target);
-                String status = deleted ? "deleted" : (visible ? "ok" : "forbidden");
+                if (pageAccess.canReadIncludingDeleted(pageId, user) == false) continue;
+                String status = deleted ? "deleted" : "ok";
                 items.add(new Item(id, PAGE, pageId, String.valueOf(target.get("publicKey")),
                         String.valueOf(target.get("title")), String.valueOf(target.get("icon")),
                         ((Number) target.get("spaceId")).intValue(), String.valueOf(target.get("spaceName")),
@@ -103,8 +106,8 @@ public class ShortcutService {
     public AddResult add(String targetType, int targetId, User user) {
         if (PAGE.equals(targetType)) {
             Map<String, Object> target = pageTarget(targetId);
-            if (!readable((Integer) target.get("spaceId"), user)) throw ApiException.forbidden("你无权访问该目标");
             if (target.get("deletedAt") != null) throw ApiException.badRequest("目标已被删除，无法固定");
+            if (!pageAccess.canRead(targetId, user)) throw ApiException.forbidden("你无权访问该目标");
             Integer existing = existing(user.id(), PAGE, targetId);
             if (existing != null) return new AddResult(item(user, existing), false);
             enforceLimit(user.id());

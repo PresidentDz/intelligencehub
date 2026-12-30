@@ -1,9 +1,15 @@
 package com.zhixu.kb.page;
 
+import com.zhixu.kb.common.ApiException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +41,8 @@ public class PageLiveService {
 
     private record Subscriber(int userId, String clientId, SseEmitter emitter) {}
 
+    private final JdbcTemplate jdbc;
+    private final PageAccessService access;
     private final Map<Integer, Set<Subscriber>> subscribers = new ConcurrentHashMap<>();
     private final Map<Integer, Draft> drafts = new ConcurrentHashMap<>();
     private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor(task -> {
@@ -43,12 +51,23 @@ public class PageLiveService {
         return thread;
     });
 
+    /** Compatibility constructor for isolated unit checks without a database. */
     public PageLiveService() {
+        this(null, null);
+    }
+
+    @Autowired
+    public PageLiveService(JdbcTemplate jdbc, PageAccessService access) {
+        this.jdbc = jdbc;
+        this.access = access;
         heartbeat.scheduleAtFixedRate(this::beat, HEARTBEAT_SECONDS, HEARTBEAT_SECONDS, TimeUnit.SECONDS);
     }
 
     /** Registers a listener. The caller has already checked that this user may read the page. */
     public SseEmitter subscribe(int pageId, int userId, String clientId) {
+        if (!canRead(pageId, userId)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "PAGE_NO_ACCESS", "你无权访问该文档");
+        }
         SseEmitter emitter = new SseEmitter(EMITTER_TIMEOUT_MS);
         Subscriber subscriber = new Subscriber(userId, clientId == null ? "" : clientId, emitter);
         subscribers.computeIfAbsent(pageId, ignored -> ConcurrentHashMap.newKeySet()).add(subscriber);
@@ -58,7 +77,7 @@ public class PageLiveService {
         Map<String, Object> hello = new LinkedHashMap<>();
         hello.put("type", "hello");
         Draft draft = drafts.get(pageId);
-        if (draft != null) hello.put("draft", draft);
+        if (draft != null && canEdit(pageId, userId)) hello.put("draft", draft);
         send(pageId, subscriber, hello);
         return emitter;
     }
@@ -158,10 +177,12 @@ public class PageLiveService {
     }
 
     /** Reader list and caret positions, so presence no longer needs its own polling. */
-    public void publishReaders(int pageId, List<?> readers) {        if (readers == null || subscribers.get(pageId) == null) return;
+    public void publishReaders(int pageId, List<?> readers) {
+        if (readers == null || subscribers.get(pageId) == null) return;
         Map<String, Object> message = new LinkedHashMap<>();
         message.put("type", "readers");
         message.put("readers", readers);
+        message.put("readerCount", readers.size());
         broadcast(pageId, null, message);
     }
 
@@ -213,6 +234,10 @@ public class PageLiveService {
         drafts.entrySet().removeIf(entry -> now - entry.getValue().at() > DRAFT_TTL_MS);
         subscribers.forEach((pageId, set) -> {
             for (Subscriber subscriber : set) {
+                if (!canRead(pageId, subscriber.userId())) {
+                    remove(pageId, subscriber);
+                    continue;
+                }
                 try {
                     synchronized (subscriber) {
                         subscriber.emitter().send(SseEmitter.event().comment("ping"));
@@ -228,10 +253,129 @@ public class PageLiveService {
         Set<Subscriber> set = subscribers.get(pageId);
         if (set == null || set.isEmpty()) return;
         for (Subscriber subscriber : set) {
+            if (!canRead(pageId, subscriber.userId())) {
+                remove(pageId, subscriber);
+                continue;
+            }
             // Never echo the editor's own draft to the tab that produced it.
             if (exceptClientId != null && exceptClientId.equals(subscriber.clientId())) continue;
-            send(pageId, subscriber, message);
+            Object type = message.get("type");
+            if (isEditOnlyMessage(type) && !canEdit(pageId, subscriber.userId())) continue;
+            Map<String, Object> payload = masksIdentity(type) && !canViewAudience(pageId, subscriber.userId())
+                    ? maskIdentity(message) : message;
+            send(pageId, subscriber, payload);
         }
+    }
+
+    /** Closes every open connection for a page after an ACL/settings/inheritance change. */
+    public void revokePage(int pageId) {
+        drafts.remove(pageId);
+        if (jdbc != null) jdbc.update("DELETE FROM page_presence WHERE page_id=?", pageId);
+        Set<Subscriber> set = subscribers.remove(pageId);
+        if (set == null) return;
+        for (Subscriber subscriber : new ArrayList<>(set)) revoke(pageId, subscriber);
+    }
+
+    /** Closes every connection for pages in one space (visibility/member removal). */
+    public void revokeSpace(int spaceId) {
+        if (jdbc == null) return;
+        List<Integer> pageIds = jdbc.queryForList(
+                "SELECT id FROM pages WHERE space_id=?", Integer.class, spaceId);
+        for (Integer pageId : pageIds) revokePage(pageId);
+    }
+
+    /** Closes one member's connections for pages of a space after membership changes. */
+    public void revokeUserInSpace(int spaceId, int userId) {
+        if (jdbc == null) return;
+        jdbc.update("DELETE p FROM page_presence p JOIN pages page ON page.id=p.page_id" +
+                " WHERE page.space_id=? AND p.user_id=?", spaceId, userId);
+        List<Integer> pageIds = jdbc.queryForList(
+                "SELECT id FROM pages WHERE space_id=?", Integer.class, spaceId);
+        for (Integer pageId : pageIds) {
+            Set<Subscriber> set = subscribers.get(pageId);
+            if (set == null) continue;
+            for (Subscriber subscriber : new ArrayList<>(set)) {
+                if (subscriber.userId() == userId) revoke(pageId, subscriber);
+            }
+        }
+    }
+
+    /** Closes connections for a page and all its descendants after a move/delete. */
+    public void revokeSubtree(int rootPageId) {
+        if (jdbc == null) {
+            revokePage(rootPageId);
+            return;
+        }
+        List<Integer> pageIds = jdbc.queryForList(
+                "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=?" +
+                        " UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id) SELECT id FROM t",
+                Integer.class, rootPageId);
+        for (Integer pageId : pageIds) revokePage(pageId);
+    }
+
+    private void revoke(int pageId, Subscriber subscriber) {
+        Set<Subscriber> set = subscribers.get(pageId);
+        if (set != null) {
+            set.remove(subscriber);
+            if (set.isEmpty()) subscribers.remove(pageId, set);
+        }
+        try {
+            synchronized (subscriber) {
+                subscriber.emitter().send(Map.of("type", "access-revoked"));
+            }
+        } catch (Exception ignored) {
+            // The connection may already be gone; completion below still releases it.
+        }
+        try {
+            subscriber.emitter().complete();
+        } catch (Exception ignored) {
+            // Already closed.
+        }
+    }
+
+    private boolean canRead(int pageId, int userId) {
+        return access == null || access.canRead(pageId, userId);
+    }
+
+    private boolean canEdit(int pageId, int userId) {
+        if (access == null) return true;
+        UserView user = user(userId);
+        return user != null && access.canEdit(pageId, user.user());
+    }
+
+    private boolean canViewAudience(int pageId, int userId) {
+        if (access == null) return true;
+        UserView user = user(userId);
+        return user != null && access.canViewAudience(pageId, user.user());
+    }
+
+    private record UserView(com.zhixu.kb.auth.User user) {}
+
+    private UserView user(int userId) {
+        if (jdbc == null) return null;
+        List<UserView> rows = jdbc.query(
+                "SELECT u.id,u.username,u.name,u.role,COALESCE(d.name,u.department,'') department,u.active" +
+                        " FROM users u LEFT JOIN departments d ON d.id=u.department_id" +
+                        " WHERE u.id=? AND u.active=1",
+                (rs, n) -> new UserView(com.zhixu.kb.auth.User.from(rs)), userId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private static boolean isEditOnlyMessage(Object type) {
+        return "draft".equals(type) || "collab-steps".equals(type) || "board-ops".equals(type);
+    }
+
+    private static boolean masksIdentity(Object type) {
+        return "readers".equals(type) || "page-like".equals(type) || "comment-like".equals(type);
+    }
+
+    private static Map<String, Object> maskIdentity(Map<String, Object> message) {
+        Map<String, Object> masked = new LinkedHashMap<>(message);
+        if (masked.containsKey("readers")) masked.put("readers", List.of());
+        if (masked.containsKey("likers")) masked.put("likers", List.of());
+        if (masked.containsKey("actorName")) masked.put("actorName", "");
+        if (masked.containsKey("actorId")) masked.put("actorId", 0);
+        return masked;
     }
 
     private void send(int pageId, Subscriber subscriber, Map<String, Object> data) {

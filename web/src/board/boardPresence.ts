@@ -10,6 +10,7 @@
  */
 import { ref } from 'vue'
 import type { PageReader } from '../types'
+import { audienceAvatarIsGeneric, audienceAvatarText } from '../permissionRules'
 
 /** Colours for a person's remote caret / comment flag / board highlight. */
 export const CURSOR_COLORS = ['#3370ff', '#f54a45', '#2ea121', '#de7802', '#7f3bf5', '#0e9fa9']
@@ -59,7 +60,7 @@ export function editorTitle(editors: readonly PageReader[]): string {
 }
 
 export interface EditorAvatars {
-  visible: { id: number; name: string; initial: string }[]
+  visible: { id: number; name: string; initial: string; generic: boolean }[]
   /** Number of editors not shown as an avatar (`+N`); 0 when all fit. */
   more: number
 }
@@ -69,7 +70,8 @@ export function editorAvatars(editors: readonly PageReader[]): EditorAvatars {
   const visible = editors.slice(0, BOARD_EDITOR_AVATAR_LIMIT).map((editor) => ({
     id: editor.id,
     name: editor.name,
-    initial: (editor.name || '?').trim().slice(0, 1) || '?',
+    initial: audienceAvatarText(editor),
+    generic: audienceAvatarIsGeneric(editor),
   }))
   return { visible, more: Math.max(0, editors.length - BOARD_EDITOR_AVATAR_LIMIT) }
 }

@@ -3,6 +3,7 @@ package com.zhixu.kb.presence;
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Input;
+import com.zhixu.kb.page.PageAccessService;
 import com.zhixu.kb.page.PageLiveService;
 import com.zhixu.kb.page.PageService;
 import com.zhixu.kb.space.SpaceAccess;
@@ -16,14 +17,14 @@ import java.util.Map;
 @RequestMapping("/api/pages/{pageId}/presence")
 public class PagePresenceController {
     private final PageService pages;
-    private final SpaceAccess access;
+    private final PageAccessService pageAccess;
     private final PagePresenceService presence;
     private final PageLiveService liveEvents;
 
-    public PagePresenceController(PageService pages, SpaceAccess access, PagePresenceService presence,
+    public PagePresenceController(PageService pages, SpaceAccess ignoredAccess, PagePresenceService presence,
                                   PageLiveService liveEvents) {
         this.pages = pages;
-        this.access = access;
+        this.pageAccess = pages.pageAccess();
         this.presence = presence;
         this.liveEvents = liveEvents;
     }
@@ -57,8 +58,7 @@ public class PagePresenceController {
         Integer requestedBoard = hasEditing ? parseEditingBoardId(body.get("editingBoardId")) : null;
         Integer editingBoardId = null;
         if (requestedBoard != null) {
-            Role role = access.roleOf(ref.spaceId(), user);
-            boolean canWrite = role == Role.editor || role == Role.admin;
+            boolean canWrite = pageAccess.canEdit(key, user);
             if (canWrite && presence.boardBelongsToPage(key, requestedBoard)) editingBoardId = requestedBoard;
         }
         Map<String, Object> result;
@@ -74,7 +74,11 @@ public class PagePresenceController {
                     : presence.touchComment(key, user.id(), comment);
         }
         if (hasEditing) result = presence.setEditingBoardId(key, user.id(), editingBoardId);
-        return broadcast(key, result);
+        broadcast(key, result);
+        if (pageAccess.canViewAudience(key, user)) return result;
+        Map<String, Object> masked = new java.util.LinkedHashMap<>(result);
+        masked.put("readers", List.of());
+        return masked;
     }
 
     /**

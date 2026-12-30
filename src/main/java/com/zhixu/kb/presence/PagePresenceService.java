@@ -1,8 +1,13 @@
 package com.zhixu.kb.presence;
 
+import com.zhixu.kb.page.PageAccessService;
+import com.zhixu.kb.space.SpaceAccess;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -26,9 +31,17 @@ public class PagePresenceService {
     private static final int PRUNE_MINUTES = 10;
 
     private final JdbcTemplate jdbc;
+    private final PageAccessService access;
+    private volatile Boolean privacyTableReady;
 
     public PagePresenceService(JdbcTemplate jdbc) {
+        this(jdbc, new PageAccessService(jdbc, new SpaceAccess(jdbc)));
+    }
+
+    @Autowired
+    public PagePresenceService(JdbcTemplate jdbc, PageAccessService access) {
         this.jdbc = jdbc;
+        this.access = access;
     }
 
     /**
@@ -142,18 +155,35 @@ public class PagePresenceService {
 
     /** Everyone still viewing the page. Read-only; does not refresh the caller's last_seen. */
     public List<Map<String, Object>> readers(int pageId) {
-        return jdbc.queryForList(
-                "SELECT u.id,u.name,COALESCE(d.name,u.department,'') department,"
-                        + "p.cursor_block cursorBlock,p.cursor_offset cursorOffset," +
-                        " p.cursor_end_block cursorEndBlock,p.cursor_end_offset cursorEndOffset," +
-                        " p.comment_block commentBlock,p.comment_offset commentOffset," +
-                        " p.comment_end_block commentEndBlock,p.comment_end_offset commentEndOffset," +
-                        " p.editing_board_id editingBoardId" +
-                        " FROM page_presence p JOIN users u ON u.id=p.user_id"
-                        + " LEFT JOIN departments d ON d.id=u.department_id" +
-                        " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
-                        " ORDER BY p.last_seen DESC, u.name",
-                pageId);
+        boolean privacy = privacyTableReady();
+        String sql = "SELECT u.id,u.name,COALESCE(d.name,u.department,'') department,"
+                + (privacy ? "COALESCE(up.show_avatar,1) showAvatar," : "1 showAvatar,")
+                + "p.cursor_block cursorBlock,p.cursor_offset cursorOffset," +
+                " p.cursor_end_block cursorEndBlock,p.cursor_end_offset cursorEndOffset," +
+                " p.comment_block commentBlock,p.comment_offset commentOffset," +
+                " p.comment_end_block commentEndBlock,p.comment_end_offset commentEndOffset," +
+                " p.editing_board_id editingBoardId" +
+                " FROM page_presence p JOIN users u ON u.id=p.user_id"
+                + " LEFT JOIN departments d ON d.id=u.department_id"
+                + (privacy ? " LEFT JOIN user_document_privacy up ON up.user_id=u.id" : "") +
+                " WHERE p.page_id=? AND u.active=1 AND p.last_seen >= NOW() - INTERVAL " + ACTIVE_SECONDS + " SECOND" +
+                " ORDER BY p.last_seen DESC, u.name";
+        List<Map<String, Object>> rows = jdbc.queryForList(sql, pageId);
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            int userId = ((Number) row.get("id")).intValue();
+            if (access != null && !access.canRead(pageId, userId)) continue;
+            Map<String, Object> item = new LinkedHashMap<>(row);
+            boolean showAvatar = ((Number) row.get("showAvatar")).intValue() == 1;
+            String name = String.valueOf(row.get("name"));
+            item.put("showAvatar", showAvatar);
+            item.put("avatarMode", showAvatar ? "initials" : "generic");
+            item.put("avatarText", showAvatar && !name.isEmpty()
+                    ? name.substring(0, name.offsetByCodePoints(0, 1)) : "👤");
+            item.put("avatarUrl", null);
+            result.add(item);
+        }
+        return result;
     }
 
     private static Map<String, Object> result(List<Map<String, Object>> readers) {
@@ -163,5 +193,16 @@ public class PagePresenceService {
     /** Best-effort removal when a client closes or navigates away from the page. */
     public void leave(int pageId, int userId) {
         jdbc.update("DELETE FROM page_presence WHERE page_id=? AND user_id=?", pageId, userId);
+    }
+
+    private boolean privacyTableReady() {
+        if (Boolean.TRUE.equals(privacyTableReady)) return true;
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.TABLES" +
+                        " WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='user_document_privacy'",
+                Integer.class);
+        boolean ready = count != null && count > 0;
+        if (ready) privacyTableReady = true;
+        return ready;
     }
 }

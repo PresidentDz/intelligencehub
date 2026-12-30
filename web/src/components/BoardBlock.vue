@@ -933,7 +933,7 @@ onBeforeUnmount(() => {
             :data-editing-label="editingLabel">
         <span class="board-block-editing-avatars" aria-hidden="true">
           <span v-for="person in editingAvatars.visible" :key="person.id"
-                class="board-block-editing-avatar">{{ person.initial }}</span>
+                class="board-block-editing-avatar" :class="{ generic: person.generic }">{{ person.initial }}</span>
           <span v-if="editingAvatars.more > 0" class="board-block-editing-more">+{{ editingAvatars.more }}</span>
         </span>
         <span class="board-block-editing-text">{{ editingLabel }}</span>
@@ -1049,6 +1049,10 @@ onBeforeUnmount(() => {
   font-size: 10px;
   font-weight: 600;
   line-height: 1;
+}
+.board-block-editing-avatar.generic {
+  background: rgba(255, 255, 255, 0.16);
+  color: rgba(255, 255, 255, 0.9);
 }
 .board-block-editing-more {
   color: #fff;

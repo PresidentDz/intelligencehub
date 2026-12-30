@@ -9,10 +9,13 @@ import com.zhixu.kb.common.PublicId;
 import com.zhixu.kb.notification.NotificationService;
 import com.zhixu.kb.space.SpaceAccess;
 import com.zhixu.kb.space.SpaceAccess.Role;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.sql.Timestamp;
 import java.util.ArrayList;
@@ -45,13 +48,44 @@ public class PageService {
     private final SpaceAccess access;
     private final NotificationService notifications;
     private final BoardCleanupService boards;
+    private final PageAccessService pageAccess;
+    private final PageLiveService liveEvents;
+    private final PageFileRefService fileRefs;
 
     public PageService(JdbcTemplate jdbc, SpaceAccess access, NotificationService notifications,
                        BoardCleanupService boards) {
+        this(jdbc, access, notifications, boards,
+                new PageAccessService(jdbc, access), new PageLiveService(), new PageFileRefService(jdbc));
+    }
+
+    @Autowired
+    public PageService(JdbcTemplate jdbc, SpaceAccess access, NotificationService notifications,
+                       BoardCleanupService boards, PageAccessService pageAccess,
+                       PageLiveService liveEvents, PageFileRefService fileRefs) {
         this.jdbc = jdbc;
         this.access = access;
         this.notifications = notifications;
         this.boards = boards;
+        this.pageAccess = pageAccess;
+        this.liveEvents = liveEvents;
+        this.fileRefs = fileRefs;
+    }
+
+    public PageAccessService pageAccess() {
+        return pageAccess;
+    }
+
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     public record PageRef(int id, String publicId, int spaceId, Integer parentId) {}
@@ -60,7 +94,7 @@ public class PageService {
         List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE id=? AND deleted_at IS NULL",
                 (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
                         rs.getObject("parent_id", Integer.class)), pageId);
-        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        if (rows.isEmpty()) throw ApiException.pageNotFound();
         return rows.get(0);
     }
 
@@ -69,7 +103,7 @@ public class PageService {
         List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE public_id=? AND deleted_at IS NULL",
                 (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
                         rs.getObject("parent_id", Integer.class)), publicId);
-        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        if (rows.isEmpty()) throw ApiException.pageNotFound();
         return rows.get(0);
     }
 
@@ -83,7 +117,7 @@ public class PageService {
         List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE id=?",
                 (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
                         rs.getObject("parent_id", Integer.class)), pageId);
-        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        if (rows.isEmpty()) throw ApiException.pageNotFound();
         return rows.get(0);
     }
 
@@ -93,33 +127,47 @@ public class PageService {
         List<PageRef> rows = jdbc.query("SELECT id,public_id,space_id,parent_id FROM pages WHERE public_id=?",
                 (rs, n) -> new PageRef(rs.getInt("id"), rs.getString("public_id"), rs.getInt("space_id"),
                         rs.getObject("parent_id", Integer.class)), key);
-        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        if (rows.isEmpty()) throw ApiException.pageNotFound();
         return rows.get(0);
     }
 
     /** Loads the page and checks the caller has at least {@code minimum} in its space. */
     public PageRef require(int pageId, User user, Role minimum) {
         PageRef page = ref(pageId);
-        access.require(page.spaceId(), user, minimum);
+        pageAccess.require(pageId, user, requiredRole(minimum));
         return page;
     }
 
     /** Loads the page by public key or legacy id and checks the caller's role. */
     public PageRef requireByKey(String key, User user, Role minimum) {
         PageRef page = refByKey(key);
-        access.require(page.spaceId(), user, minimum);
+        pageAccess.require(page.id(), user, requiredRole(minimum));
         return page;
+    }
+
+    private static PageRole requiredRole(Role minimum) {
+        return switch (minimum) {
+            case reader -> PageRole.READ;
+            case editor -> PageRole.EDIT;
+            case admin -> PageRole.MANAGE;
+        };
     }
 
     @Transactional
     public int create(int spaceId, Integer parentId, String title, String content, User user) {
-        access.require(spaceId, user, Role.editor);
-        if (parentId != null && ref(parentId).spaceId() != spaceId) throw ApiException.badRequest("父页面不在该空间中");
+        if (parentId == null) {
+            access.require(spaceId, user, Role.editor);
+        } else {
+            PageRef parent = ref(parentId);
+            if (parent.spaceId() != spaceId) throw ApiException.badRequest("父页面不在该空间中");
+            pageAccess.require(parentId, user, PageRole.EDIT);
+        }
         String html = HtmlSanitizer.clean(content);
         Integer position = jdbc.queryForObject("SELECT COALESCE(MAX(position),-1)+1 FROM pages WHERE space_id=? AND parent_id <=> ? AND deleted_at IS NULL",
                 Integer.class, spaceId, parentId);
         int id = insertPage(spaceId, parentId, title, html, position, user);
         insertVersion(id, title, html, user.id(), "create", "", null, 0L);
+        fileRefs.rebuildBody(id, html);
         notifications.notifyMentions(id, spaceId, "", html, user);
         return id;
     }
@@ -128,8 +176,9 @@ public class PageService {
     private int insertPage(int spaceId, Integer parentId, String title, String html, int position, User user) {
         for (int attempt = 0; ; attempt++) {
             try {
-                return Db.insert(jdbc, "INSERT INTO pages(public_id,space_id,parent_id,title,content,plain_text,position,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?,?)",
-                        PublicId.generate(), spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position, user.id(), user.id());
+                return Db.insert(jdbc, "INSERT INTO pages(public_id,space_id,parent_id,title,content,plain_text,position,created_by,owner_id,updated_by) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        PublicId.generate(), spaceId, parentId, title, html, HtmlSanitizer.plainText(html), position,
+                        user.id(), user.id(), user.id());
             } catch (DuplicateKeyException e) {
                 if (attempt >= 4) throw e;
             }
@@ -163,14 +212,60 @@ public class PageService {
      * that page and its descendants. Unlike the page detail endpoint, this records no visits.
      */
     public List<Map<String, Object>> exportTree(int spaceId, Integer rootId, User user) {
-        access.require(spaceId, user, Role.editor);
-        if (rootId == null)
-            return jdbc.queryForList("SELECT id,public_id publicId,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
-        if (ref(rootId).spaceId() != spaceId) throw ApiException.notFound("页面不存在");
-        return jdbc.queryForList(
-                "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? AND deleted_at IS NULL UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id AND p.deleted_at IS NULL)" +
-                        " SELECT p.id,p.public_id publicId,p.parent_id parentId,p.title,p.icon,p.content,p.position,p.revision,p.updated_at updatedAt FROM pages p JOIN t ON t.id=p.id ORDER BY p.position,p.id",
-                rootId);
+        if (access.roleOf(spaceId, user) == null)
+            throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN, "PAGE_NO_ACCESS", "你无权访问该知识空间");
+        List<Map<String, Object>> candidates;
+        if (rootId == null) {
+            candidates = jdbc.queryForList(
+                    "SELECT id,public_id publicId,parent_id parentId,title,icon,content,position,revision,updated_at updatedAt" +
+                            " FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id",
+                    spaceId);
+        } else {
+            PageRef root = ref(rootId);
+            if (root.spaceId() != spaceId) throw ApiException.pageNotFound();
+            pageAccess.requireAction(rootId, user, PageAccessService.Action.EXPORT);
+            candidates = jdbc.queryForList(
+                    "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? AND deleted_at IS NULL" +
+                            " UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id AND p.deleted_at IS NULL)" +
+                            " SELECT p.id,p.public_id publicId,p.parent_id parentId,p.title,p.icon,p.content,p.position," +
+                            "p.revision,p.updated_at updatedAt FROM pages p JOIN t ON t.id=p.id ORDER BY p.position,p.id",
+                    rootId);
+        }
+        return exportableTree(candidates, user);
+    }
+
+    /** Keeps only exportable pages and lifts children past a hidden/denied intermediate parent. */
+    private List<Map<String, Object>> exportableTree(List<Map<String, Object>> candidates, User user) {
+        Map<Integer, Map<String, Object>> candidateById = new HashMap<>();
+        for (Map<String, Object> row : candidates)
+            candidateById.put(((Number) row.get("id")).intValue(), row);
+        Map<Integer, Boolean> allowed = new HashMap<>();
+        for (Map<String, Object> row : candidates) {
+            int id = ((Number) row.get("id")).intValue();
+            allowed.put(id, pageAccess.actionAllowed(id, user, PageAccessService.Action.EXPORT));
+        }
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> row : candidates) {
+            int id = ((Number) row.get("id")).intValue();
+            if (!Boolean.TRUE.equals(allowed.get(id))) continue;
+            Map<String, Object> copy = new HashMap<>(row);
+            Integer originalParent = row.get("parentId") == null ? null : ((Number) row.get("parentId")).intValue();
+            copy.put("parentId", visibleExportParent(originalParent, candidateById, allowed));
+            result.add(copy);
+        }
+        return result;
+    }
+
+    private static Integer visibleExportParent(Integer parentId, Map<Integer, Map<String, Object>> candidates,
+                                              Map<Integer, Boolean> allowed) {
+        Integer cursor = parentId;
+        while (cursor != null) {
+            if (Boolean.TRUE.equals(allowed.get(cursor))) return cursor;
+            Map<String, Object> row = candidates.get(cursor);
+            if (row == null) return null;
+            cursor = row.get("parentId") == null ? null : ((Number) row.get("parentId")).intValue();
+        }
+        return null;
     }
 
     /**
@@ -194,6 +289,7 @@ public class PageService {
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再编辑");
         long collabVersion = jdbc.queryForObject(
                 "SELECT collab_version FROM pages WHERE id=?", Long.class, pageId);
+        fileRefs.rebuildBody(pageId, html);
         recordVersion(pageId, title, html, user.id(), collabVersion);
         notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
         // Echo the sanitized HTML so sync clients can rewrite their local Markdown to exactly
@@ -226,6 +322,7 @@ public class PageService {
                         "collab_version=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND collab_version=?",
                 title, icon, html, HtmlSanitizer.plainText(html), collabVersion, user.id(), pageId, expectedVersion);
         if (changed == 0) throw ApiException.conflict("协作版本已变化，请重试");
+        fileRefs.rebuildBody(pageId, html);
         recordVersion(pageId, title, html, user.id(), collabVersion);
         notifications.notifyMentions(pageId, page.spaceId(), previous, html, user);
         Map<String, Object> result = new HashMap<>(jdbc.queryForMap("SELECT revision,updated_at updatedAt FROM pages WHERE id=?", pageId));
@@ -291,6 +388,7 @@ public class PageService {
                         " WHERE id=? AND revision=?",
                 title, content, HtmlSanitizer.plainText(content), EXTERNAL_WRITE_GAP, user.id(), pageId, baseRevision);
         if (changed == 0) throw ApiException.conflict("页面已被其他人修改，请刷新后再恢复");
+        fileRefs.rebuildBody(pageId, content);
         notifications.notifyMentions(pageId, page.spaceId(), previous, content, user);
         String kind = String.valueOf(version.get("kind"));
         String name = version.get("name") == null ? "" : String.valueOf(version.get("name"));
@@ -308,7 +406,7 @@ public class PageService {
         require(pageId, user, Role.editor);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT title,content,revision,collab_version FROM pages WHERE id=? FOR UPDATE", pageId);
-        if (rows.isEmpty()) throw ApiException.notFound("页面不存在");
+        if (rows.isEmpty()) throw ApiException.pageNotFound();
         Map<String, Object> page = rows.get(0);
         if (baseRevision != null && ((Number) page.get("revision")).intValue() != baseRevision)
             throw ApiException.conflict("页面已被其他人修改，请刷新后再保存版本");
@@ -345,12 +443,16 @@ public class PageService {
             access.require(destinationSpaceId, user, Role.editor);
             if (parentId != null) throw ApiException.badRequest("跨空间移动只能移动到目标空间根目录");
             moveAcrossSpaces(page, destinationSpaceId, user);
+            afterCommit(() -> liveEvents.revokeSubtree(pageId));
             return;
         }
         if (parentId != null) {
-            if (ref(parentId).spaceId() != page.spaceId()) throw ApiException.badRequest("只能在同一空间内移动");
             for (Integer cursor = parentId; cursor != null; cursor = ref(cursor).parentId())
                 if (cursor == pageId) throw ApiException.badRequest("不能把页面移动到它自己的子页面下");
+            if (ref(parentId).spaceId() != page.spaceId()) throw ApiException.badRequest("只能在同一空间内移动");
+            pageAccess.require(parentId, user, PageRole.EDIT);
+        } else {
+            access.require(page.spaceId(), user, Role.editor);
         }
         List<Integer> siblings = new ArrayList<>(jdbc.queryForList(
                 "SELECT id FROM pages WHERE space_id=? AND parent_id <=> ? AND id<>? AND deleted_at IS NULL ORDER BY position,id",
@@ -359,6 +461,7 @@ public class PageService {
         jdbc.update("UPDATE pages SET parent_id=? WHERE id=?", parentId, pageId);
         for (int i = 0; i < siblings.size(); i++)
             jdbc.update("UPDATE pages SET position=? WHERE id=?", i, siblings.get(i));
+        afterCommit(() -> liveEvents.revokeSubtree(pageId));
     }
 
     private void moveAcrossSpaces(PageRef page, int targetSpaceId, User user) {
@@ -395,23 +498,30 @@ public class PageService {
         // tell them apart from a board that was deleted on its own.
         Timestamp deletedAt = jdbc.queryForObject("SELECT deleted_at FROM pages WHERE id=?", Timestamp.class, pageId);
         boards.trashWithPages(ids, deletedAt);
+        afterCommit(() -> liveEvents.revokeSubtree(pageId));
     }
 
     /** Lists the caller's trashed pages across spaces they can see, newest first. */
     public List<Map<String, Object>> trash(User user) {
-        return jdbc.queryForList(
+        List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT p.id,p.public_id publicId,p.title,p.space_id spaceId,s.name spaceName,s.icon spaceIcon,p.deleted_at deletedAt,p.updated_at updatedAt,u.name updatedBy" +
                         " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users u ON u.id=p.updated_by" +
                         " WHERE p.deleted_at IS NOT NULL AND " + SpaceAccess.VISIBLE +
                         " ORDER BY p.deleted_at DESC LIMIT 200",
                 SpaceAccess.params(user));
+        List<Map<String, Object>> visible = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            int pageId = ((Number) row.get("id")).intValue();
+            if (pageAccess.canEditIncludingDeleted(pageId, user)) visible.add(row);
+        }
+        return visible;
     }
 
     /** Restores a trashed page to its original parent, or the space root if that parent is gone. */
     @Transactional
     public void restore(int pageId, User user) {
         PageRef page = refTrashed(pageId);
-        access.require(page.spaceId(), user, Role.editor);
+        pageAccess.requireIncludingDeleted(pageId, user, PageRole.EDIT);
         Integer parentId = page.parentId();
         if (parentId != null) {
             List<Integer> alive = jdbc.queryForList("SELECT id FROM pages WHERE id=? AND deleted_at IS NULL", Integer.class, parentId);
@@ -420,13 +530,14 @@ public class PageService {
         jdbc.update("UPDATE pages SET deleted_at=NULL,parent_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", parentId, pageId);
         // The board comes back with its page, but only if it was trashed together with it.
         boards.restoreWithPage(pageId);
+        afterCommit(() -> liveEvents.revokeSubtree(pageId));
     }
 
     /** Permanently deletes the page and its descendants. This cannot be undone. */
     @Transactional
     public void purge(int pageId, User user) {
         PageRef page = refTrashed(pageId);
-        access.require(page.spaceId(), user, Role.editor);
+        pageAccess.requireIncludingDeleted(pageId, user, PageRole.EDIT);
         List<Integer> ids = jdbc.queryForList(
                 "WITH RECURSIVE t(id) AS (SELECT id FROM pages WHERE id=? UNION ALL SELECT p.id FROM pages p JOIN t ON p.parent_id=t.id) SELECT id FROM t",
                 Integer.class, pageId);
@@ -437,6 +548,7 @@ public class PageService {
         // first, and only then are the boards and the pages deleted (PRD §6.1).
         boards.purgePages(ids);
         jdbc.update("DELETE FROM pages WHERE id IN (" + in + ")", ids.toArray());
+        afterCommit(() -> liveEvents.revokeSubtree(pageId));
     }
 
     public List<Map<String, Object>> ancestors(int pageId) {
@@ -444,6 +556,16 @@ public class PageService {
                 "WITH RECURSIVE a(id,public_id,parent_id,title,depth) AS (SELECT id,public_id,parent_id,title,0 FROM pages WHERE id=? AND deleted_at IS NULL" +
                         " UNION ALL SELECT p.id,p.public_id,p.parent_id,p.title,a.depth+1 FROM pages p JOIN a ON p.id=a.parent_id AND p.deleted_at IS NULL)" +
                         " SELECT id,public_id publicId,title FROM a WHERE depth>0 ORDER BY depth DESC", pageId);
+    }
+
+    /** Ancestors that the caller can read; hidden parent titles must not leak to a readable child. */
+    public List<Map<String, Object>> ancestors(int pageId, User user) {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> ancestor : ancestors(pageId)) {
+            int ancestorId = ((Number) ancestor.get("id")).intValue();
+            if (pageAccess.canRead(ancestorId, user)) result.add(ancestor);
+        }
+        return result;
     }
 
     /**

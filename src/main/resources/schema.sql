@@ -83,15 +83,18 @@ CREATE TABLE IF NOT EXISTS pages(
   collab_version BIGINT NOT NULL DEFAULT 0,
   engagement_version BIGINT NOT NULL DEFAULT 0,
   created_by INT NOT NULL,
+  owner_id INT NULL,
   updated_by INT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   deleted_at DATETIME NULL,
   KEY pages_tree (space_id, parent_id, position),
   KEY pages_deleted (deleted_at),
+  KEY pages_owner (owner_id),
   CONSTRAINT pages_space FOREIGN KEY (space_id) REFERENCES spaces(id) ON DELETE CASCADE,
   CONSTRAINT pages_parent FOREIGN KEY (parent_id) REFERENCES pages(id),
   CONSTRAINT pages_creator FOREIGN KEY (created_by) REFERENCES users(id),
+  CONSTRAINT pages_owner_user FOREIGN KEY (owner_id) REFERENCES users(id),
   CONSTRAINT pages_updater FOREIGN KEY (updated_by) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -233,10 +236,99 @@ CREATE TABLE IF NOT EXISTS page_visits(
   user_id INT NOT NULL,
   page_id INT NOT NULL,
   visited_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  visit_count INT NOT NULL DEFAULT 1,
+  first_visited_at DATETIME NULL,
   PRIMARY KEY (user_id, page_id),
   KEY visits_user (user_id, visited_at),
+  KEY visits_page (page_id, visited_at),
   CONSTRAINT visits_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT visits_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Explicit page-level ACL. Missing rows mean inheritance; role='none' is a deliberate denial.
+CREATE TABLE IF NOT EXISTS page_permissions(
+  page_id INT NOT NULL,
+  user_id INT NOT NULL,
+  role VARCHAR(16) NOT NULL,
+  include_descendants TINYINT NOT NULL DEFAULT 0,
+  created_by INT NOT NULL,
+  updated_by INT NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (page_id, user_id),
+  KEY page_permissions_user (user_id),
+  CONSTRAINT page_permissions_role CHECK (role IN ('manage', 'edit', 'read', 'none')),
+  CONSTRAINT page_permissions_descendants CHECK (include_descendants IN (0, 1)),
+  CONSTRAINT page_permissions_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT page_permissions_user_fk FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT page_permissions_creator FOREIGN KEY (created_by) REFERENCES users(id),
+  CONSTRAINT page_permissions_updater FOREIGN KEY (updated_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- One row per page; a missing row uses the defaults (copy=read, export=edit, comment=read,
+-- collaborator=manage, audience=read).
+CREATE TABLE IF NOT EXISTS page_permission_settings(
+  page_id INT PRIMARY KEY,
+  copy_min_role VARCHAR(16) NOT NULL DEFAULT 'read',
+  export_min_role VARCHAR(16) NOT NULL DEFAULT 'edit',
+  comment_min_role VARCHAR(16) NOT NULL DEFAULT 'read',
+  collaborator_min_role VARCHAR(16) NOT NULL DEFAULT 'manage',
+  audience_min_role VARCHAR(16) NOT NULL DEFAULT 'read',
+  updated_by INT NOT NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT settings_copy CHECK (copy_min_role IN ('read', 'edit', 'manage')),
+  CONSTRAINT settings_export CHECK (export_min_role IN ('read', 'edit', 'manage')),
+  CONSTRAINT settings_comment CHECK (comment_min_role IN ('read', 'edit', 'manage')),
+  CONSTRAINT settings_collaborator CHECK (collaborator_min_role IN ('read', 'edit', 'manage')),
+  CONSTRAINT settings_audience CHECK (audience_min_role IN ('read', 'edit', 'manage')),
+  CONSTRAINT settings_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT settings_updater FOREIGN KEY (updated_by) REFERENCES users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Successful page actions only. No page body, visit trail, IP address, or invite note.
+CREATE TABLE IF NOT EXISTS page_operation_logs(
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  page_id INT NOT NULL,
+  actor_id INT NOT NULL,
+  category VARCHAR(24) NOT NULL,
+  action VARCHAR(64) NOT NULL,
+  target_user_id INT NULL,
+  target_label VARCHAR(240) NOT NULL DEFAULT '',
+  before_value TEXT NULL,
+  after_value TEXT NULL,
+  detail_json JSON NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY logs_page (page_id, created_at, id),
+  KEY logs_category (page_id, category, created_at, id),
+  CONSTRAINT logs_category_check CHECK (category IN ('share', 'duplicate', 'download', 'permission_change')),
+  CONSTRAINT logs_page FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT logs_actor FOREIGN KEY (actor_id) REFERENCES users(id),
+  CONSTRAINT logs_target FOREIGN KEY (target_user_id) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Personal document privacy. A missing row means both switches are on.
+CREATE TABLE IF NOT EXISTS user_document_privacy(
+  user_id INT PRIMARY KEY,
+  record_visits TINYINT NOT NULL DEFAULT 1,
+  show_avatar TINYINT NOT NULL DEFAULT 1,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT privacy_record CHECK (record_visits IN (0, 1)),
+  CONSTRAINT privacy_avatar CHECK (show_avatar IN (0, 1)),
+  CONSTRAINT privacy_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Daily visit aggregate used for "today" without storing individual events.
+CREATE TABLE IF NOT EXISTS page_visit_daily(
+  page_id INT NOT NULL,
+  user_id INT NOT NULL,
+  visit_date DATE NOT NULL,
+  visit_count INT NOT NULL DEFAULT 1,
+  last_visited_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (page_id, user_id, visit_date),
+  KEY visits_daily_page (page_id, visit_date),
+  KEY visits_daily_user (user_id),
+  CONSTRAINT visits_daily_page_fk FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE,
+  CONSTRAINT visits_daily_user_fk FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS files(
@@ -257,6 +349,18 @@ CREATE TABLE IF NOT EXISTS comment_images(
   KEY comment_images_comment (comment_id, position),
   CONSTRAINT comment_images_comment FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
   CONSTRAINT comment_images_file FOREIGN KEY (file_name) REFERENCES files(name) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Which page content/comments currently reference an uploaded file. Used to gate old file URLs.
+CREATE TABLE IF NOT EXISTS page_file_refs(
+  file_name VARCHAR(64) NOT NULL,
+  page_id INT NOT NULL,
+  ref_kind VARCHAR(16) NOT NULL,
+  PRIMARY KEY (file_name, page_id, ref_kind),
+  KEY page_file_refs_page (page_id),
+  CONSTRAINT page_file_refs_kind CHECK (ref_kind IN ('body', 'comment')),
+  CONSTRAINT page_file_refs_file FOREIGN KEY (file_name) REFERENCES files(name) ON DELETE CASCADE,
+  CONSTRAINT page_file_refs_page_fk FOREIGN KEY (page_id) REFERENCES pages(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- Personal access tokens for non-browser clients (the local Markdown sync client).

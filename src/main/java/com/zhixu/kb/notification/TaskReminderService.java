@@ -96,7 +96,7 @@ public class TaskReminderService {
                 if (now.isBefore(remindAt) || now.isAfter(due.plus(Duration.ofHours(GRACE_HOURS)))) {
                     continue;
                 }
-                if (!notifications.canRead(page.spaceId(), assignee)) continue;
+                if (!notifications.canReadPage(page.pageId(), assignee)) continue;
                 String text = taskText(item);
                 String identity = item.attr("data-task-id").trim();
                 String taskKey = taskKey(page.pageId(), assignee, due, reminder,

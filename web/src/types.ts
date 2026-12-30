@@ -71,12 +71,141 @@ export interface PageDetail {
   likers: PageLiker[]
   ancestors: { id: number; publicId: string; title: string }[]
   myRole: SpaceRole
+  /** Effective page role resolved by the server (PRD §6.1). */
+  effectiveRole?: PageRoleValue
+  permissionSource?: string
+}
+
+export type PageRoleValue = 'manage' | 'edit' | 'read' | 'none'
+export type PageSettingRole = 'read' | 'edit' | 'manage'
+
+export interface PageAccessCan {
+  edit: boolean
+  copy: boolean
+  export: boolean
+  comment: boolean
+  manageCollaborators: boolean
+  viewAudience: boolean
+  viewVisits: boolean
+  viewOperations: boolean
+  transferOwner: boolean
+}
+
+export interface PagePermissionSettings {
+  copyMinRole: PageSettingRole
+  exportMinRole: PageSettingRole
+  commentMinRole: PageSettingRole
+  collaboratorMinRole: PageSettingRole
+  audienceMinRole: PageSettingRole
+}
+
+export interface PageAccess {
+  effectiveRole: PageRoleValue
+  source: string
+  inheritedFromPageId: number | null
+  owner: { id: number; username?: string; name: string }
+  can: PageAccessCan
+  settings: PagePermissionSettings
+  settingsUpdatedAt: string | null
+}
+
+export interface CollaboratorItem {
+  id: number
+  userId: number
+  username: string
+  name: string
+  department: string
+  spaceRole: SpaceRole | null
+  effectiveRole: PageRoleValue
+  role: PageRoleValue
+  source: string
+  explicit: boolean
+  includeDescendants: boolean
+  inheritedFromPageId: number | null
+  inheritedFromPageTitle: string | null
+  systemAdmin: boolean
+  pageOwner: boolean
+  spaceAdmin: boolean
+  protected: boolean
+  readOnly: boolean
+  actionable: boolean
+  canChangeRole: boolean
+  canRemove: boolean
+}
+
+export interface CollaboratorCandidate {
+  id: number
+  username: string
+  name: string
+  department: string
+}
+
+export interface DocumentInfo {
+  owner: { id: number; username: string; name: string }
+  createdBy: { id: number; username: string; name: string }
+  creator?: { id: number; username: string; name: string }
+  createdAt: string
+  updatedAt: string
+  stats: { totalWords: number; totalChars: number; sizeBytes: number }
+  engagement: {
+    visitors: number
+    visits: number
+    todayVisits: number
+    likes: number
+    comments: number
+  }
+}
+
+export interface VisitItem {
+  id: number
+  userId: number
+  username: string
+  name: string
+  department: string
+  showAvatar: boolean
+  avatarMode: 'initials' | 'generic' | string
+  avatarText: string
+  avatarUrl: string | null
+  visitedAt: string
+  firstVisitedAt: string | null
+  visitCount: number
+}
+
+export type OperationCategory = 'all' | 'share' | 'duplicate' | 'download' | 'permission'
+
+export interface OperationItem {
+  id: number
+  category: string
+  categoryKey?: string
+  action: string
+  actorId: number
+  actorName: string
+  actorUsername: string
+  actorDepartment: string
+  actor?: { id: number; name: string; username: string; department: string }
+  targetUserId: number | null
+  targetLabel: string | null
+  beforeValue: string | null
+  afterValue: string | null
+  before: Record<string, unknown> | null
+  after: Record<string, unknown> | null
+  detail: Record<string, unknown> | null
+  createdAt: string
+}
+
+export interface DocumentPrivacy {
+  recordVisits: boolean
+  showAvatar: boolean
 }
 
 export interface PageLiker {
   id: number
   name: string
   username: string
+  showAvatar?: boolean
+  avatarMode?: 'initials' | 'generic' | string
+  avatarText?: string
+  avatarUrl?: string | null
 }
 
 export interface PageSummary {
@@ -98,6 +227,10 @@ export interface PageReader {
   id: number
   name: string
   department: string
+  showAvatar?: boolean
+  avatarMode?: 'initials' | 'generic' | string
+  avatarText?: string
+  avatarUrl?: string | null
   /**
    * Caret position (selection head) while this reader is editing; null in read mode.
    * -1 means the page title, with offset as a character position inside the title input.

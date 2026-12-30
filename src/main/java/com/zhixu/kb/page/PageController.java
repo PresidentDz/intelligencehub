@@ -22,6 +22,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -47,9 +48,14 @@ public class PageController {
     private final PageLiveService liveEvents;
     private final PageCollabService collab;
     private final NotificationService notifications;
+    private final PageAccessService pageAccess;
+    private final PagePermissionService permissions;
+    private final PageFileRefService fileRefs;
 
     public PageController(JdbcTemplate jdbc, PageService pages, SpaceAccess access, PagePresenceService presence,
-                          PageLiveService liveEvents, PageCollabService collab, NotificationService notifications) {
+                          PageLiveService liveEvents, PageCollabService collab, NotificationService notifications,
+                          PageAccessService pageAccess, PagePermissionService permissions,
+                          PageFileRefService fileRefs) {
         this.jdbc = jdbc;
         this.pages = pages;
         this.access = access;
@@ -57,6 +63,9 @@ public class PageController {
         this.liveEvents = liveEvents;
         this.collab = collab;
         this.notifications = notifications;
+        this.pageAccess = pageAccess;
+        this.permissions = permissions;
+        this.fileRefs = fileRefs;
     }
 
     /** Live events must not reach readers before the surrounding transaction commits. */
@@ -110,10 +119,23 @@ public class PageController {
 
     @GetMapping("/spaces/{spaceKey}/export")
     Map<String, Object> exportPages(@PathVariable String spaceKey,
-                                    @RequestParam(required = false) String pageKey, User user) {
+                                    @RequestParam(required = false) String pageKey,
+                                    @RequestParam(required = false) String format, User user) {
         int spaceId = access.idByKey(spaceKey);
         Integer pageId = pageKey == null || pageKey.isBlank() ? null : pages.refByKey(pageKey).id();
-        return Map.of("pages", pages.exportTree(spaceId, pageId, user));
+        List<Map<String, Object>> exported = pages.exportTree(spaceId, pageId, user);
+        String exportFormat = format == null || format.isBlank() ? "json" : format;
+        if (pageId != null) {
+            String scope = exported.size() <= 1 ? "page" : "subtree";
+            permissions.recordExport(pageId, user, exportFormat, scope, exported.size());
+        } else if (!exported.isEmpty()) {
+            Map<String, Object> logged = exported.stream()
+                    .filter(row -> row.get("parentId") == null)
+                    .findFirst().orElse(exported.get(0));
+            permissions.recordExport(((Number) logged.get("id")).intValue(), user, exportFormat, "space",
+                    exported.size());
+        }
+        return Map.of("pages", exported);
     }
 
     @SuppressWarnings("unchecked")
@@ -155,27 +177,31 @@ public class PageController {
 
     private Map<String, Object> detailBody(PageRef ref, boolean sync, User user) {
         int id = ref.id();
-        Role role = access.require(ref.spaceId(), user, Role.reader);
+        PageAccessService.Resolution resolution = pageAccess.requireRead(id, user);
         Map<String, Object> page = jdbc.queryForMap(
                 "SELECT p.id,p.public_id publicId,p.space_id spaceId,s.public_id spacePublicId,p.parent_id parentId,p.title,p.icon,p.content,p.revision,p.collab_version collabVersion," +
                         "p.engagement_version engagementVersion," +
                         "p.created_at createdAt,p.updated_at updatedAt," +
-                        " c.name createdBy,u.name updatedBy,s.name spaceName,s.icon spaceIcon," +
+                        " p.created_by createdById,c.name createdBy,COALESCE(p.owner_id,p.created_by) ownerId,o.name ownerName," +
+                        " u.name updatedBy,s.name spaceName,s.icon spaceIcon," +
                         " EXISTS(SELECT 1 FROM favorites f WHERE f.page_id=p.id AND f.user_id=?) favorite," +
                         " (SELECT COUNT(*) FROM page_likes pl WHERE pl.page_id=p.id) likeCount," +
                         " EXISTS(SELECT 1 FROM page_likes pl WHERE pl.page_id=p.id AND pl.user_id=?) likedByMe" +
-                        " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users c ON c.id=p.created_by JOIN users u ON u.id=p.updated_by WHERE p.id=?",
+                        " FROM pages p JOIN spaces s ON s.id=p.space_id JOIN users c ON c.id=p.created_by" +
+                        " JOIN users u ON u.id=p.updated_by LEFT JOIN users o ON o.id=COALESCE(p.owner_id,p.created_by)" +
+                        " WHERE p.id=?",
                 user.id(), user.id(), id);
         page.put("favorite", ((Number) page.get("favorite")).intValue() == 1);
         page.put("likeCount", ((Number) page.get("likeCount")).intValue());
         page.put("likedByMe", ((Number) page.get("likedByMe")).intValue() == 1);
         page.put("engagementVersion", ((Number) page.get("engagementVersion")).longValue());
-        page.put("likers", pageLikers(id));
-        page.put("ancestors", pages.ancestors(id));
-        page.put("myRole", role.name());
+        page.put("likers", pageAccess.canViewAudience(id, user) ? pageLikers(id) : List.of());
+        page.put("ancestors", pages.ancestors(id, user));
+        page.put("myRole", resolution.role().legacySpaceLabel());
+        page.put("effectiveRole", resolution.effectiveRole());
+        page.put("permissionSource", resolution.sourceLabel());
         if (!sync) {
-            jdbc.update("INSERT INTO page_visits(user_id,page_id,visited_at) VALUES(?,?,CURRENT_TIMESTAMP)" +
-                    " ON DUPLICATE KEY UPDATE visited_at=CURRENT_TIMESTAMP", user.id(), id);
+            permissions.recordVisit(id, user.id());
         }
         return Map.of("page", page);
     }
@@ -190,21 +216,35 @@ public class PageController {
                               User user, HttpServletResponse response) {
         PageRef ref = pages.refByKey(id);
         int pageId = ref.id();
-        access.require(ref.spaceId(), user, Role.reader);
+        pageAccess.requireRead(pageId, user);
         // Polls must never be answered from the browser cache: a cached "unchanged" would
         // hide later edits until something else changed the URL.
         response.setHeader("Cache-Control", "no-store");
         Integer storedRevision = jdbc.queryForObject("SELECT revision FROM pages WHERE id=?", Integer.class, pageId);
         int current = storedRevision == null ? 0 : storedRevision;
+        Map<String, Object> readers = presenceView(pageId, user);
         if (current == revision) {
-            return Map.of("changed", false, "revision", current, "readers", presence.readers(pageId));
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("changed", false);
+            result.put("revision", current);
+            result.put("readers", readers.get("readers"));
+            result.put("readerCount", readers.get("count"));
+            return result;
         }
         Map<String, Object> row = jdbc.queryForMap(
                 "SELECT p.revision,p.title,p.icon,p.content,p.updated_at updatedAt,u.name updatedBy" +
                         " FROM pages p JOIN users u ON u.id=p.updated_by WHERE p.id=?", pageId);
-        return Map.of("changed", true, "revision", current, "title", row.get("title"), "icon", row.get("icon"),
-                "content", row.get("content"), "updatedAt", row.get("updatedAt"), "updatedBy", row.get("updatedBy"),
-                "readers", presence.readers(pageId));
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("changed", true);
+        result.put("revision", current);
+        result.put("title", row.get("title"));
+        result.put("icon", row.get("icon"));
+        result.put("content", row.get("content"));
+        result.put("updatedAt", row.get("updatedAt"));
+        result.put("updatedBy", row.get("updatedBy"));
+        result.put("readers", readers.get("readers"));
+        result.put("readerCount", readers.get("count"));
+        return result;
     }
 
     /** Metadata for the local sync client; deliberately excludes page bodies. */
@@ -212,10 +252,27 @@ public class PageController {
     Map<String, Object> manifest(@PathVariable String spaceKey, User user) {
         int spaceId = access.idByKey(spaceKey);
         access.require(spaceId, user, Role.reader);
-        List<Map<String, Object>> pages = jdbc.queryForList(
+        List<Map<String, Object>> candidates = jdbc.queryForList(
                 "SELECT id,public_id publicId,parent_id parentId,title,icon,position,revision,updated_at updatedAt" +
                         " FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId);
-        return Map.of("spaceId", spaceId, "spacePublicId", access.publicId(spaceId), "pages", pages);
+        Map<Integer, Map<String, Object>> byId = new HashMap<>();
+        for (Map<String, Object> row : candidates)
+            byId.put(((Number) row.get("id")).intValue(), row);
+        Set<Integer> readable = new HashSet<>();
+        for (Map<String, Object> row : candidates) {
+            int pageId = ((Number) row.get("id")).intValue();
+            if (pageAccess.canRead(pageId, user)) readable.add(pageId);
+        }
+        List<Map<String, Object>> visible = new ArrayList<>();
+        for (Map<String, Object> row : candidates) {
+            int pageId = ((Number) row.get("id")).intValue();
+            if (!readable.contains(pageId)) continue;
+            Integer originalParent = row.get("parentId") == null ? null : ((Number) row.get("parentId")).intValue();
+            Map<String, Object> item = new LinkedHashMap<>(row);
+            item.put("parentId", nearestReadableAncestor(originalParent, byId, readable));
+            visible.add(item);
+        }
+        return Map.of("spaceId", spaceId, "spacePublicId", access.publicId(spaceId), "pages", visible);
     }
 
     @PutMapping("/pages/{id}")
@@ -251,7 +308,7 @@ public class PageController {
                     User user, HttpServletResponse response) {
         PageRef ref = pages.refByKey(id);
         int pageId = ref.id();
-        access.require(ref.spaceId(), user, Role.reader);
+        pageAccess.requireRead(pageId, user);
         response.setHeader("Cache-Control", "no-store");
         response.setHeader("X-Accel-Buffering", "no");
         return liveEvents.subscribe(pageId, user.id(), clientId);
@@ -380,7 +437,8 @@ public class PageController {
     }
 
     /**
-     * Version history, newest first. Only editors can see it (matching Feishu Docs).
+     * Version history, newest first. Viewing the history follows page read access; creating,
+     * renaming or restoring versions below still requires edit access.
      * Cursor pagination: pass the id of the last loaded version as {@code beforeId}.
      */
     @GetMapping("/pages/{id}/versions")
@@ -388,7 +446,7 @@ public class PageController {
                                  @RequestParam(required = false) Integer beforeId,
                                  @RequestParam(defaultValue = "50") int limit,
                                  User user) {
-        int pageId = pages.requireByKey(id, user, Role.editor).id();
+        int pageId = pages.requireByKey(id, user, Role.reader).id();
         int size = Math.max(1, Math.min(limit, 100));
         String sql = "SELECT v.id,v.title,v.kind,v.name,v.source_version_id sourceVersionId," +
                 " v.collab_version collabVersion,v.created_at createdAt,v.updated_at updatedAt,u.name editor" +
@@ -405,7 +463,7 @@ public class PageController {
 
     @GetMapping("/pages/{id}/versions/{versionId}")
     Map<String, Object> version(@PathVariable String id, @PathVariable int versionId, User user) {
-        int pageId = pages.requireByKey(id, user, Role.editor).id();
+        int pageId = pages.requireByKey(id, user, Role.reader).id();
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT v.id,v.title,v.content,v.kind,v.name,v.source_version_id sourceVersionId," +
                         " v.collab_version collabVersion,v.updated_at updatedAt,u.name editor" +
@@ -498,17 +556,23 @@ public class PageController {
             }
             for (Map<String, Object> comment : result)
                 comment.put("images", imagesByComment.getOrDefault(((Number) comment.get("id")).intValue(), List.of()));
-            List<Map<String, Object>> likerRows = jdbc.queryForList(
-                    "SELECT cl.comment_id commentId,u.id,u.name,u.username FROM comment_likes cl" +
-                            " JOIN users u ON u.id=cl.user_id WHERE cl.comment_id IN (" + placeholders + ")" +
-                            " ORDER BY cl.comment_id,cl.created_at,u.id",
-                    commentIds.toArray());
             Map<Integer, List<Map<String, Object>>> likersByComment = new HashMap<>();
-            for (Map<String, Object> liker : likerRows) {
-                int commentId = ((Number) liker.get("commentId")).intValue();
-                Map<String, Object> userInfo = new LinkedHashMap<>(liker);
-                userInfo.remove("commentId");
-                likersByComment.computeIfAbsent(commentId, ignored -> new ArrayList<>()).add(userInfo);
+            if (pageAccess.canViewAudience(id, user)) {
+                List<Map<String, Object>> likerRows = jdbc.queryForList(
+                        "SELECT cl.comment_id commentId,u.id,u.name,u.username,COALESCE(up.show_avatar,1) showAvatar"
+                                + " FROM comment_likes cl JOIN users u ON u.id=cl.user_id"
+                                + " LEFT JOIN user_document_privacy up ON up.user_id=u.id"
+                                + " WHERE cl.comment_id IN (" + placeholders + ")"
+                                + " ORDER BY cl.comment_id,cl.created_at,u.id",
+                        commentIds.toArray());
+                for (Map<String, Object> liker : likerRows) {
+                    int commentId = ((Number) liker.get("commentId")).intValue();
+                    Map<String, Object> userInfo = new LinkedHashMap<>(liker);
+                    userInfo.remove("commentId");
+                    boolean showAvatar = ((Number) userInfo.remove("showAvatar")).intValue() == 1;
+                    putAvatarFields(userInfo, showAvatar);
+                    likersByComment.computeIfAbsent(commentId, ignored -> new ArrayList<>()).add(userInfo);
+                }
             }
             for (Map<String, Object> comment : result)
                 comment.put("likers", likersByComment.getOrDefault(((Number) comment.get("id")).intValue(), List.of()));
@@ -534,13 +598,14 @@ public class PageController {
         return response;
     }
 
-    /** Readers can comment, like in the previous version. */
+    /** Commenting follows the page's comment_min_role; reading comments only needs read. */
     @PostMapping("/pages/{key}/comments")
     @ResponseStatus(HttpStatus.CREATED)
     @Transactional
     Map<String, Object> addComment(@PathVariable String key, @RequestBody Map<String, Object> body, User user) {
-        PageRef ref = pages.requireByKey(key, user, Role.reader);
+        PageRef ref = pages.refByKey(key);
         int id = ref.id();
+        pageAccess.requireAction(id, user, PageAccessService.Action.COMMENT);
         String text = Input.text(body, "body", 3000).trim();
         List<String> images = commentImages(body.get("images"));
         if (text.isEmpty() && images.isEmpty()) throw ApiException.badRequest("评论内容和图片不能同时为空");
@@ -615,6 +680,7 @@ public class PageController {
                     jdbc.update("INSERT INTO comment_mentions(comment_id,user_id) VALUES(?,?)", commentId, mentionId);
             }
         }
+        fileRefs.rebuildComments(id);
         notifications.notifyComment(id, ref.spaceId(), commentId,
                 text.isEmpty() ? "发送了一张图片" : text, user, mentionIds);
         int createdCommentId = commentId;
@@ -633,7 +699,9 @@ public class PageController {
         if (rows.isEmpty()) throw ApiException.notFound("璇勮涓嶅瓨鍦?");
         int pageId = ((Number) rows.get(0).get("page_id")).intValue();
         boolean own = ((Number) rows.get(0).get("user_id")).intValue() == user.id();
-        PageRef ref = pages.require(pageId, user, own ? Role.reader : Role.admin);
+        PageRef ref = pages.ref(pageId);
+        pageAccess.requireAction(pageId, user, PageAccessService.Action.COMMENT);
+        if (!own) pageAccess.requireManage(pageId, user);
         String text = Input.text(body, "body", 3000).trim();
         List<String> images = body.containsKey("images") ? commentImages(body.get("images")) : null;
         int existingImages = images == null
@@ -673,6 +741,7 @@ public class PageController {
             notifications.notifyComment(pageId, ref.spaceId(), commentId,
                     text.isEmpty() ? "发送了一张图片" : text, user, added);
         }
+        fileRefs.rebuildComments(pageId);
         long engagementVersion = nextEngagementVersion(pageId);
         afterCommit(() -> liveEvents.publishComment(pageId, engagementVersion, "comment-updated", commentId, null,
                 "", user.id(), user.name()));
@@ -719,8 +788,10 @@ public class PageController {
         if (rows.isEmpty()) throw ApiException.notFound("评论不存在");
         int pageId = ((Number) rows.get(0).get("page_id")).intValue();
         boolean own = ((Number) rows.get(0).get("user_id")).intValue() == user.id();
-        pages.require(pageId, user, own ? Role.reader : Role.admin);
+        pageAccess.requireAction(pageId, user, PageAccessService.Action.COMMENT);
+        if (!own) pageAccess.requireManage(pageId, user);
         jdbc.update("DELETE FROM comments WHERE id=?", commentId);
+        fileRefs.rebuildComments(pageId);
         long engagementVersion = nextEngagementVersion(pageId);
         afterCommit(() -> liveEvents.publishComment(pageId, engagementVersion, "comment-deleted", commentId, null,
                 "", user.id(), user.name()));
@@ -730,13 +801,14 @@ public class PageController {
     @PutMapping("/pages/{key}/like")
     @Transactional
     Map<String, Object> likePage(@PathVariable String key, User user) {
-        int id = pages.requireByKey(key, user, Role.reader).id();
+        int id = pages.refByKey(key).id();
+        pageAccess.requireAction(id, user, PageAccessService.Action.COMMENT);
         int changed = jdbc.update("INSERT IGNORE INTO page_likes(page_id,user_id) VALUES(?,?)", id, user.id());
         Map<String, Object> state = pageLikeState(id, user);
         if (changed > 0) {
             long engagementVersion = nextEngagementVersion(id);
             int likeCount = (Integer) state.get("likeCount");
-            List<?> likers = (List<?>) state.get("likers");
+            List<?> likers = pageLikers(id);
             afterCommit(() -> liveEvents.publishPageLike(id, engagementVersion, likeCount, likers,
                     user.id(), user.name(), true));
         }
@@ -746,13 +818,14 @@ public class PageController {
     @DeleteMapping("/pages/{key}/like")
     @Transactional
     Map<String, Object> unlikePage(@PathVariable String key, User user) {
-        int id = pages.requireByKey(key, user, Role.reader).id();
+        int id = pages.refByKey(key).id();
+        pageAccess.requireAction(id, user, PageAccessService.Action.COMMENT);
         int changed = jdbc.update("DELETE FROM page_likes WHERE page_id=? AND user_id=?", id, user.id());
         Map<String, Object> state = pageLikeState(id, user);
         if (changed > 0) {
             long engagementVersion = nextEngagementVersion(id);
             int likeCount = (Integer) state.get("likeCount");
-            List<?> likers = (List<?>) state.get("likers");
+            List<?> likers = pageLikers(id);
             afterCommit(() -> liveEvents.publishPageLike(id, engagementVersion, likeCount, likers,
                     user.id(), user.name(), false));
         }
@@ -767,14 +840,21 @@ public class PageController {
         return Map.of(
                 "likeCount", ((Number) state.get("likeCount")).intValue(),
                 "likedByMe", ((Number) state.get("likedByMe")).intValue() == 1,
-                "likers", pageLikers(pageId));
+                "likers", pageAccess.canViewAudience(pageId, user) ? pageLikers(pageId) : List.of());
     }
 
     private List<Map<String, Object>> pageLikers(int pageId) {
-        return jdbc.queryForList(
-                "SELECT u.id,u.name,u.username FROM page_likes pl JOIN users u ON u.id=pl.user_id" +
-                        " WHERE pl.page_id=? ORDER BY pl.created_at DESC,u.id",
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT u.id,u.name,u.username,COALESCE(up.show_avatar,1) showAvatar"
+                        + " FROM page_likes pl JOIN users u ON u.id=pl.user_id"
+                        + " LEFT JOIN user_document_privacy up ON up.user_id=u.id"
+                        + " WHERE pl.page_id=? AND u.active=1 ORDER BY pl.created_at DESC,u.id",
                 pageId);
+        for (Map<String, Object> row : rows) {
+            boolean showAvatar = ((Number) row.remove("showAvatar")).intValue() == 1;
+            putAvatarFields(row, showAvatar);
+        }
+        return rows;
     }
 
     @PutMapping("/comments/{commentKey}/like")
@@ -782,13 +862,13 @@ public class PageController {
     Map<String, Object> likeComment(@PathVariable String commentKey, User user) {
         int commentId = commentIdByKey(commentKey);
         int pageId = commentPageId(commentId);
-        pages.require(pageId, user, Role.reader);
+        pageAccess.requireAction(pageId, user, PageAccessService.Action.COMMENT);
         int changed = jdbc.update("INSERT IGNORE INTO comment_likes(comment_id,user_id) VALUES(?,?)", commentId, user.id());
         Map<String, Object> state = commentLikeState(commentId, user);
         if (changed > 0) {
             long engagementVersion = nextEngagementVersion(pageId);
             int likeCount = (Integer) state.get("likeCount");
-            List<?> likers = (List<?>) state.get("likers");
+            List<?> likers = commentLikers(commentId);
             afterCommit(() -> liveEvents.publishCommentLike(pageId, engagementVersion, commentId, likeCount,
                     likers, user.id(), user.name(), true));
         }
@@ -800,13 +880,13 @@ public class PageController {
     Map<String, Object> unlikeComment(@PathVariable String commentKey, User user) {
         int commentId = commentIdByKey(commentKey);
         int pageId = commentPageId(commentId);
-        pages.require(pageId, user, Role.reader);
+        pageAccess.requireAction(pageId, user, PageAccessService.Action.COMMENT);
         int changed = jdbc.update("DELETE FROM comment_likes WHERE comment_id=? AND user_id=?", commentId, user.id());
         Map<String, Object> state = commentLikeState(commentId, user);
         if (changed > 0) {
             long engagementVersion = nextEngagementVersion(pageId);
             int likeCount = (Integer) state.get("likeCount");
-            List<?> likers = (List<?>) state.get("likers");
+            List<?> likers = commentLikers(commentId);
             afterCommit(() -> liveEvents.publishCommentLike(pageId, engagementVersion, commentId, likeCount,
                     likers, user.id(), user.name(), false));
         }
@@ -843,10 +923,52 @@ public class PageController {
         return Map.of(
                 "likeCount", ((Number) state.get("likeCount")).intValue(),
                 "likedByMe", ((Number) state.get("likedByMe")).intValue() == 1,
-                "likers", jdbc.queryForList(
-                        "SELECT u.id,u.name,u.username FROM comment_likes cl JOIN users u ON u.id=cl.user_id" +
-                                " WHERE cl.comment_id=? ORDER BY cl.created_at,u.id",
-                        commentId));
+                "likers", pageAccess.canViewAudience(commentPageId(commentId), user)
+                        ? commentLikers(commentId) : List.of());
+    }
+
+    private List<Map<String, Object>> commentLikers(int commentId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT u.id,u.name,u.username,COALESCE(up.show_avatar,1) showAvatar"
+                        + " FROM comment_likes cl JOIN users u ON u.id=cl.user_id"
+                        + " LEFT JOIN user_document_privacy up ON up.user_id=u.id"
+                        + " WHERE cl.comment_id=? AND u.active=1 ORDER BY cl.created_at,u.id",
+                commentId);
+        for (Map<String, Object> row : rows) {
+            boolean showAvatar = ((Number) row.remove("showAvatar")).intValue() == 1;
+            putAvatarFields(row, showAvatar);
+        }
+        return rows;
+    }
+
+    private Map<String, Object> presenceView(int pageId, User user) {
+        List<Map<String, Object>> readers = presence.readers(pageId);
+        int count = readers.size();
+        if (!pageAccess.canViewAudience(pageId, user)) {
+            return Map.of("readers", List.of(), "count", count);
+        }
+        return Map.of("readers", readers, "count", count);
+    }
+
+    private static Integer nearestReadableAncestor(Integer parentId, Map<Integer, Map<String, Object>> byId,
+                                                   Set<Integer> readable) {
+        Integer cursor = parentId;
+        while (cursor != null && !readable.contains(cursor)) {
+            Map<String, Object> parent = byId.get(cursor);
+            cursor = parent == null || parent.get("parentId") == null
+                    ? null : ((Number) parent.get("parentId")).intValue();
+        }
+        return cursor;
+    }
+
+    private static void putAvatarFields(Map<String, Object> item, boolean showAvatar) {
+        Object rawName = item.get("name");
+        String name = rawName == null ? "" : String.valueOf(rawName);
+        item.put("showAvatar", showAvatar);
+        item.put("avatarMode", showAvatar ? "initials" : "generic");
+        item.put("avatarText", showAvatar && !name.isEmpty()
+                ? name.substring(0, name.offsetByCodePoints(0, 1)) : "👤");
+        item.put("avatarUrl", null);
     }
 
     @PutMapping("/pages/{key}/favorite")

@@ -3,6 +3,8 @@ package com.zhixu.kb.file;
 import com.zhixu.kb.auth.PasswordHasher;
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
+import com.zhixu.kb.page.PageAccessService;
+import com.zhixu.kb.page.PagePermissionService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
@@ -28,10 +30,16 @@ public class FileController {
             "image/png", "png", "image/jpeg", "jpg", "image/gif", "gif", "image/webp", "webp");
 
     private final JdbcTemplate jdbc;
+    private final PageAccessService pageAccess;
+    private final PagePermissionService permissions;
     private final Path dir;
 
-    public FileController(JdbcTemplate jdbc, @Value("${kb.upload-dir}") String dir) throws IOException {
+    public FileController(JdbcTemplate jdbc, PageAccessService pageAccess,
+                          PagePermissionService permissions,
+                          @Value("${kb.upload-dir}") String dir) throws IOException {
         this.jdbc = jdbc;
+        this.pageAccess = pageAccess;
+        this.permissions = permissions;
         this.dir = Path.of(dir).toAbsolutePath().normalize();
         Files.createDirectories(this.dir);
     }
@@ -51,11 +59,40 @@ public class FileController {
     }
 
     @GetMapping("/{name:[a-f0-9]{32}\\.[a-z]{3,4}}")
-    ResponseEntity<Resource> download(@PathVariable String name, User user) {
-        List<String> type = jdbc.queryForList("SELECT content_type FROM files WHERE name=?", String.class, name);
+    ResponseEntity<Resource> download(@PathVariable String name,
+                                      @RequestParam(name = "download", defaultValue = "false") boolean download,
+                                      User user) {
+        List<Map<String, Object>> files = jdbc.queryForList(
+                "SELECT content_type,original_name,uploader_id FROM files WHERE name=?", name);
         Path path = dir.resolve(name).normalize();
-        if (type.isEmpty() || !path.startsWith(dir) || !Files.exists(path)) throw ApiException.notFound("文件不存在");
-        return ResponseEntity.ok().contentType(MediaType.parseMediaType(type.get(0))).body(new FileSystemResource(path));
+        if (files.isEmpty() || !path.startsWith(dir) || !Files.exists(path)) throw ApiException.notFound("文件不存在");
+        Map<String, Object> file = files.get(0);
+        String contentType = String.valueOf(file.get("content_type"));
+        int uploaderId = ((Number) file.get("uploader_id")).intValue();
+        List<Integer> pageIds = jdbc.queryForList(
+                "SELECT DISTINCT page_id FROM page_file_refs WHERE file_name=? ORDER BY page_id",
+                Integer.class, name);
+        if (pageIds.isEmpty()) {
+            if (uploaderId != user.id()) throw ApiException.forbidden("你无权访问该附件");
+        } else {
+            List<Integer> readable = pageIds.stream().filter(pageId -> pageAccess.canRead(pageId, user)).toList();
+            if (readable.isEmpty())
+                throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN, "PAGE_NO_ACCESS", "你无权访问该附件");
+            if (download) {
+                List<Integer> exportable = readable.stream()
+                        .filter(pageId -> pageAccess.actionAllowed(pageId, user, PageAccessService.Action.EXPORT))
+                        .toList();
+                if (exportable.isEmpty()) {
+                    throw new ApiException(org.springframework.http.HttpStatus.FORBIDDEN,
+                            "ACTION_EXPORT_FORBIDDEN", "当前页面不允许导出、下载或打印");
+                }
+                for (Integer pageId : exportable) {
+                    permissions.recordFileDownload(pageId, user, name, String.valueOf(file.get("original_name")),
+                            contentType);
+                }
+            }
+        }
+        return ResponseEntity.ok().contentType(MediaType.parseMediaType(contentType)).body(new FileSystemResource(path));
     }
 
     /** Detects the image type from magic bytes instead of trusting the client's Content-Type. */

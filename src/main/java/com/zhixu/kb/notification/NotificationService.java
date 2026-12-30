@@ -1,6 +1,7 @@
 package com.zhixu.kb.notification;
 
 import com.zhixu.kb.auth.User;
+import com.zhixu.kb.page.PageAccessService;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
@@ -31,10 +32,12 @@ public class NotificationService {
 
     private final JdbcTemplate jdbc;
     private final NotificationLiveService live;
+    private final PageAccessService access;
 
-    public NotificationService(JdbcTemplate jdbc, NotificationLiveService live) {
+    public NotificationService(JdbcTemplate jdbc, NotificationLiveService live, PageAccessService access) {
         this.jdbc = jdbc;
         this.live = live;
+        this.access = access;
     }
 
     /** Push only after the notification row is visible to the recipient's next request. */
@@ -93,7 +96,7 @@ public class NotificationService {
             if (mention.userId() == actor.id()) continue;
             if (mention.occurrence() < before.getOrDefault(mention.userId(), 0)) continue;
             if (!inserted.add(mention.userId())) continue;
-            if (!canRead(spaceId, mention.userId())) continue;
+            if (!canReadPage(pageId, mention.userId())) continue;
             jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,occurrence,excerpt) VALUES(?,'mention',?,?,?,?)",
                     mention.userId(), actor.id(), pageId, mention.occurrence(), mention.excerpt());
             recipients.add(mention.userId());
@@ -111,6 +114,11 @@ public class NotificationService {
         return count != null && count > 0;
     }
 
+    /** Page-level read check used by mentions, comments, tasks and inbox filtering. */
+    public boolean canReadPage(int pageId, int userId) {
+        return access.canRead(pageId, userId);
+    }
+
     /**
      * Notifies the people newly @mentioned in a comment or reply. The actor is skipped, only
      * readers of the page's space are notified, and a user who was already notified for this
@@ -125,7 +133,7 @@ public class NotificationService {
         Set<Integer> notified = new LinkedHashSet<>();
         for (Integer userId : targets) {
             if (userId == null || userId < 1) continue;
-            if (!canRead(spaceId, userId)) continue;
+            if (!canReadPage(pageId, userId)) continue;
             Integer existing = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM notifications WHERE user_id=? AND type='comment' AND comment_id=?",
                     Integer.class, userId, commentId);
@@ -139,6 +147,10 @@ public class NotificationService {
 
     /** One push per recipient after commit; the payload feeds the toast without a refetch race. */
     private void announce(Collection<Integer> userIds, int pageId, String kind, User actor) {
+        announce(userIds, pageId, kind, actor, null);
+    }
+
+    private void announce(Collection<Integer> userIds, int pageId, String kind, User actor, String excerpt) {
         if (userIds.isEmpty()) return;
         Map<String, Object> message = new LinkedHashMap<>();
         message.put("type", "notification");
@@ -146,9 +158,32 @@ public class NotificationService {
         message.put("actorName", actor.name());
         message.put("pageTitle", jdbc.queryForObject(
                 "SELECT COALESCE(title,'') FROM pages WHERE id=?", String.class, pageId));
+        if (excerpt != null) message.put("excerpt", excerpt);
         message.put("at", System.currentTimeMillis());
         afterCommit(() -> {
             for (Integer userId : userIds) live.publish(userId, message);
+        });
+    }
+
+    /**
+     * Permission invitation/change notification. It deliberately contains only page title,
+     * inviter and the optional note; no page body and no attempt to create a visit record.
+     */
+    public void notifyPagePermission(int pageId, int recipientId, User actor, String note) {
+        if (recipientId == actor.id() || !canReadPage(pageId, recipientId)) return;
+        String excerpt = note == null ? "" : note.trim();
+        if (excerpt.length() > 200) excerpt = excerpt.substring(0, 200);
+        jdbc.update("INSERT INTO notifications(user_id,type,actor_id,page_id,occurrence,excerpt)" +
+                        " VALUES(?,'page_permission',?,?,0,?)",
+                recipientId, actor.id(), pageId, excerpt);
+        announce(List.of(recipientId), pageId, "page_permission", actor, excerpt);
+    }
+
+    /** Tells clients to reload the inbox after a page ACL changed. */
+    public void publishInboxChanged(Collection<Integer> userIds) {
+        if (userIds == null || userIds.isEmpty()) return;
+        afterCommit(() -> {
+            for (Integer userId : userIds) live.publishChanged(userId);
         });
     }
 
@@ -167,21 +202,26 @@ public class NotificationService {
                         " JOIN spaces s ON s.id=p.space_id LEFT JOIN comments c ON c.id=n.comment_id"
                         + " LEFT JOIN departments d ON d.id=a.department_id" +
                         " WHERE n.user_id=? AND p.deleted_at IS NULL AND (n.comment_id IS NULL OR c.id IS NOT NULL)" +
-                        " ORDER BY n.id DESC LIMIT 50",
+                        " ORDER BY n.id DESC",
                 userId);
         List<Map<String, Object>> items = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
+            if (items.size() >= 50) break;
+            int pageId = ((Number) row.get("pageId")).intValue();
+            if (!canReadPage(pageId, userId)) continue;
             Map<String, Object> item = new LinkedHashMap<>(row);
             item.put("read", row.get("readAt") != null);
             items.add(item);
         }
-        Integer unread = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM notifications n JOIN pages p ON p.id=n.page_id" +
+        List<Integer> unreadPages = jdbc.queryForList(
+                "SELECT n.page_id FROM notifications n JOIN pages p ON p.id=n.page_id" +
                         " LEFT JOIN comments c ON c.id=n.comment_id" +
                         " WHERE n.user_id=? AND n.read_at IS NULL AND p.deleted_at IS NULL" +
                         " AND (n.comment_id IS NULL OR c.id IS NOT NULL)",
                 Integer.class, userId);
-        return Map.of("notifications", items, "unread", unread == null ? 0 : unread);
+        int unread = 0;
+        for (Integer pageId : unreadPages) if (canReadPage(pageId, userId)) unread++;
+        return Map.of("notifications", items, "unread", unread);
     }
 
     public void markRead(int userId, int id) {
@@ -190,7 +230,17 @@ public class NotificationService {
     }
 
     public void markAllRead(int userId) {
-        jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE user_id=? AND read_at IS NULL", userId);
+        List<Map<String, Object>> pageNotifications = jdbc.queryForList(
+                "SELECT n.id,n.page_id pageId FROM notifications n JOIN pages p ON p.id=n.page_id" +
+                        " WHERE n.user_id=? AND n.read_at IS NULL AND p.deleted_at IS NULL",
+                userId);
+        for (Map<String, Object> row : pageNotifications) {
+            int pageId = ((Number) row.get("pageId")).intValue();
+            if (!canReadPage(pageId, userId)) continue;
+            int id = ((Number) row.get("id")).intValue();
+            jdbc.update("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND read_at IS NULL",
+                    id, userId);
+        }
         afterCommit(() -> live.publishChanged(userId));
     }
 

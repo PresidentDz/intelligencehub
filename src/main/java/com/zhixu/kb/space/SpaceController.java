@@ -6,11 +6,15 @@ import com.zhixu.kb.common.ApiException;
 import com.zhixu.kb.common.Db;
 import com.zhixu.kb.common.Input;
 import com.zhixu.kb.common.PublicId;
+import com.zhixu.kb.page.PageAccessService;
+import com.zhixu.kb.page.PageLiveService;
 import com.zhixu.kb.space.SpaceAccess.Role;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.*;
@@ -24,11 +28,29 @@ public class SpaceController {
     private final JdbcTemplate jdbc;
     private final SpaceAccess access;
     private final BoardCleanupService boards;
+    private final PageAccessService pageAccess;
+    private final PageLiveService liveEvents;
 
-    public SpaceController(JdbcTemplate jdbc, SpaceAccess access, BoardCleanupService boards) {
+    public SpaceController(JdbcTemplate jdbc, SpaceAccess access, BoardCleanupService boards,
+                           PageAccessService pageAccess, PageLiveService liveEvents) {
         this.jdbc = jdbc;
         this.access = access;
         this.boards = boards;
+        this.pageAccess = pageAccess;
+        this.liveEvents = liveEvents;
+    }
+
+    private static void afterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     @GetMapping
@@ -65,9 +87,14 @@ public class SpaceController {
     Map<String, Object> update(@PathVariable String id, @RequestBody Map<String, Object> body, User user) {
         int spaceId = access.idByKey(id);
         access.require(spaceId, user, Role.admin);
+        String previousVisibility = jdbc.queryForObject(
+                "SELECT visibility FROM spaces WHERE id=?", String.class, spaceId);
+        String visibility = Input.oneOf(body, "visibility", "private", VISIBILITY);
         jdbc.update("UPDATE spaces SET name=?,description=?,icon=?,visibility=? WHERE id=?",
                 Input.required(body, "name", 80, "空间名称不能为空"), Input.text(body, "description", 500).trim(), icon(body),
-                Input.oneOf(body, "visibility", "private", VISIBILITY), spaceId);
+                visibility, spaceId);
+        if (!Objects.equals(previousVisibility, visibility))
+            afterCommit(() -> liveEvents.revokeSpace(spaceId));
         return Map.of("space", get(spaceId, user));
     }
 
@@ -84,6 +111,7 @@ public class SpaceController {
         // does (PRD §6.1).
         boards.purgePages(jdbc.queryForList("SELECT id FROM pages WHERE space_id=?", Integer.class, spaceId));
         jdbc.update("DELETE FROM spaces WHERE id=?", spaceId);
+        afterCommit(() -> liveEvents.revokeSpace(spaceId));
         return Map.of("ok", true);
     }
 
@@ -107,9 +135,13 @@ public class SpaceController {
         String role = Input.oneOf(body, "role", "reader", ROLES);
         Integer exists = jdbc.queryForObject("SELECT COUNT(*) FROM users WHERE id=? AND active=1", Integer.class, userId);
         if (exists == null || exists == 0) throw ApiException.notFound("用户不存在或已停用");
+        List<String> oldRoles = jdbc.queryForList(
+                "SELECT role FROM space_members WHERE space_id=? AND user_id=?", String.class, spaceId, userId);
         jdbc.update("INSERT INTO space_members(space_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=?",
                 spaceId, userId, role, role);
         ensureAdminRemains(spaceId);
+        if (oldRoles.isEmpty() || !role.equals(oldRoles.get(0)))
+            afterCommit(() -> liveEvents.revokeUserInSpace(spaceId, userId));
         return Map.of("ok", true);
     }
 
@@ -118,8 +150,11 @@ public class SpaceController {
     Map<String, Object> removeMember(@PathVariable String id, @PathVariable int userId, User user) {
         int spaceId = access.idByKey(id);
         if (userId != user.id()) access.require(spaceId, user, Role.admin);
+        jdbc.update("DELETE pp FROM page_permissions pp JOIN pages p ON p.id=pp.page_id" +
+                " WHERE p.space_id=? AND pp.user_id=?", spaceId, userId);
         jdbc.update("DELETE FROM space_members WHERE space_id=? AND user_id=?", spaceId, userId);
         ensureAdminRemains(spaceId);
+        afterCommit(() -> liveEvents.revokeUserInSpace(spaceId, userId));
         return Map.of("ok", true);
     }
 
@@ -128,8 +163,35 @@ public class SpaceController {
     Map<String, Object> pages(@PathVariable String id, User user) {
         int spaceId = access.idByKey(id);
         access.require(spaceId, user, Role.reader);
-        return Map.of("pages", jdbc.queryForList(
-                "SELECT id,public_id publicId,parent_id parentId,title,icon,position FROM pages WHERE space_id=? AND deleted_at IS NULL ORDER BY position,id", spaceId));
+        List<Map<String, Object>> candidates = jdbc.queryForList(
+                "SELECT p.id,p.public_id publicId,p.parent_id parentId,p.title,p.icon,p.position," +
+                        " COALESCE(p.owner_id,p.created_by) ownerId,o.name ownerName" +
+                        " FROM pages p LEFT JOIN users o ON o.id=COALESCE(p.owner_id,p.created_by)" +
+                        " WHERE p.space_id=? AND p.deleted_at IS NULL ORDER BY p.position,p.id", spaceId);
+        Map<Integer, Map<String, Object>> byId = new HashMap<>();
+        for (Map<String, Object> row : candidates)
+            byId.put(((Number) row.get("id")).intValue(), row);
+        Set<Integer> readable = new HashSet<>();
+        for (Map<String, Object> row : candidates) {
+            int pageId = ((Number) row.get("id")).intValue();
+            if (pageAccess.canRead(pageId, user)) readable.add(pageId);
+        }
+        List<Map<String, Object>> pages = new ArrayList<>();
+        for (Map<String, Object> row : candidates) {
+            int pageId = ((Number) row.get("id")).intValue();
+            if (!readable.contains(pageId)) continue;
+            Integer originalParent = row.get("parentId") == null ? null : ((Number) row.get("parentId")).intValue();
+            Map<String, Object> item = new LinkedHashMap<>(row);
+            Integer visibleParent = originalParent;
+            while (visibleParent != null && !readable.contains(visibleParent)) {
+                Map<String, Object> parent = byId.get(visibleParent);
+                visibleParent = parent == null || parent.get("parentId") == null
+                        ? null : ((Number) parent.get("parentId")).intValue();
+            }
+            item.put("parentId", visibleParent);
+            pages.add(item);
+        }
+        return Map.of("pages", pages);
     }
 
     private int insertSpace(String name, String description, String icon, String visibility, int userId) {

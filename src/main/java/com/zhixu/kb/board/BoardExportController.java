@@ -2,6 +2,7 @@ package com.zhixu.kb.board;
 
 import com.zhixu.kb.auth.User;
 import com.zhixu.kb.common.ApiException;
+import com.zhixu.kb.page.PagePermissionService;
 import com.zhixu.kb.space.SpaceAccess.Role;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -44,8 +45,8 @@ import java.util.Set;
  * <p>A page export is built from the stored HTML, which only has a board placeholder. The
  * client asks here for the drawing of that board and puts it in place of the placeholder. An
  * empty board answers 404: the client shows 「［画板］」 and the rest of the export goes on.
- * The reader role is enough (a page may be exported by whoever may read it), and the board
- * has to belong to the page of the route.
+ * Export permission comes from the page's export setting; the board must belong to the route's
+ * page.
  */
 @RestController
 @RequestMapping("/api")
@@ -116,18 +117,22 @@ public class BoardExportController {
     }
 
     private final BoardService boards;
+    private final PagePermissionService permissions;
 
-    public BoardExportController(BoardService boards) {
+    public BoardExportController(BoardService boards, PagePermissionService permissions) {
         this.boards = boards;
+        this.permissions = permissions;
     }
 
     @GetMapping("/pages/{pageId}/boards/{boardId}/export.png")
     ResponseEntity<byte[]> png(@PathVariable int pageId, @PathVariable int boardId, User user) throws IOException {
+        permissions.requireExport(pageId, user);
         BoardService.BoardRef ref = boards.require(boardId, user, Role.reader);
         if (ref.pageId() != pageId) throw ApiException.notFound("画板不存在");
         List<Map<String, Object>> nodes = boards.nodes(boardId);
         byte[] png = render(nodes);
         if (png == null) throw ApiException.notFound("画板还是空的");
+        permissions.recordBoardExport(pageId, boardId, user);
         return ResponseEntity.ok()
                 .header(HttpHeaders.CACHE_CONTROL, "private, max-age=60")
                 .contentType(MediaType.IMAGE_PNG)

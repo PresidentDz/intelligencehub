@@ -6816,6 +6816,16 @@ function textBubbleVisible({ editor: ed, state }: { editor: { isActive: (name: s
     !selectionInTable(state)
 }
 
+/** The formatting toolbar only appears while this editor may change the document. */
+function editTextBubbleVisible(args: { editor: { isActive: (name: string) => boolean }; state: EditorState }): boolean {
+  return bodyEditable.value && textBubbleVisible(args)
+}
+
+/** Read-only documents keep the comment entry but lose every formatting action. */
+function commentTextBubbleVisible(args: { editor: { isActive: (name: string) => boolean }; state: EditorState }): boolean {
+  return !bodyEditable.value && props.commentable !== false && textBubbleVisible(args)
+}
+
 function tableToolbarSelectionActive(state: EditorState): boolean {
   const selection = state.selection
   return selection instanceof CellSelection || (!selection.empty && selectionInTable(state))
@@ -7388,6 +7398,17 @@ function tableVirtualElement() {
 watch(bodyEditable, (value) => {
   // A board that is open keeps the document read-only until it is closed.
   setBodyEditable(value && openBoardId.value == null)
+  // BubbleMenu roots are detached from the DOM by Tiptap; dispatch an explicit hide so a
+  // toolbar that was visible under the previous permission never lingers after a change.
+  const current = editor.value
+  if (current) {
+    current.view.dispatch(
+      current.state.tr
+        .setMeta('textBubbleEdit', 'hide')
+        .setMeta('textBubbleComment', 'hide')
+        .setMeta('tableTools', 'hide'),
+    )
+  }
   scheduleRefreshTableCellInsertTarget()
   scheduleRefreshTableBlockMenuAnchor()
   if (!tableBlockMenuOpen.value) tableBlockMenuAnchor.value = null
@@ -9067,8 +9088,8 @@ defineExpose({
             @pointerleave="onTableInsertDotLeave($event, handle)"
             @focus="activateTableInsertHandle(handle)" @blur="deactivateTableInsertHandle(handle)"
             @mousedown.prevent.stop @click.stop="insertTableRowOrColumn(handle)" />
-    <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="bubble-menu" :update-delay="0"
-                :should-show="textBubbleVisible">
+    <BubbleMenu v-if="editor" key="text-bubble-edit" :editor="editor" class="bubble-menu" plugin-key="textBubbleEdit"
+                :update-delay="0" :should-show="editTextBubbleVisible">
       <button :class="{ on: editor.isActive('heading', { level: 1 }) }" title="一级标题" @click="editor.chain().focus().toggleHeading({ level: 1 }).run()">H1</button>
       <button :class="{ on: editor.isActive('heading', { level: 2 }) }" title="二级标题" @click="editor.chain().focus().toggleHeading({ level: 2 }).run()">H2</button>
       <button :class="{ on: editor.isActive('heading', { level: 3 }) }" title="三级标题" @click="editor.chain().focus().toggleHeading({ level: 3 }).run()">H3</button>
@@ -9083,8 +9104,8 @@ defineExpose({
         <AppIcon name="comment" :size="15" />评论
       </button>
     </BubbleMenu>
-    <BubbleMenu v-if="editor && !editable && commentable" :editor="editor" class="bubble-menu" :update-delay="0"
-                :should-show="textBubbleVisible">
+    <BubbleMenu v-if="editor" key="text-bubble-comment" :editor="editor" class="bubble-menu" plugin-key="textBubbleComment"
+                :update-delay="0" :should-show="commentTextBubbleVisible">
       <button class="bubble-comment" title="评论选中内容" @mousedown.prevent="commentSelection">
         <AppIcon name="comment" :size="15" />评论
       </button>
@@ -9096,7 +9117,7 @@ defineExpose({
       <AppIcon name="comment" :size="14" />评论图片
     </button>
 
-    <BubbleMenu v-if="editor && bodyEditable" :editor="editor" class="table-tools" plugin-key="tableTools"
+    <BubbleMenu v-if="editor" key="table-tools-bubble" :editor="editor" class="table-tools" plugin-key="tableTools"
                 role="toolbar" aria-label="表格工具栏" :update-delay="0" :resize-delay="0"
                 :should-show="shouldShowTableToolbar"
                 :options="tableMenuOptions" :get-referenced-virtual-element="tableVirtualElement">
