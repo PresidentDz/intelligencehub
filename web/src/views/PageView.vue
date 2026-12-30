@@ -233,6 +233,7 @@ const pageLikers = computed(() => page.value?.likers ?? [])
 const status = ref<'saved' | 'dirty' | 'saving' | 'error' | 'conflict'>('saved')
 const panel = ref<'comments' | 'history' | null>(null)
 const iconPicker = ref(false)
+const docIconRow = ref<HTMLElement | null>(null)
 const editorRef = ref<InstanceType<typeof BlockEditor>>()
 const titleRef = ref<HTMLTextAreaElement | null>(null)
 const titleWrap = ref<HTMLElement | null>(null)
@@ -408,6 +409,9 @@ const modeMenu = ref<HTMLElement | null>(null)
 
 function onDocumentPointerDown(event: PointerEvent) {
   const target = event.target as Node
+  if (iconPicker.value && docIconRow.value && !docIconRow.value.contains(target)) {
+    iconPicker.value = false
+  }
   if (readersOpen.value && readerMenu.value && !readerMenu.value.contains(target)) {
     readersOpen.value = false
   }
@@ -4952,7 +4956,7 @@ onBeforeRouteLeave(async () => {
         <div class="page-canvas">
         <div class="page-document">
         <article class="doc">
-          <div class="doc-icon-row">
+          <div ref="docIconRow" class="doc-icon-row">
             <button class="doc-icon" :class="{ empty: !icon }" :disabled="!canEdit" @click="iconPicker = !iconPicker">
               {{ icon || (canEdit ? '＋ 添加图标' : '') }}
             </button>
